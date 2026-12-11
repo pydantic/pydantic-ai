@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
+    _ToolReturn,  # pyright: ignore[reportPrivateUsage]
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
@@ -454,6 +455,7 @@ _TOOL_RETURN_SHAPED_DATA: dict[str, JsonValue] = {
     'kind': 'tool-return',
     'return_value': [_FILE_SHAPES['document-url'], _FILE_SHAPES['uploaded-file']],
     'content_file_digests': [_file_digest(_FILE_SHAPES['uploaded-file'])],
+    'file_positions': [],
 }
 
 
@@ -467,8 +469,10 @@ _TOOL_RETURN_SHAPED_DATA: dict[str, JsonValue] = {
     ],
 )
 def test_deferred_results_in_json_form_hold_no_files_they_dont_list(value: JsonValue):
-    """A `calls` value in JSON form reads back with no files unless a `ToolReturn` in it lists them."""
-    results = _RESULTS_ADAPTER.validate_python({'calls': {'c': value}})
+    """A `calls` value in JSON form reads back with no files unless a `ToolReturn` in it lists them, with no warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        results = _RESULTS_ADAPTER.validate_python({'calls': {'c': value}})
     answered = results.calls['c']
 
     if isinstance(answered, ToolReturn):
@@ -492,6 +496,95 @@ def test_deferred_results_in_json_form_cap_the_files_they_list():
     assert answered == ToolReturn(
         [ImageUrl('https://example.com/a.png', media_type='image/png')],
         content=['see', BinaryContent(b'hello', media_type='text/plain', identifier='note')],
+    )
+
+
+def test_a_deferred_tool_return_without_positions_loads_its_files_as_before():
+    """A `ToolReturn` in JSON form without `file_positions`, as earlier versions wrote one, rebuilds its files by their
+    rules and warns once, for all the calls it answers."""
+    image = ImageUrl('https://example.com/a.png', media_type='image/png')
+    calls = {
+        'a': {
+            'kind': 'tool-return',
+            'return_value': [_FILE_SHAPES['image-url'], 'x'],
+            'content': ['see', _FILE_SHAPES['image-url']],
+        },
+        'b': {'kind': 'tool-return', 'return_value': _FILE_SHAPES['image-url']},
+    }
+
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match='answered in JSON form with a `ToolReturn` without `file_positions`'
+    ) as warned:
+        results = _RESULTS_ADAPTER.validate_python({'calls': calls})
+
+    assert len(warned) == 1
+    assert results.calls == {'a': ToolReturn([image, 'x'], content=['see', image]), 'b': ToolReturn(image)}
+
+
+def test_a_deferred_tool_return_without_positions_gets_the_client_file_rules():
+    """The files such a `ToolReturn` rebuilds get the file rules `sanitize_messages` applies to what a client sends."""
+    escalating = [
+        {**_FILE_SHAPES['image-url'], 'force_download': True},
+        {'kind': 'document-url', 'url': 's3://bucket/report.pdf', 'media_type': 'application/pdf'},
+        _FILE_SHAPES['uploaded-file'],
+    ]
+    value = {
+        'kind': 'tool-return',
+        'return_value': escalating,
+        'content_file_digests': [_file_digest(item) for item in escalating],
+    }
+
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match='answered in JSON form with a `ToolReturn` without `file_positions`'
+    ):
+        answered = _RESULTS_ADAPTER.validate_python({'calls': {'c': value}}).calls['c']
+
+    assert answered == ToolReturn([ImageUrl('https://example.com/a.png', media_type='image/png')])
+
+
+def test_a_deferred_tool_return_lists_its_positions_whatever_the_dump():
+    """A `ToolReturn` in `DeferredToolResults` writes `file_positions`, an empty list included, whatever is excluded."""
+    results = DeferredToolResults(calls={'a': ToolReturn('x'), 'b': ToolReturn(ImageUrl('https://example.com/a.png'))})
+
+    for options in ({}, {'exclude_defaults': True, 'exclude_none': True, 'exclude_unset': True}):
+        dumped = json.loads(_RESULTS_ADAPTER.dump_json(results, **options))
+        assert dumped['calls']['a']['file_positions'] == []
+        assert dumped['calls']['b']['file_positions'] == [['return_value']]
+        journaled = JSON_CODEC.dump(CallToolResult, _ToolReturn(result=results.calls['a']))
+        assert journaled['result']['file_positions'] == []
+
+
+def test_a_deferred_answer_without_positions_survives_a_durable_payload_round_trip():
+    """An answer an earlier version journaled, decoded by Temporal's payload converter, keeps its files and warns once."""
+    from temporalio.api.common.v1 import Payload
+
+    from pydantic_ai.durable_exec.temporal import _payload_converter as temporal_payload_converter
+
+    answer = {
+        'calls': {
+            'c': {
+                'kind': 'tool-return',
+                'return_value': [
+                    _FILE_SHAPES['image-url'],
+                    {'kind': 'document-url', 'url': 'https://example.com/report.pdf', 'media_type': 'application/pdf'},
+                ],
+            }
+        }
+    }
+    payload = Payload(metadata={'encoding': b'json/plain'}, data=json.dumps(answer).encode())
+    converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
+
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match='answered in JSON form with a `ToolReturn` without `file_positions`'
+    ) as warned:
+        results = converter.from_payload(payload, DeferredToolResults)
+
+    assert len(warned) == 1
+    assert results.calls['c'] == ToolReturn(
+        [
+            ImageUrl('https://example.com/a.png', media_type='image/png'),
+            DocumentUrl('https://example.com/report.pdf', media_type='application/pdf'),
+        ]
     )
 
 
@@ -565,7 +658,12 @@ async def test_resolved_json_answer_reaches_the_model_as_data(answer: JsonValue,
 
 async def test_resolved_json_answer_with_file_shaped_content_is_rejected_as_data():
     """A file-shaped item in a JSON answer's `content` is data, so it is rejected as content that isn't `UserContent`."""
-    answer: JsonValue = {'kind': 'tool-return', 'return_value': 'see', 'content': [_FILE_SHAPES['document-url']]}
+    answer: JsonValue = {
+        'kind': 'tool-return',
+        'return_value': 'see',
+        'content': [_FILE_SHAPES['document-url']],
+        'file_positions': [],
+    }
 
     with pytest.raises(ValueError, match='must be a `UserContent` item, got `dict`'):
         await _deferring_agent(answer, []).run('go')

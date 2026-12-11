@@ -25,11 +25,12 @@ from .exceptions import ModelRetry, ToolFailed, UserError
 
 # TODO(v3): remove `RetryPromptPart`
 from .messages import (
+    _LEGACY_ANSWER_FILES_WARNING,  # pyright: ignore[reportPrivateUsage]
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     ToolCallPart,
     ToolReturn,
-    _positions_required,  # pyright: ignore[reportPrivateUsage]
     _sanitize_answered_tool_return,  # pyright: ignore[reportPrivateUsage]
+    _warning_on_legacy_files,  # pyright: ignore[reportPrivateUsage]
 )
 
 DeferredToolKind: TypeAlias = Literal['approval', 'question', 'external']
@@ -277,17 +278,16 @@ class DeferredToolResults:
     ) -> DeferredToolResults:
         """Load a `ToolReturn` in `calls` with its values as data, and files only where it lists them.
 
-        Whoever answers the calls writes them, so a `content_file_digests` in one grants no files, a `ToolReturn`
-        without `file_positions` has none, and the files it lists get the file rules `sanitize_messages` applies to
-        what a client sends. An instance passed in Python is kept as it is.
+        A `ToolReturn` without `file_positions`, as versions before it wrote one and a journal of an in-flight durable
+        run may still hold, rebuilds its files by those versions' rules and warns once per load; in v3 its output
+        loads as data. Either way, whoever answers the calls writes them, so the files get the file rules
+        `sanitize_messages` applies to what a client sends. An instance passed in Python is kept as it is.
         """
         if not isinstance(value, Mapping):
             return handler(value)
-        token = _positions_required.set(True)
-        try:
+        # TODO(v3): Load a `ToolReturn` without `file_positions` here as data too, and drop this warning.
+        with _warning_on_legacy_files(_LEGACY_ANSWER_FILES_WARNING):
             results = handler(value)
-        finally:
-            _positions_required.reset(token)
         raw_calls = cast(Mapping[str, Any], value).get('calls')
         if not isinstance(raw_calls, Mapping):
             return results

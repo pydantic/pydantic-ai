@@ -1288,9 +1288,8 @@ _output_as_data: ContextVar[bool] = ContextVar('_output_as_data', default=False)
 _positions_required: ContextVar[bool] = ContextVar('_positions_required', default=False)
 """Whether a tool result validated now has files only at the positions it lists, even if it lists none.
 
-Set while validating a result that lists its file positions, for the results nested in it, which were serialized by
-the same version, and while validating `DeferredToolResults`, whose `calls` whoever answers the calls writes: in
-either, a result without positions has no files.
+Set while validating a result that lists its file positions, for the results nested in it: those were serialized by
+the same version, so one without positions has no files.
 """
 
 _dumped_file_digests: ContextVar[list[str] | None] = ContextVar('_dumped_file_digests', default=None)
@@ -1309,12 +1308,26 @@ _legacy_file_revivals: ContextVar[list[None] | None] = ContextVar('_legacy_file_
 """Collects a mark for each tool result a load rebuilt files of by an earlier version's rules; see `_warning_on_legacy_files`."""
 
 
+_LEGACY_FILES_WARNING = (
+    'A stored tool result saved before `file_positions` existed had its files rebuilt from their shape '
+    'or its `content_file_digests` record. In v3, the output of such a tool result will load as data. '
+    'To migrate stored history, load it and save it again: the new dump lists its file positions.'
+)
+
+_LEGACY_ANSWER_FILES_WARNING = (
+    'A deferred tool call answered in JSON form with a `ToolReturn` without `file_positions`, as versions before '
+    'it wrote one, had its files rebuilt from their shape or its `content_file_digests` record. In v3, the output '
+    'of such a `ToolReturn` will load as data. List its files under `file_positions`, or pass a `ToolReturn` '
+    'object, to keep them as files.'
+)
+
+
 @contextmanager
-def _warning_on_legacy_files() -> Generator[None]:
-    """Warn once, after the load inside, if it rebuilt files of a tool result saved before `file_positions`.
+def _warning_on_legacy_files(message: str = _LEGACY_FILES_WARNING) -> Generator[None]:
+    """Warn `message` once, after the load inside, if it rebuilt files of a tool result without `file_positions`.
 
     A load nested in another one that warns leaves the warning to that one, so a whole history loaded with
-    `ModelMessagesTypeAdapter` warns once.
+    `ModelMessagesTypeAdapter`, or the calls of `DeferredToolResults`, warn once.
     """
     if _legacy_file_revivals.get() is not None:
         yield
@@ -1328,13 +1341,7 @@ def _warning_on_legacy_files() -> Generator[None]:
     if revivals:
         # TODO(v3): Load a tool result without `file_positions` as data, like any other output, and drop
         # `_validate_recorded_files`, `_check_file_provenance` and this warning with it.
-        warnings.warn(
-            'A stored tool result saved before `file_positions` existed had its files rebuilt from their shape '
-            'or its `content_file_digests` record. In v3, the output of such a tool result will load as data. '
-            'To migrate stored history, load it and save it again: the new dump lists its file positions.',
-            PydanticAIDeprecationWarning,
-            stacklevel=2,
-        )
+        warnings.warn(message, PydanticAIDeprecationWarning, stacklevel=2)
 
 
 def _warning_once_on_legacy_files(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
