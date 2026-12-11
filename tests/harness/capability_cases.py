@@ -431,10 +431,11 @@ def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
     allowed: set[object] = {('tool', name) for name in tools}
     # An unoffered tool's answer isn't a refusal, so it would read as allowed: the case's instances all offer both.
     assert {'read_file', 'write_file'} <= set(tools)
-    probes: list[tuple[tuple[str, str], tuple[str, dict[str, object]]]] = [
-        (('read', path), ('read_file', {'path': path})) for path in _PATHS
-    ]
-    probes += [(('write', path), ('write_file', {'path': path, 'content': 'probe\n'})) for path in _PATHS]
+    probes: list[tuple[tuple[str, str], tuple[str, dict[str, object]]]] = []
+    for path in _PATHS:
+        read: dict[str, object] = {'path': path}
+        write: dict[str, object] = {'path': path, 'content': 'probe\n'}
+        probes += [(('read', path), ('read_file', read)), (('write', path), ('write_file', write))]
     with tempfile.TemporaryDirectory() as directory:
         for path in _PATHS:
             (Path(directory) / path).parent.mkdir(parents=True, exist_ok=True)
