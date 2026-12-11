@@ -1783,7 +1783,7 @@ class TestStreamingHooks:
         with capture_run_messages() as messages:
             with pytest.raises(RuntimeError, match='stream broke'):
                 async with agent.run_stream('go') as result:
-                    await result.get_output()  # pragma: no cover
+                    await result.get_output()
 
         assert isinstance(messages[-1], ModelResponse)
         assert messages[-1].state == 'interrupted'
