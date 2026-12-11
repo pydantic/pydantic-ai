@@ -49,6 +49,19 @@ def _lookup(name: str, strict: bool | None, schema: JsonSchema = _ORDER_SCHEMA) 
     return ToolDefinition(name=name, description='Look up an order', parameters_json_schema=schema, strict=strict)
 
 
+_DISCRIMINATED_UNION_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {
+        'pet': {
+            'oneOf': [
+                {'type': 'object', 'properties': {'kind': {'const': 'cat'}}, 'required': ['kind']},
+                {'type': 'object', 'properties': {'kind': {'const': 'dog'}}, 'required': ['kind']},
+            ],
+            'discriminator': {'propertyName': 'kind'},
+        }
+    },
+    'required': ['pet'],
+}
 _INVOICE_SCHEMA: JsonSchema = {
     'type': 'object',
     'properties': {'invoice_id': {'type': 'string', 'pattern': '^INV-[0-9]{6}$', 'minLength': 10}},
@@ -202,8 +215,11 @@ async def test_strict_output_tool_warns_in_a_run(allow_model_requests: None):
     assert result.output == _Invoice(invoice_id='INV-123456')
 
 
-async def test_default_output_mode_probe_does_not_repeat_the_warning(allow_model_requests: None):
-    """Choosing the default structured output mode counts the request's strict schemas, and that pass is silent.
+async def test_default_output_mode_resolution_does_not_repeat_the_warning(allow_model_requests: None):
+    """A run that resolves the default output mode prepares the request twice, and the tool warns only once.
+
+    The agent prepares the request once to resolve the mode, with warnings suppressed, and the model prepares it again
+    to send it. The mode's own limit check counts the strict schemas, and that pass is silent too.
 
     A mock transport rather than a recording: the claim is how many warnings the run raises, and the response is a stub.
     """
@@ -285,24 +301,33 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
 
 
 @pytest.mark.parametrize(
-    ('properties', 'expected_warning'),
+    ('schema', 'expected_warning'),
     [
         pytest.param(
-            {'default': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}},
+            {'type': 'object', 'properties': {'default': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}}},
             "Tool 'lookup': .*`pattern`",
             id='argument-named-default',
         ),
-        pytest.param({'limit': {'type': 'integer', 'default': 10}}, None, id='default-value'),
+        pytest.param(
+            {'type': 'object', 'properties': {'limit': {'type': 'integer', 'default': 10}}}, None, id='default-value'
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'name': {'type': 'string', 'examples': ['a']}}}, None, id='examples'
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'old': {'type': 'string', 'deprecated': True}}}, None, id='deprecated'
+        ),
+        pytest.param(_DISCRIMINATED_UNION_SCHEMA, None, id='discriminated-union'),
     ],
 )
-def test_default_value_is_not_a_constraint(properties: dict[str, JsonSchema], expected_warning: str | None):
-    """A `default` value isn't a constraint, but an argument named `default` keeps its constraints checked.
+def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warning: str | None):
+    """Keywords that annotate a schema aren't constraints, but an argument named `default` keeps its constraints.
+
+    A `oneOf` the SDK rewrites as an `anyOf` of the same members keeps what it says.
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
-    parameters = ModelRequestParameters(
-        function_tools=[_lookup('lookup', True, {'type': 'object', 'properties': properties})]
-    )
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
     if expected_warning is None:
         with warnings.catch_warnings():
             warnings.simplefilter('error')
@@ -310,6 +335,21 @@ def test_default_value_is_not_a_constraint(properties: dict[str, JsonSchema], ex
     else:
         with pytest.warns(UserWarning, match=expected_warning):
             _model().customize_request_parameters(parameters)
+
+
+def test_dict_field_raises_only_its_own_warning():
+    """A `dict` field is reported by the transformer's dict warning, not again as a removed `additionalProperties`.
+
+    Unit (not VCR): the warnings are raised while the request parameters are prepared, before any request is sent.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'mapping': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+    }
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
+    with pytest.warns(UserWarning, match='`dict` fields are not supported') as record:
+        _model().customize_request_parameters(parameters)
+    assert len(record) == 1
 
 
 def test_transformer_records_the_keywords_it_removed():

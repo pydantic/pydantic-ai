@@ -342,20 +342,29 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
     return set() if before == after else {keyword}
 
 
+_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'examples', 'discriminator', 'additionalProperties'})
+"""Keywords whose loss isn't a lost constraint.
+
+`default`, `deprecated`, `examples` and `discriminator` annotate a schema without restricting what validates against
+it. `AnthropicJsonSchemaTransformer` reports `additionalProperties`, which the SDK replaces for a `dict` field, with
+its own warning.
+"""
+
+
 def _removed_dict_keywords(
     before: dict[str, JsonValue], after: dict[str, JsonValue], keyword: str, name_map: bool
 ) -> set[str]:
     removed: set[str] = set()
     for key, value in before.items():
-        # `default` isn't a constraint: it's on nearly every schema field with a default value, and the
-        # SDK moves it into the description, so a lossy `default` shouldn't trigger the warning. In a map
-        # of names to schemas, `default` is a property or definition name, and its schema still counts.
-        if key == 'default' and not name_map:
+        # In a map of names to schemas, these are a property or definition name, and its schema still counts.
+        if key in _NON_CONSTRAINT_KEYWORDS and not name_map:
             continue
         child_keyword = keyword if name_map else key
-        if key in after:
+        # The SDK rewrites `oneOf` as `anyOf` with the same members.
+        after_key = 'anyOf' if key == 'oneOf' and key not in after and 'anyOf' in after and not name_map else key
+        if after_key in after:
             child_name_map = not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
-            removed |= _removed_keywords(value, after[key], child_keyword, name_map=child_name_map)
+            removed |= _removed_keywords(value, after[after_key], child_keyword, name_map=child_name_map)
         else:
             removed.add(child_keyword)
     return removed

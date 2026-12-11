@@ -17,6 +17,7 @@ from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
+from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
 from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
@@ -1514,7 +1515,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         # tools warn: native output is always sent strict, and strictness the profile chose isn't the user's.
         transformer = self.profile.get('json_schema_transformer')
         if (
-            _COUNTING_STRICT_SCHEMAS.get()
+            PREPARE_WARNINGS_SUPPRESSED.get()
+            or _COUNTING_STRICT_SCHEMAS.get()
             or transformer is None
             or not issubclass(transformer, AnthropicJsonSchemaTransformer)
         ):

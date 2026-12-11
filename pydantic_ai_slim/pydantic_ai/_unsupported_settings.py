@@ -1,6 +1,7 @@
 """When a model warns that it ignores a setting: see `Model.unsupported_settings` and `UnsupportedSettingWarning`.
 
-`suppress_warnings` also covers the other warning `Model.prepare_request` emits, `DeprecatedModelWarning`.
+`suppress_warnings` also covers the other warnings a model emits while it prepares a request: `DeprecatedModelWarning`,
+and the warning that Anthropic's strict-schema transformation removed a tool's constraints.
 """
 
 from __future__ import annotations as _annotations
@@ -72,8 +73,11 @@ def raise_warnings() -> Generator[None]:
         _RAISED.reset(token)
 
 
-DEPRECATED_MODEL_WARNING_SUPPRESSED: ContextVar[bool] = ContextVar('deprecated_model_warning_suppressed', default=False)
-"""Whether `Model.prepare_request` doesn't emit `DeprecatedModelWarning`, set by `suppress_warnings()` without arguments."""
+PREPARE_WARNINGS_SUPPRESSED: ContextVar[bool] = ContextVar('prepare_warnings_suppressed', default=False)
+"""Whether a model doesn't emit the warnings about the request it prepares, set by `suppress_warnings()` without arguments.
+
+These are `DeprecatedModelWarning` and the strict-schema warning of `AnthropicModel`.
+"""
 
 
 @contextmanager
@@ -91,13 +95,11 @@ def suppress_warnings(settings: Iterable[ModelSettingName] | None = None) -> Gen
     """
     names = (*GUARANTEE_SETTINGS, 'thinking', 'thinking_summary') if settings is None else settings
     token = SUPPRESSED_WARNINGS.set(SUPPRESSED_WARNINGS.get() | frozenset(names))
-    deprecation_token = DEPRECATED_MODEL_WARNING_SUPPRESSED.set(
-        settings is None or DEPRECATED_MODEL_WARNING_SUPPRESSED.get()
-    )
+    deprecation_token = PREPARE_WARNINGS_SUPPRESSED.set(settings is None or PREPARE_WARNINGS_SUPPRESSED.get())
     try:
         yield
     finally:
-        DEPRECATED_MODEL_WARNING_SUPPRESSED.reset(deprecation_token)
+        PREPARE_WARNINGS_SUPPRESSED.reset(deprecation_token)
         SUPPRESSED_WARNINGS.reset(token)
 
 
