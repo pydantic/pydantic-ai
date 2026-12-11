@@ -94,10 +94,9 @@ class ResponseEvents:
     continuing: bool = False
     """Whether the last API call stopped for Claude Code's own tool calls alone, so the response goes on."""
     _blocks: int = 0
-    _streaming: bool = False
-    """Whether an API call's blocks are still streaming, so a block can't be put between them."""
+    """How many blocks the streaming API call has started, so a block can't be put between them."""
     _held: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
-    """Results reported while an API call's blocks were streaming, which follow its last block."""
+    """Results reported once an API call's blocks had started streaming, which follow its last block."""
     _calls_ours: bool = False
     _calls_external: bool = False
     _usage: dict[str, int] = field(default_factory=dict[str, int])
@@ -106,7 +105,6 @@ class ResponseEvents:
         match event.get('type'):
             case 'message_start':
                 self._blocks, self._calls_ours, self._calls_external, self.continuing = 0, False, False, False
-                self._streaming = True
                 if not self.started:
                     self.started = True
                     yield event
@@ -128,7 +126,8 @@ class ResponseEvents:
         """The result of one of Claude Code's own tool calls, as an MCP connector or web search result block.
 
         Claude Code can run a call, and report its result, before the API call that made it has finished streaming.
-        The result then waits for the API call's last block, so it doesn't take an index the API call's blocks use.
+        The result then waits for the API call's last block, so it doesn't take an index the API call's blocks use. A
+        result reported before the streaming call has started a block goes ahead of its blocks.
         """
         block: dict[str, JsonValue]
         if tool_use_id in self.web_searches:
@@ -145,7 +144,7 @@ class ResponseEvents:
                 'is_error': bool(is_error),
                 'content': _result_content(content),
             }
-        if self._streaming:
+        if self._blocks:
             self._held.append(block)
         else:
             yield from self._result_block(block)
@@ -204,7 +203,7 @@ class ResponseEvents:
         self.continuing = stop_reason == 'tool_use' and self._calls_external and not self._calls_ours
         # The API call's blocks have all streamed: what follows them starts after the last.
         self.offset += self._blocks
-        self._blocks, self._streaming = 0, False
+        self._blocks = 0
         held, self._held = self._held, []
         for block in held:
             yield from self._result_block(block)
