@@ -40,7 +40,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunInstrumentation, ToolDefinition
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
@@ -83,10 +83,6 @@ class _FakeModel:
     context_window: int | None = None
 
 
-class _CompactionCapability(AbstractCapability[None]):
-    telemetry_namespace = 'compaction'
-
-
 def _ctx(model: Any = None) -> Any:
     """Minimal `RunContext`-like object for driving a monitor's `before_model_request` hook."""
 
@@ -96,19 +92,6 @@ def _ctx(model: Any = None) -> Any:
         usage: RunUsage = dataclasses.field(default_factory=RunUsage)
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
-        capabilities: dict[str, AbstractCapability[None]] = dataclasses.field(
-            default_factory=dict[str, AbstractCapability[None]]
-        )
-        # The capability a hook's context is attributed to, which `instrumentation` requires.
-        _capability: AbstractCapability[None] = dataclasses.field(default_factory=_CompactionCapability)
-
-        @property
-        def instrumentation(self) -> RunInstrumentation:
-            return RunInstrumentation(self)  # type: ignore[arg-type]
-
-        def _calling_capability_id(self) -> str | None:
-            # As outside any capability's hook: a strategy called directly runs under none.
-            return None
 
         async def emit(self, event: Any) -> Any:
             # Like the real `RunContext.emit` with no listeners: the event is recorded and returned unmutated.

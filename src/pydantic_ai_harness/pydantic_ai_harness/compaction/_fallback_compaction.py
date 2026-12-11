@@ -177,7 +177,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         if taken is None:
             return None
         held, result = taken
-        ctx = RunContext[None](
+        ctx = RunContext[Any](
             deps=None,
             model=resolved,
             usage=RunUsage(),
