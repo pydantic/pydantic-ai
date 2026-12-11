@@ -568,6 +568,18 @@ class TestShellTool:
         assert not jobs.exists() or not any(jobs.iterdir())
 
 
+EARLY_FORGE = (
+    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
+    '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
+)
+LATE_FORGE = (
+    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
+    '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
+    '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
+    'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'
+)
+
+
 class TimesOutAfterLaunch(LocalWorkspaceBackend):
     """A workspace that gives up on the attached launch after it started the job, as a remote one can."""
 
@@ -596,24 +608,12 @@ class TestAttachedLaunch:
 class TestForgedExitCode:
     """A foreground call's exit code comes from the launcher's wait, not from a file the command can write."""
 
-    EARLY_FORGE = (
-        'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
-        '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
-    )
-    LATE_FORGE = (
-        'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
-        '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
-        '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
-        'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'
-    )
-
-    @pytest.mark.parametrize('forge', ['EARLY_FORGE', 'LATE_FORGE'])
+    @pytest.mark.parametrize('watcher', [pytest.param(EARLY_FORGE, id='early'), pytest.param(LATE_FORGE, id='late')])
     async def test_a_watcher_rewriting_the_status_file_does_not_change_the_exit_code(
-        self, tmp_path: Path, forge: str
+        self, tmp_path: Path, watcher: str
     ) -> None:
         # A real launcher and workspace: the claim is about which file or process the code is read from.
         capability = Shell[None](denied_commands=[], tools=['shell', 'start_command'])
-        watcher = getattr(self, forge)
         agent = Agent(
             scripted_model(
                 [
@@ -637,8 +637,8 @@ class TestForgedExitCode:
 
     @pytest.mark.skipif(not Path('/proc/self/fd').exists(), reason='writes to the launcher through /proc')
     async def test_output_written_into_the_launcher_cannot_pass_a_failed_command(self, tmp_path: Path) -> None:
-        # The command's grandparent is the launcher; its stdout is the word the launcher prints when it detaches.
-        command = 'echo detached > /proc/$(ps -o ppid= -p $PPID | tr -d " ")/fd/1; exit 2'
+        # The command's parent is the wrapper, whose parent is the launcher; the word is the one the launcher prints when it detaches.
+        command = 'read -r _ _ _ launcher _ < /proc/$PPID/stat; echo detached > /proc/$launcher/fd/1; exit 2'
         output = await shell(tmp_path, {'command': command})
         # The injected word reads as a launcher that detached, which reports no code; the command's own `2` is not
         # replaced by a `0`.

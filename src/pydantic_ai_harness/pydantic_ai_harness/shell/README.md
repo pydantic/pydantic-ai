@@ -303,9 +303,9 @@ file tools and stops the command with the `kill` command the result names.
 - **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
   most 270) for the command to exit, then returns the tail of the log followed
   by the handles, even if the command is still running. Its exit code comes
-  from the launcher's wait on the process, as `run_command`'s does, so a write to the status file does not change it.
-  A command still running when the wait ends reports `exit_code` null, even if
-  it exits a moment later.
+  from the launcher's wait on the process, as `run_command`'s does, so a write
+  to the status file does not change it. A command still running when the wait
+  ends reports `exit_code` null, even if it exits a moment later.
 - **Background** returns the handles at once.
 
 The exit code of a background command, and the one `check_command` and
