@@ -2945,6 +2945,7 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
   chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
+  With `strategy` `reset`, which calls no model, it doesn't run.
 
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
 model's server. `/set run.decision_model null` turns all three off.
@@ -2971,7 +2972,8 @@ present-tense label when it has one), `◻` pending, `✗` cancelled, and `!` bl
 
 The built-in `compaction` plugin is on by default, with or without `coder`.
 It uses harness's `FallbackCompaction` with
-`SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback.
+`SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback
+(the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
 still empties tool results older than its last three tool calls. `ModelAPIError`,
@@ -3036,10 +3038,10 @@ You can also redeclare the plugin with your own settings;
 
 | Key | Default | Does |
 |---|---|---|
-| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages |
+| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
-| `protected_tokens` | `50000` | tokens of the most recent messages never compacted |
+| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
@@ -3062,6 +3064,32 @@ than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value
 `/compact` does not override that protection. Run `/compact` to retry the chain,
 or `/new` to clear the history. The figure and colour
 refresh with the next request; `/compact` alone does not change them.
+
+#### Resetting the conversation
+
+With `strategy` set to `reset` (in `/plugins configure compaction`), compaction writes no summary and calls no
+model. Once a request passes the trigger, harness
+[`ResetCompaction`](../../../docs/harness/compaction.md#resetcompaction-clear-the-context-keep-the-work-log)
+clears the conversation down to your first request, what you wrote in later turns, and the last two messages, and
+adds a notice saying it was cleared. The same plugin also binds harness
+[`WorkLog`](../../../docs/harness/work-log.md), which records every tool call with its full result, and the model's
+replies, as the conversation goes. The notice names that log and its `search_work_log` and `read_work_log` tools, so
+the model can look up its earlier work instead of doing it again. The two tools are part of every request while the
+strategy is `reset`, and stay in a conversation a reset cleared after you choose another strategy, since its notice
+still names them. With `compaction` off, neither is offered.
+
+Each conversation has its own log, a file in `work-logs/` beside `sessions.db` named after a hash of the
+conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
+logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
+it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
+while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
+in memory.
+`/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
+`protected_tokens`, `summarization_model`, `background_compaction` and `run.decision_model` don't apply to
+`reset`. A Pax build without `reset` ignores a saved `reset` and summarizes. The search of saved steps
+[below](#searching-what-compaction-dropped) is available with `reset` too, and still finds the messages a reset
+cleared, beside the work log's tool calls.
 
 #### Searching what compaction dropped
 
@@ -4645,11 +4673,13 @@ the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 macOS uses the system `osascript` notification service. Allow notifications for
 Script Editor in System Settings > Notifications; Focus modes can suppress them.
 Linux uses `/usr/bin/notify-send` when installed and a desktop notification service is
-available. Windows, redirected output, headless mode, and SSH sessions do not
-send notifications. These are local OS notifications, not terminal escape
-sequences, so local tmux sessions need no passthrough configuration. Pax does
+available. Over SSH, in containers where `notify-send` is unavailable or fails,
+and on Windows, Pax falls back to an OSC 9 terminal notification (wrapped in
+tmux DCS passthrough when `$TMUX` is set) without sending a second notification
+when the local OS service succeeds. Redirected output, headless mode,
+`TERM=dumb`, and legacy Windows consoles receive no OSC 9 escapes. Pax does
 not detect terminal focus; notifications are submitted even while you are
-looking at the terminal. Delivery and presentation depend on OS settings.
+looking at the terminal. Delivery and presentation depend on OS and terminal settings.
 
 Use `/plugins disable notifications` to persistently turn them off and
 `/plugins enable notifications` to restore them. `/plugins remove notifications`
@@ -4660,27 +4690,40 @@ emitted.
 ### Terminal status
 
 The built-in `terminal_status` plugin is enabled by default. It reports the
-session's state to the terminal with
-[OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
-Protocol), which Ghostty-based terminals such as cmux show per pane:
+session's state to the terminal through three OSC channels:
 
-- `idle` at start
-- `working` while a turn (or a `/fork`) runs
-- `blocked` while Pax waits on you: `kind=permission` for a `/permissions`
-  approval, `kind=question` for an `ask_user` question, and `kind=auth` while a
-  sign-in waits for the browser
-- `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
-- `clear` on exit
+- **[OSC 7501](https://control-codes.page/proposals/osc-7501/)** (`status`, on by default):
+  `idle` at start, `working` while a turn or `/fork` runs, `blocked` with
+  `kind=permission`, `question`, or `auth` while waiting on you, `done`/`error`
+  when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
+- **OSC 0 tab title** (`title`, `auto` by default): sets the tab title to the
+  active plan step while a turn runs, else the conversation title, saving the
+  shell's title first and restoring it on `/new` or exit. In `auto` mode it is
+  sent only to terminals known to honour the `CSI 22;0t`/`23;0t` title stack
+  (Ghostty, WezTerm, iTerm2, Kitty, VS Code/xterm.js, Windows Terminal,
+  VTE 0.56+, xterm). Sent unwrapped inside tmux (`title='on'`), where tmux
+  relays it with `set-titles on`; on terminals without title-stack support or if
+  Pax is killed before exit, the last title stays until the shell prompt next
+  sets one.
+- **OSC 9;4 tab progress** (`progress`, `auto` by default): indeterminate while
+  working, percentage progress from completed plan steps when `planning` is
+  active, paused while blocked on user input, error on failure, and cleared on
+  completion, cancellation, or exit. In `auto` mode it is sent only to terminals
+  known to draw it (Ghostty, WezTerm, VS Code, Mintty, Warp, Windows Terminal,
+  ConEmu, iTerm2 3.6.6+, VTE 0.79+, Konsole 26.04+) so older iTerm2 never pops
+  up `"4;3"` alerts; inside tmux it sends both DCS passthrough and raw sequences.
 
-Each report carries `app=pax` and, where it has one, a generic message, not
-prompts, answers, or errors. Reports are escape sequences, so they reach the
-terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
+All reports travel through the PTY, so they work over SSH and in containers.
 Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
-none. tmux and screen drop OSC sequences
-they do not know, so a Pax inside them does not update the outer terminal. With
-several live sessions, only the one the terminal shows reports, and a session
-reports its current state when the terminal switches to it.
-Use `/plugins disable terminal_status` to turn them off. See
+none. tmux and screen drop OSC sequences they do not know: OSC 7501 is sent
+unwrapped and does not reach the outer terminal through tmux or screen, while
+OSC 9;4 (and OSC 9 in `notifications`) use tmux DCS passthrough, which needs
+`allow-passthrough on` in tmux. With several live sessions, only the one the
+terminal shows reports, and a session reports its current state and title when
+the terminal switches to it.
+Use `/plugins configure terminal_status` to toggle `status`, `title` (`auto`,
+`on`, or `off`), or `progress` (`auto`, `on`, or `off`, e.g. `on` for
+Kitty 0.47+), or `/plugins disable terminal_status` to turn them all off. See
 [the plugin guide](../PLUGINS.md#terminal-status) for details.
 
 ### Herdr integration

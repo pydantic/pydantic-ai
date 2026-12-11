@@ -751,6 +751,7 @@ def create_shell(
         append_to_draft=lambda text: shell.append_to_draft(text),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
+        title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
     )
     footer = _ConversationFooter(
         status=status,
