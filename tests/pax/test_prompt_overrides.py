@@ -1638,10 +1638,7 @@ async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_
         await release.wait()
         yield 'done'
 
-    def stream_for(name: str) -> AsyncIterator[str]:
-        if name == 'b:second':
-            return slow_stream([], None)  # type: ignore[arg-type]
-        return _noop_stream([], None)  # type: ignore[arg-type]
+    handlers: dict[str, StreamFunctionDef] = {'b:second': slow_stream, 'a:first': _noop_stream}
 
     session = Session(
         create_stock_agent(TestModel(custom_output_text='unused')),
@@ -1649,9 +1646,7 @@ async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_
         workspace=tmp_path,
         plugins=[capture, SubAgents[None](include_self=True, agent_folders=None, task_control=TaskControl())],
     )
-    session.resolve_model = lambda name: _TrackedFunctionModel(
-        (lambda messages, info, _name=name: stream_for(_name)), model_name=name
-    )
+    session.resolve_model = lambda name: _TrackedFunctionModel(handlers[name], model_name=name)
     session.model = 'a:first'
     session.model_defaults = lambda name: ModelSettings(temperature=0.7) if name == 'a:first' else None
     task_settings: list[ModelSettings] = []
