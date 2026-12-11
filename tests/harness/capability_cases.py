@@ -25,17 +25,20 @@ merge needs something the field-by-field default cannot express, such as a budge
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import io
 import tempfile
+import threading
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, BinaryContent, RunContext
+from pydantic_ai import Agent, BinaryContent, RunContext, UserError
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -45,6 +48,7 @@ from pydantic_ai.capabilities import (
     Toolset,
 )
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
@@ -144,10 +148,12 @@ from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
-from ..append_only import CLOCK, Fixture, discover_capabilities
+from ..append_only import CLOCK, Fixture, ToolCall, discover_capabilities
 from ..capability_cases import (
     ECHO,
     ECHO_STEPS,
+    SCENARIO_SUPPORT,
+    SUITE_ENGINES,
     Anonymous,
     Calls,
     CapabilityCase,
@@ -471,6 +477,106 @@ def _check_adaptive_reasoning(merged: AdaptiveReasoning[None]) -> None:
 
 def _check_advisor(merged: Advisor[None]) -> None:
     assert merged.max_tokens == 4096
+
+
+class _Release:
+    """Whether a run has made the model request after the one that called the background `echo`, shared by every
+    copy of the capability that tracks it, as a run can use a copy of the instance it was given.
+
+    The request and the tool can run on different threads: under Temporal, the capability's hook runs in workflow code
+    on the workflow thread's own event loop, and `echo` in its activity on the worker's. So the flag and the event
+    change under a lock, and the event is set on the loop that waits on it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._released = False
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def start(self) -> None:
+        with self._lock:
+            self._released, self._waiters = False, []
+
+    def release(self) -> None:
+        with self._lock:
+            self._released = True
+            waiters, self._waiters = self._waiters, []
+        for loop, event in waiters:
+            loop.call_soon_threadsafe(event.set)
+
+    async def wait(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            event = asyncio.Event()
+            self._waiters.append((asyncio.get_running_loop(), event))
+        await event.wait()
+
+
+@dataclass
+class _FinishAtNextRequest(AbstractCapability[None]):
+    """Lets the background `echo` finish only once the run makes its next model request.
+
+    Its result then always arrives as a follow-up, one more request later. A result that arrived before that request
+    would join the history as a second request in a row instead, which depends on how the tasks are scheduled.
+    """
+
+    release: _Release = field(default_factory=_Release)
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step <= 1:
+            # A new run, such as another run of an agent that a suite builds once: nothing is released yet.
+            self.release.start()
+            if not _tracks_in_flight_work(ctx):
+                # `BackgroundTools` runs `echo` in the foreground, as under DBOS (#16537): the run awaits it before
+                # its next request, so it must not wait for that request.
+                self.release.release()
+        else:
+            self.release.release()
+        return request_context
+
+
+def _tracks_in_flight_work(ctx: RunContext[None]) -> bool:
+    """Whether the run can track work that outlives a step, which `BackgroundTools` needs to run a tool in the
+    background."""
+    try:
+        _ = ctx.in_flight
+    except UserError:
+        return False
+    return True
+
+
+_BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
+"""`ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the voice
+check finds on the wire by its text, and `ECHO`'s `'hi'` also turns up inside other words, such as `this`."""
+
+
+def _background_echo(_: Path) -> list[AbstractCapability[None]]:
+    """`BackgroundTools` with its default selector, beside an `echo` tool marked to run in the background.
+
+    Selecting by metadata rather than by name keeps the tool selected under a prefix.
+    """
+    finish = _FinishAtNextRequest()
+
+    async def echo(ctx: RunContext[None], text: str) -> str:
+        """Return `text`."""
+        # Only a call that runs in the background waits: one the run awaits holds up the next request itself, such
+        # as one another tool dispatches (code mode's `run_code`), or any call of a run whose tools run sequentially.
+        tool_manager = ctx.tool_manager
+        dispatcher = tool_manager.ctx if tool_manager is not None else None
+        dispatched = dispatcher is not None and dispatcher.tool_call_id is not None
+        sequential = tool_manager is not None and tool_manager.get_parallel_execution_mode() == 'sequential'
+        if not dispatched and not sequential:
+            await finish.release.wait()
+        return text
+
+    return [
+        BackgroundTools(),
+        finish,
+        Toolset(FunctionToolset([echo], id='echo', metadata={'background': True})),
+    ]
 
 
 def _check_background_tools(merged: BackgroundTools[None]) -> None:
@@ -901,7 +1007,18 @@ CASES: dict[str, CapabilityCase] = {
             'one background scheduler per agent; selectors combine without wrapping a tool twice',
             lambda: (BackgroundTools[None](tools=['first']), BackgroundTools[None](tools=['second'])),
             _check_background_tools,
-        )
+        ),
+        calls=Calls(
+            _BACKGROUND_ECHO,
+            _background_echo,
+            durable_steps=ECHO_STEPS,
+            follow_ups=1,
+            foreground_under=tuple(
+                engine
+                for engine in SUITE_ENGINES
+                if SCENARIO_SUPPORT['BackgroundTools.runs_in_background'][engine].level == 'limited'
+            ),
+        ),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
