@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import errno
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -470,8 +470,8 @@ class TestOwnerOnlySpills:
         assert oct(Path(handle).stat().st_mode & 0o777) == '0o644'
 
 
-def _refuse_files(real_open: Any) -> Any:
-    def _open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+def _refuse_files(real_open: Callable[..., int]) -> Callable[..., int]:
+    def _open(path: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
         if flags & os.O_CREAT and flags & os.O_EXCL:
             raise OSError(errno.EROFS, 'Read-only file system')
         return real_open(path, flags, mode, dir_fd=dir_fd)
