@@ -853,7 +853,8 @@ async def test_prefect_durability_refuses_dynamic_tool_rebuilt_differently_in_ta
         "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
         f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
         'for the call than at discovery, so the call was refused rather than run under a definition it does not '
-        'match. Make the function return the same tools for the whole run step.'
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
     )
     assert ran == []
 
@@ -3484,6 +3485,8 @@ def test_dynamic_tool_cache_identity_leaves_out_the_discovered_fingerprint() -> 
     The task key is computed from the call's cache identity, which projects its name, arguments, run context and
     definition but not the fingerprint: that is derived from the tool the call was dispatched for, so it says nothing a
     result depends on, and a call recorded before it existed keeps its key.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
     """
     cache_policy = PrefectAgentInputs()
     identity = _DynamicCallToolCacheIdentity()

@@ -712,7 +712,8 @@ async def test_dynamic_tool_rebuilt_differently_in_activity_is_refused(
             "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
             f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
             'for the call than at discovery, so the call was refused rather than run under a definition it does not '
-            'match. Make the function return the same tools for the whole run step.',
+            'match. Make the function return the same tool for a given name regardless of call-time context such as '
+            '`ctx.usage`, which differs between discovery and the call.',
         ):
             await client.execute_workflow(
                 RebuiltToolWorkflow.run,
@@ -799,7 +800,11 @@ async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_finge
 
 
 def test_call_tool_params_ignores_the_discovered_fingerprint_key():
-    """An activity worker running an earlier version decodes a dynamic call carrying the fingerprint, ignoring it."""
+    """An activity worker running an earlier version decodes a dynamic call carrying the fingerprint, ignoring it.
+
+    A unit test, not a VCR one: the older worker decodes the activity input before any model request is made, so no
+    cassette records it.
+    """
     params = TypeAdapter(CallToolParams).validate_python(
         {'name': 'tool', 'tool_args': {}, 'serialized_run_context': {}, 'tool_def': None, 'discovered_fingerprint': 'x'}
     )
