@@ -22,8 +22,10 @@ from ...conftest import RequestCapture, try_import
 with try_import() as imports_successful:
     from anthropic import AsyncAnthropic, AsyncAnthropicBedrock, AsyncAnthropicVertex, transform_schema
 
-    from pydantic_ai.models import anthropic as anthropic_models
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import (
+        AnthropicModel,
+        _strict_schema_warning as strict_schema_warning,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.profiles.anthropic import _COUNTING_STRICT_SCHEMAS  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.anthropic import (
         AnthropicJsonSchemaTransformer,
@@ -34,6 +36,13 @@ with try_import() as imports_successful:
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
 ]
+
+
+@pytest.fixture(autouse=True)
+def fresh_warning_registry() -> None:
+    """The strict-schema warning dedupes through a process-wide registry; each test starts with it empty."""
+    strict_schema_warning._REGISTRY.clear()  # pyright: ignore[reportPrivateUsage]
+
 
 _ORDER_SCHEMA: JsonSchema = {
     'type': 'object',
@@ -297,6 +306,21 @@ def test_warning_names_a_strict_output_tool():
     assert customized.output_tools[0].parameters_json_schema == transform_schema(_ORDER_SCHEMA)
 
 
+def test_no_warning_when_strict_is_not_sent():
+    """A tool goes out without `strict` when the model has no structured output, so nothing is lost to report.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    model = AnthropicModel(
+        'claude-sonnet-5-5',
+        provider=AnthropicProvider(api_key='test'),
+        profile=ModelProfile(supports_json_schema_output=False),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup('lookup', True)]))
+
+
 @pytest.mark.parametrize('case', ['strict-unset', 'strict-false', 'native-output', 'counting'])
 def test_no_warning_unless_the_tool_asks_for_strict(case: str):
     """Strictness a model or profile forces isn't the user's choice, and counting a schema isn't a request.
@@ -338,6 +362,18 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
             {'type': 'object', 'properties': {'old': {'type': 'string', 'deprecated': True}}}, None, id='deprecated'
         ),
         pytest.param(_DISCRIMINATED_UNION_SCHEMA, None, id='discriminated-union'),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'home': {'$ref': '#/$defs/Address', 'description': 'Home address'}},
+                'required': ['home'],
+                '$defs': {
+                    'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+                },
+            },
+            None,
+            id='description-beside-ref',
+        ),
     ],
 )
 def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warning: str | None):
@@ -406,7 +442,7 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
-    before = len(getattr(anthropic_models, '__warningregistry__', {}))
+    before = len(getattr(strict_schema_warning, '__warningregistry__', {}))
     model = _model()
 
     def prepare(*names: str) -> None:
@@ -419,7 +455,7 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
         prepare('lookup_0', 'lookup_1')
 
     assert len(record) == 20
-    assert len(getattr(anthropic_models, '__warningregistry__', {})) == before
+    assert len(getattr(strict_schema_warning, '__warningregistry__', {})) == before
 
 
 def test_registry_stays_bounded_and_each_tool_still_warns():
@@ -430,12 +466,12 @@ def test_registry_stays_bounded_and_each_tool_still_warns():
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
     model = _model()
-    limit = anthropic_models._LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT  # pyright: ignore[reportPrivateUsage]
+    limit = strict_schema_warning._REGISTRY_LIMIT  # pyright: ignore[reportPrivateUsage]
     names = [f'lookup_{index}' for index in range(limit + 10)]
     with pytest.warns(UserWarning) as record:
         warnings.simplefilter('default')
         model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup(n, True) for n in names]))
-        assert len(anthropic_models._LOSSY_STRICT_TOOL_WARNING_REGISTRY) <= limit  # pyright: ignore[reportPrivateUsage]
+        assert len(strict_schema_warning._REGISTRY) <= limit  # pyright: ignore[reportPrivateUsage]
         model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup('lookup_0', True)]))
 
     assert len(record) == len(names) + 1

@@ -332,6 +332,7 @@ try:
         response_provider_details,
     )
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
+    from ._strict_schema_warning import warn_lossy_strict_tool
     from ._thinking_binding import (
         ANTHROPIC_THINKING_BINDING_BETA,
         AnthropicStaleThinkingBlockWarning,
@@ -378,19 +379,6 @@ __all__ = (
     'text_editor_code_execution_tool_result_content_ta',
     'web_search_tool_result_content_ta',
 )
-
-_LOSSY_STRICT_TOOL_WARNING_REGISTRY: dict[str | tuple[str, type[Warning], int], int] = {}
-"""The warning registry of `AnthropicModel`'s strict-schema warning, which `warnings` keeps for its "once" filters."""
-
-_LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT = 256
-
-_LOSSY_STRICT_TOOL_WARNING_CLIP = 200
-"""The most characters of a tool name, or of the keywords, in the strict-schema warning."""
-
-
-def _clip(text: str) -> str:
-    return text if len(text) <= _LOSSY_STRICT_TOOL_WARNING_CLIP else f'{text[:_LOSSY_STRICT_TOOL_WARNING_CLIP]}...'
-
 
 _CACHE_SETTINGS_KEYS = (
     'anthropic_cache',
@@ -1541,7 +1529,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         ):
             return customized
         for tool in model_request_parameters.declared_tool_defs.values():
-            if tool.strict is not True:
+            if tool.strict is not True or not self.profile.get('supports_json_schema_output', False):
                 continue
             # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
             # that walk's other warnings.
@@ -1552,24 +1540,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             finally:
                 _COUNTING_STRICT_SCHEMAS.reset(token)
             if removed := schema_transformer._lost_keywords:  # pyright: ignore[reportPrivateUsage]
-                # The tool name and the keywords can come from a client-submitted tool. `warnings.warn` would keep
-                # every distinct message in its module's registry for the life of the process, so the warning goes
-                # through a registry of its own, cleared when it holds too many, and the message is clipped.
-                if len(_LOSSY_STRICT_TOOL_WARNING_REGISTRY) > _LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT:
-                    _LOSSY_STRICT_TOOL_WARNING_REGISTRY.clear()
-                # A schema key can come from a client-submitted tool, so control characters are escaped.
-                keywords = _clip(
-                    ', '.join(f'`{keyword.encode("unicode_escape").decode("ascii")}`' for keyword in removed)
-                )
-                warnings.warn_explicit(
-                    f'Tool {_clip(repr(tool.name))}: the schema keywords {keywords} were removed or moved into the description by '
-                    "Anthropic's strict-schema transformation, so the model may not enforce them.",
-                    UserWarning,
-                    filename=__file__,
-                    lineno=0,
-                    module=__name__,
-                    registry=_LOSSY_STRICT_TOOL_WARNING_REGISTRY,
-                )
+                warn_lossy_strict_tool(tool.name, removed)
         return customized
 
     def prepare_request(

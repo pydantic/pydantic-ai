@@ -429,8 +429,7 @@ def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, p
     model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='x'), profile=profile)
     tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
 
-    with _lossy_strict_warning():
-        _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
 
     [prepared_tool] = prepared.function_tools
     assert prepared_tool.parameters_json_schema == _FOLDED_LABELS_SCHEMA
@@ -471,8 +470,7 @@ async def test_tool_draft07_definitions_without_strict(
     model = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=client), profile=profile)
     agent = Agent(model, toolsets=[ExternalToolset([tool])], output_type=[str, DeferredToolRequests])
 
-    with _lossy_strict_warning() if strict else nullcontext():
-        result = await agent.run('Save the labels: color is red, size is large.')
+    result = await agent.run('Save the labels: color is red, size is large.')
 
     assert request_capture.body('/v1/messages')['tools'] == [
         {

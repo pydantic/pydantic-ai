@@ -342,11 +342,11 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
     return set() if before == after else {keyword}
 
 
-_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'examples', 'discriminator'})
+_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'description', 'examples', 'discriminator'})
 """Keywords whose loss isn't a lost constraint.
 
-`default`, `deprecated`, `examples` and `discriminator` annotate a schema without restricting what validates against
-it.
+`default`, `deprecated`, `description`, `examples` and `discriminator` annotate a schema without restricting what
+validates against it. The SDK drops the `description` beside a `$ref`.
 """
 
 
