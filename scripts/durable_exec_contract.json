@@ -5034,6 +5034,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
+    "BaseToolCallPart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
     "BaseToolReturnPart": {
       "engines": [
         "prefect"
@@ -5150,6 +5161,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "CapabilityLoadDeltaEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
     "CapabilityPart": {
       "engines": [
         "prefect"
@@ -5181,6 +5203,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "CompactionPart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
       ]
     },
     "CompactionReason": {
@@ -5346,6 +5379,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "FilePart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
       ]
     },
     "FinalResultEvent.event_kind": {
@@ -5747,6 +5791,28 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "ModelSettingsDeltaEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "NativeToolReturnPart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
     "OutputToolCallEvent.event_kind": {
       "engines": [
         "temporal"
@@ -5769,6 +5835,28 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "PartDeltaEvent": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+      ]
+    },
+    "PartDeltaEvent.delta": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
     "PartDeltaEvent.event_kind": {
       "engines": [
         "temporal"
@@ -5778,6 +5866,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "PartDeltaEvent.index": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
       ]
     },
     "PartEndEvent.event_kind": {
@@ -5791,6 +5890,39 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "PartEndEvent.index": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "PartEndEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "PartStartEvent": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+      ]
+    },
     "PartStartEvent.event_kind": {
       "engines": [
         "temporal"
@@ -5800,6 +5932,28 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "PartStartEvent.index": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "PartStartEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
       ]
     },
     "RealtimeInputSpeechEndEvent.event_kind": {
@@ -5912,6 +6066,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
+    "SpeechPart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
     "StructuredContent.value": {
       "engines": [
         "durable_exec"
@@ -5921,6 +6086,72 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_tool_return_with_raw_content"
+      ]
+    },
+    "TextPart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "TextPartDelta.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "ThinkingPart": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+      ]
+    },
+    "ThinkingPart.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "ThinkingPartDelta": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+      ]
+    },
+    "ThinkingPartDelta.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
       ]
     },
     "ToolAvailabilityDeltaEvent.event_kind": {
@@ -5934,6 +6165,39 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "ToolAvailabilityDeltaEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "ToolCallEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
+    "ToolCallPartDelta.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
+      ]
+    },
     "ToolKindLike": {
       "engines": [
         "durable_exec"
@@ -5943,6 +6207,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
+      ]
+    },
+    "ToolResultEvent.part": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_with_resolved_provider_details"
       ]
     },
     "ToolReturn": {
