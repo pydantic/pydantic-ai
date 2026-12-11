@@ -2085,7 +2085,7 @@ class Session(Generic[DepsT, OutputT]):
             workspace = 'new'
         if not _would_flatten_group(capabilities):
             if self.shell_jobs is not None:
-                capabilities.append(ShellJobReports(self.shell_jobs, conversation_id=self.summary.id))
+                capabilities.append(ShellJobReports(watcher=self.shell_jobs, conversation_id=self.summary.id))
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace

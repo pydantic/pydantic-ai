@@ -491,7 +491,7 @@ class TestShellBackgroundEvents:
             _streamed(respond),
             capabilities=[
                 Shell(denied_commands=[], tools=['shell']),
-                ShellJobReports(watcher, conversation_id='conv-win'),
+                ShellJobReports(watcher=watcher, conversation_id='conv-win'),
             ],
         )
 
@@ -558,7 +558,7 @@ class TestShellBackgroundEvents:
             _streamed(respond),
             capabilities=[
                 Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
-                ShellJobReports(watcher, conversation_id='conv-1'),
+                ShellJobReports(watcher=watcher, conversation_id='conv-1'),
             ],
         )
         async with watcher.opened():
@@ -582,7 +582,7 @@ class TestShellBackgroundEvents:
         async with watcher.opened():
             await Agent(
                 _streamed(no_shell_respond),
-                capabilities=[ShellJobReports(watcher, conversation_id='conv-1')],
+                capabilities=[ShellJobReports(watcher=watcher, conversation_id='conv-1')],
             ).run('plain', conversation_id='conv-1')
         assert no_shell_instructions == ['']
 
@@ -741,7 +741,7 @@ class TestShellJobWatcherAndReports:
             paused = await agent.run(
                 'run gated tool',
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
             )
             assert isinstance(paused.output, DeferredToolRequests)
             assert watcher.waiting(cid)
@@ -751,7 +751,7 @@ class TestShellJobWatcherAndReports:
                 message_history=paused.all_messages(),
                 deferred_tool_results=paused.output.build_results(approve_all=True),
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
             )
             assert resumed.output == 'Done after approval.'
             assert not watcher.waiting(cid)
@@ -830,7 +830,7 @@ class TestShellJobWatcherAndReports:
             async with agent.iter(
                 'run suspended',
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
             ) as run:
                 async for _ in run:
                     pass
@@ -843,7 +843,7 @@ class TestShellJobWatcherAndReports:
             resumed = await agent.run(
                 message_history=run.result.all_messages(),
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
             )
             assert resumed.output == 'Saw job notice.'
             assert not watcher.waiting(cid)
@@ -948,11 +948,21 @@ class TestShellJobWatcherAndReports:
                 watcher.on_job_collected('d' * 32, conversation_id='conv-a')
                 return False, 0
 
-            watcher.on_job_started(_fake_job(job_id='d' * 32, conversation_id='conv-a', status=status_that_settles))
+            settle_calls = 0
+
+            async def counting_status_that_settles() -> tuple[bool, int | None]:
+                nonlocal settle_calls
+                settle_calls += 1
+                watcher.on_job_collected('d' * 32, conversation_id='conv-a')
+                return False, 0
+
+            watcher.on_job_started(
+                _fake_job(job_id='d' * 32, conversation_id='conv-a', status=counting_status_that_settles)
+            )
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             assert not watcher.waiting('conv-a')
-            assert sleep_calls >= 0
+            assert settle_calls >= 1
             watcher.clear()
 
     async def test_watcher_polling_and_closed_queue_edges(self) -> None:
@@ -1059,7 +1069,7 @@ class TestShellJobWatcherAndReports:
             wake=wake,
         )
         async with watcher.opened():
-            reports = ShellJobReports(watcher, conversation_id='conv-a')
+            reports = ShellJobReports(watcher=watcher, conversation_id='conv-a')
             bare_ctx: RunContext[object] = RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
             # Deserialized/replayed event with `job=None` is safely ignored.
@@ -1212,7 +1222,8 @@ class TestShellJobWatcherAndReports:
                 await anyio.lowlevel.checkpoint()
             assert not watcher.waiting('conv-a')
 
-            # `settle_finished_shell_jobs`: ignores self-call, `start_command` jobs, running jobs, and status errors.
+            # `settle_finished_shell_jobs`: ignores self-call, `start_command` jobs, running jobs, and status errors;
+            # settles only a job the call referenced (by status path, or by its PID+exit JSON in the result).
             running_flag = True
             raise_status = False
 
@@ -1222,15 +1233,14 @@ class TestShellJobWatcherAndReports:
                 return (True, None) if running_flag else (False, 0)
 
             job_id = 'a' * 32
-            watcher.on_job_started(
-                _fake_job(
-                    job_id=job_id,
-                    conversation_id='conv-a',
-                    tool_name='shell',
-                    tool_call_id='launch_call',
-                    status=poll_status,
-                )
+            job_a = _fake_job(
+                job_id=job_id,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='launch_call',
+                status=poll_status,
             )
+            watcher.on_job_started(job_a)
             watcher.on_job_started(
                 _fake_job(
                     job_id='b' * 32,
@@ -1242,15 +1252,31 @@ class TestShellJobWatcherAndReports:
             )
             await anyio.lowlevel.checkpoint()
             # Self-call never settles its own job; running job and errored status do not settle.
-            await watcher.settle_finished_shell_jobs(conversation_id='conv-a', exclude_call_id='launch_call')
-            await watcher.settle_finished_shell_jobs(conversation_id='conv-a', exclude_call_id='other_call')
+            await watcher.settle_finished_shell_jobs(
+                conversation_id='conv-a', exclude_call_id='launch_call', referenced=lambda job: job is job_a
+            )
+            await watcher.settle_finished_shell_jobs(
+                conversation_id='conv-a', exclude_call_id='other_call', referenced=lambda job: job is job_a
+            )
             raise_status = True
-            await watcher.settle_finished_shell_jobs(conversation_id='conv-a', exclude_call_id='other_call')
+            await watcher.settle_finished_shell_jobs(
+                conversation_id='conv-a', exclude_call_id='other_call', referenced=lambda job: job is job_a
+            )
             raise_status = False
 
-            # Once `status()` reports finished, any later tool call in the run settles the `shell` job.
+            # Once `status()` reports finished, a later tool call settles the `shell` job only if it referenced it.
             running_flag = False
-            await watcher.settle_finished_shell_jobs(conversation_id='conv-a', exclude_call_id='other_call')
+            await watcher.settle_finished_shell_jobs(
+                conversation_id='conv-a', exclude_call_id='other_call', referenced=lambda job: False
+            )
+            assert watcher.waiting('conv-a')
+            await watcher.settle_finished_shell_jobs(
+                conversation_id='conv-a',
+                exclude_call_id='other_call',
+                referenced=lambda job: (
+                    getattr(job, 'status_path', None) in (job_a.status_path,) and job.job_id == job_id
+                ),
+            )
             for _ in range(3):
                 await anyio.lowlevel.checkpoint()
             # `start_command` job (`b...`) was NOT settled by `settle_finished_shell_jobs`.
@@ -1271,15 +1297,28 @@ class TestShellJobWatcherAndReports:
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
             in_flight_dequeued: list[str] = []
+            job_d = _fake_job(
+                job_id='d' * 32,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='done_launch',
+                status=status_done,
+            )
             with watcher.receiving(
                 conversation_id='conv-a',
                 deliver=lambda completion, priority: 'eq-in-flight',
                 dequeue=lambda eid: in_flight_dequeued.append(eid) is None,
             ):
-                await watcher.settle_finished_shell_jobs(conversation_id='conv-a', exclude_call_id='later_call')
+                await watcher.settle_finished_shell_jobs(
+                    conversation_id='conv-a',
+                    exclude_call_id='later_call',
+                    referenced=lambda job: job.job_id == job_d.job_id,
+                )
             assert in_flight_dequeued == ['eq-in-flight']
             assert not watcher.waiting('conv-a')
 
             # No-op for conversation with no `shell` jobs.
-            await watcher.settle_finished_shell_jobs(conversation_id='conv-other', exclude_call_id='noop')
+            await watcher.settle_finished_shell_jobs(
+                conversation_id='conv-other', exclude_call_id='noop', referenced=lambda job: True
+            )
             watcher.clear()

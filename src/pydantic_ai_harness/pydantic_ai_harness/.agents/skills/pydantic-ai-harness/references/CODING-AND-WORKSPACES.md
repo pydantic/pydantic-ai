@@ -356,7 +356,7 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
-- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `ShellJobReports(watcher, conversation_id=...)` to deliver `ShellJobFinishedPart` notices and wake an idle host.
+- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `ShellJobReports(watcher=watcher, conversation_id=...)` to deliver `ShellJobFinishedPart` notices and wake an idle host.
 
 | Export (`pydantic_ai_harness.shell`) | Role |
 | --- | --- |

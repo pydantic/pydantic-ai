@@ -552,6 +552,13 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
+def _check_shell_job_reports(merged: ShellJobReports) -> None:
+    lasted = merged.conversation_id
+    expected = 'c2'
+    if lasted != expected:
+        raise AssertionError(f'{lasted!r} != {expected!r}')
+
+
 CASES: dict[str, CapabilityCase] = {
     # -- One per agent: a default `id`, and `combine` says what two of them mean. --
     'Skills': CapabilityCase(
@@ -1014,9 +1021,22 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
     ),
     'ShellJobReports': CapabilityCase(
-        Anonymous('one per watcher and conversation; each delivers only its own notices, so several coexist'),
+        Combines(
+            'two for one conversation are one delivery surface stated twice; the last watcher and conversation win',
+            make=lambda: (
+                ShellJobReports(
+                    watcher=ShellJobWatcher(conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: True),
+                    conversation_id='c1',
+                ),
+                ShellJobReports(
+                    watcher=ShellJobWatcher(conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: True),
+                    conversation_id='c2',
+                ),
+            ),
+            check=_check_shell_job_reports,
+        ),
         build=lambda _: ShellJobReports(
-            ShellJobWatcher(conversation_id=lambda: 'c', can_wake=lambda: True, wake=lambda: True),
+            watcher=ShellJobWatcher(conversation_id=lambda: 'c', can_wake=lambda: True, wake=lambda: True),
             conversation_id='c',
         ),
     ),

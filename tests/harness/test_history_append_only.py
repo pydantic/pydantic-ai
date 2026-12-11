@@ -11,6 +11,7 @@ between requests.
 from __future__ import annotations
 
 import asyncio
+import shlex
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -668,7 +669,7 @@ def _shell_job_reports(
         poll_min=0.01,
     )
     script = f'import os, time; exec("while not os.path.exists({str(gate)!r}): time.sleep(0.01)")'
-    cmd = f'"{sys.executable}" -c \'{script}\''
+    cmd = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
 
     @asynccontextmanager
     async def watching() -> AsyncGenerator[None]:
@@ -706,7 +707,7 @@ def _shell_job_reports(
     capabilities: list[AbstractCapability[Any]] = [
         LocalWorkspace(tmp_path),
         Shell(denied_commands=[]),
-        ShellJobReports(watcher, conversation_id='parent'),
+        ShellJobReports(watcher=watcher, conversation_id='parent'),
     ]
     return capabilities, scenario, delivered_once
 
