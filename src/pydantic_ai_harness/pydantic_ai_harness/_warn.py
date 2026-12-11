@@ -303,8 +303,12 @@ def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
             if parent_new is object.__new__:
                 return object.__new__(subcls)
             # A base that records the constructor's arguments in `__new__` (`RecordsStated`) gets them by the
-            # names they reach `__init__` under, positional ones included.
-            return parent_new(subcls, **dict(zip(old_order, args)), **kwargs)
+            # names they reach `__init__` under, positional ones included. A name given both ways raises here the
+            # error `__init__` would, before the merged call raises one that names `__new__`.
+            positional = dict(zip(old_order, args))
+            if duplicate := next((name for name in positional if name in kwargs), None):
+                raise TypeError(f"{subcls.__name__}() got multiple values for argument '{duplicate}'")
+            return parent_new(subcls, **positional, **kwargs)
 
         functools.update_wrapper(__new__, init)
         setattr(cls, '__new__', staticmethod(__new__))
