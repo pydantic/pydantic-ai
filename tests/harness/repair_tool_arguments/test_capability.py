@@ -2,7 +2,7 @@ import copy
 import importlib
 import json
 import sys
-from collections.abc import AsyncIterator, Callable, ItemsView
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Annotated
 
@@ -780,14 +780,27 @@ class TestRepairToolArguments:
         """The work follows the arguments, not schema size times object count, as a client-supplied schema may be huge."""
         scanned: list[str] = []
 
-        class CountingProperties(dict[str, object]):
-            # The decoder must not scan the properties, so this is never reached; reaching it fails the assertion below.
-            def items(self) -> ItemsView[str, object]:  # pragma: no cover
-                scanned.extend(self)
-                return super().items()
+        class CountingProperties(Mapping[str, object]):
+            """Properties that record a scan: the decoder may look keys up, but must not iterate them."""
 
-        properties = CountingProperties({f'p{i}': {'type': 'string'} for i in range(1000)})
-        properties['group'] = {'type': 'object', 'properties': {'name': {'type': 'string'}}}
+            def __init__(self, data: dict[str, object]) -> None:
+                self.data = data
+
+            def __getitem__(self, key: str) -> object:
+                return self.data[key]
+
+            # Never reached, as the decoder must not scan the properties; reaching them fails the assertion below.
+            def __iter__(self) -> Iterator[str]:  # pragma: no cover
+                scanned.extend(self.data)
+                return iter(self.data)
+
+            def __len__(self) -> int:  # pragma: no cover
+                scanned.extend(self.data)
+                return len(self.data)
+
+        data: dict[str, object] = {f'p{i}': {'type': 'string'} for i in range(1000)}
+        data['group'] = {'type': 'object', 'properties': {'name': {'type': 'string'}}}
+        properties = CountingProperties(data)
         schema = {'type': 'array', 'items': {'type': 'object', 'properties': properties}}
         value = [{'group': '{"name": "x"}'} for _ in range(100)]
 
