@@ -336,7 +336,9 @@ groups, whatever its conclusion, reports the merge group's statuses on that run'
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
-Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. API errors or
+Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. A status POST
+retries twice on a transient failure (an empty reply or a 5xx), and a final `failure()` step sets any gate this run
+left pending to `error`, so a failed run never leaves a gate pending. API errors or
 incomplete data fail closed. After the requirements are met, a new evaluation replaces the previous
 failure through GitHub's latest-per-context commit statuses. Rerun an existing current-head,
 default-branch `PR Review Gates` run to recover from an API failure or delayed observer; do not add
