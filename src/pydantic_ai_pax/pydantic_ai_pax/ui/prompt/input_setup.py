@@ -144,6 +144,10 @@ class PromptCalibration:
         if action is not None:
             return self._binding_action(action, state)
         match key:
+            case 'pageup':
+                return 'page up'
+            case 'pagedown':
+                return 'page down'
             case 'ctrl-c':
                 return 'interrupt' if state.turn_active else 'clear draft / exit gesture'
             case 'escape':

@@ -1678,8 +1678,14 @@ transcript panel on the alternate screen, for the rest of the session.
 `/set display.full_screen true` starts there instead, from the next start. The rest of this section describes that panel.
 Both partial and completed output paint above it without repainting unchanged
 input cells. PageUp/PageDown and the mouse wheel scroll the transcript without
-changing the draft. On compact Mac keyboards, use Fn+↑ for Page Up and Fn+↓ for
-Page Down. While scrolled back, a `↓ more below` hint names the page-down key in
+changing the draft. The usual compact Mac mapping is Fn+↑ for Page Up and Fn+↓
+for Page Down. These labels do not detect your physical keyboard mapping. Run
+`/input test` to see what your terminal sends: a received `pageup` or `pagedown`
+report names the paging action without executing it. If the report stays unchanged,
+Pax has received no decoded key; it cannot tell whether the OS, terminal, or another
+part of the connection consumed it. Use the mouse wheel or trackpad to scroll
+when the terminal delivers wheel reports; this moves a few rows at a time, not
+straight to the latest output. While scrolled back, a `↓ more below` hint names the page-down key in
 the rule below the draft, covering no transcript text. `input.keyboard_labels=mac`
 shows `Fn+↓ page down`; `pc` shows `PgDn page down`; the default `neutral` labels
 show both keys. Narrow terminals keep complete controls or a shorter indicator.
