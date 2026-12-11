@@ -173,7 +173,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
 
 Then capabilities that shape the run without adding tools:
 
-6. [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(max_fraction=0.7)`.
+6. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
+   at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
+   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`()`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold.
 7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that truncates any tool result over 64,000 characters
    without adding a spill-retrieval tool. Its stable ID, `coder_tool_output_limits`, lets durability
    capabilities bind its inherited operations without colliding with a separately configured `ToolOutputLimits`.
@@ -414,7 +416,7 @@ agent = Agent(
     capabilities=[
         LocalWorkspace('.'),
         Coder(detect_loops=DetectLoops(action='error')),
-        SummarizingCompaction(max_fraction=0.8),
+        SummarizingCompaction(),
     ],
 )
 ```
@@ -430,7 +432,7 @@ the model should plan around its budget.
 
 | | `Coder()` | Pax | Why `Coder` differs |
 |---|---|---|---|
-| Compaction | `ClearToolResults(max_fraction=0.7)` | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
+| Compaction | `ClearToolResults()`, at 70% of the window | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
 | `unrestricted_filesystem` | `False` | `True` | Pax runs on your machine for you; `Coder` also runs in sandboxes and servers. |
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
@@ -441,7 +443,7 @@ To compact like Pax, bind the chain next to `Coder`:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -456,12 +458,12 @@ agent = Agent(
     capabilities=[
         LocalWorkspace('.'),
         Coder(),
+        CompactionThreshold(fraction=0.85),
         FallbackCompaction(
             fallback_chain=[
-                SummarizingCompaction(max_messages=1, keep_tokens=50_000),
-                SlidingWindowCompaction(max_messages=1, keep_tokens=50_000),
+                SummarizingCompaction(keep_tokens=50_000),
+                SlidingWindowCompaction(keep_tokens=50_000),
             ],
-            max_fraction=0.85,
             fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded, UnexpectedModelBehavior),
         ),
     ],
@@ -514,3 +516,9 @@ See the [Terminal-Bench 2.1 playbook](TERMINAL_BENCH.md) for running Coder
 inside Harbor, pinning the adapter and harness, and inspecting trial results.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/coder/).
+
+## Telemetry
+
+`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](https://pydantic.dev/docs/ai/harness/filesystem/#telemetry), [Shell](https://pydantic.dev/docs/ai/harness/shell/#telemetry), [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#telemetry), [Subagents](https://pydantic.dev/docs/ai/harness/subagents/), [Tool Output Limits](https://pydantic.dev/docs/ai/harness/tool-output-limits/), and [Repair Tool Arguments](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
+
+`BenchmarkInstructions` adds no spans either: on an instrumented run its guidance appears with the other instructions.

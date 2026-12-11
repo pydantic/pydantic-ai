@@ -182,6 +182,23 @@ print(result.output)
 
 For [native tools](../native-tools.md), override [`get_native_tools`][pydantic_ai.capabilities.AbstractCapability.get_native_tools] to return a sequence of [`AgentNativeTool`][pydantic_ai.tools.AgentNativeTool] instances (which includes both [`AbstractNativeTool`][pydantic_ai.native_tools.AbstractNativeTool] objects and callables that receive [`RunContext`][pydantic_ai.tools.RunContext]).
 
+### Files and commands go through the workspace {#files-and-commands-go-through-the-workspace}
+
+A capability that reads or writes files, runs commands or starts processes does so through
+[`ctx.workspace`][pydantic_ai.tools.RunContext.workspace], or through a backend or store the user passes to it
+explicitly. It doesn't do I/O on the machine the agent runs on: no `open()`, `Path.read_*`/`write_*`/`exists()`,
+`os` file calls or `subprocess` there (building and joining paths is fine). The
+run's [workspace capability](../workspace.md#why-the-workspace-is-a-separate-capability) then decides where
+that happens, so the capability works the same on your machine and in a sandbox, and adding it to an app that
+serves many users doesn't give the model a way into the server's files or a way to run code there.
+
+There are three exceptions: a capability whose job is to provide the workspace, such as
+[`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]; a `working_dir=` option that adds one, as on the
+harness's `FileSystem`, `Shell` and `Coder`; and the harness's [`CDPBrowser`](../harness/cdp-browser.md),
+which connects to a browser and can launch one on the local machine. New capabilities in Pydantic AI Harness are
+reviewed against this rule.
+[Using the workspace in tools](../workspace.md#using-the-workspace-in-tools) lists what `ctx.workspace` can do.
+
 ### Toolset wrapping
 
 [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] lets a capability wrap the agent's entire assembled toolset with a [`WrapperToolset`](../toolsets.md#changing-tool-execution). This is more powerful than providing tools — it can intercept tool execution, add logging, or apply cross-cutting behavior.

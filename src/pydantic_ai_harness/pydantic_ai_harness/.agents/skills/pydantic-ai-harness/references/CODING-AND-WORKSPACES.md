@@ -73,7 +73,8 @@ except UserError as e:
 ## Coder
 
 Combined capability: default instructions + `FileSystem` + `Shell` + `RepoContext` + `SubAgents` +
-`ClearToolResults(max_fraction=0.7)`, a `ToolOutputLimits`
+`ClearToolResults()` behind a private compaction threshold at 70% of the model's context window (of
+200,000 tokens when the window is unknown), a `ToolOutputLimits`
 that truncates any tool result to 64,000 chars (no `read_tool_result`), `RepairToolArguments`, and
 prompt caching (unified `cache=True`).
 
@@ -168,8 +169,10 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   (`detect_loops=DetectLoops(action='error')`) to configure it (`DetectLoops` has no default `id`, so a second copy next
   to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
-- Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+- Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
+  own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
+  `Coder`'s `ClearToolResults` goes first; list a `TieredCompaction` or `SummarizingCompaction` of your own to
+  take over when it declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
   result. For `shell`, bands must sit under ~16,000 chars.
