@@ -165,7 +165,13 @@ from pydantic_ai.realtime import (
     WebRTCSession,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolAnnotations, ToolDefinition
+from pydantic_ai.tools import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    SpanReference,
+    ToolAnnotations,
+    ToolDefinition,
+)
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets._instruction_collection import flatten_instruction_contributions, make_contribution
@@ -3856,6 +3862,10 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
+        # the cache and run the task's work again.
+        '_run_span',
+        '_tool_call_span',
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
@@ -4503,6 +4513,21 @@ async def test_runs_in_one_flow_differing_in_metadata_do_not_share_results() -> 
 
     assert await two_runs() == ('tenant=a', 'tenant=b')
     assert tool_metadata == [{'tenant': 'a'}, {'tenant': 'b'}]
+
+
+def test_cache_key_ignores_span_references():
+    """Span ids differ on every attempt and replay, so a key that held them would never hit the cache on a retry.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='lookup')
+    traced = replace(
+        ctx,
+        _run_span=SpanReference(trace_id='a' * 32, span_id='b' * 16, trace_flags=1),
+        _tool_call_span=SpanReference(trace_id='a' * 32, span_id='c' * 16, trace_flags=1),
+    )
+
+    assert projected_cache_inputs({'ctx': traced}) == projected_cache_inputs({'ctx': ctx})
 
 
 # Test custom model settings
