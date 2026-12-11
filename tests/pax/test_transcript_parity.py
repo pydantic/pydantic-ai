@@ -72,9 +72,6 @@ class LiveOnly:
     """An `Item` field only the watching browser fills, because the saved history does not hold it."""
 
     reason: str
-    tools: frozenset[str] | None = None
-    """The tools whose items the saved history cannot fill this field for; other tools' items compare it. `None` for
-    every tool."""
 
 
 COMPARED: dict[str, Compared] = {
@@ -216,20 +213,15 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
-    for name, live in KNOWN_LIVE_ONLY.items():
-        if live.tools is None or entry.name in live.tools:
-            shown[name] = getattr(unset, name)
+    for name in KNOWN_LIVE_ONLY:
+        shown[name] = getattr(unset, name)
     return replace(entry, **shown)
 
 
 @pytest.mark.moves_cache_prefix(reason='`/set run.code_mode true` between the turns replaces the offered tools')
 def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     pytest.importorskip('pydantic_monty')
-    partly_live = {name for name, live in KNOWN_LIVE_ONLY.items() if live.tools is not None}
-    assert partly_live <= COMPARED.keys(), (
-        'a field live-only for some tools is compared on the rest: add it to COMPARED'
-    )
-    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == partly_live, (
+    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == set(), (
         'a field live-only for every tool is not compared: remove it from COMPARED'
     )
     assert_classified(
@@ -316,13 +308,8 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     pairs = [
         (seen, loaded) for seen, loaded in zip(live, reload) if isinstance(seen, Item) and isinstance(loaded, Item)
     ]
-    for name, live_only in KNOWN_LIVE_ONLY.items():
-        differs = [
-            seen.name
-            for seen, loaded in pairs
-            if (live_only.tools is None or seen.name in live_only.tools)
-            and getattr(seen, name) != getattr(loaded, name)
-        ]
+    for name in KNOWN_LIVE_ONLY:
+        differs = [seen.name for seen, loaded in pairs if getattr(seen, name) != getattr(loaded, name)]
         assert differs, (
             f'`KNOWN_LIVE_ONLY[{name!r}]` no longer differs: remove it, and give the field a `COMPARED` entry with '
             'what the browser shows from it if it has none'
