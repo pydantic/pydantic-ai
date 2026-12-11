@@ -183,7 +183,7 @@ def _agents_left_unrun(source: str, run_agent: str) -> list[str]:
     `run_agent="skip - <reason>"` opts the whole example out; a bare `skip` without a reason does not. A variable
     name runs that one agent, so any other agent the example builds still has to run.
     """
-    if run_agent.startswith('skip') and run_agent.removeprefix('skip').strip(' -'):
+    if run_agent.startswith('skip - ') and run_agent.removeprefix('skip - ').strip():
         return []
     return [name for name in _agents_built_but_not_run(source) if name != run_agent]
 
@@ -196,6 +196,9 @@ def test_agents_left_unrun():
     assert _agents_left_unrun(two, 'skip - needs a real sandbox') == []
     assert _agents_left_unrun(two, 'skip') == ['router', 'delegate']
     assert _agents_left_unrun(two, 'skip - ') == ['router', 'delegate']
+    # The example runner skips any value starting with `skip`, so only the documented form may opt out here.
+    assert _agents_left_unrun(two, 'skip_agent') == ['router', 'delegate']
+    assert _agents_left_unrun(two, 'skip: needs a real sandbox') == ['router', 'delegate']
 
 
 def test_agents_built_but_not_run():
@@ -225,6 +228,9 @@ def test_examples_that_build_an_agent_run_it():
     An agent that is only constructed never assembles its toolsets and capabilities, so conflicts
     that a run would hit go unnoticed. Add `run_agent="<variable>"` to the fence, or
     `run_agent="skip - <reason>"` when the agent can't run here.
+
+    It checks the examples `find_filter_examples()` collects, so it doesn't see `.agents/skills` pages or the
+    `docs/harness/` pages missing from `RUNNABLE_HARNESS_PAGES`, which aren't run at all yet.
     """
     found: list[tuple[str, int, str]] = []
     for param in find_filter_examples():
