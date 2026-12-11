@@ -6,7 +6,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 
 // Execute the exact github-script body in-process, with only I/O replaced.
-const source = fs.readFileSync(path.join(__dirname, '../workflows/shared/engine-zai.md'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../workflows/shared/engine-refuseless.md'), 'utf8');
 const body = source.split('          script: |\n')[1].split('\n---')[0]
   .split('\n').map(line => line.replace(/^ {12}/, '')).join('\n');
 const execute = new (Object.getPrototypeOf(async function () {}).constructor)('require', 'process', body);
