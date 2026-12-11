@@ -730,7 +730,7 @@ CONVERSATIONS = {
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
-    '_ShellJobReports': _shell_job_reports,
+    'ShellJobReports': _shell_job_reports,
     'SummarizingCompaction+Capability(defer_loading=True)': _summarized_load(
         ('load_capability', {'id': 'forecasting'})
     ),

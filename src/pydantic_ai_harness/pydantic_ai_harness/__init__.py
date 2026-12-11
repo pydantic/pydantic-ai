@@ -131,6 +131,7 @@ if TYPE_CHECKING:
         RUN_SCOPED_TOOL_NAMES,
         SHELL_TOOL_NAMES,
         Shell,
+        ShellJobReports,
         ShellJobWatcher,
     )
     from .skills import Skills
@@ -293,6 +294,7 @@ __all__ = [
     'SSHWorkspaceBackend',
     'SHELL_TOOL_NAMES',
     'Shell',
+    'ShellJobReports',
     'ShellJobWatcher',
     'Skills',
     'SlidingWindowCompaction',
@@ -466,6 +468,7 @@ _LAZY_EXPORTS = {
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
+    'ShellJobReports': 'shell',
     'ShellJobWatcher': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',

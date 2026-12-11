@@ -135,8 +135,8 @@ def _make_shell(
     return shell
 
 
-def _watcher_tasks() -> list[asyncio.Task[object]]:
-    return [task for task in asyncio.all_tasks() if task.get_name().startswith('shell-job-') and not task.done()]
+def _watcher_tasks(watcher: ShellJobWatcher) -> set[asyncio.Task[object]]:
+    return watcher.watcher_tasks
 
 
 def _extract_command_id(messages: list[ModelMessage]) -> str:
@@ -330,7 +330,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert reason == 'exit'
     await shell.close(reason)
     assert turn_step == 4
-    assert not _watcher_tasks()
+    assert not _watcher_tasks(shell.shell_jobs)
 
     user_prompts = _user_prompts(shell.session.messages)
     assert len(user_prompts) == 1
@@ -532,7 +532,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
         if turn_step == 1:
             return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='s1')])
         if turn_step == 2:
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
             return ModelResponse(
                 parts=[
                     ToolCallPart('stop_command', {'command_id': _extract_command_id(messages)}, tool_call_id='stop1')
@@ -566,7 +566,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert _watcher_tasks() == []
+            assert not _watcher_tasks(shell.shell_jobs)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             assert turn_step == 3
 
@@ -580,7 +580,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert _watcher_tasks() == []
+            assert not _watcher_tasks(shell.shell_jobs)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             assert turn_step == 6
             shell.send_input('/exit')
@@ -785,13 +785,13 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
             await first_done.wait()
             await _wait_until_idle(shell)
             old_conv_id = shell.session.summary.id
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
 
             # Switch away with `/new`: job finishes while on the new conversation and must NOT wake it.
             shell.send_input('/new')
             await _wait_until_conversation_changes(shell, old_conv_id)
             new_conv_id = shell.session.summary.id
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
             await _open_gate(gate)
             await _wait_until_waiting(shell.shell_jobs, old_conv_id)
             for _ in range(5):
@@ -1040,7 +1040,7 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
                 parts=[ToolCallPart('shell', {'command': f'kill -0 {pid}', 'mode': 'foreground'}, tool_call_id='probe')]
             )
         if turn_step == 3:
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
             pid = _extract_pid(messages[:-2])
             wait_stop = (
                 f'kill -- -{pid}; '
@@ -1067,7 +1067,7 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert _watcher_tasks() == []
+            assert not _watcher_tasks(shell.shell_jobs)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
 
@@ -1107,7 +1107,7 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
             status_path = _extract_status_path(messages)
             return ModelResponse(parts=[ToolCallPart('read_file', {'path': status_path}, tool_call_id='read_running')])
         if turn_step == 3:
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
             polled_running.set()
             await proceed_second_read.wait()
             return ModelResponse(parts=[ToolCallPart('read_file', {'path': status_path}, tool_call_id='read_finished')])
@@ -1132,7 +1132,7 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert _watcher_tasks() == []
+            assert not _watcher_tasks(shell.shell_jobs)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
 
@@ -1178,7 +1178,7 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
                 ]
             )
         if turn_step == 3:
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
             turn1_done.set()
             return ModelResponse(parts=[TextPart('Guarded kill did not run.')])
         woken_done.set()
@@ -1193,7 +1193,7 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
             shell.send_input('start then guarded kill')
             await turn1_done.wait()
             await _wait_until_idle(shell)
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
 
             await _open_gate(gate)
             await woken_done.wait()
@@ -1246,11 +1246,11 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
             shell.send_input('run stubborn')
             await started.wait()
             await _wait_until_idle(shell)
-            assert len(_watcher_tasks()) == 1
+            assert len(_watcher_tasks(shell.shell_jobs)) == 1
 
             os.killpg(job_pid, signal.SIGKILL)
             # real-wait: waiting for the watcher task to detect the dead supervisor and exit
-            while _watcher_tasks():
+            while _watcher_tasks(shell.shell_jobs):
                 await anyio.sleep(0.01)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()

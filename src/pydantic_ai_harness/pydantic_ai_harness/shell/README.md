@@ -329,9 +329,9 @@ agent = Agent(
 
 async def main() -> None:
     async with watcher.opened():
-        first = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        await agent.run('Start the tests in the background.', conversation_id=conversation_id)
         await woken.wait()  # the watcher woke us when the job finished
-        await agent.run('Check on the tests.', conversation_id=conversation_id, message_history=first.all_messages())
+        await agent.run('Check on the tests.', conversation_id=conversation_id)
 
 
 anyio.run(main)
@@ -443,19 +443,19 @@ workspace.
 from pydantic_ai_harness import RUN_SCOPED_TOOL_NAMES, Shell
 
 Shell(
-    allowed_commands=[],  # allowlist (mutually exclusive with denied)
-    denied_commands=[...],  # denylist (defaults to destructive commands)
-    denied_operators=[],  # blocked shell operators
-    default_timeout=30.0,  # seconds, per run_command
-    max_output_chars=50_000,  # output cap returned to the model
-    max_file_bytes=None,  # per-file size limit for commands (None = no limit)
-    max_log_bytes=100_000_000,  # background and `shell` log size limit (None = no limit)
-    persist_cwd=False,  # make cd sticky across calls
-    allow_interactive=False,  # allow TTY-style commands
-    env=None,  # variables added to the workspace's environment
-    denied_env_patterns=[],  # glob patterns dropped from env
-    secret_env=None,  # secrets added to env and masked in tool results
-    tools=RUN_SCOPED_TOOL_NAMES,  # which tools to register ('shell' for persistent commands)
+    allowed_commands=[],           # allowlist (mutually exclusive with denied)
+    denied_commands=[...],         # denylist (defaults to destructive commands)
+    denied_operators=[],           # blocked shell operators
+    default_timeout=30.0,          # seconds, per run_command
+    max_output_chars=50_000,       # output cap returned to the model
+    max_file_bytes=None,           # per-file size limit for commands (None = no limit)
+    max_log_bytes=100_000_000,     # background and `shell` log size limit (None = no limit)
+    persist_cwd=False,             # make cd sticky across calls
+    allow_interactive=False,       # allow TTY-style commands
+    env=None,                      # variables added to the workspace's environment
+    denied_env_patterns=[],        # glob patterns dropped from env
+    secret_env=None,               # secrets added to env and masked in tool results
+    tools=RUN_SCOPED_TOOL_NAMES,   # which tools to register ('shell' for persistent commands)
 )
 ```
 

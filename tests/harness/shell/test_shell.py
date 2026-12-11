@@ -11,11 +11,10 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
-from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 from unittest.mock import patch
@@ -38,7 +37,7 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionDef, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
@@ -65,28 +64,7 @@ from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool
-
-
-def _streamed(respond: FunctionDef) -> FunctionModel:
-    """Wrap `respond` with a `stream_function` so streamed runs receive capability events."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        result = respond(messages, info)
-        response = await result if isawaitable(result) else result
-        for index, part in enumerate(response.parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {
-                    index: DeltaToolCall(
-                        name=part.tool_name,
-                        json_args=part.args_as_json_str(),
-                        tool_call_id=part.tool_call_id,
-                    )
-                }
-
-    return FunctionModel(respond, stream_function=stream)
+from ._context import streamed
 
 
 def _env_toolset(
@@ -1461,7 +1439,7 @@ class TestBackgroundCommands:
             return ModelResponse(parts=[TextPart('done')])
 
         result = await Agent(
-            _streamed(respond),
+            streamed(respond),
             deps_type=type(None),
             toolsets=[ts],
             capabilities=[LocalWorkspace(shell_dir), _Recorder()],

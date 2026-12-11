@@ -341,7 +341,7 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 | `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (`job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path`, and in-process `job`). |
 | `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one (`job_id`). |
 | `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
-| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`; backoff via `poll_min`/`poll_max`; `sleep`/`clock` are injectable for tests), queuing notices per conversation, and calling an injected `wake()` when idle. |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
 
@@ -376,9 +376,9 @@ agent = Agent(
 
 async def main() -> None:
     async with watcher.opened():
-        first = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        await agent.run('Start the tests in the background.', conversation_id=conversation_id)
         await woken.wait()  # the watcher woke us when the job finished
-        await agent.run('Check on the tests.', conversation_id=conversation_id, message_history=first.all_messages())
+        await agent.run('Check on the tests.', conversation_id=conversation_id)
 
 
 anyio.run(main)
@@ -507,19 +507,19 @@ Every field of `Shell` with its default:
 from pydantic_ai_harness import RUN_SCOPED_TOOL_NAMES, Shell
 
 Shell(
-    allowed_commands=[],  # allowlist (mutually exclusive with denied)
-    denied_commands=[...],  # denylist (defaults to destructive commands)
-    denied_operators=[],  # blocked shell operators
-    default_timeout=30.0,  # seconds, per run_command
-    max_output_chars=50_000,  # output cap returned to the model
-    max_file_bytes=None,  # per-file size limit for commands (None = no limit)
-    max_log_bytes=100_000_000,  # background and `shell` log size limit (None = no limit)
-    persist_cwd=False,  # make cd sticky across calls
-    allow_interactive=False,  # allow TTY-style commands
-    env=None,  # variables added to the workspace's environment
-    denied_env_patterns=[],  # glob patterns dropped from env
-    secret_env=None,  # secrets added to env and masked in tool results
-    tools=RUN_SCOPED_TOOL_NAMES,  # which tools to register ('shell' for persistent commands)
+    allowed_commands=[],           # allowlist (mutually exclusive with denied)
+    denied_commands=[...],         # denylist (defaults to destructive commands)
+    denied_operators=[],           # blocked shell operators
+    default_timeout=30.0,          # seconds, per run_command
+    max_output_chars=50_000,       # output cap returned to the model
+    max_file_bytes=None,           # per-file size limit for commands (None = no limit)
+    max_log_bytes=100_000_000,     # background and `shell` log size limit (None = no limit)
+    persist_cwd=False,             # make cd sticky across calls
+    allow_interactive=False,       # allow TTY-style commands
+    env=None,                      # variables added to the workspace's environment
+    denied_env_patterns=[],        # glob patterns dropped from env
+    secret_env=None,               # secrets added to env and masked in tool results
+    tools=RUN_SCOPED_TOOL_NAMES,   # which tools to register ('shell' for persistent commands)
 )
 ```
 

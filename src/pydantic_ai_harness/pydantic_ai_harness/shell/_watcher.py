@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
@@ -173,6 +174,13 @@ class ShellJobWatcher:
         return self._group is not None
 
     @property
+    def watcher_tasks(self) -> set[asyncio.Task[object]]:
+        """The live watcher tasks this watcher's group owns; other watchers' tasks never count."""
+        if self._group is None:
+            return set()
+        return {task for task in self._group._tasks if not task.done()}  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+    @property
     def active(self) -> bool:
         """Whether this watcher is open and able to wake the session."""
         return self._group is not None and self._can_wake()
@@ -223,9 +231,9 @@ class ShellJobWatcher:
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
 
-    def reports(self, *, conversation_id: str | None = None) -> AbstractCapability[object]:
+    def reports(self, *, conversation_id: str | None = None) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
-        return _ShellJobReports(watcher=self, conversation_id=conversation_id)
+        return ShellJobReports(watcher=self, conversation_id=conversation_id)
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -413,7 +421,7 @@ class ShellJobWatcher:
 
 
 @dataclass(kw_only=True)
-class _ShellJobReports(AbstractCapability[object]):
+class ShellJobReports(AbstractCapability[object]):
     """Deliver finished background shell job notices into a run via core's queued-message seam."""
 
     watcher: ShellJobWatcher

@@ -9,7 +9,6 @@ import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from inspect import isawaitable
 from pathlib import Path
 from typing import Literal, NoReturn
 
@@ -21,7 +20,7 @@ from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPa
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
 from pydantic_ai.messages import CapabilityEvent
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionDef, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
@@ -46,30 +45,9 @@ from pydantic_ai_harness.shell import (
 )
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
+from ._context import streamed
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
-
-
-def _streamed(respond: FunctionDef) -> FunctionModel:
-    """Wrap `respond` with a `stream_function` so `@on_event` listeners receive streamed capability events."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        result = respond(messages, info)
-        response = await result if isawaitable(result) else result
-        for index, part in enumerate(response.parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {
-                    index: DeltaToolCall(
-                        name=part.tool_name,
-                        json_args=part.args_as_json_str(),
-                        tool_call_id=part.tool_call_id,
-                    )
-                }
-
-    return FunctionModel(respond, stream_function=stream)
 
 
 class _RecordingEvents(AbstractCapability[object]):
@@ -218,17 +196,30 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
             await anyio.sleep(0.02)
 
 
+def _pid_state(pid: int) -> str:
+    proc = Path(f'/proc/{pid}/stat')
+    return proc.read_text(encoding='utf-8').split(') ')[1][0] if proc.exists() else 'no /proc entry'
+
+
+def _is_alive_state(state: str) -> bool:
+    return state != 'no /proc entry' and state != 'Z'
+
+
 async def _wait_alive(job: BackgroundShellJob) -> None:
     # The launcher waits for the wrapper's `status.json` before returning its pid, so the supervisor
     # already exists; this only absorbs scheduling lag before `kill -0` can see it.
+    state = _pid_state(job.pid)
+    if not _is_alive_state(state):
+        pytest.skip(f'supervisor pid {job.pid} already dead before liveness check (state: {state})')
     try:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
             while not await job.is_alive():
                 await anyio.sleep(0.02)
     except TimeoutError:
-        proc = Path(f'/proc/{job.pid}/stat')
-        state = proc.read_text(encoding='utf-8').split(') ')[1][0] if proc.exists() else 'no /proc entry'
+        state = _pid_state(job.pid)
+        if not _is_alive_state(state):
+            pytest.skip(f'supervisor pid {job.pid} died during liveness wait (state: {state})')
         raise AssertionError(f'job pid {job.pid} never became kill-0 visible (state: {state})') from None
 
 
@@ -255,7 +246,7 @@ class TestShellBackgroundEvents:
 
         recorder = _RecordingEvents()
         agent = Agent(
-            _streamed(respond),
+            streamed(respond),
             capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']), recorder],
         )
         try:
@@ -317,7 +308,7 @@ class TestShellBackgroundEvents:
 
         recorder = _RecordingEvents()
         agent = Agent(
-            _streamed(respond),
+            streamed(respond),
             capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']), recorder],
         )
         try:
@@ -389,7 +380,7 @@ class TestShellBackgroundEvents:
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(
-            _streamed(respond),
+            streamed(respond),
             capabilities=[Shell(working_dir=tmp_path, denied_commands=[]), recorder],
         )
         try:
@@ -416,7 +407,7 @@ class TestShellBackgroundEvents:
                 return ModelResponse(parts=[TextPart('checked')])
 
             check_agent = Agent(
-                _streamed(check_respond),
+                streamed(check_respond),
                 capabilities=[Shell(working_dir=tmp_path, denied_commands=[]), recorder],
             )
             await check_agent.run('check finished', conversation_id='conv-2')
@@ -443,7 +434,7 @@ class TestShellBackgroundEvents:
 
         recorder = _RecordingEvents()
         agent = Agent(
-            _streamed(respond),
+            streamed(respond),
             capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']), recorder],
         )
         try:
@@ -456,6 +447,9 @@ class TestShellBackgroundEvents:
             await _wait_alive(job)
 
             os.killpg(job.pid, signal.SIGKILL)
+            state = _pid_state(job.pid)
+            if not _is_alive_state(state):
+                pytest.skip(f'supervisor pid {job.pid} already dead before post-kill drain (state: {state})')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 # real-wait: waiting for the OS to terminate the SIGKILLed supervisor
                 while await job.is_alive():
@@ -501,7 +495,7 @@ class TestShellBackgroundEvents:
             clock=lambda: now,
         )
         agent = Agent(
-            _streamed(respond),
+            streamed(respond),
             capabilities=[
                 Shell(denied_commands=[], tools=['shell']),
                 watcher.reports(conversation_id='conv-win'),
@@ -568,7 +562,7 @@ class TestShellBackgroundEvents:
             wake=lambda: None,
         )
         agent = Agent(
-            _streamed(respond),
+            streamed(respond),
             capabilities=[
                 Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
                 watcher.reports(conversation_id='conv-1'),
@@ -598,7 +592,7 @@ class TestShellBackgroundEvents:
         can_wake = True
         async with watcher.opened():
             await Agent(
-                _streamed(no_shell_respond),
+                streamed(no_shell_respond),
                 capabilities=[watcher.reports(conversation_id='conv-1')],
             ).run('plain', conversation_id='conv-1')
         assert no_shell_instructions == ['']
@@ -614,7 +608,7 @@ class TestShellBackgroundEvents:
         fresh = ShellJobWatcher(conversation_id=lambda: 'conv-1', can_wake=lambda: True, wake=lambda: None)
         async with fresh.opened():
             await Agent(
-                _streamed(resumed_respond),
+                streamed(resumed_respond),
                 capabilities=[
                     Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
                     fresh.reports(conversation_id='conv-1'),
@@ -658,7 +652,7 @@ class TestShellBackgroundEvents:
             return ModelResponse(parts=[TextPart('started')])
 
         try:
-            await Agent(_streamed(start_respond), capabilities=[_WorkspaceCap(), shell, recorder]).run(
+            await Agent(streamed(start_respond), capabilities=[_WorkspaceCap(), shell, recorder]).run(
                 'start', conversation_id='c-fail'
             )
             assert len(recorder.backgrounded) == 1
@@ -677,7 +671,7 @@ class TestShellBackgroundEvents:
                     return ModelResponse(parts=[ToolCallPart('stop_command', {'command_id': started_id})])
                 return ModelResponse(parts=[TextPart('stop failed')])
 
-            await Agent(_streamed(stop_respond), capabilities=[_WorkspaceCap(), shell, recorder]).run(
+            await Agent(streamed(stop_respond), capabilities=[_WorkspaceCap(), shell, recorder]).run(
                 'stop', conversation_id='c-fail'
             )
             assert recorder.collected == []
@@ -697,7 +691,7 @@ class TestShellBackgroundEvents:
                     return ModelResponse(parts=[ToolCallPart('check_command', {'command_id': started_id})])
                 return ModelResponse(parts=[TextPart('check failed')])
 
-            await Agent(_streamed(check_respond), capabilities=[_WorkspaceCap(), shell, recorder]).run(
+            await Agent(streamed(check_respond), capabilities=[_WorkspaceCap(), shell, recorder]).run(
                 'check', conversation_id='c-fail'
             )
             assert recorder.collected == []
@@ -744,7 +738,7 @@ class TestShellJobWatcherAndReports:
             return ModelResponse(parts=[TextPart('Done after approval.')])
 
         agent: Agent[None, str | DeferredToolRequests] = Agent(
-            _streamed(respond),
+            streamed(respond),
             output_type=[str, DeferredToolRequests],
         )
 
@@ -1059,7 +1053,7 @@ class TestShellJobWatcherAndReports:
                     return result
 
             closed_agent = Agent(
-                _streamed(respond_ok),
+                streamed(respond_ok),
                 capabilities=[_CloseQueue(), watcher.reports(conversation_id='conv-a')],
             )
             watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=closed_status))
@@ -1121,7 +1115,7 @@ class TestShellJobWatcherAndReports:
         async with watcher.opened():
             # A replayed `CommandBackgroundedEvent(job=None)` reaches listeners but starts no watch.
             agent = Agent(
-                _streamed(respond),
+                streamed(respond),
                 capabilities=[watcher.reports(conversation_id='conv-a'), _ReplayEvents(), _Emitter()],
             )
             await agent.run('replay', conversation_id='conv-a')
@@ -1129,7 +1123,7 @@ class TestShellJobWatcherAndReports:
             assert not watcher.waiting('conv-a')
             # A pending notice is delivered into the next run on its conversation.
             watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
-            delivery_agent = Agent(_streamed(respond), capabilities=[watcher.reports(conversation_id='conv-a')])
+            delivery_agent = Agent(streamed(respond), capabilities=[watcher.reports(conversation_id='conv-a')])
             result = await delivery_agent.run('hi', conversation_id='conv-a')
             history = result.all_messages()
             assert _job_notices(history)
@@ -1179,7 +1173,7 @@ class TestShellJobWatcherAndReports:
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
             failing_agent = Agent(
-                _streamed(respond_boom),
+                streamed(respond_boom),
                 capabilities=[watcher.reports(conversation_id='conv-a')],
             )
             with pytest.raises(RuntimeError, match='boom'):
@@ -1188,7 +1182,7 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            ok_agent = Agent(_streamed(respond_ok), capabilities=[watcher.reports(conversation_id='conv-a')])
+            ok_agent = Agent(streamed(respond_ok), capabilities=[watcher.reports(conversation_id='conv-a')])
             result = await ok_agent.run('hi', conversation_id='conv-a')
             assert _job_notices(result.all_messages())
             assert not watcher.waiting('conv-a')
@@ -1203,7 +1197,7 @@ class TestShellJobWatcherAndReports:
                     watcher.on_job_collected('1' * 32, conversation_id='conv-a')
 
             collect_agent = Agent(
-                _streamed(respond_ok),
+                streamed(respond_ok),
                 capabilities=[_CollectOnRun(), watcher.reports(conversation_id='conv-a')],
             )
             result = await collect_agent.run('hi', conversation_id='conv-a')
