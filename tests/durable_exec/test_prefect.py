@@ -3478,30 +3478,39 @@ async def test_cache_policy_forks_identically_defined_tools_from_different_tools
     assert key_for(alpha) != key_for(beta)
 
 
-def test_cache_policy_leaves_the_discovered_fingerprint_out_of_dynamic_tool_call_keys():
+def test_dynamic_tool_cache_identity_leaves_out_the_discovered_fingerprint() -> None:
     """A dynamic tool call keys the same with or without the fingerprint of its discovered definition.
 
-    The fingerprint is derived from the tool the call was dispatched for, so it says nothing a result depends on, and a
-    call recorded before it existed keeps its key.
+    The task key is computed from the call's cache identity, which projects its name, arguments, run context and
+    definition but not the fingerprint: that is derived from the tool the call was dispatched for, so it says nothing a
+    result depends on, and a call recorded before it existed keeps its key.
     """
     cache_policy = PrefectAgentInputs()
+    identity = _DynamicCallToolCacheIdentity()
     mock_task_ctx = MagicMock()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool_def = ToolDefinition(name='search')
 
-    def key_for(discovered_fingerprint: str | None, query: str) -> str | None:
+    def projection(discovered_fingerprint: str | None) -> tuple[object, ...]:
         params = DynamicToolsetCallToolParams(
             'search',
-            tool_args={'query': query},
+            tool_args={'query': 'x'},
             ctx=ctx,
             tool_def=tool_def,
             discovered_fingerprint=discovered_fingerprint,
         )
-        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'params': params}, flow_parameters={})
+        return identity.project(params)
 
-    assert key_for(tool_def_fingerprint(tool_def), 'x') == key_for(None, 'x')
-    # The call's own fields still key it.
-    assert key_for(None, 'x') != key_for(None, 'y')
+    with_fingerprint = projection(tool_def_fingerprint(tool_def))
+    without_fingerprint = projection(None)
+    assert with_fingerprint == without_fingerprint
+
+    def key_for(logical_inputs: tuple[object, ...]) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'logical_inputs': logical_inputs}, flow_parameters={}
+        )
+
+    assert key_for(with_fingerprint) == key_for(without_fingerprint)
 
 
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():

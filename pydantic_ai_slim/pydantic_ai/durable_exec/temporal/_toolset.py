@@ -59,8 +59,9 @@ class CallToolParams:
 class DynamicCallToolParams(CallToolParams):
     """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
 
-    A class of its own, so the payloads of function and MCP tool calls don't gain a key an activity worker running an
-    earlier version doesn't know.
+    A class of its own, so the activity inputs of function and MCP tool calls stay byte-identical to what they were
+    before it existed. An activity worker running an earlier version decodes a dynamic call into `CallToolParams`,
+    which ignores the extra key, so on that worker the call runs unchecked, as it did before.
     """
 
     discovered_fingerprint: str | None = None

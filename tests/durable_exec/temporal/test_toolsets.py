@@ -15,7 +15,7 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, Field, Json, SecretStr, computed_field
+from pydantic import BaseModel, Field, Json, SecretStr, TypeAdapter, computed_field
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
@@ -763,10 +763,11 @@ class FingerprintPayloadWorkflow:
 
 
 async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint(client: Client):
-    """A function tool's call activity input has no `discovered_fingerprint` key, so it's the same as before it existed.
+    """A function tool's call activity input has no `discovered_fingerprint` key, so it's byte-identical to before.
 
-    An activity worker running an earlier version may receive it during a rolling deploy, and must not get a key it
-    doesn't know. Only a dynamic toolset's call carries the fingerprint, in its own params class.
+    Only a dynamic toolset's call carries the fingerprint, in its own params class. An activity worker running an
+    earlier version during a rolling deploy ignores the key (see
+    `test_call_tool_params_ignores_the_discovered_fingerprint_key`), so it runs the call unchecked, as it did before.
     """
     workflow_id = 'test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint'
     async with Worker(
@@ -795,6 +796,14 @@ async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_finge
     assert sorted(call_inputs) == ['_greet_dynamic', '_greet_static']
     assert 'discovered_fingerprint' not in call_inputs['_greet_static']
     assert call_inputs['_greet_dynamic']['discovered_fingerprint'] == IsStr(regex=r'[0-9a-f]{64}')
+
+
+def test_call_tool_params_ignores_the_discovered_fingerprint_key():
+    """An activity worker running an earlier version decodes a dynamic call carrying the fingerprint, ignoring it."""
+    params = TypeAdapter(CallToolParams).validate_python(
+        {'name': 'tool', 'tool_args': {}, 'serialized_run_context': {}, 'tool_def': None, 'discovered_fingerprint': 'x'}
+    )
+    assert params == CallToolParams(name='tool', tool_args={}, serialized_run_context={}, tool_def=None)
 
 
 # --- DynamicToolset.get_instructions test (issue #5282) ---

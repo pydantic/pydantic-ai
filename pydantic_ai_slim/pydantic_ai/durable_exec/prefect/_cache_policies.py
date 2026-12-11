@@ -12,7 +12,6 @@ from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
-from pydantic_ai.durable_exec._operation import DynamicToolsetCallToolParams
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -205,9 +204,6 @@ _CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
 Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind's own fields stay in the key.
 """
 
-_DYNAMIC_CALL_EXCLUDED_FIELDS = frozenset({'discovered_fingerprint'})
-"""A dynamic tool call's fields derived from the rest of the call, which say nothing a result depends on."""
-
 _MODEL_RESPONSE_EXCLUDED_FIELDS = frozenset({'request_timestamp', 'duration'})
 """A [`ModelResponse`][pydantic_ai.messages.ModelResponse]'s request timing, which varies per run like its `timestamp`."""
 
@@ -287,8 +283,6 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, DynamicToolsetCallToolParams):
-        excluded_fields |= _DYNAMIC_CALL_EXCLUDED_FIELDS
     return excluded_fields | _unset_newer_fields(obj)
 
 
