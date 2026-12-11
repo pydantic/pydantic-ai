@@ -3531,6 +3531,16 @@ call replaces what this plugin drew on the block before; pass `None` to remove i
 while the block is on screen and the plugin is loaded, and are not saved with the conversation, so
 draw them again after resuming one.
 
+```python
+from pydantic_ai_pax.plugins import Decoration, Plugin, TranscriptSelection
+
+
+class Mark(Plugin):
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        marked = Decoration(highlights=((event.start, event.end),), notes=('marked',))
+        self.host.decorate(event.block, marked)
+```
+
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin

@@ -87,8 +87,8 @@ __all__ = (
     'Conversation',
     'ConversationChanged',
     'ConversationDeleted',
-    'Decoration',
     'ConversationDeletedReason',
+    'Decoration',
     'DepsT',
     'Dialogs',
     'FieldRow',
@@ -1009,6 +1009,12 @@ def transcript_block(part: TextPart, messages: Sequence[ModelMessage]) -> Transc
     return TranscriptBlock(response=found[0][0], part_index=found[0][1]) if found else None
 
 
+def decorate_transcript(console: Console, owner: str, decoration: Decoration | None, *, part: TextPart | None) -> None:
+    """Draw `decoration` for `owner` in `console`'s live transcript, if it has one."""
+    if isinstance(surface := console.file, PromptSurface):
+        surface.transcript.decorate(owner, decoration, part=part)
+
+
 @dataclass(kw_only=True)
 class SessionEnd:
     """Pax is quitting, or this plugin is being unloaded."""
@@ -1413,9 +1419,7 @@ class PluginHost(Generic[DepsT]):
         if self._decorate is not None:
             self._decorate(block, decoration)
             return
-        surface = self.console.file
-        if isinstance(surface, PromptSurface):
-            surface.transcript.decorate(self.name, decoration, part=block.part)
+        decorate_transcript(self.console, self.name, decoration, part=block.part)
 
     def append_to_draft(self, text: str, /) -> bool:
         """Append `text` to the prompt's draft, after any text already there.

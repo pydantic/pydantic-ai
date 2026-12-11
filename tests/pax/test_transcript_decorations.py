@@ -18,6 +18,8 @@ from pydantic_ai_pax.plugins import Decoration, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.decoration import underline
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
+from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.rendering.rendering import render_markdown
 from tests.pax.surface_terminal import SurfaceTerminal
 
 pytestmark = pytest.mark.anyio
@@ -35,7 +37,7 @@ class SharedNotes(Notes):
 
 
 def rows(*, source: str, width: int) -> str:
-    return 'Run the migration behind a flag.\n'
+    return render_markdown(source=source, width=width, thinking=False, colors='truecolor', continuation=None)
 
 
 def underlined(lines: list[Text]) -> list[str]:
@@ -92,6 +94,7 @@ async def test_a_decoration_shows_until_the_plugin_removes_it_or_unloads(tmp_pat
 
     host.decorate(target, Decoration(highlights=((8, 21),), notes=('reacted',)))
     assert '  reacted' in screen()
+    assert '\x1b[1;4mmigration' in ''.join(block.rows(width=80)), 'the selected words are underlined'
     host.decorate(target, None)
     host.decorate(target, None)
     assert 'reacted' not in screen()
@@ -103,6 +106,19 @@ async def test_a_decoration_shows_until_the_plugin_removes_it_or_unloads(tmp_pat
 
 
 def test_a_host_without_a_live_transcript_ignores_decorations() -> None:
-    host = PluginHost[None](name='notes', console=Console(file=io.StringIO()), settings={})
+    output = io.StringIO()
+    host = PluginHost[None](name='notes', console=Console(file=output), settings={})
     response = ModelResponse(parts=[TextPart('x')])
     host.decorate(TranscriptBlock(response=response, part_index=0), Decoration(notes=('x',)))
+    assert output.getvalue() == ''
+
+
+def test_a_decoration_lands_on_the_very_part_of_two_equal_answers() -> None:
+    transcript = TranscriptBuffer()
+    first, second = TextPart('Done.'), TextPart('Done.')
+    blocks = [transcript.markdown(render=rows, width=80) for _ in range(2)]
+    blocks[0].part, blocks[1].part = first, second
+    transcript.decorate('notes', Decoration(notes=('here',)), part=second)
+    assert [bool(block.decorations) for block in blocks] == [False, True]
+    transcript.decorate('notes', Decoration(notes=('equal',)), part=TextPart('Done.'))
+    assert [bool(block.decorations) for block in blocks] == [True, True]

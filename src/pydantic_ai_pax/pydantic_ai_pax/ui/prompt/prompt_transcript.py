@@ -743,9 +743,14 @@ class TranscriptBuffer:
 
     def decorate(self, owner: str, decoration: Decoration | None, *, part: TextPart | None = None) -> None:
         """Draw `decoration` for `owner` on the blocks showing `part`, or on every block without one."""
-        for item in self._items:
-            if isinstance(item, MarkdownBlock) and (part is None or item.part is part or item.part == part):
-                item.decorate(owner, decoration)
+        blocks = [item for item in self._items if isinstance(item, MarkdownBlock)]
+        if part is not None:
+            # The very part first: two answers can hold equal text.
+            blocks = [block for block in blocks if block.part is part] or [
+                block for block in blocks if block.part == part
+            ]
+        for block in blocks:
+            block.decorate(owner, decoration)
 
     def toggle_details(self) -> bool:
         """Switch every retained block, and those started later, between its expanded and usual rendering.

@@ -69,6 +69,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     bare_screen,
     collect,
+    decorate_transcript,
 )
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions, is_plain
 from pydantic_ai_pax.plugins.compatibility import (
@@ -95,7 +96,6 @@ from pydantic_ai_pax.plugins.process_plugins import (
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
@@ -705,9 +705,7 @@ class SessionPlugins(Generic[DepsT]):
             return here_plugins()._base
 
         def here_decorate(owner: str, block: TranscriptBlock, decoration: Decoration | None) -> None:
-            surface = here().console.file
-            if isinstance(surface, PromptSurface):
-                surface.transcript.decorate(owner, decoration, part=block.part)
+            decorate_transcript(here().console, owner, decoration, part=block.part)
 
         async def ask_here(
             request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
@@ -924,8 +922,7 @@ class SessionPlugins(Generic[DepsT]):
                     await self.end(name, loaded, reason=reason)
 
     def _drop(self, entry: PluginEntry[DepsT]) -> None:
-        if isinstance(surface := self._console.file, PromptSurface):
-            surface.transcript.decorate(entry.name, None)
+        decorate_transcript(self._console, entry.name, None, part=None)
         if entry.loaded is not None:
             self._commands.unregister(entry.loaded.commands)
         entry.loaded = None
