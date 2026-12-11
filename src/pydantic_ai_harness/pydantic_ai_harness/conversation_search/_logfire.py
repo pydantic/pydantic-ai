@@ -24,6 +24,8 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
@@ -94,10 +96,16 @@ def _response_part(part: dict[str, object]) -> ModelResponsePart:
     if kind == 'thinking':
         return ThinkingPart(content=_text(part.get('content', '')))
     if kind == 'tool_call':
-        return ToolCallPart(
+        call_type = NativeToolCallPart if part.get('builtin') else ToolCallPart
+        return call_type(
             tool_name=str(part.get('name', '')),
             args=_arguments(part.get('arguments')),
             tool_call_id=str(part.get('id', '')),
+        )
+    if kind == 'tool_call_response':
+        # A native tool's result (web search, code execution) is part of the model's response.
+        return NativeToolReturnPart(
+            tool_name=str(part.get('name', '')), content=part.get('result'), tool_call_id=str(part.get('id', ''))
         )
     return TextPart(content=f'[{kind}]')
 

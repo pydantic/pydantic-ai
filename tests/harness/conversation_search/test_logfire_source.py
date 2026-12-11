@@ -2,6 +2,9 @@
 
 The fake records each SQL query and returns canned rows, so the tests check both the scope every query carries and
 how the returned run spans are turned into ranked matches.
+
+Not VCR tests: the behavior is the SQL the source builds and how canned rows are rebuilt and ranked, with no model
+request for a cassette to record.
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
@@ -169,6 +174,40 @@ class TestTraceMessages:
             ModelRequest(
                 parts=[ToolReturnPart(tool_name='ship', content='ok', tool_call_id='c1', timestamp=IsDatetime())]
             ),
+        ]
+
+    async def test_rebuilds_native_tool_calls_and_results(self) -> None:
+        raw: list[object] = [
+            {
+                'role': 'assistant',
+                'parts': [
+                    {
+                        'type': 'tool_call',
+                        'id': 'w1',
+                        'name': 'web_search',
+                        'arguments': {'q': 'rates'},
+                        'builtin': True,
+                    },
+                    {
+                        'type': 'tool_call_response',
+                        'id': 'w1',
+                        'name': 'web_search',
+                        'result': 'rates rose',
+                        'builtin': True,
+                    },
+                ],
+            }
+        ]
+        assert await _history(raw) == [
+            ModelResponse(
+                parts=[
+                    NativeToolCallPart(tool_name='web_search', args={'q': 'rates'}, tool_call_id='w1'),
+                    NativeToolReturnPart(
+                        tool_name='web_search', content='rates rose', tool_call_id='w1', timestamp=IsDatetime()
+                    ),
+                ],
+                timestamp=IsDatetime(),
+            )
         ]
 
     async def test_tool_call_arguments_as_text_or_missing(self) -> None:
