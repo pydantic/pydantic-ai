@@ -674,6 +674,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """Delete the conversation's work log, and its tasks', with it: a log holds the full results of its tool calls."""
+        # First, so a task still running writes no file while its log is deleted.
+        self._logs.discard(event.conversation_id, deleted=event.reason == 'deleted')
         if self._work_logs is not None:
             log = Path(self._work_logs.locate(event.conversation_id))
             await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
@@ -682,7 +684,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             tasks.is_dir
         ):
             await anyio.to_thread.run_sync(shutil.rmtree, tasks)
-        self._logs.discard(event.conversation_id)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
         """Keep a task's work log with the conversation that started it, decided as the task starts."""

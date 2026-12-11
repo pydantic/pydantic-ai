@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pydantic import TypeAdapter
 
 from pydantic_ai import ModelMessage
-from pydantic_ai_harness.work_log import WorkLogEntry, WorkLogRecord, WorkLogStore
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry, WorkLogRecord, WorkLogStore
 
 _RECORD = TypeAdapter(WorkLogRecord)
 """Reads an entry back as a record, without the `seq` its new log assigns again."""
@@ -86,8 +86,15 @@ class SessionWorkLogStore:
         """Keep `task_id`'s log with the conversation shown as the task starts, before the session can show another."""
         self._starters[task_id] = self.shown()
 
-    def discard(self, conversation_id: str) -> None:
-        """Forget what this session keeps of a conversation's log and its tasks' logs, such as when it was deleted."""
+    def discard(self, conversation_id: str, *, deleted: bool) -> None:
+        """Forget what this session keeps of a conversation's log and its tasks' logs.
+
+        A task of a `deleted` conversation can still be running, left behind by `/new`. What it logs from here on
+        stays in memory, since nothing would delete a file it wrote.
+        """
         self._starters.pop(conversation_id, None)
-        self._task_stores.pop(conversation_id, None)
         self._checked.discard(conversation_id)
+        if deleted:
+            self._task_stores[conversation_id] = InMemoryWorkLogStore()
+        else:
+            self._task_stores.pop(conversation_id, None)

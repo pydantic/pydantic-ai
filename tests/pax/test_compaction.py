@@ -727,6 +727,28 @@ async def test_a_finished_task_leaves_its_work_log_where_it_started(tmp_path: Pa
     assert logs.locate(task.id) == log
 
 
+async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_path: Path) -> None:
+    """A task `/new` left running logs in memory once the conversation that started it is deleted. A new conversation
+    that claims an ID, as `--session-id` does, keeps its tasks' logs in files."""
+    transcript = Transcript(conversation_id='started')
+    loaded = make_plugin(transcript, tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    tasks = tmp_path / 'work-logs' / hashlib.sha256(b'started').hexdigest()
+    await loaded.dispatch(TaskProgress(task=listed_task()))
+    await logs.append('task-1', work_log_record('1'))
+    assert tasks.is_dir()
+
+    transcript.conversation_id = 'shown'
+    await loaded.dispatch(ConversationDeleted(conversation_id='started'))
+    await logs.append('task-1', work_log_record('2'))
+    assert not tasks.exists()
+    assert [entry['key'] for entry in await logs.read('task-1')] == ['2']
+
+    await loaded.dispatch(ConversationDeleted(conversation_id='started', reason='reused'))
+    await logs.append('task-1', work_log_record('3'))
+    assert tasks.is_dir()
+
+
 async def test_summariser_failure_falls_back_to_truncation() -> None:
     def refuse(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         raise ModelHTTPError(status_code=503, model_name='down', body=None)
