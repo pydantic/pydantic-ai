@@ -300,6 +300,8 @@ def test_anthropic_claude_sonnet_4_6():
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'anthropic_supported_code_execution_tool_versions': ('20250825', '20260120'),
             'default_framing_announcement': 'always',
+            'announcement_omits_quoted_content': True,
+            'user_lookalike_note_wording': 'pasted_content',
             'tool_deferral_mode': 'standalone',
             'supports_cache': True,
             'supported_cache_retentions': ('5m', '1h'),
@@ -2253,6 +2255,8 @@ def test_openrouter_anthropic_claude_sonnet_4_6():
             'anthropic_max_output_tokens': 128000,
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'default_framing_announcement': 'always',
+            'announcement_omits_quoted_content': True,
+            'user_lookalike_note_wording': 'pasted_content',
             'tool_deferral_mode': 'standalone',
             'openai_chat_thinking_field': 'reasoning',
             'openai_chat_send_back_thinking_parts': 'field',
@@ -4634,6 +4638,8 @@ def test_vercel_anthropic_claude_sonnet():
             ),
             'tool_deferral_mode': 'standalone',
             'default_framing_announcement': 'always',
+            'announcement_omits_quoted_content': True,
+            'user_lookalike_note_wording': 'pasted_content',
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -4792,6 +4798,8 @@ def test_heroku_returns_openai_transformer():
             ),
             'tool_deferral_mode': 'standalone',
             'default_framing_announcement': 'always',
+            'announcement_omits_quoted_content': True,
+            'user_lookalike_note_wording': 'pasted_content',
             'may_tokenize_special_tokens_in_content': False,
         }
     )
