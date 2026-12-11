@@ -63,6 +63,7 @@ from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.write_diffs import saved_write_diff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
@@ -1127,6 +1128,14 @@ def _edit_diffs(call: EditFileCallPart | None, result: ToolReturnPart) -> list[D
     return diffs
 
 
+def _write_diff(result: ToolReturnPart) -> list[Diff]:
+    """A successful write's saved diff from its result metadata, as the live card received it."""
+    if result.outcome != 'success' or (saved := saved_write_diff(result.metadata)) is None:
+        return []
+    path, diff, truncated = saved
+    return [Diff(path=path, diff=diff, truncated=truncated)]
+
+
 def _lines(text: str) -> list[str]:
     """`text`'s lines as the harness diffs them: split on line feeds only, with none for an empty text."""
     return text.removesuffix('\n').split('\n') if text else []
@@ -1271,7 +1280,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
     if tool := history.tools.get(part.tool_call_id):
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
-        tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
+        tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part) or _write_diff(part)
         tool.exit_code = metadata_exit_code(part.metadata)
 
 

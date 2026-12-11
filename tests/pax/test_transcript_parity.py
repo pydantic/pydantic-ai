@@ -72,9 +72,6 @@ class LiveOnly:
     """An `Item` field only the watching browser fills, because the saved history does not hold it."""
 
     reason: str
-    tools: frozenset[str] | None = None
-    """The tools whose items the saved history cannot fill this field for; other tools' items compare it. `None` for
-    every tool."""
 
 
 COMPARED: dict[str, Compared] = {
@@ -96,10 +93,6 @@ COMPARED: dict[str, Compared] = {
 KNOWN_LIVE_ONLY: dict[str, LiveOnly] = {
     'output': LiveOnly("a shell command's printout as it ran; the saved result holds what the model got back"),
     'calls': LiveOnly("the tools a `run_code` cell called from its sandbox; the saved history holds the cell's result"),
-    'diffs': LiveOnly(
-        'the saved history holds no file content from before a write, so a reload cannot rebuild its diff',
-        tools=frozenset({'write_file'}),
-    ),
 }
 
 
@@ -220,20 +213,15 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
-    for name, live in KNOWN_LIVE_ONLY.items():
-        if live.tools is None or entry.name in live.tools:
-            shown[name] = getattr(unset, name)
+    for name in KNOWN_LIVE_ONLY:
+        shown[name] = getattr(unset, name)
     return replace(entry, **shown)
 
 
 @pytest.mark.moves_cache_prefix(reason='`/set run.code_mode true` between the turns replaces the offered tools')
 def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     pytest.importorskip('pydantic_monty')
-    partly_live = {name for name, live in KNOWN_LIVE_ONLY.items() if live.tools is not None}
-    assert partly_live <= COMPARED.keys(), (
-        'a field live-only for some tools is compared on the rest: add it to COMPARED'
-    )
-    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == partly_live, (
+    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == set(), (
         'a field live-only for every tool is not compared: remove it from COMPARED'
     )
     assert_classified(
@@ -301,23 +289,28 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         '`history_entries` drifted, or add the field to `KNOWN_LIVE_ONLY` with why a reload cannot show it'
     )
     # Equal transcripts prove nothing if both lost the diffs: each edit must show its changed lines live.
-    edited: set[str] = set()
+    live.append(Item(id='', kind='tool', name='write_file', diffs=[Diff(path='same.py', diff='')]))
+    edited: dict[str, list[str]] = {}
     for entry in live:
-        if isinstance(entry, Item) and entry.name == 'edit_file' and isinstance(shown := compared(entry), Item):
-            edited |= {diff.path for diff in shown.diffs if diff.diff}
-    assert edited == EDITS.keys(), f'live `edit_file` cards show changed lines for {sorted(edited)} only'
+        if (
+            isinstance(entry, Item)
+            and entry.name in ('edit_file', 'write_file')
+            and isinstance(shown := compared(entry), Item)
+        ):
+            for diff in shown.diffs:
+                if diff.diff:
+                    edited.setdefault(diff.path, []).extend(diff.diff.splitlines())
+    assert edited.keys() == EDITS.keys() | {'new.py'}, (
+        f'live edit_file/write_file cards show changed lines for {sorted(edited)}; want exactly the edited '
+        'files plus new.py'
+    )
 
     # Each known difference still is one: a fix that lets the reload show it must drop its entry.
     pairs = [
         (seen, loaded) for seen, loaded in zip(live, reload) if isinstance(seen, Item) and isinstance(loaded, Item)
     ]
-    for name, live_only in KNOWN_LIVE_ONLY.items():
-        differs = [
-            seen.name
-            for seen, loaded in pairs
-            if (live_only.tools is None or seen.name in live_only.tools)
-            and getattr(seen, name) != getattr(loaded, name)
-        ]
+    for name in KNOWN_LIVE_ONLY:
+        differs = [seen.name for seen, loaded in pairs if getattr(seen, name) != getattr(loaded, name)]
         assert differs, (
             f'`KNOWN_LIVE_ONLY[{name!r}]` no longer differs: remove it, and give the field a `COMPARED` entry with '
             'what the browser shows from it if it has none'

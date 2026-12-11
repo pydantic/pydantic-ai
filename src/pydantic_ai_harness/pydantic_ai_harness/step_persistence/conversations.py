@@ -286,6 +286,29 @@ class SqliteSessionStore:
         self._written_size = 0
 
     @contextmanager
+    def _open_conversation_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        """Open a short-lived connection to the conversation database, ensuring the write-diff table exists.
+
+        Side stores that live beside saved history in the same `sessions.db` reuse this connection shape
+        (private file, WAL, short-lived) rather than opening their own separate database.
+        """
+        ensure_private_file(self.database)
+        conn = sqlite3.connect(self.database, timeout=_BUSY_TIMEOUT_SECONDS)
+        try:
+            conn.create_function('casefold', 1, str.casefold, deterministic=True)
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS write_diffs ('
+                'conversation_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, path TEXT NOT NULL, '
+                'diff TEXT NOT NULL, truncated INTEGER NOT NULL, '
+                'PRIMARY KEY (conversation_id, tool_call_id, path))'
+            )
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
         ensure_private_file(self.database)
         # As long as the step store waits, so several agents sharing one database rarely see it locked.
@@ -297,6 +320,12 @@ class SqliteSessionStore:
                 'CREATE TABLE IF NOT EXISTS conversations ('
                 'id TEXT PRIMARY KEY, revision INTEGER NOT NULL, metadata TEXT NOT NULL, '
                 'messages TEXT NOT NULL, search_text TEXT NOT NULL, updated_at TEXT NOT NULL)'
+            )
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS write_diffs ('
+                'conversation_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, path TEXT NOT NULL, '
+                'diff TEXT NOT NULL, truncated INTEGER NOT NULL, '
+                'PRIMARY KEY (conversation_id, tool_call_id, path))'
             )
             conn.execute('CREATE TABLE IF NOT EXISTS conversation_writes (id TEXT PRIMARY KEY, token TEXT NOT NULL)')
             # Any other write of a conversation, also by a version of this store without tokens, drops its token.
@@ -635,6 +664,7 @@ class SqliteSessionStore:
             if deleted.rowcount != 1:
                 raise SessionConflict('Session changed or was deleted. Refresh the browser.')
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            conn.execute('DELETE FROM write_diffs WHERE conversation_id=?', (source.id,))
             if 'runs' in tables:
                 for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
                     if table in tables:

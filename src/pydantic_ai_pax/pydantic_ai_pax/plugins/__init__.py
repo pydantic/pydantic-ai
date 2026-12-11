@@ -28,7 +28,12 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
-from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
+from pydantic_ai_harness.step_persistence.conversations import (
+    ConversationOrder,
+    ConversationSummary,
+    SavedConversation,
+    SqliteSessionStore,
+)
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
@@ -300,6 +305,11 @@ class SessionCatalog(Protocol):
         Without `sessions.naming_model` or a saved `sessions.naming true`, only those held with the current model
         are named.
         """
+        ...
+
+    @property
+    def store(self) -> SqliteSessionStore:
+        """The saved conversations' store, whose `database` the web transcript reads write diffs from."""
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:

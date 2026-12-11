@@ -70,6 +70,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
@@ -1291,3 +1292,45 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
         assert await sessions.resume('saved') == ''
     finally:
         sessions.close()
+
+
+async def test_unsaved_session_adopts_history_unstamped_and_clear_resets_write_diffs() -> None:
+    """An unsaved session adopts history unstamped through `replace_messages`, and `clear` resets the recorder."""
+    session = Session(
+        Agent(TestModel()),
+        deps=None,
+        message_history=[ModelRequest(parts=[UserPromptPart('hi')])],
+    )
+    session.write_diffs = WriteDiffs()
+    session.write_diffs.seed_committed({'w1': ('a.py', '-a\n+b', False)})
+    part = ToolReturnPart(
+        tool_name='write_file',
+        tool_call_id='w1',
+        content='ok',
+        metadata={WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}, 'exit_code': 0},
+    )
+    session.replace_messages([ModelRequest(parts=[part])])
+    [adopted_part] = [p for p in session.messages[0].parts if isinstance(p, ToolReturnPart)]
+    assert adopted_part.metadata == {'exit_code': 0}
+    await session.clear(notify=False)
+    assert session.write_diffs.committed_entries() == {}
+    assert session.messages == []
+
+
+async def test_unsaved_clear_with_id_skips_write_diff_store() -> None:
+    """Clearing an unsaved session under an explicit ID has no side store to delete."""
+    session = Session(Agent(TestModel()), deps=None, message_history=[ModelRequest(parts=[UserPromptPart('hi')])])
+    session.write_diffs = WriteDiffs()
+    session.write_diffs.seed_committed({'w1': ('a.py', '-a\n+b', False)})
+    await session.clear('fresh-id', notify=False)
+    assert session.summary.id == 'fresh-id'
+    assert session.write_diffs.committed_entries() == {}
+
+
+async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path) -> None:
+    """A saved session with no recorder forks without copying any side-store rows."""
+    session = saved_session(tmp_path)
+    await session.prompt('first')
+    assert session.write_diffs is None
+    forked = await session.fork(message_count=None, notify=False)
+    assert forked.id == session.summary.id

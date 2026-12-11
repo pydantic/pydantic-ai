@@ -32,6 +32,7 @@ from pydantic_ai import (
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
@@ -50,9 +51,11 @@ from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.file_system import (
+    MAX_EVENT_DIFF_CHARS,
     EditFileCallPart,
     FileChangeRequestedEvent,
     FileEditedEvent,
+    FileSystem,
     FileWrittenEvent,
 )
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
@@ -118,13 +121,15 @@ from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, stamped_history
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.test_web import WIRE
+from tests.pax.test_web import TOKEN, WIRE, MakeWeb, make_web as make_web, receive_until
 
 REQUEST = AskUserRequest(
     questions=(
@@ -355,6 +360,174 @@ def test_a_reloaded_edit_without_a_diff() -> None:
         ),
     ]
     assert [item.diffs for item in history_items(messages)] == [[], [], [], [], []]
+
+
+def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> None:
+    """A reloaded `write_file` overwrite shows the live diff, rebuilt from the side store when the saved history carries none."""
+    Path('a.py').write_text('b\n', encoding='utf-8')
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}),
+                    tool_call_id='w1',
+                )
+            }
+
+    async def plain_turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Done.'
+
+    web_ = make_web(Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem()]))
+    url = f'/ws?token={TOKEN}&protocol=2'
+    with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': 'overwrite a.py'})
+        messages, _ = receive_until(socket, TurnEnded)
+        with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:
+            reloaded_snapshot = WIRE.validate_json(reloaded.receive_text())
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+    [live_diff] = [message.diff for message in messages if isinstance(message, DiffAdded) and message.id == 'w1']
+    assert '-b\n+z' in live_diff.diff and not live_diff.truncated
+
+    assert isinstance(reloaded_snapshot, Snapshot)
+    [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'w1']
+    assert reloaded_item.diffs == [live_diff]
+
+    # The saved-transcript path rebuilds the same diff from the side store (populated branch).
+    transcript = web_.portal.call(web_.plugin.service.transcript, web_.shell.session.summary.id)
+    [transcript_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'w1']
+    assert transcript_item.diffs == [live_diff]
+
+    round_tripped = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(web_.shell.session.messages)
+    )
+    [from_json] = [item for item in history_entries(round_tripped) if isinstance(item, Item) and item.id == 'w1']
+    # Retained/fetched history carries no write diff; transcripts rebuild it from the side-store cache.
+    assert from_json.diffs == []
+    assert web_.shell.session.write_diffs is not None
+    stamped = stamped_history(round_tripped, web_.shell.session.write_diffs.committed_entries())
+    [rebuilt] = [item for item in history_entries(stamped) if isinstance(item, Item) and item.id == 'w1']
+    assert rebuilt.diffs == [live_diff]
+
+    # Resume in a fresh runtime: the side store reloads the diff, and the next turn's
+    # whole-conversation rewrite does not wipe the earlier row. A second `make_web` cannot
+    # share this test's tmp_path (its static dir is built once per fixture), so a fresh
+    # `Session` over the same store stands in for the new runtime.
+    assert web_.shell.session.conversations is not None
+    conversation_id = web_.shell.session.summary.id
+    database = web_.shell.session.conversations.database
+    committed = web_.shell.session.write_diffs.committed_entries()
+    assert SqliteWriteDiffs(database=database, conversation_id=conversation_id).load() == committed
+
+    async def resume_and_turn() -> dict[str, tuple[str, str, bool]]:
+        session = Session[None, str](
+            Agent(FunctionModel(stream_function=plain_turns), capabilities=[FileSystem()]),
+            deps=None,
+            conversations=SqliteSessionStore(database=database),
+            workspace=Path.cwd(),
+        )
+        session.write_diffs = WriteDiffs()
+        await session.resume(conversation_id)
+        assert session.write_diffs.committed_entries() == committed, 'resume loads the saved write diffs'
+        await session.prompt('again')
+        assert session.write_diffs.committed_entries() == committed, 'the next turn keeps the earlier diff'
+        return session.write_diffs.committed_entries()
+
+    resumed_committed = web_.portal.call(resume_and_turn)
+    assert resumed_committed == committed
+    assert SqliteWriteDiffs(database=database, conversation_id=conversation_id).load() == committed
+    transcript = web_.portal.call(web_.plugin.service.transcript, conversation_id)
+    [resumed_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'w1']
+    assert resumed_item.diffs == [live_diff], 'the earlier overwrite diff survives the resumed turn'
+
+
+def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web: MakeWeb) -> None:
+    """A huge `write_file` overwrite persists the bounded, truncated live diff rather than an unbounded one."""
+    # Over `_MAX_DIFF_LINE_PAIRS` (65_536) line pairs so `unified_diff` returns headers only with `truncated=True`.
+    Path('big.py').write_text('old\n' * 300, encoding='utf-8')
+    replacement = 'new\n' * 300
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'big.py', 'content': replacement}),
+                    tool_call_id='wbig',
+                )
+            }
+
+    web_ = make_web(Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem()]))
+    url = f'/ws?token={TOKEN}&protocol=2'
+    with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': 'overwrite big.py'})
+        messages, _ = receive_until(socket, TurnEnded)
+        with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:
+            reloaded_snapshot = WIRE.validate_json(reloaded.receive_text())
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+    [live_diff] = [message.diff for message in messages if isinstance(message, DiffAdded) and message.id == 'wbig']
+    assert live_diff.truncated and len(live_diff.diff) <= MAX_EVENT_DIFF_CHARS
+
+    assert isinstance(reloaded_snapshot, Snapshot)
+    [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'wbig']
+    assert reloaded_item.diffs == [live_diff]
+
+
+def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
+    """Failed writes or malformed saved diff metadata produce no diffs rather than failing reload."""
+    cases: dict[str, tuple[str, object]] = {
+        'failed': ('failed', {WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}}),
+        'no_meta': ('success', None),
+        'non_dict_saved': ('success', {WRITE_DIFF: 'not a dict'}),
+        'bad_fields': ('success', {WRITE_DIFF: {'path': 1, 'diff': '-a', 'truncated': False}}),
+        'bad_diff': ('success', {WRITE_DIFF: {'path': 'a.py', 'diff': 1, 'truncated': False}}),
+        'bad_truncated': ('success', {WRITE_DIFF: {'path': 'a.py', 'diff': '-a', 'truncated': 'yes'}}),
+        'foreign_dict': ('success', {'other': 1}),
+        'valid_truncated': (
+            'success',
+            {WRITE_DIFF: {'path': 'a.py', 'diff': '--- a/a.py\n+++ b/a.py', 'truncated': True}},
+        ),
+    }
+    messages = [
+        ModelResponse(
+            parts=[ToolCallPart('write_file', {'path': 'a.py', 'content': 'b\n'}, tool_call_id=id) for id in cases]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'write_file',
+                    'ok',
+                    tool_call_id=id,
+                    outcome='failed' if outcome == 'failed' else 'success',
+                    metadata=metadata,
+                )
+                for id, (outcome, metadata) in cases.items()
+            ]
+        ),
+    ]
+    assert [item.diffs for item in history_items(messages)] == [
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [Diff(path='a.py', diff='--- a/a.py\n+++ b/a.py', truncated=True)],
+    ]
 
 
 def test_reloaded_shell_exit_code_reads_metadata_only() -> None:
