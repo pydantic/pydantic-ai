@@ -861,7 +861,7 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
         assert line_shell.shell_jobs.active is False
         line_shell.session.shell_jobs = line_shell.shell_jobs
         await line_shell.session.prompt('check instructions')
-        assert 'notified automatically' not in line_instructions
+        assert 'notify you automatically' not in line_instructions
 
         async def status_ok() -> tuple[bool, int | None]:  # pragma: no cover
             return False, 0
@@ -1330,7 +1330,7 @@ async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs
     assert working_dirs == [str(sandbox.resolve())]
     assert model.last_model_request_parameters is not None
     assert all(
-        'notified automatically' not in part.content
+        'notify you automatically' not in part.content
         for part in (model.last_model_request_parameters.instruction_parts or ())
     )
     assert wakes == 0

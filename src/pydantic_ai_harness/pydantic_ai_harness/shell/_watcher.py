@@ -47,7 +47,7 @@ _LOGGER = logging.getLogger(__name__)
 _AUTOMATIC_NOTIFICATION_HINT = (
     'Background shell jobs you start in this session notify you automatically when they finish; do not poll '
     'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice. '
-    'check those yourself.'
+    'Check those yourself.'
 )
 
 _DeliverCompletion = Callable[['_CompletedJob', PendingMessagePriority], str | None]
@@ -240,8 +240,10 @@ class ShellJobWatcher:
                 watched.scope.cancel()
         if conversation_id is None:
             self._pending.clear()
+            self._settled_jobs.clear()
         else:
             self._pending.pop(conversation_id, None)
+            self._settled_jobs.pop(conversation_id, None)
         self._drop_in_flight(job_id=None, conversation_id=conversation_id)
 
     def waiting(self, conversation_id: str) -> bool:
