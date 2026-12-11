@@ -527,8 +527,8 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
     assert returns['e1'].metadata is None
 
 
-async def test_write_diff_empty_and_unbound_branches(tmp_path: Path) -> None:
-    """An unbound recorder stamps nothing, prunes absent calls, and loads empty."""
+async def test_write_diff_unbound_recorder(tmp_path: Path) -> None:
+    """An unbound recorder commits announced writes, keeps them, and stamps/unstamps build copies."""
     (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
 
     async def probe(msgs: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -553,24 +553,36 @@ async def test_write_diff_empty_and_unbound_branches(tmp_path: Path) -> None:
     )
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
     assert (tmp_path / 'a.py').read_text(encoding='utf-8') == 'z\n'
-    bare.commit(list(result.all_messages()))
-    assert 'w1' in bare.committed_entries()
-    bare.commit([])  # empty present set prunes every announced (uncommitted) call
-    assert bare.committed_entries() == {'w1': ('a.py', '--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-b\n+z', False)}
-    assert bare.load_store() == bare.committed_entries()
+    messages = list(result.all_messages())
+    bare.commit(messages)
+    entries = bare.committed_entries()
+    assert entries == {'w1': ('a.py', '--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-b\n+z', False)}
+    bare.commit([])  # empty present set prunes uncommitted announcements only
+    assert bare.committed_entries() == entries
     bare.sync_store()  # unbound: no-op
-    bare.stamp(list(result.all_messages()))
-    bare.unstamp(list(result.all_messages()))
-    assert stamped_history(list(result.all_messages()), {}) == list(result.all_messages())
-    assert unstamped_history(list(result.all_messages())) == unstamped_history(list(result.all_messages()))
-    bare.seed_committed({'w1': ('a.py', 'diff', False)})
-    stamped = stamped_history(list(result.all_messages()), bare.committed_entries())
+    assert bare.load_store() == entries
+    stamped = stamped_history(messages, {})
+    assert all(
+        not (isinstance(part.metadata, dict) and WRITE_DIFF in part.metadata)  # pyright: ignore[reportUnknownMemberType]
+        for message in stamped
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    unstamped = unstamped_history(stamped)
+    assert [
+        part.tool_call_id for message in unstamped for part in message.parts if isinstance(part, ToolReturnPart)
+    ] == ['w1']
+    assert all(
+        not (isinstance(part.metadata, dict) and WRITE_DIFF in part.metadata)  # pyright: ignore[reportUnknownMemberType]
+        for message in unstamped
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    stamped = stamped_history(messages, entries)
     part = next(part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart))
-    metadata = part.metadata
-    assert isinstance(metadata, dict) and WRITE_DIFF in metadata
+    assert part.metadata is not None and WRITE_DIFF in part.metadata
     bare.unstamp(stamped)
-    metadata_after = part.metadata
-    assert metadata_after is None or WRITE_DIFF not in metadata_after
+    assert WRITE_DIFF not in (part.metadata or {})
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:

@@ -542,16 +542,13 @@ class Script:
 
 
 def test_shell_keeps_preset_write_diffs(tmp_path: Path) -> None:
-    """A shell built with a session that already has a recorder keeps that instance."""
+    """A shell whose session already carries a recorder keeps that instance."""
     preset = WriteDiffs()
-    session = Session(
-        Agent(FunctionModel(stream_function=Model().respond)),
-        deps=None,
-        workspace=tmp_path,
-    )
+    agent: Agent[None, str] = Agent(FunctionModel(stream_function=Model().respond))
+    session = Session(agent, deps=None, workspace=tmp_path)
     session.write_diffs = preset
     shell = create_shell(
-        Agent(FunctionModel(stream_function=Model().respond)),
+        agent,
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -562,8 +559,7 @@ def test_shell_keeps_preset_write_diffs(tmp_path: Path) -> None:
         project=ProjectSettings(),
         headless=True,
     )
-    # create_shell builds its own Session; the preset branch is exercised by re-post-init on a runtime carrying it.
-    shell.session.write_diffs = preset
+    shell.session = session
     shell.__post_init__()
     assert shell.session.write_diffs is preset
 
