@@ -1,6 +1,6 @@
 # Conversation Search
 
-Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists: earlier turns that compaction dropped from the live context, and past runs in the same conversation by default. It can instead search [an index](#indexed-search).
+Give the model a `search_conversation_history` tool that BM25-ranks the conversations saved in a [`ConversationStore`](#conversation-store), such as `SqliteConversationStore`. If you already record runs with `StepPersistence`, [`SnapshotHistorySource`](#step-persistence) searches those instead, including earlier turns that compaction dropped from the live context. [An index](#indexed-search) searches without loading every history.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/)
 
@@ -8,16 +8,14 @@ Give the model a `search_conversation_history` tool that BM25-ranks the history 
 
 ```mermaid
 flowchart TB
-    accTitle: Conversation Search: recall what compaction dropped
-    accDescr: The model sends a query to search_conversation_history, the tool of the ConversationSearch capability, and gets BM25-ranked excerpts. StepPersistence saves the full history to a step store, which holds snapshots of each step, from before compaction too, and ConversationSearch replays complete snapshots from it. With scope='conversation', other conversations are not searched.
+    accTitle: Conversation Search: search saved conversations
+    accDescr: The model sends a query to search_conversation_history, the tool of the ConversationSearch capability, and gets BM25-ranked excerpts. ConversationStoreHistorySource loads the conversations saved in a ConversationStore with the owner's conversation_scope and ranks them. Conversations saved with another scope are not searched.
     model(["model"])
-    search["ConversationSearch()<br/>search_conversation_history"]:::capability
-    persist["StepPersistence"]
-    store[("step store<br/>snapshots of each step,<br/>before compaction too")]:::external
-    other["other conversations<br/>scope='conversation'"]:::blocked
+    search["ConversationSearch(source)<br/>search_conversation_history"]:::capability
+    store[("ConversationStore<br/>conversations saved<br/>with conversation_scope")]:::external
+    other["other owners'<br/>conversations"]:::blocked
     model <-->|"query,<br/>BM25-ranked excerpts"| search
-    persist -->|"saves the full history"| store
-    search -->|"replays complete<br/>snapshots"| store
+    search -->|"loads the saved<br/>histories"| store
     search -.-x|"not searched"| other
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
@@ -25,6 +23,32 @@ flowchart TB
 ```
 
 ## Usage
+
+Save each conversation in a [`ConversationStore`](../conversation_store/) and pass `ConversationStoreHistorySource` with the owner's `conversation_scope`; see [Conversation store](#conversation-store) for what it searches.
+
+```python
+from pydantic_ai import Agent, Conversation
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
+from pydantic_ai_harness.conversation_store import SqliteConversationStore
+
+store = SqliteConversationStore(database='chats.db')
+agent = Agent('openai:gpt-5')
+
+
+async def ask(question: str, user_id: str, chat_id: str) -> str:
+    conversation = await store.load(chat_id, scope=user_id) or Conversation(conversation_id=chat_id)
+    source = ConversationStoreHistorySource(store, conversation_scope=user_id)
+    result = await agent.run(
+        question, conversation=conversation, capabilities=[ConversationSearch(source, scope='all')]
+    )
+    await store.save(result, scope=user_id)
+    return result.output
+```
+
+### Step persistence
+
+To search runs recorded with `StepPersistence`, give both capabilities the same store instance:
 
 ```python
 from pydantic_ai import Agent
@@ -52,7 +76,7 @@ async def ask(question: str, conversation_id: str) -> str:
 
 ## Why
 
-Compaction keeps the live history inside the context window, so an exact detail (a file path, a value, a decision) can end up only in a summary's paraphrase, and nothing from earlier runs is in context at all. `ConversationSearch` writes nothing itself. It reads what `StepPersistence` stored, through a `HistorySource`, and lets the model pull exact excerpts back on demand. Give both capabilities the same store instance; they can be listed in any order.
+Compaction keeps the live history inside the context window, so an exact detail (a file path, a value, a decision) can end up only in a summary's paraphrase, and nothing from earlier runs is in context at all. `ConversationSearch` writes nothing itself. It reads saved history, from a `ConversationStore` or from what `StepPersistence` stored, and lets the model pull exact excerpts back on demand. Over `StepPersistence`, give both capabilities the same store instance; they can be listed in any order.
 
 - Over a `HistorySource`, ranking is BM25, implemented in pure Python with no extra dependencies. Rare terms score higher, and each word of a multi-word query is scored independently.
 - A query over 1,000 characters or 32 unique terms goes back to the model to retry, and the result repeats at most 200 characters of the query.
@@ -66,11 +90,11 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 ## Conversation Search or Work Log
 
-[Work Log](../work_log/) answers a nearby question. `ConversationSearch` searches the history `StepPersistence` saved, so it finds what the conversation held: user turns, replies, and tool results as the model saw them, after any `ToolOutputLimits` reduction. `WorkLog` keeps a log of its own: each tool call with its full result, including the calls a Code Mode script makes inside `run_code`, which never enter the history, and the model's replies, but no user prompts. Use `ConversationSearch` to recall what was said, and `WorkLog` to recall what tools returned; [`ResetCompaction`](../compaction/README.md#resetcompaction-clear-the-context-keep-the-work-log) points the model at the work log when it clears the history. The two can run on one agent.
+[Work Log](../work_log/) answers a nearby question. `ConversationSearch` searches the saved history, so it finds what the conversation held: user turns, replies, and tool results as the model saw them, after any `ToolOutputLimits` reduction. `WorkLog` keeps a log of its own: each tool call with its full result, including the calls a Code Mode script makes inside `run_code`, which never enter the history, and the model's replies, but no user prompts. Use `ConversationSearch` to recall what was said, and `WorkLog` to recall what tools returned; [`ResetCompaction`](../compaction/README.md#resetcompaction-clear-the-context-keep-the-work-log) points the model at the work log when it clears the history. The two can run on one agent.
 
 ## How recovery works
 
-`StepPersistence` saves the full history at every step. A compaction that persists its edits (like `SummarizingCompaction`) changes later snapshots only, so the earlier snapshots of the same run still hold the originals.
+This applies to a search over `StepPersistence` snapshots. `StepPersistence` saves the full history at every step. A compaction that persists its edits (like `SummarizingCompaction`) changes later snapshots only, so the earlier snapshots of the same run still hold the originals.
 
 `SnapshotHistorySource` replays a run's `complete` snapshots in order and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps, and part by part where a compaction merges or edits them. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
@@ -83,6 +107,16 @@ These stay out of the record:
 - A `ResetCompaction` notice and current state.
 
 `SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
+
+## Conversation store
+
+`ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](../conversation_store/): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
+
+- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
+- **Current history only.** The search covers the history `store.load` returns, not the [branches](../conversation_store/) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
+- **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
+- **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
+- **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
 
 ## Indexed search
 
@@ -158,7 +192,7 @@ What the source is responsible for:
 - **Failures.** An exception from `search` propagates like any other tool error.
 - **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 
-The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`.
+The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`. A source that bounds its own search can return `HistoryMatches(matches, searched_messages=..., total_messages=...)`, and the tool result then says that older messages were not searched.
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
@@ -198,7 +232,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, or a [searchable source](#indexed-search). |
+| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
 | `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
@@ -223,7 +257,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.
 
 ## Limitations
 
-- Search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
+- With `SnapshotHistorySource`, search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
 - With `SnapshotHistorySource`, recovering compaction-dropped originals needs the pre-compaction snapshots. A store with bounded snapshot retention (a per-run snapshot cap) can prune them; the search then returns what the surviving snapshots carry.
 - With `SnapshotHistorySource`, if a snapshot that dropped messages also repeats an earlier reply word for word, and the provider returned no response ID, the two can be indexed as one.
 - With `SnapshotHistorySource`, when compaction edits a message in place, what it wrote is indexed next to the original. `ClearToolResults` does this when it clears a tool result, and when it adds its note to a summary an application wrote: that summary is indexed again after each pass.
@@ -235,6 +269,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.
 ## Further reading
 
 - [Pydantic AI capabilities](https://pydantic.dev/docs/ai/capabilities/overview/)
-- [Step Persistence](../step_persistence/): stores the history this capability searches
+- [Conversation Store](../conversation_store/): stores the conversations `ConversationStoreHistorySource` searches
+- [Step Persistence](../step_persistence/): stores the history `SnapshotHistorySource` searches
 - [Compaction](../compaction/): the capabilities whose dropped messages this one recovers
 - [Work Log](../work_log/): a log of tool calls with their full results

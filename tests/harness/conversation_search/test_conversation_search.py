@@ -1309,6 +1309,13 @@ Found 1 match(es) for 'DELTATAIL' in 1 persisted messages:
 </pyai:context>\
 """)
 
+    @pytest.mark.parametrize(('query', 'answer'), [('zebra', 'Found 0 match(es)'), ('giraffe', 'No matches')])
+    async def test_zero_max_matches_still_says_whether_any_matched(self, query: str, answer: str) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(store, 'run-1', [_user('the zebra')])
+
+        assert (await _search(SnapshotHistorySource(store), query, max_matches=0)).startswith(answer)
+
     async def test_max_matches_and_context_lines_honored(self) -> None:
         store = InMemoryStepStore()
         corpus: list[ModelMessage] = [_user(f'needle term entry number {i} filler') for i in range(20)]
