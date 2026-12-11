@@ -1,4 +1,8 @@
-"""A deferred capability's toolsets wait for the capability to be active: they aren't entered or listed before."""
+"""A deferred capability's toolsets wait for the capability to be active: they aren't entered or listed before.
+
+Not VCR tests: they drive the gate with toolset doubles that count `__aenter__` calls or fail on entry, and check which
+engine specs propagate a failed load, none of which a recorded provider exchange can show.
+"""
 
 from __future__ import annotations
 
