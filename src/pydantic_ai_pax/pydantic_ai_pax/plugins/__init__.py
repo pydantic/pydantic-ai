@@ -959,9 +959,14 @@ class PluginLoadFailed:
     error: BaseException
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True, eq=False)
 class TranscriptBlock:
-    """One assistant text part the transcript shows."""
+    """One assistant text part the transcript shows.
+
+    Two blocks are equal when they name the same part of the same response object, not an equal one,
+    so a block can key a plugin's per-answer state. A copy of the history, as persistence or compaction
+    makes, names other response objects.
+    """
 
     response: ModelResponse
     """The response in the conversation that holds the part."""
@@ -974,6 +979,16 @@ class TranscriptBlock:
         part = self.response.parts[self.part_index]
         assert isinstance(part, TextPart)
         return part
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, TranscriptBlock)
+            and self.response is other.response
+            and self.part_index == other.part_index
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self.response), self.part_index))
 
 
 @dataclass(frozen=True, kw_only=True)

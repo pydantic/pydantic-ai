@@ -7,7 +7,12 @@ from pydantic_ai_pax.plugins import TranscriptBlock
 
 
 def transcript_block(part: TextPart, messages: Sequence[ModelMessage]) -> TranscriptBlock | None:
-    """The latest block of `messages` holding `part`, or `None` when none does."""
+    """The latest block of `messages` holding `part`, or `None` when none does.
+
+    The renderer sets the very part its stream or the replayed history carried, so identity matches while the
+    history is the one the transcript was drawn from. After a copy (persistence, compaction) an equal part
+    matches instead, and when several responses hold equal parts it names the latest.
+    """
     parts = [
         (response, index, other)
         for response in reversed(messages)

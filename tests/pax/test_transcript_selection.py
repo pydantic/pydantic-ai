@@ -121,6 +121,19 @@ def test_source_span_tells_repeats_apart() -> None:
     assert source_span('go on, then go on', selected='go on', preceding='go on, then') == (12, 17)
 
 
+def test_a_block_is_hashable_and_equal_for_the_same_part_of_the_same_response() -> None:
+    response, other = ModelResponse(parts=[TextPart('same')]), ModelResponse(parts=[TextPart('same')])
+    block = TranscriptBlock(response=response, part_index=0)
+    assert block == TranscriptBlock(response=response, part_index=0)
+    assert block != TranscriptBlock(response=other, part_index=0), 'an equal response is another answer'
+    assert block != TranscriptBlock(response=response, part_index=1)
+    assert block != 'not a block'
+    marks = {block: 'liked'}
+    assert marks[TranscriptBlock(response=response, part_index=0)] == 'liked'
+    selection = TranscriptSelection(block=block, start=0, end=4)
+    assert {selection: 1}[TranscriptSelection(block=block, start=0, end=4)] == 1
+
+
 def test_transcript_block_prefers_the_part_itself() -> None:
     first, second = TextPart('same'), TextPart('same')
     messages: list[ModelMessage] = [
