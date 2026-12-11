@@ -83,6 +83,13 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
     - A request the adapter rejects as malformed — an AG-UI [resume payload](ag-ui.md#tool-approval-interrupts) that doesn't match the schema it advertised, for instance — raises on the first iteration of the stream rather than when the run method is called, so that pairing it with `transform_stream()` turns it into a protocol error event. Consuming the native stream without that pairing means catching it around your `async for`.
 3. The [`UIAdapter.encode_stream()`][pydantic_ai.ui.UIAdapter.encode_stream] method encodes the stream of protocol-specific events as SSE (HTTP Server-Sent Events) strings, which you can then return as a streaming response.
     - You can also use [`UIAdapter.streaming_response()`][pydantic_ai.ui.UIAdapter.streaming_response] to generate a Starlette/FastAPI streaming response directly from the protocol-specific event stream returned by `run_stream()`.
+    - While the run is quiet, for example during a long tool call, the SSE stream sends a `: keepalive` comment every 15 seconds so proxies and load balancers don't close the connection. Clients that follow the SSE spec, including the Vercel AI SDK and `@ag-ui/client`, ignore comments. Set [`keepalive_interval`][pydantic_ai.ui.UIAdapter.keepalive_interval] on the adapter to change the interval, or to `None` to turn it off; `dispatch_request()` and `from_request()` accept it as a keyword argument. Keepalives need asyncio; on Trio the stream is sent without them.
+
+!!! warning "Limits of keepalives"
+    With keepalives on, a separate task iterates the stream you pass to `encode_stream()`:
+
+    - If you stop iterating the encoded stream early, `aclose()` it, so your stream and the keepalive task shut down.
+    - If you've already started iterating your stream and it holds a cancel scope across its `yield`s, set `keepalive_interval=None`. Otherwise it fails with `RuntimeError: Attempted to exit cancel scope in a different task than it was entered in`.
 
 To keep the history on the server here too, pass the same `conversation_store` and `conversation_scope` to the `UIAdapter()` constructor, or to [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request]. The example below leaves them out, so it takes the history from the client.
 
@@ -255,7 +262,7 @@ async def chat(request: Request) -> Response:
 
 1. The queue is bounded (`maxsize=64`), so a slow client applies backpressure while connected, and `closed` stops `run` from blocking on it after `close()` runs. Draining the queue wakes any blocked `put()` so `run` can finish draining `events` and run `on_cancel`; any events still emitted afterwards, including any that `on_cancel` yields, are discarded, and any exception escaping `events` after disconnect is logged instead of forwarded to the client.
 2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again. Keeping each run's token in `runs` lets your app's lifespan shutdown cancel active tokens and await `runs` so `on_cancel` also persists in-flight turns when the server stops.
-3. Wrapping the response's ASGI `__call__` runs `on_close()` deterministically whenever the response finishes or the request disconnects — even if the disconnect lands mid-`send()`, where neither Starlette's `StreamingResponse` nor [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] forwards `aclose()` to `stream` ([#7115](https://github.com/pydantic/pydantic-ai/issues/7115)). Cancelling the token does nothing after a completed run.
+3. Wrapping the response's ASGI `__call__` runs `on_close()` deterministically whenever the response finishes or the request disconnects — even if the disconnect lands mid-`send()`, where Starlette's `StreamingResponse` doesn't `aclose()` its body iterator (and without keepalives, [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] doesn't forward `aclose()` to `stream` either, [#7115](https://github.com/pydantic/pydantic-ai/issues/7115)). Cancelling the token does nothing after a completed run.
 
 `on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it, and `run` and `detach` work unchanged with [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter].
 
@@ -294,6 +301,8 @@ async def encode_events(events: AsyncIterator[NativeEvent]) -> AsyncIterator[str
     async for sse_event in event_stream.encode_stream(event_stream.transform_stream(events)):
         yield sse_event
 ```
+
+The strings `encode_stream()` yields include a `: keepalive\n\n` SSE comment whenever no event arrived for 15 seconds. Forward them as they are when you write an SSE response, or set the event stream's [`keepalive_interval`][pydantic_ai.ui.UIEventStream.keepalive_interval] to `None` if you only want the encoded events.
 
 An event stream instance carries the state of one run as it goes (the current message ID, the part it's streaming, the tool calls it's waiting on), so build a new one per run.
 
