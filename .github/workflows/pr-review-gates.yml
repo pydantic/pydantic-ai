@@ -6,8 +6,8 @@ name: PR Review Gates
 
 on:
   # A completed PR Review Checks run on a merge group reports its `.github` gate by judging each pull request the
-  # group commit carries; `merge-group-verify` merges them with git in a job that holds no secret. The other review
-  # requirements are admission-only and report success on the merge-group SHA.
+  # group commit carries; `merge-group-verify` merges them with git in a job that holds no secret. The douwebot and
+  # disposition requirements are judged live on the head of each carried pull request that is still open.
   # The only artifact consumed is this run's own merge map, which `merge-group-verify` uploads and `review-statuses`
   # downloads by id. It is parsed as JSON data, never executed, and used only for the revisions the publisher recomputes.
   workflow_run: # zizmor: ignore[dangerous-triggers] -- no upstream run's artifacts or code are consumed; reevaluates live metadata
