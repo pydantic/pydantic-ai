@@ -133,9 +133,18 @@ def main() -> None:
             note = approval_note(result, head, int(env['GITHUB_RUN_ID']), engine=engine)
             if note is not None:
                 issue = f'repos/{env["GITHUB_REPOSITORY"]}/issues/{int(env["PR_NUMBER"])}/comments'
-                subprocess.run(
-                    ['gh', 'api', '--method', 'POST', '--input', '-', issue], input=note, check=True, text=True
+                # The note is informational and the approval is already posted, so a failure here must not fail the job.
+                noted = subprocess.run(
+                    ['gh', 'api', '--method', 'POST', '--input', '-', issue],
+                    input=note,
+                    check=False,
+                    capture_output=True,
+                    text=True,
                 )
+                if noted.returncode != 0:
+                    print(noted.stdout, file=sys.stderr)
+                    print(noted.stderr, file=sys.stderr)
+                    print('::warning::Could not post the approval note; the approval itself was posted.')
             return
         if inline and result.comments and '(HTTP 422)' in posted.stderr:
             print('GitHub rejected the inline review; retrying with findings in the review body.')

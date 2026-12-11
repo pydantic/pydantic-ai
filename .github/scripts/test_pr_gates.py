@@ -2768,6 +2768,33 @@ def test_approval_discussion_is_a_note_and_the_approval_stays_clean():
     )
 
 
+def test_a_failed_approval_note_does_not_fail_the_publish_job(monkeypatch: pytest.MonkeyPatch):
+    result = ReviewResult(verdict='APPROVE', comments=[], discussion='Summary.')
+    for key, value in {
+        **ENV,
+        'GITHUB_RUN_ID': '20',
+        'PR_NUMBER': '7',
+        'REVIEW_RESULT': result.model_dump_json(),
+    }.items():
+        monkeypatch.setenv(key, value)
+    reviews: list[str] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[-1].startswith('"'):
+            return subprocess.CompletedProcess(args, 0, f'open at {HEAD}', '')
+        if args[-1] == 'repos/o/r/issues/7/comments':
+            response = subprocess.CompletedProcess(args, 1, '', 'gh: Error (HTTP 502)')
+            if kwargs.get('check'):
+                response.check_returncode()
+            return response
+        reviews.append(str(kwargs['input']))
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', fake_run)
+    publish_douwebot_review.main()
+    assert len(reviews) == 1
+
+
 @pytest.mark.parametrize(
     ('status', 'comments', 'attempts'), [(403, True, 1), (500, True, 1), (422, False, 1), (422, True, 2)]
 )
