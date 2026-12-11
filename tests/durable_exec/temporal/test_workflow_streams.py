@@ -868,7 +868,7 @@ async def test_raw_reasoning_deltas_are_published_without_their_callable(
     """A delta with a callable `provider_details` is published without it, and the part's end carries its raw content."""
     in_process: list[AgentStreamEvent] = []
 
-    async def collect(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async def collect(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
         async for event in stream:
             in_process.append(event)
 
