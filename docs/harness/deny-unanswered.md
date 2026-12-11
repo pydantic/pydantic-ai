@@ -37,7 +37,7 @@ flowchart TB
 
 ## Usage
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import AskUser, DenyUnanswered
 

@@ -49,7 +49,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles import ModelProfile, ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from tests.cassette_utils import CassetteContext
@@ -83,7 +83,7 @@ with try_import() as groq_available:
     from pydantic_ai.providers.groq import GroqProvider
 
 with try_import() as mistral_available:
-    from mistralai.client.models import AssistantMessage, TextChunk, ToolMessage, UserMessage
+    from mistralai.client.models import TextChunk, ToolMessage, UserMessage
 
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.mistral import MistralProvider
@@ -332,34 +332,36 @@ def create_model(
     bedrock_provider: Any = None,
     xai_provider: Any = None,
     vertex_provider: Any = None,
+    profile: ModelProfileSpec | None = None,
+    model_name: str | None = None,
 ) -> Model:
-    model_name = MODEL_CONFIGS[provider][0]
+    model_name = model_name or MODEL_CONFIGS[provider][0]
     if provider == 'anthropic':
-        return AnthropicModel(model_name, provider=AnthropicProvider(api_key=api_keys['anthropic']))
+        return AnthropicModel(model_name, provider=AnthropicProvider(api_key=api_keys['anthropic']), profile=profile)
     elif provider in ('bedrock_nova', 'bedrock_claude'):
         assert bedrock_provider is not None
-        return BedrockConverseModel(model_name, provider=bedrock_provider)
+        return BedrockConverseModel(model_name, provider=bedrock_provider, profile=profile)
     elif provider in ('google_2_5', 'google_gemini3'):
-        return GoogleModel(model_name, provider=GoogleProvider(api_key=api_keys['google']))
+        return GoogleModel(model_name, provider=GoogleProvider(api_key=api_keys['google']), profile=profile)
     elif provider == 'google_interactions':
-        return GoogleInteractionsModel(model_name, provider=GoogleProvider(api_key=api_keys['google']))
+        return GoogleInteractionsModel(model_name, provider=GoogleProvider(api_key=api_keys['google']), profile=profile)
     elif provider == 'google_vertex_interactions':
         assert vertex_provider is not None
-        return GoogleInteractionsModel(model_name, provider=vertex_provider)
-    elif provider == 'google_vertex':  # pragma: no cover
+        return GoogleInteractionsModel(model_name, provider=vertex_provider, profile=profile)
+    elif provider == 'google_vertex':
         assert vertex_provider is not None
-        return GoogleModel(model_name, provider=vertex_provider)
+        return GoogleModel(model_name, provider=vertex_provider, profile=profile)
     elif provider == 'openai_chat':
-        return OpenAIChatModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']))
+        return OpenAIChatModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']), profile=profile)
     elif provider == 'openai_responses':
-        return OpenAIResponsesModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']))
+        return OpenAIResponsesModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']), profile=profile)
     elif provider == 'groq':
-        return GroqModel(model_name, provider=GroqProvider(api_key=api_keys['groq']))
+        return GroqModel(model_name, provider=GroqProvider(api_key=api_keys['groq']), profile=profile)
     elif provider == 'mistral':
-        return MistralModel(model_name, provider=MistralProvider(api_key=api_keys['mistral']))
+        return MistralModel(model_name, provider=MistralProvider(api_key=api_keys['mistral']), profile=profile)
     elif provider == 'xai':
         assert xai_provider is not None
-        return XaiModel(model_name, provider=xai_provider)
+        return XaiModel(model_name, provider=xai_provider, profile=profile)
     else:
         assert_never(provider)
 
@@ -983,7 +985,6 @@ async def test_non_pdf_document_url_mistral() -> None:
     assert mapped == snapshot(
         [
             ToolMessage(content='See file fb8964.', tool_call_id='call1'),
-            AssistantMessage(content=[TextChunk(text='OK')]),
             UserMessage(
                 content=[
                     TextChunk(text='<pyai:tool_result tool_name="get_file" tool_call_id="call1" file_id="fb8964">'),
@@ -1447,7 +1448,6 @@ TOOL_MEDIA_WIRE_CASES: list[ToolMediaWireCase] = [
                 },
                 {'content': '["Here it is:","See file photo."]', 'role': 'tool', 'tool_call_id': 'photo1'},
                 {'content': '["Here it is:","See file photo."]', 'role': 'tool', 'tool_call_id': 'photo2'},
-                {'role': 'assistant', 'content': [{'text': 'OK', 'type': 'text'}], 'prefix': False},
                 {
                     'content': [
                         {

@@ -22,9 +22,12 @@ from tests.pax.cli_runner import CliRunner
 collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
 
 
-@pytest.fixture
+@pytest.fixture(scope='session')
 def anyio_backend() -> str:
-    """Pax's terminal and cancellation primitives require asyncio."""
+    """Pax's terminal and cancellation primitives require asyncio.
+
+    Session-scoped like the root override so module-scoped async fixtures can depend on it.
+    """
     return 'asyncio'
 
 

@@ -31,7 +31,7 @@ from pydantic_ai import (
     ToolReturn,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ToolSearch
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, LocalWorkspace, ToolSearch
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -154,10 +154,18 @@ async def test_memory_symlink_escape_is_model_retry(tmp_path: Path) -> None:
     assert (tmp_path / 'outside.md').read_text() == 'secret'
 
 
-async def test_file_store_recovers_corrupt_receipts(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    'journal',
+    [
+        pytest.param('not json', id='invalid-json'),
+        pytest.param('[{"a": ' + '1' * 5_000 + '}]', id='oversized-integer'),
+        pytest.param('[' * 100_000 + ']' * 100_000, id='deeply-nested'),
+    ],
+)
+async def test_file_store_recovers_corrupt_receipts(tmp_path: Path, journal: str) -> None:
     root = tmp_path / 'store'
     root.mkdir()
-    (root / '.memory-operations.json').write_text('not json')
+    (root / '.memory-operations.json').write_text(journal)
     toolset = MemoryToolset(Memory[None](store=FileMemoryStore('.', workspace=LocalWorkspaceBackend(root))))
     assert (await toolset.write_memory(_ctx(), 'new'))['status'] == 'created'
     assert (root / 'main' / 'MEMORY.md').read_text() == 'new\n'
@@ -2452,11 +2460,8 @@ class TestInjection:
         # Restored on the request after compaction, then found there instead of restored again.
         assert len(_memory_contexts(post_compaction_window(result.all_messages()))) == 1
 
-    @pytest.mark.parametrize(
-        'preserve_first_user_message',
-        [pytest.param(True, marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)), False],
-    )
-    async def test_compaction_mid_run_keeps_the_run_snapshot_current(self, preserve_first_user_message: bool) -> None:
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_compaction_mid_run_keeps_the_run_snapshot_current(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- version A')
         latest_sent: list[str] = []
@@ -2476,9 +2481,8 @@ class TestInjection:
         agent = Agent(
             FunctionModel(model),
             capabilities=[
-                SlidingWindowCompaction(
-                    max_messages=6, keep_messages=2, preserve_first_user_message=preserve_first_user_message
-                ),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
                 Memory(store=store),
             ],
         )
@@ -2648,20 +2652,21 @@ class TestInjection:
     async def test_emptied_memory_is_recorded_after_a_summary_replaced_its_snapshot(self) -> None:
         store = InMemoryMemoryStore()
         mutation = await _seed(store, 'main/MEMORY.md', '- likes tea')
-        summarizer = SummarizingCompaction(
-            model=TestModel(custom_output_text='The user likes tea.'), max_messages=2, keep_messages=1
+        summarizer = SummarizingCompaction(model=TestModel(custom_output_text='The user likes tea.'), keep_messages=1)
+        agent = Agent(
+            TestModel(call_tools=[]), capabilities=[CompactionThreshold(tokens=1), summarizer, Memory(store=store)]
         )
-        agent = Agent(TestModel(call_tools=[]), capabilities=[summarizer, Memory(store=store)])
         first = await agent.run('first')
         assert len(_memory_contexts(first.all_messages())) == 1
         await store.delete('main/MEMORY.md', expected_version=mutation.version)
 
         second = await agent.run('second', message_history=first.all_messages())
 
-        # The summary still says the user likes tea and no snapshot is left to replace, so the empty one is needed.
-        history = second.all_messages()
-        assert not any('- likes tea' in context for context in _memory_contexts(history))
-        assert _memory_contexts(history)[-1] == '<memory>[memory is empty]</memory>'
+        # The summary still says the user likes tea, so the empty snapshot is needed; it supersedes the one before it,
+        # so only it is kept.
+        contexts = _memory_contexts(second.all_messages())
+        assert not any('- likes tea' in context for context in contexts)
+        assert contexts[-1] == '<memory>[memory is empty]</memory>'
 
     async def test_deferred_approval_resume_restores_a_snapshot_compaction_drops(self) -> None:
         store = InMemoryMemoryStore()
@@ -2677,10 +2682,10 @@ class TestInjection:
         def lookup() -> str:
             return 'found'
 
-        compaction = SlidingWindowCompaction(max_messages=2, keep_messages=1, preserve_first_user_message=False)
+        compaction = SlidingWindowCompaction(keep_messages=1)
         agent = Agent(
             FunctionModel(model),
-            capabilities=[compaction, Memory(store=store)],
+            capabilities=[CompactionThreshold(tokens=1), compaction, Memory(store=store)],
             output_type=[str, DeferredToolRequests],
         )
         agent.tool_plain(requires_approval=True)(lookup)
@@ -2801,7 +2806,8 @@ class TestInjection:
         agent = Agent(
             FunctionModel(capture),
             capabilities=[
-                SlidingWindowCompaction(max_messages=2, keep_messages=2, preserve_first_user_message=False),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
                 Memory(store=store),
             ],
         )

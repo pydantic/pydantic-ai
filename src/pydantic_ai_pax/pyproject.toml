@@ -48,8 +48,8 @@ dependencies = [
     # it needs only pydantic.
     "agent-client-protocol>=0.11,<0.12",
     # Speculative execution runs CodeMode's Monty sandbox. Pinned directly rather than via
-    # `pydantic-ai-harness[code-mode]`, which also pulls a web-search client Pax does not use. 1.7.0 matches that
-    # extra's floor: the first Monty to import every module the `run_code` description lists.
+    # `pydantic-ai-harness[code-mode]`, for the same reason. 1.7.0 matches that extra's floor: the first Monty to
+    # import every module the `run_code` description lists.
     "pydantic-monty>=1.7.0,<2",
     # `/update` reads which extras of Pax, harness, and core the install's own extras require, from their metadata.
     "packaging>=24",
@@ -105,22 +105,26 @@ cerebras = ["pydantic-ai-slim[cerebras]=={{ major }}.{{ minor }}.{{ patch }}{% i
 typesafe = ["pydantic-ai-slim[typesafe]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 huggingface = ["pydantic-ai-slim[huggingface]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # END provider extras
-# `/sandbox PROVIDER`: each installs the harness backend for that provider.
+# `/workspace PROVIDER`: each installs the harness backend for that provider.
 boxd = ["pydantic-ai-harness[boxd]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 daytona = ["pydantic-ai-harness[daytona]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 e2b = ["pydantic-ai-harness[e2b]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 kubernetes = ["pydantic-ai-harness[kubernetes]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
-# `/sandbox local smol` and `local boxlite` on macOS and Linux; neither SDK has a Windows wheel, where
-# `/sandbox local smol` uses the `smolvm` CLI.
+# `/workspace local smol` and `local boxlite` on macOS and Linux; neither SDK has a Windows wheel, where
+# `/workspace local smol` uses the `smolvm` CLI.
 local = ["pydantic-ai-harness[smol,boxlite]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 modal = ["pydantic-ai-harness[modal]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 opensandbox = ["pydantic-ai-harness[opensandbox]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 render = ["pydantic-ai-harness[render]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 sprites = ["pydantic-ai-harness[sprites]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
+# The `browser` plugin: harness `PlaywrightBrowser`. Chromium is a separate download, `playwright install chromium`.
+playwright = ["pydantic-ai-harness[playwright]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
+# Optional IPython kernel backend for code mode (`/set run.code_mode_backend ipython`).
+ipython = ["pydantic-ai-harness[ipython]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # Every extra above that installs on every platform: all but `local`, whose SDKs have no Windows wheel.
 all = [
     "pydantic-ai-slim[anthropic,bedrock,bedrock-mantle,cerebras,cohere,crusoe,google,groq,huggingface,mistral,openai,openrouter,snowflake,typesafe,xai,zai]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
-    "pydantic-ai-harness[boxd,daytona,e2b,kubernetes,modal,opensandbox,render,sprites]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
+    "pydantic-ai-harness[boxd,daytona,e2b,ipython,kubernetes,modal,opensandbox,playwright,render,sprites]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
 ]
 
 [project.urls]
@@ -142,6 +146,7 @@ packages = ["pydantic_ai_pax"]
 "PLUGINS.md" = "pydantic_ai_pax/_docs/PLUGINS.md"
 "docs/reference.md" = "pydantic_ai_pax/_docs/reference.md"
 "docs/declarative-plugins.md" = "pydantic_ai_pax/_docs/declarative-plugins.md"
+"docs/writing-plugins.md" = "pydantic_ai_pax/_docs/writing-plugins.md"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -152,6 +157,7 @@ include = [
     "/PLUGINS.md",
     "/docs/reference.md",
     "/docs/declarative-plugins.md",
+    "/docs/writing-plugins.md",
 ]
 
 [tool.uv.sources]
