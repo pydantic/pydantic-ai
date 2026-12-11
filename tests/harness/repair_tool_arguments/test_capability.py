@@ -14,6 +14,7 @@ from jsonschema import Draft202012Validator
 from logfire.testing import CaptureLogfire
 from pydantic import BaseModel
 from pydantic_core import SchemaValidator, core_schema
+from referencing import Registry
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, RawToolArgs, ValidatedToolArgs, WrapToolValidateHandler
@@ -97,7 +98,8 @@ def schema_checked(
     an object passes, and `RepairToolArguments`, which decodes only after validation fails, leaves it alone. *check*
     replaces the JSON Schema check, for a schema `jsonschema` can't check in reasonable time.
     """
-    validator = Draft202012Validator(schema)
+    # An empty registry resolves references inside the schema and never fetches a remote one.
+    validator = Draft202012Validator(schema, registry=Registry[Any]())
 
     def check_schema(arguments: dict[str, Any]) -> None:
         try:
