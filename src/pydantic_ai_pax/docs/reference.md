@@ -461,9 +461,10 @@ which loads no plugins.
 Install with `uv tool install --compile-bytecode pydantic-ai-pax` and Pax can update itself.
 `updates.channel` picks where it looks:
 
-- `stable` (default): the newest release on PyPI. Once a day, after Pydantic AI's
-  banner has announced its [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check),
-  a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
+- `stable` (default): the newest release on PyPI. Pax's first launch announces Pydantic AI's
+  [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check) under its banner,
+  if no Pydantic AI banner has already announced it and neither `PYDANTIC_AI_NO_VERSION_CHECK` nor `DO_NOT_TRACK` is set.
+  After that, at most once a day, a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
   adding Pax's version to its `User-Agent`;
   every other lookup, `/update` included, and one the check can't answer, asks PyPI directly.
 - `main`: the newest build from the `main` branch. For each `main` commit that changes
