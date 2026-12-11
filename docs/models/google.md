@@ -380,7 +380,8 @@ requests, so the providers warn about it.
 `GoogleModel` and `GoogleInteractionsModel` also tell Google how long each whole request may take, with the
 `X-Server-Timeout` header: the client's read timeout, or 20 minutes if that's longer. A read timeout only bounds the wait between bytes, so a response that
 streams for longer than it isn't cut off by the server. A per-request [`timeout`][pydantic_ai.settings.ModelSettings.timeout]
-doesn't change the header. To set a different server deadline, send the header yourself in
+doesn't change the header. `GoogleModel` sends that `timeout` in whole milliseconds, so anything under 1 ms,
+including `0`, is sent as 1 ms and times the request out almost at once. To set a different server deadline, send the header yourself in
 [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers].
 
 A user-agent you send in `extra_headers`, in any spelling, replaces Pydantic AI's on
