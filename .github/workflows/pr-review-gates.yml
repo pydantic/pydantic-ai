@@ -401,6 +401,10 @@ jobs:
               return;
             }
             const contexts = ['area: durable-exec'];
+            // Set before the loop: if a status POST fails partway, the cleanup step still resets the ones already pending.
+            core.setOutput('head', pull.head.sha);
+            core.setOutput('contexts', JSON.stringify(contexts));
+            core.setOutput('active', 'true');
             for (const gate of contexts) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: pull.head.sha, context: gate,
@@ -408,9 +412,6 @@ jobs:
                 target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
               });
             }
-            core.setOutput('head', pull.head.sha);
-            core.setOutput('contexts', JSON.stringify(contexts));
-            core.setOutput('active', 'true');
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
