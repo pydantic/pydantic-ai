@@ -11,9 +11,10 @@ itself.
 from __future__ import annotations
 
 import codecs
-from collections.abc import Callable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
-from typing import Generic, Literal
+from typing import Generic, Literal, NoReturn
 
 import anyio
 
@@ -170,6 +171,10 @@ class _CommandOutput(Generic[AgentDepsT]):
             await self.ctx.emit(CommandOutputEvent(text=text))
         return bool(chunk)
 
+    async def start(self, *, tool_call_id: str | None, command: str) -> None:
+        if self.ctx is not None:
+            await self.ctx.emit(CommandStartedEvent(tool_call_id=tool_call_id, command=command, pid=self.job.pid))
+
     async def drain(self) -> None:
         while await self.emit():
             pass
@@ -202,6 +207,154 @@ class _CommandOutput(Generic[AgentDepsT]):
         )
 
 
+_LAUNCH_RESERVE = _UNIT_RESERVE_MIN + _UNIT_RESERVE_POLLS * POLL_MAX
+"""Seconds of a durable unit's time left for the reads after an attached launch, which waits on the clock."""
+
+
+async def _stop_launched(ctx: RunContext[AgentDepsT], directory: str, error: BaseException) -> None:
+    """Stop the job launched into `directory`, if the launcher recorded its handle, for a call that is raising `error`."""
+    with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
+        try:
+            job = await Job.attach(ctx.workspace, directory, combined=True)
+        except (WorkspaceError, OSError) as attach_error:
+            error.add_note(f'Cleaning up the command also failed: {attach_error}')
+            return
+        if job is not None:
+            await _stop_failed_call(job, error)
+
+
+async def _emit_while_launching(
+    ctx: RunContext[AgentDepsT],
+    directory: str,
+    command: str,
+    output_for: Callable[[Job], _CommandOutput[AgentDepsT]],
+    streamed: list[_CommandOutput[AgentDepsT]],
+) -> NoReturn:
+    """Emit the output of the job launched into `directory`, from the moment its `handle` file names it."""
+    delay = POLL_MIN
+    while (attached := await Job.attach(ctx.workspace, directory, combined=True)) is None:
+        await anyio.sleep(delay)
+        delay = min(delay * 2, POLL_MAX)
+    output = output_for(attached)
+    await output.start(tool_call_id=ctx.tool_call_id, command=command)
+    streamed.append(output)
+    delay = POLL_MIN
+    while True:
+        delay = POLL_MIN if await output.emit() else min(delay * 2, POLL_MAX)
+        await anyio.sleep(delay)
+
+
+async def _launch_streaming(
+    ctx: RunContext[AgentDepsT],
+    directory: str,
+    start: Callable[[], Awaitable[Job]],
+    *,
+    command: str,
+    output_for: Callable[[Job], _CommandOutput[AgentDepsT]],
+) -> tuple[Job, _CommandOutput[AgentDepsT]]:
+    """Run `start`, an attached launch, while emitting the job's output as it is written.
+
+    The launcher returns only once the command ends or the wait does, so the output is read from the log
+    named by the job's `handle` file, as a retry attaches to a job.
+    """
+    streamed: list[_CommandOutput[AgentDepsT]] = []
+    launched: list[Job] = []
+    launch_failures: list[Exception] = []
+    stream_failures: list[Exception] = []
+
+    async def stream() -> None:
+        try:
+            await _emit_while_launching(ctx, directory, command, output_for, streamed)
+        except Exception as exc:
+            stream_failures.append(exc)
+            group.cancel_scope.cancel()
+
+    async def launch() -> None:
+        try:
+            launched.append(await start())
+        except Exception as exc:
+            launch_failures.append(exc)
+        group.cancel_scope.cancel()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(stream)
+        group.start_soon(launch)
+    if stream_failures:
+        if not unit_abandoned(ctx):
+            await _stop_launched(ctx, directory, stream_failures[0])
+        raise stream_failures[0]
+    if launch_failures:
+        raise launch_failures[0]
+    [job] = launched
+    if streamed:
+        return job, streamed[0]
+    output = output_for(job)
+    await output.start(tool_call_id=ctx.tool_call_id, command=command)
+    return job, output
+
+
+async def _launch(
+    ctx: RunContext[AgentDepsT],
+    directory: str,
+    start: Callable[[], Awaitable[Job]],
+    *,
+    command: str,
+    output_for: Callable[[Job], _CommandOutput[AgentDepsT]],
+    streaming: bool,
+) -> tuple[Job, _CommandOutput[AgentDepsT]]:
+    """Launch the job, streaming its output while an attached launch waits when `streaming`."""
+    try:
+        if streaming:
+            return await _launch_streaming(ctx, directory, start, command=command, output_for=output_for)
+        job = await start()
+        output = output_for(job)
+        await output.start(tool_call_id=ctx.tool_call_id, command=command)
+        return job, output
+    except BaseException as error:
+        # A cancelled call cannot hand back its handles, and the launcher that would have named the job is gone.
+        if not isinstance(error, Exception) and not unit_abandoned(ctx):
+            await _stop_launched(ctx, directory, error)
+        raise
+
+
+def _foreground_wait(ctx: RunContext[AgentDepsT], timeout: float) -> float:
+    """Seconds the launcher waits for the command: `timeout`, cut to end in time for a durable unit's own timeout."""
+    if (time_left := unit_time_left(ctx)) is None:
+        return timeout
+    return max(POLL_MIN, min(timeout, time_left - _LAUNCH_RESERVE))
+
+
+async def _result_text(job: Job, status: str | None, secrets: Sequence[bytes], *, foreground: bool) -> str:
+    """The `shell` tool's result: a foreground call's output tail, then the handles and the status line."""
+    # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
+    # result, and the PID and paths are what the model must not lose.
+    result = ''
+    if foreground:
+        result = await _output_tail(job, secrets)
+        if result and not result.endswith('\n'):
+            result += '\n'
+    result += (
+        f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+        f'Output: {job.output_path}\nStatus: {job.status_path}'
+    )
+    if status is not None:
+        result += f'\n{status}'
+    return result
+
+
+async def _exit_report(job: Job, *, foreground: bool) -> tuple[str | None, int | None]:
+    """The status line and exit code a call reports.
+
+    A foreground call reports the launcher's own status, which the command cannot write, in a line of its own
+    making; a job attached by a retry has none. A background job has only `status.json`, a workspace file the job
+    can write.
+    """
+    if not foreground:
+        return await job.read_status()
+    exit_code = job.process_exit_code
+    return f'{{"pid": {job.pid}, "exit_code": {"null" if exit_code is None else exit_code}}}', exit_code
+
+
 async def run_persistent_command(
     ctx: RunContext[AgentDepsT],
     command: str,
@@ -218,61 +371,66 @@ async def run_persistent_command(
 ) -> ToolReturn[str]:
     """Start `command` as a detached job and return its PID, output log, and status file.
 
-    Foreground waits up to `timeout` for the exit status, polling with a backoff from 50 ms to
-    1 s, then returns the handles either way; background returns them immediately.
+    Foreground keeps the launcher attached for up to `timeout` seconds and reports the exit code from the
+    launcher's own exit status, which the command cannot write, then returns the handles either way;
+    background returns them immediately, and reports the exit code from `status.json`, a workspace file the job
+    can write.
 
-    The wait is counted in the time slept between polls, not read from a clock: each poll is a
-    workspace call, which a durable engine records, so a replayed call makes the same polls
-    however long each one took the first time. A poll's own round trip adds to the wait.
-    In a durable unit with a timeout of its own (a Temporal activity), nothing is replayed, so the
-    wait is read from the clock instead, and ends in time for the call to return before the unit
-    times out.
+    The wait is the launcher's: one workspace call that returns when the command exits or the wait ends. In a
+    durable unit with a timeout of its own (a Temporal activity) the wait is cut to end in time for the call to
+    return before the unit times out. A durable unit emits no events, so the call stays that one workspace call; elsewhere
+    the output is emitted as it is written, from a task beside it.
 
     A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
-    except when the engine abandoned the unit to run it again: the next attempt attaches to the job.
+    except when the engine abandoned the unit to run it again: the next attempt attaches to the job. A retry did
+    not launch the job it attaches to, so it waits on the job's status file for the output, and reports no exit code.
     """
     if not 0 < timeout <= MAX_FOREGROUND_WAIT:
         raise ModelRetry(f'timeout must be greater than zero and at most {MAX_FOREGROUND_WAIT:g} seconds.')
     # Before launching: a toolset used outside its capability fails here, and must not leave a job running.
     events = event_ctx(ctx, 'Shell')
-    job = await Job.launch(
-        ctx.workspace, command, base=base, cwd=cwd, env=env, combined=True, log_limit=log_limit, job_id=job_id
+    foreground = mode == 'foreground'
+    wait = _foreground_wait(ctx, timeout) if foreground else 0.0
+    name = uuid.uuid4().hex
+    directory = ctx.workspace.paths.join(base, job_id or name)
+
+    def start() -> Awaitable[Job]:
+        return Job.launch(
+            ctx.workspace,
+            command,
+            base=base,
+            cwd=cwd,
+            env=env,
+            combined=True,
+            log_limit=log_limit,
+            job_id=job_id,
+            name=name,
+            wait=wait,
+        )
+
+    def output_for(job: Job) -> _CommandOutput[AgentDepsT]:
+        return _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
+
+    job, output = await _launch(
+        ctx, directory, start, command=command, output_for=output_for, streaming=foreground and events is not None
     )
     command_id = ctx.workspace.paths.basename(job.directory)
-    output = _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
 
     try:
         track_job(ctx, command_id, command)
-        if output.ctx is not None:
-            await output.ctx.emit(CommandStartedEvent(tool_call_id=ctx.tool_call_id, command=command, pid=job.pid))
-        if mode == 'foreground':
-            if (time_left := unit_time_left(ctx)) is None:
-                await _wait_counted(job, output, timeout)
-            else:
-                await _wait_on_clock(job, output, timeout, time_left)
+        if foreground:
+            if job.claimed:
+                await _wait_for_claimed(ctx, job, output, timeout)
             await output.drain()
-        # Status before size and output tail: once the job has exited, reads after it are final,
+        # The exit status, then the output tail: once the job has exited, reads after it are final,
         # and the event, result text, and return metadata all report the same snapshot.
-        status, exit_code = await job.read_status()
+        status, exit_code = await _exit_report(job, foreground=foreground)
         await output.finish(exit_code=exit_code)
 
-        # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
-        # result, and the PID and paths are what the model must not lose.
-        result = ''
-        if mode == 'foreground':
-            result = await _output_tail(job, secrets)
-            if result and not result.endswith('\n'):
-                result += '\n'
-        result += (
-            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
-            f'Output: {job.output_path}\nStatus: {job.status_path}'
-        )
-        if status is not None:
-            result += f'\n{status}'
-        # Settled from the read above rather than from a poll of its own, so a call makes the same workspace calls
-        # whether or not it settles: a durable engine records each one. It also sees a job that exited during the
-        # wait's last sleep.
-        if job.exited:
+        result = await _result_text(job, status, secrets, foreground=foreground)
+        # Settled from the exit code above rather than from a poll of its own, so a call makes the same workspace
+        # calls whether or not it settles: a durable engine records each one.
+        if exit_code is not None:
             settle_job(ctx, command_id)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
@@ -282,6 +440,16 @@ async def run_persistent_command(
             settle_job(ctx, command_id)
         raise
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
+
+
+async def _wait_for_claimed(
+    ctx: RunContext[AgentDepsT], job: Job, output: _CommandOutput[AgentDepsT], timeout: float
+) -> None:
+    """Wait on a job a retry attached to, which no launcher of this call is waiting on."""
+    if (time_left := unit_time_left(ctx)) is None:
+        await _wait_counted(job, output, timeout)
+    else:
+        await _wait_on_clock(job, output, timeout, time_left)
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:

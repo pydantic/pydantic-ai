@@ -302,8 +302,18 @@ file tools and stops the command with the `kill` command the result names.
 
 - **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
   most 270) for the command to exit, then returns the tail of the log followed
-  by the handles, even if the command is still running.
+  by the handles, even if the command is still running. Its exit code comes
+  from the process, as `run_command`'s does, so the command cannot rewrite it.
+  A command still running when the wait ends reports `exit_code` null, even if
+  it exits a moment later.
 - **Background** returns the handles at once.
+
+The exit code of a background command, and the one `check_command` and
+`stop_command` report, is read from the status file, a file in the workspace
+that the command itself can write. Do not treat it as a verification result:
+run a check whose outcome must be trusted with `run_command` or a foreground
+`shell` call. `RequireVerification` counts only a foreground `shell` call or a
+`run_command` as a passing check.
 
 The handles come last so that `max_output_chars`, which keeps the tail of an
 over-long result, can't drop them. The 270-second cap keeps a tool call shorter
