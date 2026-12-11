@@ -810,7 +810,7 @@ _raw_reasoning_model = OpenAIResponsesModel(
                         )
                         for content_index, delta in [(0, 'Let me '), (0, 'think.'), (1, 'The answer '), (1, 'is 4.')]
                     ),
-                    # A summary delta on the same part carries no `provider_details`, so it's published unchanged.
+                    # A summary delta on the same part carries no `provider_details`, so it's published as is.
                     responses.ResponseReasoningSummaryTextDeltaEvent(
                         delta='Thinking about it.',
                         item_id='rs_1',
@@ -855,18 +855,17 @@ class RawReasoningWorkflow:
         return result.output
 
 
-def _rebuild_thinking_part(events: list[Any]) -> ThinkingPart:
-    part = next(event.part for event in events if isinstance(event, PartStartEvent))
-    for event in events:
-        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
-            part = event.delta.apply(part)
+def _thinking_part_end(events: Sequence[AgentStreamEvent]) -> ThinkingPart:
+    (part,) = (
+        event.part for event in events if isinstance(event, PartEndEvent) and isinstance(event.part, ThinkingPart)
+    )
     return part
 
 
-async def test_raw_reasoning_deltas_are_published_with_their_content(
+async def test_raw_reasoning_deltas_are_published_without_their_callable(
     allow_model_requests: None, client: Client
 ) -> None:
-    """A subscriber rebuilds the same raw reasoning content from the topic as an in-process consumer does."""
+    """A delta with a callable `provider_details` is published without it, and the part's end carries its raw content."""
     in_process: list[AgentStreamEvent] = []
 
     async def collect(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
@@ -893,24 +892,23 @@ async def test_raw_reasoning_deltas_are_published_with_their_content(
         )
         assert await handle.result() == '4'
 
-    # Each raw content delta carries the raw content resolved up to that point, in place of the callable.
-    assert [
-        event.delta.provider_details
-        for event in received
-        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta)
-    ] == snapshot(
-        [
-            {'raw_content': ['Let me think.']},
-            {'raw_content': ['Let me think.', 'The answer ']},
-            {'raw_content': ['Let me think.', 'The answer is 4.']},
-            None,
+    def thinking_deltas(events: Sequence[AgentStreamEvent]) -> list[ThinkingPartDelta]:
+        return [
+            event.delta
+            for event in events
+            if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta)
         ]
-    )
-    rebuilt = _rebuild_thinking_part(received)
-    assert (rebuilt.content, rebuilt.provider_details) == snapshot(
+
+    # In process, the deltas after the first raw content delta carry a callable that updates `raw_content`.
+    assert [callable(delta.provider_details) for delta in thinking_deltas(in_process)] == [True, True, True, False]
+    # On the topic, those deltas are published without it, and everything else about them is unchanged.
+    assert thinking_deltas(received) == [replace(delta, provider_details=None) for delta in thinking_deltas(in_process)]
+    # The part's end carries its full raw content, as it does in process.
+    part = _thinking_part_end(received)
+    assert (part.content, part.provider_details) == snapshot(
         ('Thinking about it.', {'raw_content': ['Let me think.', 'The answer is 4.']})
     )
-    assert rebuilt == _rebuild_thinking_part(in_process)
+    assert part == _thinking_part_end(in_process)
 
 
 # --- More than one run on one stream --------------------------------------------------------------
