@@ -11,24 +11,26 @@ there is no provider request for a cassette to record. The agents run on `Functi
 from __future__ import annotations
 
 import asyncio
-import ipaddress
+import hashlib
 import json
+import os
 import shutil
 import socket
 import sys
-from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 import anyio
 import pytest
 from inline_snapshot import snapshot
+from pydantic import JsonValue
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -40,15 +42,16 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import CDPBrowser, _browser_egress as egress_module
+from pydantic_ai_harness import CDPBrowser, _browser_egress as egress_module, _browser_proxy as proxy_module
 from pydantic_ai_harness.cdp_browser import (
     DEFAULT_ALLOWED_CDP_METHODS,
     CDPBrowserToolset,
     EgressPolicy,
     EgressRequest,
+    OutsideUpload,
     _client as client_module,
     _toolset as toolset_module,
-    _websocket_proxy as proxy_module,
+    uploads_outside,
 )
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -60,8 +63,20 @@ from tests.harness._legacy_durable_wrappers import (
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
+from tests.harness._socks_client import (
+    PUBLIC_ADDRESS,
+    EchoServer,
+    dial_public_on_loopback,
+    ipv4,
+    ipv6,
+    name,
+    rebind_after_first_lookup,
+    serve_echo,
+    socks_connect,
+    socks_handshake,
+)
 
-from ._fake_chrome import PAGE_SESSION, FakeChrome, pause_expression
+from ._fake_chrome import PAGE_SESSION, FakeChrome, FakeProcess, is_object_dict, pause_expression
 
 
 def calls_then_reply(*calls: dict[str, object]) -> FunctionModel:
@@ -90,6 +105,39 @@ def profile_of(chrome: FakeChrome) -> Path:
 
 def commands(chrome: FakeChrome, session_id: str | None) -> list[str]:
     return [method for session, method, _ in chrome.received if session == session_id]
+
+
+def claimed_profile(path: Path) -> Path:
+    """A profile directory an earlier `CDPBrowser` run created, which a run may fill in before launching on it."""
+    path.mkdir(mode=0o700, parents=True)
+    (path / 'pydantic-ai-cdp-browser.json').write_text('{}')
+    return path
+
+
+@asynccontextmanager
+async def launched(capability: CDPBrowser[object]) -> AsyncGenerator[None]:
+    """A run that has launched Chrome on the capability's profile and is still going."""
+    async with capability:
+        await Agent(calls_then_reply(), capabilities=[capability]).run('first')
+        yield
+
+
+class WaitedCondition(anyio.Condition):
+    """A profile lock that tells when a run blocks on it: a launching run on its peers, or a run on a closing launch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited = anyio.Event()
+
+    async def wait(self) -> None:
+        self.waited.set()  # the waiter of this event resumes only once the wait below blocks
+        await super().wait()
+
+
+def watched_profile_lock(monkeypatch: pytest.MonkeyPatch, profile: Path) -> WaitedCondition:
+    lock = WaitedCondition()
+    monkeypatch.setitem(client_module.PROFILE_LOCKS, profile.resolve(), lock)
+    return lock
 
 
 class TestCDPBrowser:
@@ -127,13 +175,15 @@ class TestCDPBrowser:
                 'Browser.close',
             ]
         )
-        assert commands(chrome, PAGE_SESSION)[:5] == snapshot(
+        assert commands(chrome, PAGE_SESSION)[:7] == snapshot(
             [
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
+                'Page.navigate',
+                'Fetch.continueRequest',
             ]
         )
         assert [params for _, method, params in chrome.received if method == 'Browser.setDownloadBehavior'] == [
@@ -141,6 +191,8 @@ class TestCDPBrowser:
         ] * 2
         # Chrome exited when it was asked to, so there was no process group left to kill.
         assert chrome.killed_groups == []
+        # Only a kept profile has stored service workers to skip, which takes the `Network` domain.
+        assert not [method for _, method, _ in chrome.received if method.startswith('Network.')]
 
     async def test_launch_options_reach_chrome(self, chrome: FakeChrome):
         capability = CDPBrowser(headless=False, chrome_sandbox=False, chrome_path='/opt/chrome/chrome')
@@ -151,7 +203,23 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert '--disable-features=FedCm' in chrome.launches[0]
+        assert [arg for arg in chrome.launches[0] if arg.startswith('--disable-features=')] == [
+            '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
+        ]
+        assert '--disable-extensions' not in chrome.launches[0]
+
+    async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
+        assert chrome.preferences == [{'net': {'network_prediction_options': 2}}]
+
+    async def test_devtools_skips_a_proxy_from_the_environment(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv('http_proxy', f'http://127.0.0.1:{reserve_loopback_port()}')
+        for variable in ('no_proxy', 'NO_PROXY'):
+            monkeypatch.delenv(variable, raising=False)
+        result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[CDPBrowser()]).run('hi')
+        assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
 
     async def test_disallowed_commands_and_urls_are_refused(self, chrome: FakeChrome):
         agent = Agent(
@@ -182,6 +250,26 @@ class TestCDPBrowser:
         )
         assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
 
+    async def test_a_kept_profile_skips_service_workers_and_hides_network_events(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        navigate = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
+        agent = Agent(
+            calls_then_reply(
+                {**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'},
+                {**navigate, 'wait_for_event': 'Page.loadEventFired'},
+            ),
+            capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')],
+        )
+        result = await agent.run('go')
+        assert tool_returns(result.all_messages()) == [
+            'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime',
+            {'result': {'frameId': 'PAGE-TARGET'}, 'event': {'timestamp': 1.0}},
+        ]
+        sent = [method for _, method, _ in chrome.received]
+        assert sent.index('Network.enable') < sent.index('Network.setBypassServiceWorker')
+        assert sent.count('Page.navigate') == 1
+
     async def test_allowed_methods_can_be_narrowed(self, chrome: FakeChrome):
         agent = Agent(
             calls_then_reply({'method': 'Input.insertText', 'params': {'text': 'hi'}}),
@@ -205,7 +293,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_instructions_name_a_non_default_reach(self, chrome: FakeChrome):
@@ -221,7 +310,9 @@ class TestCDPBrowser:
         assert seen[0] is not None
         assert seen[0].splitlines()[-1] == snapshot(
             'Hosts the browser may reach: example.com (and their subdomains) (allowlist bounds subresource) '
-            '(private/internal addresses blocked). A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            '(private/internal addresses blocked). '
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_every_target_is_guarded(self, chrome: FakeChrome):
@@ -347,7 +438,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com, other.org (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_malformed_messages_are_ignored(self, chrome: FakeChrome):
@@ -505,6 +597,113 @@ class TestCDPBrowser:
             assert commands(chrome, None).count('Browser.close') == 0
         assert len(chrome.launches) == 1 and commands(chrome, None).count('Browser.close') == 1
 
+    async def test_agent_scope_shares_one_browser_across_runs(self, chrome: FakeChrome):
+        browser = CDPBrowser(session_scope='agent')
+        agent = Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser])
+        async with browser:
+            await agent.run('go')
+            await agent.run('again')
+            assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
+        assert commands(chrome, None).count('Browser.close') == 1 and not profile_of(chrome).exists()
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('after closing')
+        assert len(chrome.launches) == 1
+
+    async def test_agent_scope_starts_one_browser_for_concurrent_runs(self, chrome: FakeChrome):
+        async with CDPBrowser(session_scope='agent') as browser:
+            agent = Agent(TestModel(call_tools=[]), capabilities=[browser])
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(agent.run, 'one')
+                tg.start_soon(agent.run, 'two')
+            assert len(chrome.launches) == 1
+        assert chrome.process.returncode is not None
+
+    async def test_aclose_during_a_run_closes_chrome_when_it_ends(self, chrome: FakeChrome):
+        toolset = CDPBrowserToolset[None](session_scope='agent')
+        async with toolset:
+            await toolset.aclose()
+            await toolset.aclose()
+            assert 'Browser.close' not in commands(chrome, None)
+            assert await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'}) == {
+                'result': {'type': 'string', 'value': 'Example Domain'}
+            }
+        assert commands(chrome, None).count('Browser.close') == 1
+        with pytest.raises(RuntimeError, match='is closed'):
+            async with toolset:
+                pass  # pragma: no cover
+        assert len(chrome.launches) == 1
+
+    async def test_a_closed_run_scoped_toolset_starts_no_chrome(self, chrome: FakeChrome):
+        toolset = CDPBrowserToolset[None]()
+        await toolset.aclose()
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), deps_type=type(None), toolsets=[toolset]).run(
+                'after closing'
+            )
+        assert chrome.launches == []
+
+    async def test_aclose_before_a_browser_starts_still_closes(self, chrome: FakeChrome):
+        async with CDPBrowser[None]():
+            pass
+        async with CDPBrowser(session_scope='agent') as browser:
+            pass
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('after closing')
+        assert chrome.launches == []
+
+    async def test_agent_scope_runs_commands_one_at_a_time(self, chrome: FakeChrome):
+        async with CDPBrowserToolset[None](session_scope='agent') as toolset, anyio.create_task_group() as tg:
+
+            async def hung_call() -> None:
+                with pytest.raises(ModelRetry):
+                    await toolset.browser_cdp('Runtime.evaluate', {'expression': 'hang'}, timeout=0.05)
+
+            tg.start_soon(hung_call)
+            await chrome.hanging.wait()
+            tg.start_soon(partial(toolset.browser_cdp, 'Runtime.evaluate', {'expression': 'document.title'}))
+        sent = commands(chrome, PAGE_SESSION)
+        assert sent.index('Runtime.terminateExecution') < len(sent) - 1 - sent[::-1].index('Runtime.evaluate')
+
+    @pytest.mark.parametrize(
+        'kept_profile, lost', [(False, 'page, history and sign-ins are'), (True, 'page and history are')]
+    )
+    async def test_agent_scope_replaces_a_browser_that_exited(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kept_profile: bool, lost: str
+    ):
+        """A lost connection kills Chrome at once, and the next call launches another instead of failing every call."""
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
+        profile = tmp_path / 'profile' if kept_profile else None
+        async with CDPBrowser(session_scope='agent', user_data_dir=profile) as browser:
+            with pytest.raises(ConnectionError):
+                await Agent(calls_then_reply(evaluate('disconnect')), capabilities=[browser]).run('go')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await chrome.processes[0].wait()
+            assert chrome.killed_groups == [chrome.processes[0].pid]
+            if profile is not None:
+                # The killed Chrome's port file stays behind, but its port no longer answers.
+                (profile / 'DevToolsActivePort').write_text(f'{reserve_loopback_port()}\n/devtools/browser/gone\n')
+            title = evaluate('document.title')
+            result = await Agent(calls_then_reply(title, title), capabilities=[browser]).run('again')
+            assert tool_returns(result.all_messages()) == [
+                f'Chrome exited and was relaunched: the previous {lost} gone, so navigate again',
+                {'result': {'type': 'string', 'value': 'Example Domain'}},
+            ]
+            assert len(chrome.launches) == 2
+        # The reaped first Chrome's PID is never signalled again: another process may hold it by then.
+        assert chrome.signalled_groups == [chrome.processes[0].pid, chrome.processes[1].pid]
+
+    async def test_run_scope_does_not_replace_a_browser_that_exited(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Within one run, a Chrome that exited keeps failing rather than coming back blank."""
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
+        async with CDPBrowserToolset[None]() as toolset:
+            with pytest.raises(ConnectionError):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': 'disconnect'})
+            with pytest.raises(ConnectionError, match='Chrome DevTools connection closed'):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': 'document.title'})
+        assert len(chrome.launches) == 1
+
     @pytest.mark.parametrize(
         ('allowed_domains', 'block_private_addresses'),
         [
@@ -537,13 +736,17 @@ class TestCDPBrowser:
 
     def test_from_spec(self):
         capability = CDPBrowser[None].from_spec(
-            chrome_sandbox=False, allowed_methods=['Runtime.evaluate'], allowed_domains=['example.com']
+            chrome_sandbox=False,
+            allowed_methods=['Runtime.evaluate'],
+            allowed_domains=['example.com'],
+            session_scope='agent',
         )
-        assert (capability.chrome_sandbox, capability.allowed_methods, capability.allowed_domains) == (
-            False,
-            ('Runtime.evaluate',),
-            ['example.com'],
-        )
+        assert (
+            capability.chrome_sandbox,
+            capability.allowed_methods,
+            capability.allowed_domains,
+            capability.session_scope,
+        ) == (False, ('Runtime.evaluate',), ['example.com'], 'agent')
         assert CDPBrowser[None].from_spec().allowed_methods == DEFAULT_ALLOWED_CDP_METHODS
 
     def test_methods_given_as_a_list_compare_equal(self):
@@ -690,45 +893,18 @@ class TestCDPBrowserLaunch:
         assert chrome.launches[0][0] == '/env/chrome'
 
 
+def proxy_server(chrome: FakeChrome) -> str:
+    return next(arg for arg in chrome.launches[-1] if arg.startswith('--proxy-server='))
+
+
 def proxy_port(chrome: FakeChrome) -> int:
-    return int(next(arg for arg in chrome.launches[-1] if arg.startswith('--proxy-server=')).rsplit(':', 1)[1])
+    """The port of the proxy Chrome sends WebSockets to, its `socks` entry."""
+    return int(proxy_server(chrome).rsplit(':', 1)[1])
 
 
-def ipv4(host: str, port: int) -> bytes:
-    return b'\x01' + ipaddress.IPv4Address(host).packed + port.to_bytes(2)
-
-
-def ipv6(host: str, port: int) -> bytes:
-    return b'\x04' + ipaddress.IPv6Address(host).packed + port.to_bytes(2)
-
-
-def name(host: str, port: int) -> bytes:
-    return b'\x03' + bytes([len(host)]) + host.encode() + port.to_bytes(2)
-
-
-async def socks_connect(
-    port: int, destination: bytes, *, greeting: bytes = b'\x05\x01\x00', command: int = 1
-) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]:
-    """Speak SOCKS5 to the proxy as Chrome does; the reply is empty when the proxy closes without answering."""
-    reader, writer = await asyncio.open_connection('127.0.0.1', port)
-    return reader, writer, await socks_handshake(reader, writer, destination, greeting=greeting, command=command)
-
-
-async def socks_handshake(
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    destination: bytes,
-    *,
-    greeting: bytes = b'\x05\x01\x00',
-    command: int = 1,
-) -> bytes:
-    writer.write(greeting)
-    await writer.drain()
-    if await reader.read(2) != b'\x05\x00':
-        return b''
-    writer.write(bytes([5, command, 0]) + destination)
-    await writer.drain()
-    return await reader.read(10)
+def http_proxy_port(chrome: FakeChrome) -> int:
+    """The port of the proxy Chrome sends `http` and `https` to."""
+    return int(proxy_server(chrome).split(';')[0].rsplit(':', 1)[1])
 
 
 def small_receive_buffer() -> socket.socket:
@@ -746,12 +922,6 @@ def stalling_listener() -> socket.socket:
     return listener
 
 
-@dataclass
-class EchoServer:
-    port: int
-    connections: list[asyncio.StreamWriter]
-
-
 class AllowsEverything(EgressPolicy):
     """A policy override, whose hosts are still resolved so the proxy has addresses to connect to."""
 
@@ -761,32 +931,155 @@ class AllowsEverything(EgressPolicy):
 
 @pytest.fixture
 async def echo_server() -> AsyncIterator[EchoServer]:
-    connections: list[asyncio.StreamWriter] = []
+    async with serve_echo() as server:
+        yield server
 
-    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        connections.append(writer)
-        with suppress(ConnectionError):
-            while data := await reader.read(1024):
-                writer.write(data)
-                await writer.drain()
-        writer.close()
 
-    server = await asyncio.start_server(echo, '127.0.0.1', 0)
-    yield EchoServer(server.sockets[0].getsockname()[1], connections)
-    server.close()
-    await server.wait_closed()
+def private_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer every lookup with loopback."""
+
+    async def loopback(host: str) -> tuple[str, ...]:
+        return ('127.0.0.1',)
+
+    monkeypatch.setattr(egress_module, 'getaddrinfo', loopback)
+
+
+async def guard_verdict(toolset: CDPBrowserToolset[None], url: str, resource_type: str = 'Document') -> object:
+    """Have the fake page request `url`, and return what the egress guard answered."""
+    expression = pause_expression(url, resource_type=resource_type)
+    result = await toolset.browser_cdp('Runtime.evaluate', {'expression': expression, 'returnByValue': True})
+    assert is_object_dict(result)
+    value = result['result']
+    assert is_object_dict(value)
+    return value['value']
+
+
+async def socks_reply(port: int, destination: bytes) -> bytes:
+    """The proxy's answer to a CONNECT, with the connection closed again."""
+    _, writer, reply = await socks_connect(port, destination)
+    writer.close()
+    await writer.wait_closed()
+    return reply[:2]
+
+
+class TestConnectionGuard:
+    """With the private-address block on, Chrome sends `http` and `https` to a proxy that checks what it dials."""
+
+    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
+    async def test_chrome_is_launched_with_its_connections_on_the_proxies(
+        self, chrome: FakeChrome, block_private_addresses: bool
+    ):
+        async with CDPBrowserToolset[None](policy=EgressPolicy(block_private_addresses=block_private_addresses)):
+            socket = f'socks5://127.0.0.1:{proxy_port(chrome)}'
+            http = f'socks5://127.0.0.1:{http_proxy_port(chrome)}' if block_private_addresses else 'direct://'
+            assert http != socket
+            assert [arg for arg in chrome.launches[-1] if 'proxy' in arg] == [
+                f'--proxy-server=http={http};https={http};socks={socket}',
+                '--proxy-bypass-list=<-loopback>',
+            ]
+
+    @pytest.mark.parametrize(
+        ('address', 'host'),
+        [
+            pytest.param(ipv4, '127.0.0.1', id='ipv4'),
+            pytest.param(ipv6, '::1', id='ipv6'),
+            pytest.param(name, 'private.example', id='name-resolving-to-a-private-address'),
+        ],
+    )
+    async def test_a_private_destination_is_refused_at_dial_time(
+        self,
+        chrome: FakeChrome,
+        echo_server: EchoServer,
+        monkeypatch: pytest.MonkeyPatch,
+        address: Callable[[str, int], bytes],
+        host: str,
+    ):
+        private_address(monkeypatch)
+        async with CDPBrowserToolset[None]():
+            reply = await socks_reply(http_proxy_port(chrome), address(host, echo_server.port))
+        assert reply == b'\x05\x02'
+        assert echo_server.connections == []
+
+    @pytest.mark.parametrize(
+        ('ttl', 'reply', 'dialed'),
+        [
+            pytest.param(30.0, b'\x05\x00', [PUBLIC_ADDRESS], id='within-the-cache'),
+            pytest.param(0.0, b'\x05\x02', [], id='looked-up-again'),
+        ],
+    )
+    async def test_a_name_that_rebinds_reaches_only_an_address_the_policy_checked(
+        self,
+        chrome: FakeChrome,
+        echo_server: EchoServer,
+        monkeypatch: pytest.MonkeyPatch,
+        ttl: float,
+        reply: bytes,
+        dialed: list[str],
+    ):
+        """The guard's lookup answers with a public address and every later one with loopback, as a rebinding name can.
+
+        While the guard's answer is cached, the proxy dials the address the guard checked. Once it has expired, the
+        proxy looks the name up again and refuses the private answer it gets.
+        """
+        rebind_after_first_lookup(monkeypatch)
+        monkeypatch.setattr(egress_module, 'RESOLUTION_TTL_SECONDS', ttl)
+        connections = dial_public_on_loopback(monkeypatch)
+        async with CDPBrowserToolset[None]() as toolset:
+            verdict = await guard_verdict(toolset, f'http://rebind.example:{echo_server.port}/', 'Fetch')
+            got = await socks_reply(http_proxy_port(chrome), name('rebind.example', echo_server.port))
+        assert (verdict, got, connections) == ('continue', reply, dialed)
+
+    async def test_a_passive_subresource_of_an_allowlisted_page_still_loads(
+        self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The allowlist leaves an image on another host alone, and the proxy applies no domain rule to its connection.
+
+        A `fetch` to that host is refused by the guard, and a WebSocket to it by the socket proxy, which applies the
+        whole policy.
+        """
+        connections = dial_public_on_loopback(monkeypatch)
+        image = f'http://cdn.other.test:{echo_server.port}/logo.png'
+        async with CDPBrowserToolset[None](policy=EgressPolicy(allowed_domains=['allowed.test'])) as toolset:
+            verdicts = [await guard_verdict(toolset, image, 'Image'), await guard_verdict(toolset, image, 'Fetch')]
+            reader, writer, reply = await socks_connect(
+                http_proxy_port(chrome), name('cdn.other.test', echo_server.port)
+            )
+            writer.write(b'ping')
+            await writer.drain()
+            assert await reader.readexactly(4) == b'ping'
+            writer.close()
+            await writer.wait_closed()
+            socket_reply = await socks_reply(proxy_port(chrome), name('cdn.other.test', echo_server.port))
+        assert verdicts == ['continue', 'fail']
+        assert (reply[:2], socket_reply) == (b'\x05\x00', b'\x05\x02')
+        assert connections == [PUBLIC_ADDRESS]
+
+    async def test_an_override_that_admits_a_private_address_reaches_it_only_over_a_websocket(
+        self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The address block on `http` and `https` connections reads no override; the socket proxy asks the policy."""
+        private_address(monkeypatch)
+        async with CDPBrowserToolset[None](policy=AllowsEverything()) as toolset:
+            verdict = await guard_verdict(toolset, f'http://intranet.example:{echo_server.port}/')
+            http_reply = await socks_reply(http_proxy_port(chrome), name('intranet.example', echo_server.port))
+            socket_reply = await socks_reply(proxy_port(chrome), name('intranet.example', echo_server.port))
+        assert (verdict, http_reply, socket_reply) == ('continue', b'\x05\x02', b'\x05\x00')
+
+    async def test_a_kind_resolved_kinds_leaves_out_is_still_checked_at_dial_time(
+        self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The guard lets an image through without a lookup, and the proxy still resolves the name it dials."""
+        private_address(monkeypatch)
+        policy = EgressPolicy(resolved_kinds=frozenset({'navigation', 'subframe', 'data'}))
+        async with CDPBrowserToolset[None](policy=policy) as toolset:
+            verdict = await guard_verdict(toolset, f'http://private.example:{echo_server.port}/logo.png', 'Image')
+            reply = await socks_reply(http_proxy_port(chrome), name('private.example', echo_server.port))
+        assert (verdict, reply) == ('continue', b'\x05\x02')
+        assert echo_server.connections == []
 
 
 class TestWebSocketGuard:
     """Chrome sends every WebSocket to the proxy; these tests speak to it directly, as Chrome does."""
-
-    async def test_chrome_is_launched_with_only_websockets_on_the_proxy(self, chrome: FakeChrome):
-        async with CDPBrowserToolset[None]():
-            port = proxy_port(chrome)
-            assert [arg for arg in chrome.launches[-1] if 'proxy' in arg] == [
-                f'--proxy-server=http=direct://;https=direct://;socks=socks5://127.0.0.1:{port}',
-                '--proxy-bypass-list=<-loopback>',
-            ]
 
     async def test_an_allowed_socket_is_relayed(self, chrome: FakeChrome, echo_server: EchoServer):
         async with CDPBrowserToolset[None](policy=EgressPolicy(block_private_addresses=False)):
@@ -1156,3 +1449,780 @@ class TestDeferredLoading:
         toolset = CDPBrowser[None](defer_loading=True).get_toolset()
         with pytest.raises(RuntimeError, match='must be entered'):
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
+
+
+class TestCDPBrowserProfile:
+    async def test_a_profile_directory_is_kept_and_extra_args_reach_chrome(self, chrome: FakeChrome, tmp_path: Path):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Cookies').write_text('kept')
+        # A port file a crashed Chrome left behind is removed, so it is not read as this launch's port.
+        (profile / 'DevToolsActivePort').write_text(f'{reserve_loopback_port()}\n/devtools/browser/gone\n')
+        capability = CDPBrowser(user_data_dir=profile, extra_args=['--window-size=1280,900'])
+        result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[capability]).run('hi')
+        assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+        assert chrome.port_file_at_launch == [False]
+        args = chrome.launches[0]
+        assert f'--user-data-dir={profile}' in args and {'--disable-extensions', '--disable-quic'} <= set(args)
+        assert args.index('--window-size=1280,900') > args.index(
+            '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
+        )
+        assert (profile / 'Cookies').read_text() == 'kept'
+        assert 'Browser.close' in commands(chrome, None)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='Chrome locks a profile with a file there, not a link')
+    async def test_a_profile_a_running_chrome_holds_is_left_unchanged(self, chrome: FakeChrome, tmp_path: Path):
+        """A Chrome that wrote no `DevToolsActivePort`, such as one a person started, keeps its files."""
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default' / 'Service Worker').mkdir(parents=True)
+        (profile / 'SingletonLock').symlink_to(f'{socket.gethostname()}-{os.getpid()}')
+        with pytest.raises(RuntimeError, match=rf'A Chrome \(PID {os.getpid()}\) is running on'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert (profile / 'Default' / 'Service Worker').is_dir() and chrome.launches == []
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='Chrome locks a profile with a file there, not a link')
+    # 4194305 is above Linux's and macOS's highest PID, so no process has it.
+    @pytest.mark.parametrize('target', ['elsewhere-1', 'not-a-pid', f'{socket.gethostname()}-4194305'])
+    async def test_a_stale_profile_lock_is_ignored(self, chrome: FakeChrome, tmp_path: Path, target: str):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'SingletonLock').symlink_to(target)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_windows_profile_lock_no_chrome_holds_is_removed(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(sys, 'platform', 'win32')
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'lockfile').touch()
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1 and not (profile / 'lockfile').exists()
+
+    async def test_a_windows_profile_a_running_chrome_holds_is_left_unchanged(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Chrome holds `lockfile` open without delete sharing, so removing it fails while Chrome runs."""
+
+        def held(self: Path, missing_ok: bool = False) -> None:
+            raise PermissionError(self)
+
+        monkeypatch.setattr(sys, 'platform', 'win32')
+        monkeypatch.setattr(Path, 'unlink', held)
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default' / 'Service Worker').mkdir(parents=True)
+        (profile / 'lockfile').touch()
+        with pytest.raises(RuntimeError, match='A Chrome is running on'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert (profile / 'Default' / 'Service Worker').is_dir() and chrome.launches == []
+
+    async def test_a_launch_resets_the_site_state_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
+        profile = claimed_profile(tmp_path / 'profile')
+        kept = {'browser': {'theme': 'dark'}}
+        reset: dict[str, object] = {
+            'profile': {'content_settings': {'exceptions': {'geolocation': {}}}, 'default_content_setting_values': {}},
+            'protocol_handler': {'allowed_origin_protocol_pairs': {'https://a.example': {'zoommtg': True}}},
+            'session': {'restore_on_startup': 1},
+        }
+        preferences = {
+            'Default': json.dumps({**kept, **reset}),
+            'Profile 1': json.dumps(kept),
+            'Profile 2': '[]',
+        }
+        for sub_profile, text in preferences.items():
+            (profile / sub_profile).mkdir(parents=True)
+            (profile / sub_profile / 'Preferences').write_text(text)
+        (profile / 'Default' / 'Service Worker' / 'Database').mkdir(parents=True)
+        (profile / 'Default' / 'Reporting and NEL').write_text('reports')
+        (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
+        (profile / 'Default' / 'Network').mkdir()
+        (profile / 'Default' / 'Network' / 'Reporting and NEL').write_text('reports')
+        (profile / 'Default' / 'Network Action Predictor').write_text('preconnects')
+        (profile / 'Default' / 'Conversions').write_text('attribution reports')
+        (profile / 'Default' / 'Conversions-journal').write_text('attribution reports')
+        (profile / 'Default' / 'Device Bound Sessions').write_text('sessions')
+        (profile / 'Default' / 'Network' / 'Device Bound Sessions-journal').write_text('sessions')
+        (profile / 'Default' / 'Cookies').write_text('kept')
+        (profile / 'Default' / 'Sessions').mkdir()
+        (profile / 'Default' / 'Secure Preferences').write_text(json.dumps(reset))
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
+            **kept,
+            'profile': {'content_settings': {}},
+            'protocol_handler': {},
+            'net': {'network_prediction_options': 2},
+        }
+        assert sorted(path.name for path in (profile / 'Default').iterdir()) == [
+            'Cookies',
+            'Network',
+            'Preferences',
+            'Secure Preferences',
+            'Sessions',
+        ]
+        assert not any((profile / 'Default' / 'Network').iterdir())
+        assert json.loads((profile / 'Default' / 'Secure Preferences').read_text()) == {
+            'profile': {'content_settings': {}},
+            'protocol_handler': {},
+        }
+        for sub_profile in ('Profile 1', 'Profile 2'):
+            assert (profile / sub_profile / 'Preferences').read_text() == preferences[sub_profile]
+
+    async def test_a_profile_whose_preferences_cannot_be_read_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default').mkdir()
+        (profile / 'Default' / 'Preferences').write_text('{')
+        with pytest.raises(RuntimeError, match='Preferences is not valid JSON'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
+
+    async def test_a_profile_outside_home_is_refused_where_modes_cannot_be_checked(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Windows has no POSIX modes, but a home folder is private to its user by default."""
+        monkeypatch.delattr(os, 'getuid')
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        with pytest.raises(RuntimeError, match='outside your home folder'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'shared')]).run('hi')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir='~/profile')]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_profile_cdp_browser_did_not_create_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Such as a person's own Chrome profile, whose site settings a launch would reset."""
+        profile = tmp_path / 'profile'
+        (profile / 'Default').mkdir(mode=0o700, parents=True)
+        with pytest.raises(RuntimeError, match='is not empty and `CDPBrowser` did not create it'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert [path.name for path in profile.iterdir()] == ['Default'] and chrome.launches == []
+
+    async def test_a_linked_sub_profile_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Chrome would load it, but its permissions are another profile's, so they cannot be cleared."""
+        (tmp_path / 'elsewhere').mkdir()
+        (tmp_path / 'elsewhere' / 'Preferences').write_text('{}')
+        claimed_profile(tmp_path / 'profile')
+        (tmp_path / 'profile' / 'Default').symlink_to(tmp_path / 'elsewhere')
+        with pytest.raises(RuntimeError, match=r'Default in .* is a link'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        (tmp_path / 'profile' / 'Default').unlink()
+        (tmp_path / 'profile' / 'Default').mkdir()
+        (tmp_path / 'profile' / 'Default' / 'Preferences').write_text('{}')
+        (tmp_path / 'elsewhere' / 'Reporting and NEL').write_text('reports')
+        (tmp_path / 'profile' / 'Default' / 'Network').symlink_to(tmp_path / 'elsewhere')
+        with pytest.raises(RuntimeError, match=r'Default.Network in .* is a link'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert (tmp_path / 'elsewhere' / 'Reporting and NEL').exists() and chrome.launches == []
+
+    async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'new' / 'profile'
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=str(profile))]).run('hi')
+        assert profile.is_dir() and profile.stat().st_mode & 0o077 == 0
+        assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
+
+    async def test_missing_parents_are_created_for_their_owner_only(self, chrome: FakeChrome, tmp_path: Path):
+        """Under a group-writable umask, parents created for the profile would otherwise fail `check_private`."""
+        umask = os.umask(0o002)
+        try:
+            await Agent(
+                calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'a' / 'b' / 'profile')]
+            ).run('hi')
+        finally:
+            os.umask(umask)
+        assert all((tmp_path / path).stat().st_mode & 0o077 == 0 for path in ('a', 'a/b', 'a/b/profile'))
+
+    async def test_a_port_file_naming_no_valid_port_is_ignored(self, chrome: FakeChrome, tmp_path: Path):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'DevToolsActivePort').write_text('99999\n/devtools/browser/gone\n')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_linked_profile_is_used_by_its_target(self, chrome: FakeChrome, tmp_path: Path):
+        """Chrome is launched on the link's target, the directory the run checked."""
+        (tmp_path / 'real').mkdir(mode=0o700)
+        (tmp_path / 'link').symlink_to(tmp_path / 'real')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'link')]).run('hi')
+        assert f'--user-data-dir={tmp_path / "real"}' in chrome.launches[0]
+
+    async def test_a_profile_under_home_is_expanded(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir='~/profile')]).run('hi')
+        assert f'--user-data-dir={tmp_path / "profile"}' in chrome.launches[0]
+        assert (tmp_path / 'profile').is_dir()
+
+    async def test_a_run_opens_its_own_tab_in_the_chrome_already_on_its_profile(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        """A run connects to the Chrome another run launched on its profile, which stays open until this run ends."""
+        profile = tmp_path / 'shared'
+        second_attached = anyio.Event()
+        results: list[AgentRunResult[str]] = []
+
+        async def first(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            await second_attached.wait()
+            return ModelResponse(parts=[TextPart('first')])
+
+        async def second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if tool_returns(messages):
+                return ModelResponse(parts=[TextPart('second')])
+            second_attached.set()
+            # The first run has ended and waits for this one before it closes Chrome.
+            await anyio.wait_all_tasks_blocked()
+            assert 'Browser.close' not in commands(chrome, None)
+            # Chrome attached this run's tab to the first run too, which guards it and answers what it pauses.
+            assert commands(chrome, 'session-TAB-2').count('Fetch.enable') == 2
+            navigation = {'resourceType': 'Document', 'frameId': 'TAB-2', 'sessionId': 'session-TAB-2'}
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                allowed = await chrome.pause({**navigation, 'url': 'https://example.com/'}, chrome.connections[0])
+                refused = await chrome.pause({**navigation, 'url': 'http://10.0.0.1/'}, chrome.connections[0])
+            assert (allowed, refused) == ('continue', 'fail')
+            return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
+
+        async def run_second() -> None:
+            results.append(
+                await Agent(FunctionModel(second), capabilities=[CDPBrowser(user_data_dir=profile)]).run('b')
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(Agent(FunctionModel(first), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'a')
+            await anyio.wait_all_tasks_blocked()
+            tg.start_soon(run_second)
+        assert tool_returns(results[0].all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+        assert len(chrome.launches) == 1
+        assert commands(chrome, None) == snapshot(
+            [
+                'SystemInfo.getProcessInfo',
+                'Browser.setDownloadBehavior',
+                'Target.createTarget',
+                'Target.setAutoAttach',
+                'Target.createTarget',
+                'Target.setAutoAttach',
+                'Target.closeTarget',
+                'Target.closeTarget',
+                'Browser.close',
+            ]
+        )
+        # The other run's tabs are guarded too, but the command went to this run's tab.
+        assert 'Runtime.evaluate' not in commands(chrome, PAGE_SESSION)
+        assert 'Runtime.evaluate' not in commands(chrome, 'session-TAB-1')
+        assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-2')
+
+    async def test_a_cancelled_launching_run_closes_chrome_without_waiting(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Its peer then leaves the launch it counted in, so a Chrome launched since closes without waiting for it."""
+        profile = tmp_path / 'shared'
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        cancelled = anyio.Event()
+
+        async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            peer_attached.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def launch(scope: anyio.CancelScope) -> None:
+            with scope:
+                async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    started.set()
+                    await peer_attached.wait()
+            cancelled.set()
+
+        scope = anyio.CancelScope()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(launch, scope)
+                await started.wait()
+                tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+                await lock.waited.wait()
+                assert 'Browser.close' not in commands(chrome, None)
+                scope.cancel()
+                await cancelled.wait()
+                assert 'Browser.close' in commands(chrome, None)
+                async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    release.set()
+        assert len(chrome.launches) == 2
+
+    async def test_a_run_starting_while_its_launch_closes_launches_its_own_chrome(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A closing launch takes no new peers, so the launching run waits only for the ones it had."""
+        profile = tmp_path / 'shared'
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+
+        async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            peer_attached.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def launch() -> None:
+            async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
+                await peer_attached.wait()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(launch)
+                await started.wait()
+                tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+                await lock.waited.wait()
+                lock.waited = anyio.Event()  # the launching run is blocked already, so the late run sets the next one
+                tg.start_soon(Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'c')
+                await lock.waited.wait()
+                assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
+                release.set()
+        assert len(chrome.launches) == 2
+
+    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Its peers cannot use a Chrome that has exited, so its close returns without them."""
+        profile = tmp_path / 'shared'
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        closed = anyio.Event()
+
+        async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            peer_attached.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def launch() -> None:
+            async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
+                await peer_attached.wait()
+            closed.set()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(launch)
+                await started.wait()
+                tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+                await lock.waited.wait()
+                assert not closed.is_set()
+                await chrome.connections[0].close()
+                try:
+                    await closed.wait()
+                finally:
+                    release.set()
+
+    async def test_a_launching_run_closes_chrome_under_a_peer_that_waits_on_it(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A peer closed only after the launcher, as by nested `async with`, cannot hold the launcher's close forever."""
+        monkeypatch.setattr(client_module, 'PEER_WAIT_SECONDS', 0.01)
+        profile = tmp_path / 'shared'
+        peer = CDPBrowser(user_data_dir=profile, session_scope='agent')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with peer:
+                async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    await Agent(calls_then_reply(), capabilities=[peer]).run('peer')
+                assert 'Browser.close' in commands(chrome, None)
+        assert len(chrome.launches) == 1
+
+    async def test_agent_scoped_sessions_on_one_profile_share_its_chrome(self, chrome: FakeChrome, tmp_path: Path):
+        """A second `'agent'`-scoped session on a kept profile opens a tab in the running Chrome, not a second Chrome."""
+        profile = tmp_path / 'shared'
+        title = evaluate('document.title')
+        async with CDPBrowser(user_data_dir=profile, session_scope='agent') as first:
+            await Agent(calls_then_reply(title), capabilities=[first]).run('first')
+            async with CDPBrowser(user_data_dir=profile, session_scope='agent') as second:
+                result = await Agent(calls_then_reply(title), capabilities=[second]).run('second')
+                assert tool_returns(result.all_messages()) == [
+                    {'result': {'type': 'string', 'value': 'Example Domain'}}
+                ]
+                assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-2')
+            assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
+            assert [params for _, method, params in chrome.received if method == 'Target.closeTarget'] == [
+                {'targetId': 'TAB-2'}
+            ]
+        assert commands(chrome, None).count('Browser.close') == 1
+
+    async def test_a_chrome_started_with_other_settings_is_not_adopted(self, chrome: FakeChrome, tmp_path: Path):
+        """Its WebSocket proxy enforces the launching run's egress settings, so a run with others refuses it."""
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, allowed_domains=['example.com'], session_scope='agent')):
+            with pytest.raises(
+                RuntimeError, match='A Chrome that `CDPBrowser` did not start with these settings is running'
+            ):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+            assert len(chrome.launches) == 1
+
+    @pytest.mark.parametrize('owner_file', ['{}', 'not json', '[]', '{"devtools": "ws://elsewhere"}'])
+    async def test_a_chrome_cdp_browser_did_not_launch_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, owner_file: str
+    ):
+        profile = claimed_profile(tmp_path / 'shared')
+        (profile / 'DevToolsActivePort').write_text(f'{chrome.port}\n/devtools/browser/fake\n')
+        (profile / 'pydantic-ai-cdp-browser.json').write_text(owner_file)
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
+
+    @pytest.mark.parametrize(
+        'port_file',
+        [
+            '9222\n',
+            'not-a-port\n/devtools/browser/x\n',
+            '9222\n@evil.example/devtools/browser/x\n',
+            'closed',
+        ],
+    )
+    async def test_a_port_file_without_a_chrome_behind_it_launches_one(
+        self, chrome: FakeChrome, tmp_path: Path, port_file: str
+    ):
+        profile = claimed_profile(tmp_path / 'profile')
+        if port_file == 'closed':
+            port_file = f'{reserve_loopback_port()}\n/devtools/browser/gone\n'
+        (profile / 'DevToolsActivePort').write_text(port_file)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1 and 'Browser.close' in commands(chrome, None)
+
+    async def test_a_port_file_another_server_answers_launches_one(self, chrome: FakeChrome, tmp_path: Path):
+        """A stale port file whose port another server took, answering the handshake with a 404, gets a new Chrome."""
+        profile = claimed_profile(tmp_path / 'profile')
+
+        async def answer(stream: anyio.abc.SocketStream) -> None:
+            async with stream:
+                await stream.receive()
+                await stream.send(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+        async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
+            port = listener.extra(anyio.abc.SocketAttribute.local_port)
+            (profile / 'DevToolsActivePort').write_text(f'{port}\n/devtools/browser/gone\n')
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(listener.serve, answer)
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+                tg.cancel_scope.cancel()
+        assert len(chrome.launches) == 1
+
+    async def test_a_tab_chrome_does_not_open_fails_the_run(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+            chrome.bare_replies = {'Target.createTarget'}
+            with pytest.raises(RuntimeError, match=r'Chrome did not open a tab: Target\.createTarget returned \{\}'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_tab_is_closed_when_setup_fails_after_opening_it(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+            chrome.received.clear()
+            chrome.errors = {'Target.setAutoAttach': 'no'}
+            with pytest.raises(client_module.CDPError, match='no'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+            assert [params for _, method, params in chrome.received if method == 'Target.closeTarget'] == [
+                {'targetId': 'TAB-2'}
+            ]
+
+    async def test_runs_on_one_profile_find_or_launch_chrome_one_at_a_time(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The second run waits while the first launches, then opens a tab in its Chrome rather than launching one."""
+        profile = tmp_path / 'shared'
+        launching, second_attached = anyio.Event(), anyio.Event()
+        release = anyio.Event()
+        start = chrome.start
+
+        async def gated_start(args: list[str]) -> FakeProcess:
+            launching.set()
+            await release.wait()
+            return await start(args)
+
+        monkeypatch.setattr(client_module, 'start_process', gated_start)
+
+        async def first(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            await second_attached.wait()
+            return ModelResponse(parts=[TextPart('first')])
+
+        async def second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            second_attached.set()
+            return ModelResponse(parts=[TextPart('second')])
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(Agent(FunctionModel(first), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'a')
+            await launching.wait()
+            tg.start_soon(Agent(FunctionModel(second), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+            # Without the profile lock, the second run would find no port file yet and launch a Chrome of its own.
+            await anyio.wait_all_tasks_blocked()
+            release.set()
+        assert len(chrome.launches) == 1
+        assert commands(chrome, None).count('Target.createTarget') == 2
+
+    async def test_a_run_does_not_attach_to_a_chrome_launched_with_other_flags(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        profile = tmp_path / 'shared'
+        async with launched(
+            CDPBrowser(user_data_dir=profile, extra_args=['--disable-web-security'], session_scope='agent')
+        ):
+            with pytest.raises(RuntimeError, match='did not start with these settings'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_sandboxed_run_does_not_attach_to_an_unsandboxed_chrome(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, chrome_sandbox=False, session_scope='agent')):
+            with pytest.raises(RuntimeError, match='did not start with these settings'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_closing_the_tab_gives_up_on_a_chrome_that_stops_answering(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        monkeypatch.setattr(toolset_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        chrome.unanswered_methods = {'Target.closeTarget'}
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert 'Target.closeTarget' in commands(chrome, None)
+
+    async def test_a_policy_subclass_shares_chrome_only_with_the_same_policy(self, chrome: FakeChrome, tmp_path: Path):
+        """A subclass can refuse on state the policy's fields don't show, so an equal-looking one is not trusted."""
+
+        class Custom(EgressPolicy):
+            pass
+
+        profile = tmp_path / 'shared'
+        policy = Custom()
+        async with launched(CDPBrowser(user_data_dir=profile, policy=policy, session_scope='agent')):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile, policy=policy)]).run('b')
+            assert len(chrome.launches) == 1
+            with pytest.raises(RuntimeError, match='did not start with these settings'):
+                capability = CDPBrowser(user_data_dir=profile, policy=Custom())
+                await Agent(calls_then_reply(), capabilities=[capability]).run('c')
+
+    async def test_popups_of_the_run_are_closed_with_its_tab(self, chrome: FakeChrome, tmp_path: Path):
+        """A popup outlives its opener's connection, so the run closes the pages its tab opened."""
+
+        def popup(target_id: str, opener: str) -> dict[str, object]:
+            info = {'targetId': target_id, 'type': 'page', 'openerId': opener}
+            params = {'sessionId': f'popup-{target_id}', 'targetInfo': info, 'waitingForDebugger': True}
+            return {'method': 'Target.attachedToTarget', 'params': params}
+
+        chrome.browser_events = [popup('POPUP', 'TAB-1'), popup('NESTED', 'POPUP'), popup('OTHER', 'PAGE-TARGET')]
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        closed = [params['targetId'] for _, method, params in chrome.received if method == 'Target.closeTarget']
+        assert closed == ['TAB-1', 'NESTED', 'POPUP']
+
+    async def test_a_profile_others_can_write_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Its port file decides which Chrome a run sends commands to, so another user must not be able to plant one."""
+        profile = tmp_path / 'shared'
+        profile.mkdir()
+        profile.chmod(0o777)
+        with pytest.raises(RuntimeError, match='owned by another user or writable by others'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
+
+    async def test_a_profile_another_user_owns_is_refused(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        profile.mkdir(mode=0o700)
+        monkeypatch.setattr(os, 'getuid', lambda: profile.stat().st_uid + 1)
+        with pytest.raises(RuntimeError, match='owned by another user or writable by others'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_profile_under_a_directory_others_can_change_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Another user who can rename entries above the profile could swap it for their own."""
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        (shared / 'profile').mkdir(mode=0o700)
+        with pytest.raises(RuntimeError, match='can be changed by another user'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'profile')]).run('hi')
+        shared.chmod(0o1777)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'profile')]).run('hi')
+
+    async def test_a_launch_handed_over_to_another_chrome_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """The port file is then the other Chrome's, so this launch's settings must not be recorded for it."""
+        chrome.browser_pid = 4321
+        with pytest.raises(RuntimeError, match='Another Chrome took over the profile'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert (tmp_path / 'profile' / 'pydantic-ai-cdp-browser.json').read_text() == '{}'
+        # The other Chrome is left running: only the process this launch started is stopped.
+        assert 'Browser.close' not in commands(chrome, None)
+
+    async def test_a_profile_under_a_directory_another_user_owns_is_refused(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A directory's owner can rename entries in it whatever its mode, so it could swap the profile."""
+        profile = tmp_path / 'profile'
+        profile.mkdir(mode=0o700)
+        uid = profile.stat().st_uid
+        real_stat = Path.stat
+
+        def stat_as_other_owner(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            info = real_stat(path, follow_symlinks=follow_symlinks)
+            if path == tmp_path:
+                return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, uid + 1, *info[5:]))
+            return info
+
+        monkeypatch.setattr(Path, 'stat', stat_as_other_owner)
+        with pytest.raises(RuntimeError, match='can be changed by another user'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_new_profile_under_a_directory_others_can_change_is_refused(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        with pytest.raises(RuntimeError, match='can be changed by another user'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'new')]).run('hi')
+        assert chrome.launches == []
+
+    @pytest.mark.parametrize('reused_by_another_user', [False, True])
+    async def test_a_chrome_whose_launching_process_ended_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reused_by_another_user: bool
+    ):
+        """Its WebSocket proxy and download denial ended with that process, so attaching would run without them."""
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        # Above Linux's largest process id, so no process has it.
+        monkeypatch.setattr(os, 'getpid', lambda: 2**22 + 1)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        monkeypatch.undo()
+        if reused_by_another_user:
+            # The launcher's id now belongs to another user's process, which `os.kill` may not signal.
+            def probe(pid: int, sig: int) -> None:
+                raise PermissionError
+
+            monkeypatch.setattr(os, 'kill', probe)
+        with pytest.raises(
+            RuntimeError, match=r'Chrome \(PID \d+\) on .* was started by a `CDPBrowser` run that has ended'
+        ):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_chrome_whose_launching_run_in_this_process_ended_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        with pytest.raises(RuntimeError, match='was started by a `CDPBrowser` run that has ended'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='`os.kill` cannot probe a process there')
+    async def test_a_run_attaches_to_a_chrome_another_running_process_launched(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        """That process keeps its Chrome, so the run closes only its own tab."""
+        launching, profile = tmp_path / 'launching', claimed_profile(tmp_path / 'shared')
+        async with launched(CDPBrowser(user_data_dir=launching, session_scope='agent')):
+            shutil.copy(launching / 'DevToolsActivePort', profile)
+            record = json.loads((launching / 'pydantic-ai-cdp-browser.json').read_text())
+            record['launcher'] = os.getppid()
+            (profile / 'pydantic-ai-cdp-browser.json').write_text(json.dumps(record))
+            chrome.received.clear()
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+            assert commands(chrome, None) == snapshot(
+                ['Target.createTarget', 'Target.setAutoAttach', 'Target.closeTarget']
+            )
+
+    async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        profile = tmp_path / 'profile'
+        profile.mkdir()
+        outside = tmp_path / 'outside.txt'
+        outside.write_text('untouched')
+        (profile / 'pydantic-ai-cdp-browser.json').symlink_to(outside)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert outside.read_text() == 'untouched'
+        record = profile / 'pydantic-ai-cdp-browser.json'
+        assert not record.is_symlink()
+        saved = json.loads(record.read_text())
+        assert sorted(saved) == ['devtools', 'launcher', 'owner'] and saved['launcher'] == os.getpid()
+
+    async def test_the_launch_record_keeps_a_digest_of_extra_args(self, chrome: FakeChrome, tmp_path: Path):
+        """A flag's value can be a secret, so the record, which outlives the run, does not hold the flags."""
+        profile = tmp_path / 'profile'
+        capability = CDPBrowser(user_data_dir=profile, extra_args=['--oauth2-client-secret=hunter2'])
+        await Agent(calls_then_reply(), capabilities=[capability]).run('hi')
+        record = (profile / 'pydantic-ai-cdp-browser.json').read_text()
+        assert 'hunter2' not in record
+        digest = hashlib.sha256(json.dumps(['--oauth2-client-secret=hunter2']).encode()).hexdigest()
+        assert json.loads(json.loads(record)['owner'])['extra_args'] == digest
+
+    def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-features, --proxy-server'):
+            CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --incognito, --no-sandbox'):
+            CDPBrowser(extra_args=['--incognito', '--No-Sandbox '])
+        with pytest.raises(UserError, match=r'item 1 is not one') as error:
+            CDPBrowser(extra_args=['--lang=en', 'https://internal.example/?token=secret'])
+        assert 'secret' not in str(error.value)
+        with pytest.raises(UserError, match=r'item 0, 2 is not one'):
+            CDPBrowser(extra_args=['--', '--lang=en', '--=x', '--window-size=1280,900'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-seccomp-filter-sandbox'):
+            CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-extensions-except, --load-extension'):
+            CDPBrowser(extra_args=['--load-extension=/x', '--disable-extensions-except=/x'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disk-cache-dir'):
+            CDPBrowser(extra_args=['--disk-cache-dir=/tmp/shared'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --single-process'):
+            CDPBrowser(extra_args=['--single-process'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --profile-directory'):
+            CDPBrowser(extra_args=['--profile-directory=Work'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --enable-quic, --origin-to-force-quic-on'):
+            CDPBrowser(extra_args=['--enable-quic', '--origin-to-force-quic-on=example.com:443'])
+
+    async def test_a_headless_run_does_not_attach_to_a_headed_chrome(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, headless=False, session_scope='agent')):
+            with pytest.raises(RuntimeError, match='did not start with these settings'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    def test_from_spec_takes_a_profile_and_extra_args(self):
+        capability = CDPBrowser[None].from_spec(user_data_dir='~/profile', extra_args=['--lang=en'])
+        assert (capability.user_data_dir, capability.extra_args) == (Path('~/profile'), ('--lang=en',))
+        assert CDPBrowser(user_data_dir='~/p') == CDPBrowser(user_data_dir=Path('~/p'))
+        assert CDPBrowser[None].from_spec().extra_args == ()
+        assert CDPBrowser(extra_args=['--lang=en']) == CDPBrowser(extra_args=('--lang=en',))
+
+
+@pytest.mark.parametrize(
+    ('method', 'params', 'outside'),
+    [
+        pytest.param('Runtime.evaluate', {'files': ['/x']}, False, id='not_an_upload'),
+        pytest.param('DOM.setFileInputFiles', None, False, id='no_params'),
+        pytest.param('DOM.setFileInputFiles', {'files': '/x'}, False, id='files_not_a_list'),
+        pytest.param('Input.dispatchDragEvent', {'data': None}, False, id='no_drag_data'),
+        pytest.param('Input.dispatchDragEvent', None, False, id='no_drag_params'),
+        pytest.param('Input.dispatchDragEvent', {'data': {'files': ['/x']}}, True, id='drop'),
+        pytest.param('Page.setInterceptFileChooserDialog', {'files': ['/x']}, False, id='chooser'),
+    ],
+)
+async def test_uploads_outside_params(tmp_path: Path, method: str, params: JsonValue, outside: bool):
+    secret = str(tmp_path / 'x')
+    params = json.loads(json.dumps(params).replace('"/x"', json.dumps(secret)))
+    if method == 'Input.dispatchDragEvent' and isinstance(params, dict) and isinstance(params['data'], dict):
+        # Code Mode can pass a non-string key, which `json.dumps` sends as a string.
+        params['data'] = {**params['data'], 0: None}  # pyright: ignore[reportArgumentType]
+    result = await uploads_outside(method, params, root=tmp_path / 'root')
+    assert [u.written for u in result] == ([secret] if outside else [])
+
+
+async def test_uploads_outside(tmp_path: Path):
+    root, secret = tmp_path / 'root', tmp_path / 'secret'
+    root.mkdir()
+    secret.write_text('key')
+    (root / 'cover.png').write_text('png')
+    (root / 'link').symlink_to(secret)
+    network = ['//server/share/a', '\\\\server\\share\\a', '/\\server\\share\\a', '\\/server/share/a']
+    files = [str(root / 'cover.png'), str(root / 'link'), str(secret), *network]
+    outside = await uploads_outside('DOM.setFileInputFiles', {'files': files}, root=root)
+    assert outside == [
+        *(OutsideUpload(file, None) for file in network),
+        OutsideUpload(str(root / 'link'), secret.resolve()),
+        OutsideUpload(str(secret), secret.resolve()),
+    ]
+    # Code Mode passes a tuple, which Chrome receives as a JSON array.
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': (str(secret),)}, root=root) == [
+        OutsideUpload(str(secret), secret.resolve())
+    ]
+    # Params `json.dumps` can't send never reach Chrome.
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [str(secret)], 'x': object()}, root=root) == []
+    assert await uploads_outside('Runtime.evaluate', {'files': [str(secret)]}, root=root) == []
+    with pytest.raises(ModelRetry, match='by absolute path'):
+        await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)
+    with pytest.raises(ModelRetry, match='NUL'):
+        await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root=root)

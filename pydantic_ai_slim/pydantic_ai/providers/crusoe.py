@@ -63,12 +63,18 @@ class CrusoeProvider(_OpenAISDKProvider):
         }
 
         profile = None
+        route_profile = None
 
         model_name = model_name.lower()
         if '/' in model_name:
             vendor, model_name = model_name.split('/', 1)
             if vendor in vendor_to_profile:
                 profile = vendor_to_profile[vendor](model_name)
+            if vendor == 'qwen':
+                # Qwen's chat template takes a system message only at index 0, so Crusoe rejects a second leading
+                # one with "System message must be at the beginning."
+                # See https://github.com/pydantic/pydantic-ai/issues/15376.
+                route_profile = OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False)
 
         # `json_schema_transformer` is a fallback (the model family's profile wins if it sets one), as
         # `CrusoeProvider` is always used with `OpenAIChatModel`, which used to unconditionally use
@@ -79,6 +85,7 @@ class CrusoeProvider(_OpenAISDKProvider):
             OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
             profile,
             ModelProfile(supports_json_schema_output=True, supports_json_object_output=True),
+            route_profile,
             special_token_route_profile('crusoe', model_name),
         )
 

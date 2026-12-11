@@ -272,6 +272,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     _supported_media_types = {'audio': frozenset({'audio/wav', 'audio/mpeg'})}
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -355,9 +356,22 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         with a 400 (verified live on every GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 model), while the Responses API on the same
         models accepts it, and the providers declare their tiers per model rather than per API.
 
-        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
+        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule. On
+        `OpenAIProvider`, documents are narrowed to PDF and text types, which Chat Completions accepts.
         """
         profile = merge_profile(profile, ModelProfile(supports_compaction_on_demand=False))
+        if self._provider.name == 'openai':
+            # OpenAI's Chat Completions takes PDF as its only `file` type, answering Word, Excel and PowerPoint with a 400,
+            # where the Responses API reads them (`tests/models/test_file_format_support.py`). Text documents are
+            # inlined into the prompt, so they stay. Set here so a user's `profile=` can still opt back in.
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            profile = merge_profile(
+                profile,
+                ModelProfile(
+                    supported_document_media_types=document_media_types
+                    & (TEXT_DOCUMENT_MEDIA_TYPES | {'application/pdf'})
+                ),
+            )
         if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
             profile = merge_profile(profile, ModelProfile(deprecation=None))
         retentions = profile.get('supported_cache_retentions', ())
@@ -1517,7 +1531,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     def _is_inlined_as_text(item: BinaryContent) -> bool:
         """Whether `item` is inlined as a text block.
 
-        An `image/*+yaml` type is an image, and a `+yaml` type the OS mime table knows an extension for is a
+        An `image/*+yaml` type is an image, and a `+yaml` type Pydantic AI's media type table has an extension for is a
         document: both keep their own part.
         """
         return _is_text_like_media_type(item.media_type) or (

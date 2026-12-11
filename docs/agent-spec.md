@@ -59,7 +59,7 @@ A provider without a secret argument in the spec still uses its usual environmen
 
 [`Agent.from_file`][pydantic_ai.agent.Agent.from_file] loads a spec from a YAML or JSON file and constructs an agent:
 
-```python {title="from_file_example.py" test="skip"}
+```python {title="from_file_example.py" test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 
 agent = Agent.from_file('agent.yaml')
@@ -95,6 +95,8 @@ Keyword arguments interact with spec fields as follows:
 * **`capabilities`** — merged: spec capabilities come first, then keyword argument capabilities.
 * **`model_settings`** — merged additively: keyword argument settings override matching spec settings.
 * **`output_type`** — takes precedence over `output_schema` from the spec.
+
+[`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] and [`Agent.from_file`][pydantic_ai.agent.Agent.from_file] construct the class they're called on, so calling either on a subclass of [`Agent`][pydantic_ai.agent.Agent] returns an instance of that subclass. Its `__init__` must accept the keyword arguments these methods pass to it, for example by forwarding `**kwargs` to `super().__init__()`, or the call raises `TypeError`.
 
 The spec may omit `model`; it can instead be supplied to `Agent.from_spec` or when running the agent.
 

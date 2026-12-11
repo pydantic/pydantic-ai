@@ -17,9 +17,10 @@ on:
   # The PR's own copy of this file runs. An author with write access may change `.github/`
   # anyway. A GitHub App cannot push `.github/workflows/` without the `workflows` permission,
   # which `pydanty[bot]` lacks, so its branches cannot change this file. A fork can, so the merge
-  # gate is `PR Review Gates`' `Gate: .github changes by a maintainer` status, which default-branch
-  # code computes with the same author rule, and which also checks who pushed each change. Nothing
-  # here checks out or executes PR code: it reads PR metadata via the API.
+  # gate is the `Gate: .github changes by a maintainer` status, which default-branch `PR Review Gates`
+  # code computes with the same author rule and posts as the `pydantic-ai-review-gates` app. The
+  # status also checks who pushed each change. Nothing here checks out or executes PR code: it reads
+  # PR metadata via the API.
   pull_request:
     # `edited` is in the list because it is the only event fired when a PR's BASE branch
     # changes, and the verdict is a diff against that base: without it a green check

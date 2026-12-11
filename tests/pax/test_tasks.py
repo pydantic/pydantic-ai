@@ -581,6 +581,18 @@ async def test_live_partial_tail_is_bounded_without_changing_history() -> None:
     assert not ui.partial_truncated
 
 
+async def test_snapshots_share_history_instead_of_copying_it() -> None:
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    record = task()
+    record.messages = [ModelResponse(parts=[TextPart('settled')])]
+    ui.owner.records[record.id] = record
+    await ui.observe(DelegationTaskEvent(task=record, event=PartStartEvent(index=0, part=TextPart('live'))))
+    (snapshot,) = ui.snapshots()
+    assert snapshot.messages[0] is record.messages[0]
+    assert isinstance(live := snapshot.messages[1], ModelResponse) and live.parts == [TextPart('live')]
+    assert len(record.messages) == 1
+
+
 async def test_main_user_interrupt_marks_foreground_child_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

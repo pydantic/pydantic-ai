@@ -228,6 +228,7 @@ class GroqModel(Model[AsyncGroq]):
     _unsupported_file_inputs = frozenset({'document', 'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -981,11 +982,13 @@ class GroqStreamedResponse(StreamedResponse):
                 tool, self.provider_name, streaming=True, tool_call_id=self._executed_tool_call_id
             )
             if call_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = call_part.tool_call_id
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-call', part=call_part
                 )
             if return_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = None
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-return', part=return_part
@@ -995,6 +998,7 @@ class GroqStreamedResponse(StreamedResponse):
         self, failed_generation: _GroqToolUseFailedGeneration | str
     ) -> Iterator[ModelResponseStreamEvent]:
         if isinstance(failed_generation, _GroqToolUseFailedGeneration):
+            yield from self._parts_manager.release_held_text()
             yield self._parts_manager.handle_tool_call_part(
                 vendor_part_id='tool_use_failed',
                 tool_name=failed_generation.name,

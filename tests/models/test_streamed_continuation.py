@@ -26,6 +26,7 @@ import pytest
 
 from pydantic_ai import Agent, Conversation, capture_run_messages
 from pydantic_ai._agent_graph import _interrupted_stream_response  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._context_size import context_input_tokens, mark_context_input_tokens
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ModelFallback
 from pydantic_ai.capabilities.instrumentation import Instrumentation
@@ -48,8 +49,18 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models._continuation import usage_beyond
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    Model,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
+from pydantic_ai.models._continuation import (
+    _ContinuationStreamedResponse,
+    billed_beyond,
+    usage_beyond,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
@@ -78,6 +89,7 @@ class _StreamSegment:
     input_tokens: int
     output_tokens: int
     cost: Decimal | None = None
+    context_input_tokens: int | None = None
 
 
 @dataclass
@@ -95,6 +107,8 @@ class _ScriptedStreamedResponse(StreamedResponse):
         # reindexable event, mirroring a real provider stream that knows its id from the start.
         self.provider_response_id = segment.provider_response_id
         self.state = segment.state
+        if segment.context_input_tokens is not None:
+            mark_context_input_tokens(self, segment.context_input_tokens)
         self._usage = RequestUsage(
             input_tokens=segment.input_tokens, output_tokens=segment.output_tokens, cost=segment.cost
         )
@@ -1711,6 +1725,74 @@ async def test_resumed_stream_usage_before_its_first_segment_is_zero() -> None:
                 pass
 
     assert run.usage.total_tokens == 14
+
+
+class _ReplayedModel(_ScriptedModel):
+    """Serves each response already complete, as durable execution does."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        yield CompletedStreamedResponse(
+            self._responses.pop(0), model_request_parameters=model_request_parameters, replay_events=True
+        )
+
+
+async def _assert_token_reads_match_the_snapshot(model: Model, **kwargs: Any) -> list[int]:
+    """After every event, what token limits read equals what the full response snapshot holds.
+
+    This reads private state because the claim is that two internal ways of reading it agree.
+    """
+    context_sizes: list[int] = []
+    async with Agent(model).iter(**kwargs) as run:
+        node = run.next_node
+        while not isinstance(node, End):
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for _ in stream:
+                        raw = stream._raw_stream_response  # pyright: ignore[reportPrivateUsage]
+                        assert isinstance(raw, _ContinuationStreamedResponse)
+                        full = raw.get()
+                        assert raw.usage == billed_beyond(full, raw.initial_suspended_response).usage
+                        partless = raw._response_without_parts()  # pyright: ignore[reportPrivateUsage]
+                        assert context_input_tokens(partless) == context_input_tokens(full)
+                        context_sizes.append(context_input_tokens(partless))
+            node = await run.next(node)
+    return context_sizes
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('shape', list(_RESUMED_SHAPES))
+async def test_live_token_reads_match_the_response_snapshot(shape: str, resumed: bool) -> None:
+    first, *rest = _RESUMED_SHAPES[shape][0]
+    model = _ScriptedModel(segments=[replace(first, context_input_tokens=3), *rest])
+    kwargs: dict[str, Any] = {'user_prompt': 'go'}
+    if resumed:
+        kwargs = {'message_history': (await _walk_away())[0]}
+
+    context_sizes = await _assert_token_reads_match_the_snapshot(model, **kwargs)
+
+    # The first segment's mark, not its input tokens, is what was read.
+    assert context_sizes[0] == 3
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+async def test_live_token_reads_of_a_replayed_response_match_its_snapshot(resumed: bool) -> None:
+    response = ModelResponse(parts=[TextPart('a'), TextPart('b')], usage=RequestUsage(input_tokens=9, output_tokens=2))
+    mark_context_input_tokens(response, 4)
+
+    kwargs: dict[str, Any] = {'user_prompt': 'go'}
+    if resumed:
+        kwargs = {'message_history': (await _walk_away())[0]}
+
+    context_sizes = await _assert_token_reads_match_the_snapshot(_ReplayedModel(responses=[response]), **kwargs)
+
+    assert set(context_sizes) == {4}
 
 
 def test_usage_beyond_subtracts_every_counter() -> None:

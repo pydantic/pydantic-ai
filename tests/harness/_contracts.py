@@ -1,7 +1,8 @@
 """What the suites that run the `CONTRACTS` share: every case, which ones a contract applies to, and how one holds.
 
-`tests/harness/test_capability_contracts.py` runs most contracts; the durable ones run in
-`tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal).
+`tests/harness/test_capability_contracts.py` runs most contracts; the durable ones run as `DurableEngineSuite`
+subclasses in `tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py`
+(Temporal).
 """
 
 from __future__ import annotations
@@ -23,15 +24,33 @@ PUBLIC = {**discover_capabilities(CORE_CAPABILITY_PACKAGES), **discover_capabili
 """The public capabilities, which the suites build; a private class only has to say what two of it mean."""
 
 
-def contract_cases(contract: Contract) -> list[ParameterSet]:
-    """The cases `contract` applies to, each whose calls rewrite history marked `moves_cache_prefix`."""
+def contract_cases(contract: Contract, *, runs_calls: bool = False) -> list[ParameterSet]:
+    """The cases `contract` applies to, each whose calls rewrite history marked `moves_cache_prefix`.
+
+    With `runs_calls`, for a contract whose test runs the case's calls, each whose calls launch a Python interpreter is
+    also marked `subprocess`; a test that only builds the case launches none.
+    """
     return [
-        pytest.param(name, marks=pytest.mark.moves_cache_prefix(reason=reason))
-        if case.calls is not None and (reason := case.calls.moves_cache_prefix)
-        else pytest.param(name)
+        pytest.param(name, marks=case_marks(case, runs_calls=runs_calls))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and contract.applies(name, case)
     ]
+
+
+def case_marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
+    """The marks a param that builds `case`'s calls needs, and, with `runs_calls`, one that also runs them.
+
+    Calls that rewrite history are marked `moves_cache_prefix`. Run calls that launch a Python interpreter are marked
+    `subprocess`, conditionally, as a route or engine that refuses them may do so before the process starts.
+    """
+    if case.calls is None:
+        return []
+    marks: list[pytest.MarkDecorator] = []
+    if reason := case.moves_cache_prefix:
+        marks.append(pytest.mark.moves_cache_prefix(reason=reason))
+    if runs_calls and (reason := case.launches_python):
+        marks.append(pytest.mark.subprocess(reason=reason, conditional=True))
+    return marks
 
 
 def assert_holds(contract: Contract, name: str, breaks: Sequence[str]) -> None:

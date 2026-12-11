@@ -205,6 +205,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
     _unsupported_file_inputs = frozenset({'document', 'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset(
         {'extra_headers', 'max_retries', 'parallel_tool_calls', 'service_tier', 'timeout', 'top_k'}

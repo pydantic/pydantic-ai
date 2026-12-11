@@ -174,7 +174,7 @@ agent = Agent('{{ anthropic:large }}', capabilities=[DaytonaSandbox(), Coder(), 
 
 A sandbox you don't delete keeps its disk, and a later run starts it again:
 
-- A container sandbox is stopped after 15 idle minutes and archived after 7 days. Set `auto_stop_interval=` in minutes to change the idle time, or `0` to keep it running.
+- A container sandbox is stopped after 15 idle minutes and archived after 7 days. Set `idle_timeout=` in seconds, a multiple of 60, to change the idle time, or `0` to keep it running.
 - A sandbox from a VM snapshot is paused after 60 idle minutes instead, and is never archived.
 
 ### Find a lost sandbox
@@ -190,7 +190,7 @@ Then delete it: `await DaytonaSandbox().destroy(WorkspaceRef(provider='daytona',
 
 Pass `secrets` to give a new sandbox Daytona [Secrets](https://www.daytona.io/docs/en/secrets), as a map from environment variable name to Secret name. The variable holds a placeholder, and Daytona swaps in the real value as requests leave for the Secret's `hosts`. Create the Secret once, then use it:
 
-```python {test="skip"}
+```python
 from daytona import AsyncDaytona, CreateSecretParams
 
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
@@ -228,7 +228,7 @@ git config --global credential.https://github.com.helper '!f() { echo username=x
 | --- | --- |
 | `client` | A `daytona.AsyncDaytona` to share across runs on one event loop, or to configure its API URL or target. Default: `None`, a client each run opens from `DAYTONA_API_KEY` and closes when it ends. You close a client you pass. |
 | `snapshot` | Daytona snapshot a new sandbox starts from. Default: `None`, Daytona's default. An unknown snapshot fails on first use. |
-| `auto_stop_interval` | Idle minutes before Daytona stops a new sandbox. `0` disables it. Default: `None`, Daytona's default of 15 minutes for a container. A VM pauses after 60 minutes instead. |
+| `idle_timeout` | Idle seconds, a whole number of minutes, before Daytona stops a new sandbox. `auto_stop_interval`, in minutes, is its deprecated form and still works, with a warning: `auto_stop_interval=30` is `idle_timeout=1800`. `0` disables it. Default: `None`, Daytona's default of 15 minutes for a container. A VM pauses after 60 minutes instead. |
 | `allow_internet_access` | Whether a new sandbox can reach the internet. Default: `True`. `False` blocks everything only for Tier 3 and 4 organizations. Lower tiers can still reach package registries, GitHub and AI APIs, so `False` doesn't stop data leaving the sandbox there. See [Daytona's network limits](https://www.daytona.io/docs/en/network-limits/). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, `/home/daytona`. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |

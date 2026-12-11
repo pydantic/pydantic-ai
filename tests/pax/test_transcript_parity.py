@@ -16,9 +16,10 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, ToolReturn, UserPromptPart
 from pydantic_ai.models.function import (
     AgentInfo,
+    BuiltinToolCallsReturns,
     DeltaThinkingCalls,
     DeltaThinkingPart,
     DeltaToolCall,
@@ -83,6 +84,7 @@ COMPARED: dict[str, Compared] = {
     'name': Compared('the tool the card names'),
     'args': Compared('the arguments the card shows'),
     'state': Compared("the card's outcome"),
+    'exit_code': Compared("a `shell` command's exit code, saved in its return metadata"),
     'diffs': Compared(
         "by each file's changed lines: a saved edit does not say where in the file it was, so a reload gives each"
         ' replacement an unnumbered hunk of its own'
@@ -93,10 +95,6 @@ COMPARED: dict[str, Compared] = {
 }
 KNOWN_LIVE_ONLY: dict[str, LiveOnly] = {
     'output': LiveOnly("a shell command's printout as it ran; the saved result holds what the model got back"),
-    'exit_code': LiveOnly(
-        "a `shell` command's exit code; the saved history keeps it only inside the result's text, which another tool"
-        ' named `shell` can imitate'
-    ),
     'calls': LiveOnly("the tools a `run_code` cell called from its sandbox; the saved history holds the cell's result"),
     'diffs': LiveOnly(
         'the saved history holds no file content from before a write, so a reload cannot rebuild its diff',
@@ -149,16 +147,21 @@ CELL = "await lookup(query='y')\nawait shell(command='echo sub')\n"
 
 async def turns(
     messages: list[ModelMessage], info: AgentInfo
-) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls | BuiltinToolCallsReturns]:
     last = messages[-1].parts[-1]
     if isinstance(last, UserPromptPart) and last.content == TOOLS:
         yield {0: DeltaThinkingPart(content='Planning')}
         yield {0: DeltaThinkingPart(content=' the edits.')}
+        yield {
+            10: NativeToolCallPart('web_search', {'query': 'x'}, 'search', provider_name='test'),
+            11: NativeToolReturnPart('web_search', [{'url': 'https://example.com/'}], 'search', provider_name='test'),
+        }
         yield 'Looking '
         yield 'around.'
         calls: list[tuple[str, JsonValue]] = [
             ('lookup', {'query': 'x'}),
             ('broken', {}),
+            ('run_tests', {}),
             *[('edit_file', {'path': path, **args}) for path, args in EDITS.items()],
             ('write_file', {'path': 'new.py', 'content': 'new\n'}),
             ('shell', {'command': 'echo hi'}),
@@ -255,6 +258,11 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         """A tool that asks the model to try again."""
         raise ModelRetry('try again')
 
+    @agent.tool_plain
+    def run_tests() -> ToolReturn[str]:
+        """A non-shell tool that reports an exit code in metadata."""
+        return ToolReturn('1 failed', metadata={'exit_code': 2})
+
     web_ = make_web(agent)
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
     with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
@@ -280,6 +288,7 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     )
     live = live_transcript(messages)
     reload = snapshot.items
+    assert any(isinstance(entry, Item) and entry.name == 'web_search (test)' for entry in reload)
     missing_kinds = set(get_args(ItemKind)) - {entry.kind for entry in reload if isinstance(entry, Item)}
     assert not missing_kinds, f'the reload shows no {sorted(missing_kinds)} item: make `turns` produce one'
     [entry_types] = get_args(get_type_hints(history_entries)['return'])
