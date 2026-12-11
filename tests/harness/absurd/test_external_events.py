@@ -336,7 +336,9 @@ class _StartsBackgroundWork(AbstractCapability[None]):
 async def test_background_work_across_the_wait_is_refused(absurd: AsyncAbsurd) -> None:
     """Waiting suspends the task by ending the run, so no work can keep running alongside it across the wait.
 
-    `ctx.in_flight` refuses the work with a `UserError` before the run reaches the wait, so no token is handed out.
+    This pins the documented refusal of a wait combined with background work. The `UserError` from `ctx.in_flight`
+    comes before the run reaches the wait, so no token is handed out and no approver is asked about a run that then
+    fails.
     """
     records = _Records()
     agent = _agent(records)

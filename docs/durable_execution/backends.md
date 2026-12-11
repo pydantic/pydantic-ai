@@ -389,8 +389,8 @@ encodes the workflow ID and an event key, calls `ask` in a local activity, or, w
 [DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
 does the same with steps and a DBOS message.
 
-An engine that installs its waiter around `super().wrap_run(...)` itself, as this page described
-before `external_event_waiter()` existed, still waits through it, but
+An engine that installs its waiter itself with `external_event_scope` around
+`super().wrap_run(...)` still waits through it, but
 `ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
 `external_event_waiter()` instead.
 
