@@ -2,6 +2,7 @@
 
 import gc
 import io
+import re
 import weakref
 from collections import deque
 from collections.abc import Iterable
@@ -22,6 +23,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     TranscriptBuffer,
     TranscriptDecoder,
     render_ansi,
+    replay_osc,
     style_prefix,
 )
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
@@ -101,6 +103,9 @@ def test_hyperlinks_survive_wrapping_and_replay(*, terminator: str, split: bool)
 
 @pytest.mark.parametrize('payload', ['52;c;Y2xpcGJvYXJk', '0;title', '8;malformed', '8;;https://bad\x01url'])
 def test_replay_drops_other_or_malformed_osc(*, payload: str) -> None:
+    match = re.fullmatch(r'\x1b\]([^\x07\x1b]*)\x1b\\', f'\x1b]{payload}\x1b\\')
+    assert match is not None
+    assert replay_osc(match) == ''
     buffer = TranscriptBuffer()
     buffer.write(f'before\x1b]{payload}\x1b\\after')
     snapshot = buffer.frame(width=80, height=10)
