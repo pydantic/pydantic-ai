@@ -16,6 +16,7 @@ from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -901,7 +902,13 @@ async def test_turn_drains_accepted_steering_before_finishing(
     transcript = StringIO()
     shell = _headless_shell(Agent(TestModel(custom_output_text='answer')), tmp_path, transcript)
 
-    async def prompt(text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[str]:
+    async def prompt(
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent] = (),
+        model: str | None = None,
+        model_settings: ModelSettings | None = None,
+    ) -> AgentRunResult[str]:
         tool_started.set()
         await model_release.wait()
         model_done.set()

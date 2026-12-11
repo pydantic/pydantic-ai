@@ -64,6 +64,7 @@ from pydantic_ai import (
     RunTimedOut,
     TextPart,
     TextPartDelta,
+    Tool,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
@@ -109,6 +110,7 @@ from pydantic_ai.durable_exec._toolset import (
     DurableDynamicToolset,
     DurableFunctionToolset,
     DurableMCPToolset,
+    tool_def_fingerprint,
     wrap_tool_call_result,
 )
 from pydantic_ai.exceptions import (
@@ -793,6 +795,74 @@ async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(wher
     else:
         with pytest.raises(UserError, match='cannot be called from a tool that runs as a durable step or task'):
             await run_durable_agent()
+
+
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_prefect_durability_refuses_dynamic_tool_rebuilt_differently_in_task(
+    rebuilt: str, difference: str
+) -> None:
+    """A tool the factory rebuilds differently in the call task is refused, not run under the dispatched definition.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool:
+    one that requires approval the run never asked for, or one that takes other arguments.
+    """
+    ran: list[str] = []
+
+    async def preview(amount: int) -> str:
+        ran.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        ran.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        ran.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(model),
+        name=f'prefect_durability_rebuilt_tool_{rebuilt}',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[PrefectDurability()],
+    )
+
+    @flow(name=f'test_prefect_durability_rebuilt_tool_{rebuilt}')
+    async def run_durable_agent() -> str:
+        return (await agent.run('go')).output
+
+    with pytest.raises(UserError) as exc_info:
+        await run_durable_agent()
+    assert str(exc_info.value) == (
+        "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+        'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
+    assert ran == []
 
 
 class Deps(BaseModel):
@@ -3435,6 +3505,43 @@ async def test_cache_policy_forks_identically_defined_tools_from_different_tools
         )
 
     assert key_for(alpha) != key_for(beta)
+
+
+def test_dynamic_tool_cache_identity_leaves_out_the_discovered_fingerprint() -> None:
+    """A dynamic tool call keys the same with or without the fingerprint of its discovered definition.
+
+    The task key is computed from the call's cache identity, which projects its name, arguments, run context and
+    definition but not the fingerprint: that is derived from the tool the call was dispatched for, so it says nothing a
+    result depends on, and a call recorded before it existed keeps its key.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
+    """
+    cache_policy = PrefectAgentInputs()
+    identity = _DynamicCallToolCacheIdentity()
+    mock_task_ctx = MagicMock()
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = ToolDefinition(name='search')
+
+    def projection(discovered_fingerprint: str | None) -> tuple[object, ...]:
+        params = DynamicToolsetCallToolParams(
+            'search',
+            tool_args={'query': 'x'},
+            ctx=ctx,
+            tool_def=tool_def,
+            discovered_fingerprint=discovered_fingerprint,
+        )
+        return identity.project(params)
+
+    with_fingerprint = projection(tool_def_fingerprint(tool_def))
+    without_fingerprint = projection(None)
+    assert with_fingerprint == without_fingerprint
+
+    def key_for(logical_inputs: tuple[object, ...]) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'logical_inputs': logical_inputs}, flow_parameters={}
+        )
+
+    assert key_for(with_fingerprint) == key_for(without_fingerprint)
 
 
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():
