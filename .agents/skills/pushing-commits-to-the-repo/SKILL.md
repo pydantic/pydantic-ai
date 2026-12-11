@@ -537,7 +537,7 @@ if the head changes, capture the new SHA and restart the loop.
    Recommend yes.
 3. **Meet the merge bar on the captured SHA.**
    Check it with [`pr-readiness`](pr-readiness), always `main`'s copy, never the one in the PR's checkout, which a
-   contributor could change: `git fetch -q origin main && git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>`.
+   contributor could change: `(git fetch -q upstream main || git fetch -q origin main) && git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>`.
    Run `ack` the same way.
    It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
    It names each blocker it finds; its docstring is the one list of what it checks. On a `size: S` PR a missing

@@ -11,7 +11,8 @@ With `--cache DIR`, it reads `DIR/<pr>.json`, written by a poller as this script
 that the live head still matches: a moved head is reported as STALE. It reads GitHub afresh before reporting READY.
 
 Run `main`'s copy, not one from a PR's checkout:
-    git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>
+    (git fetch -q upstream main || git fetch -q origin main) &&
+        git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>
 
 The verdict follows the merge bar in `SKILL.md`, and this is the one list of what it checks:
 - the PR is not a draft, has no merge conflict (and GitHub has finished computing that), and targets the default branch;
@@ -203,17 +204,26 @@ def required_contexts(owner: str, name: str, branch: str) -> dict[str, int | Non
 
 
 def verified_run(repo: str, run_id: str, head: str) -> bool:
-    """Whether a douwebot receipt points at a successful PR Bots run for `head`, as `review_gates.py` requires."""
+    """Whether a douwebot receipt points at a PR Bots run for `head` that ran and published the review.
+
+    Like `review_gates.py`, it requires the `douwebot` and `Publish douwebot review` jobs to have succeeded: a
+    run for another label succeeds with those jobs skipped, and must not vouch for a review that names it.
+    """
     try:
         run = json.loads(gh('api', f'repos/{repo}/actions/runs/{run_id}'))
+        if not (
+            run.get('path') == DOUWEBOT_WORKFLOW
+            and run.get('event') in ('pull_request', 'pull_request_target')
+            and run.get('name') == 'PR Bots'
+            and run.get('head_sha') == head
+            and run.get('conclusion') == 'success'
+        ):
+            return False
+        pages = json.loads(gh('api', '--paginate', '--slurp', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100'))
     except (GhError, ValueError):
         return False
-    return (
-        run.get('path') == DOUWEBOT_WORKFLOW
-        and run.get('event') in ('pull_request', 'pull_request_target')
-        and run.get('head_sha') == head
-        and run.get('conclusion') == 'success'
-    )
+    jobs = {job.get('name'): job.get('conclusion') for page in pages for job in page.get('jobs', [])}
+    return jobs.get('douwebot') == 'success' and jobs.get('Publish douwebot review') == 'success'
 
 
 def snapshot(repo: str, number: int) -> dict[str, Any]:

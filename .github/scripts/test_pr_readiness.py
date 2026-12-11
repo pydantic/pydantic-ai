@@ -412,6 +412,7 @@ class FakeGh:
         self.calls: list[tuple[str, ...]] = []
         self.heads: list[str] = []
         self.run_conclusion = 'success'
+        self.douwebot_job = 'success'
 
     def __call__(self, *args: str) -> str:
         self.calls.append(args)
@@ -447,8 +448,11 @@ class FakeGh:
         if args[1].endswith('/pulls/7'):
             return self.heads.pop(0) if self.heads else HEAD + '\n'
         if args[1] == 'repos/o/r/actions/runs/7':
-            return json.dumps({'path': '.github/workflows/bots.yml', 'event': 'pull_request', 'head_sha': HEAD,
-                               'conclusion': self.run_conclusion})  # fmt: skip
+            return json.dumps({'path': '.github/workflows/bots.yml', 'event': 'pull_request', 'name': 'PR Bots',
+                               'head_sha': HEAD, 'conclusion': self.run_conclusion})  # fmt: skip
+        if args[1:4] == ('--paginate', '--slurp', 'repos/o/r/actions/runs/7/jobs?per_page=100'):
+            return json.dumps([{'jobs': [{'name': 'douwebot', 'conclusion': self.douwebot_job}]},
+                               {'jobs': [{'name': 'Publish douwebot review', 'conclusion': 'success'}]}])  # fmt: skip
         raise AssertionError(args)
 
 
@@ -469,6 +473,10 @@ def test_the_live_read_pages_through_every_list(monkeypatch: pytest.MonkeyPatch,
     fake.run_conclusion = 'failure'
     assert pr_readiness.snapshot('o/r', 7)['verified_runs'] == []
     fake.run_conclusion = 'success'
+    # A run for another label succeeds with the douwebot jobs skipped, and vouches for nothing.
+    fake.douwebot_job = 'skipped'
+    assert pr_readiness.snapshot('o/r', 7)['verified_runs'] == []
+    fake.douwebot_job = 'success'
     assert pr_readiness.main(['-R', 'o/r', '7']) == 0
     assert capsys.readouterr().out.startswith('#7 READY @aaaaaaaaaa; still yours: read the diff yourself')
     assert pr_readiness.main(['-R', 'o/r', '--json', '--full', '7']) == 0
