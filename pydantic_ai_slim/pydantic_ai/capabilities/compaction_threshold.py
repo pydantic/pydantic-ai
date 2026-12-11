@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from .abstract import AbstractCapability
+from .abstract import AbstractCapability, DeferLoading
 
 __all__ = ('CompactionThreshold',)
 
@@ -137,7 +137,7 @@ class CompactionThreshold(AbstractCapability[Any]):
         *,
         id: str | None = _DEFAULT_ID,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         fraction: float | None = None,
         tokens: int | None = None,
         context_window: int | None = None,
