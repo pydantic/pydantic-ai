@@ -271,8 +271,8 @@ The guard sits in Chrome itself. Every target Chrome opens, the tab and its out-
 workers, is held until CDP's `Fetch` interception is on for it, and each request it makes is paused until the
 policy allows or refuses it. That covers navigations a page script starts and requests the page makes on its own,
 not only `Page.navigate`. Opening a URL the policy refuses returns the policy's refusal; other requests it
-refuses, such as a redirect, fail with `net::ERR_BLOCKED_BY_CLIENT`. Pages cannot register service workers. A target
-whose requests cannot be intercepted is never resumed, so it makes none.
+refuses, such as a redirect or a page script's navigation, fail with `net::ERR_BLOCKED_BY_CLIENT`. Pages cannot register
+service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 
 With the private-address block on, Chrome also sends its `http` and `https` connections through a local SOCKS5
 proxy, so it does not resolve names itself. The proxy resolves each name, reusing the answer the guard looked up,

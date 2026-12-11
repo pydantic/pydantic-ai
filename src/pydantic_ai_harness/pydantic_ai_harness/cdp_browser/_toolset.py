@@ -269,7 +269,7 @@ returning the whole HTML. Prefer one JavaScript expression that returns structur
 so if what you need is missing, wait briefly and evaluate again.
 
 `Page.captureScreenshot` returns the image itself. Page dialogs (`alert`, `confirm`, `prompt`) are dismissed.
-{reach}: {hosts}. Opening a URL the policy refuses returns the policy's refusal; other requests it refuses, such as a redirect, fail with `net::ERR_BLOCKED_BY_CLIENT`.\
+{reach}: {hosts}. Opening a URL the policy refuses returns the policy's refusal; other requests it refuses, such as a redirect or a page script's navigation, fail with `net::ERR_BLOCKED_BY_CLIENT`.\
 """
 
 DRIVE_INSTRUCTIONS = """
