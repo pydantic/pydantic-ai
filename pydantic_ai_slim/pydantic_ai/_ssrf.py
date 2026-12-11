@@ -12,7 +12,7 @@ import socket
 import zlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import ParseResult, unquote, urljoin, urlparse, urlunparse
 
 import httpx2
 
@@ -218,7 +218,11 @@ class ResolvedUrl:
     """Result of URL validation and DNS resolution."""
 
     resolved_ip: str
-    """The resolved IP address to connect to."""
+    """The resolved IP address to connect to, with an IPv6 zone identifier in the spelling `socket` reads.
+
+    A URL writes a zone identifier as `%25zone` (RFC 6874) and the socket layer reads the digits after a bare
+    `%` as the zone, so this holds `fe80::1%1` for `http://[fe80::1%251]/`. `hostname` keeps the URL's spelling.
+    """
 
     hostname: str
     """The original hostname (used for Host header)."""
@@ -397,13 +401,14 @@ def _normalized_host(host: str) -> str:
     before an exact-match comparison. Leaving the root label in would also bypass the
     allow/blocklists and skip the IP-literal fast path (e.g. `169.254.169.254.`).
 
-    Case is deliberately left alone here. `urlparse` has already lowercased a URL's host, and
-    the one part it leaves cased is an IPv6 zone identifier, which names an interface and *is*
-    case-sensitive (`if_nametoindex('ETH0')` is not `if_nametoindex('eth0')`) — so lowercasing
-    here would change which interface a `fe80::1%25ETH0` request goes out of. Entries are
-    case-folded in `_domain_key` instead, where the result is only ever compared, never dialed.
+    Case and any IPv6 zone identifier after `%` are deliberately left alone here. `urlparse` has
+    already lowercased a URL's host, and the part it leaves cased is an IPv6 zone identifier, which
+    names an interface and *is* case-sensitive (`if_nametoindex('ETH0')` is not `if_nametoindex('eth0')`)
+    and may itself end in `.` — so only the address before `%` is stripped. Entries are case-folded in
+    `_domain_key` instead, where the result is only ever compared, never dialed.
     """
-    return host.rstrip('.')
+    address, separator, zone = host.partition('%')
+    return f'{address.rstrip(".")}{separator}{zone}'
 
 
 def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
@@ -430,14 +435,30 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
     default_port = 443 if is_https else 80
     port = parsed.port or default_port
 
-    # Reconstruct path with query string
+    return hostname, _path_with_params(parsed), port, is_https
+
+
+def _path_with_params(parsed: ParseResult) -> str:
+    """Rebuild the path a request names, with the `;params` segment `urlparse` split off it, and its query and fragment."""
     path = parsed.path or '/'
+    if parsed.params:
+        path = f'{path};{parsed.params}'
     if parsed.query:
         path = f'{path}?{parsed.query}'
     if parsed.fragment:
         path = f'{path}#{parsed.fragment}'
+    return path
 
-    return hostname, path, port, is_https
+
+def _decode_zone_id(host: str) -> str:
+    """Decode an IPv6 zone identifier from its URL form to the form the socket layer takes.
+
+    RFC 6874 spells the `%` separating a zone identifier from an address as `%25`, so a URL names zone 1 as
+    `http://[fe80::1%251]/`. `socket` and `ipaddress` read the digits after a literal `%` as the zone, so passing
+    the URL's spelling on would connect out of interface 251 instead.
+    """
+    address, separator, zone = host.partition('%25')
+    return f'{address}%{unquote(zone)}' if separator else host
 
 
 def _build_url(resolved: ResolvedUrl, host: str) -> str:
@@ -489,7 +510,7 @@ async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
     # Check if hostname is already an IP address
     try:
         # Handle IPv6 addresses in brackets
-        ip_str = hostname.strip('[]')
+        ip_str = _decode_zone_id(hostname.strip('[]'))
         ipaddress.ip_address(ip_str)
         ips = [ip_str]
     except ValueError:
@@ -523,6 +544,11 @@ async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
 def resolve_redirect_url(current_url: str, location: str) -> str:
     """Resolve a redirect location against the current URL.
 
+    Reference resolution is `urljoin`'s, so every `Location` form RFC 3986 section 5 defines lands where it
+    says: an absolute URL replaces the whole thing, a network-path reference (`//other.example/path`) keeps
+    only the scheme, an absolute or relative path keeps the authority, and a query-only (`?page=2`) or
+    fragment-only (`#section`) reference keeps the current path and the parts it does not restate.
+
     Args:
         current_url: The URL that returned the redirect.
         location: The Location header value (absolute or relative).
@@ -530,34 +556,7 @@ def resolve_redirect_url(current_url: str, location: str) -> str:
     Returns:
         The absolute URL to follow.
     """
-    parsed_location = urlparse(location)
-
-    # Check if it's an absolute URL (has scheme) or protocol-relative URL (has netloc but no scheme)
-    if parsed_location.scheme:
-        return location
-    if parsed_location.netloc:
-        # Protocol-relative URL (e.g., "//example.com/path") - use current scheme
-        parsed_current = urlparse(current_url)
-        return urlunparse(
-            (
-                parsed_current.scheme,
-                parsed_location.netloc,
-                parsed_location.path,
-                '',
-                parsed_location.query,
-                parsed_location.fragment,
-            )
-        )
-
-    # Relative URL - resolve against current URL
-    parsed_current = urlparse(current_url)
-    if location.startswith('/'):
-        # Absolute path
-        return urlunparse((parsed_current.scheme, parsed_current.netloc, location, '', '', ''))
-    else:
-        # Relative path
-        base_path = parsed_current.path.rsplit('/', 1)[0]
-        return urlunparse((parsed_current.scheme, parsed_current.netloc, f'{base_path}/{location}', '', '', ''))
+    return urljoin(current_url, location)
 
 
 # Characters the IDNA codec turns into a label separator: the three RFC 3490 section 3.1 forms
@@ -764,9 +763,12 @@ async def safe_download(
 
             # For HTTPS, set sni_hostname so TLS uses the original hostname for SNI
             # and certificate validation, even though we're connecting to the resolved IP.
+            # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names, and `ssl` sends none for an IP address.
+            # A zone-scoped literal such as `fe80::1%eth0` is not one to `ssl`, so it names the address without its zone.
             extensions: dict[str, str] = {}
             if resolved.is_https:
-                extensions['sni_hostname'] = resolved.hostname
+                literal = _parse_ip(_decode_zone_id(resolved.hostname))
+                extensions['sni_hostname'] = resolved.hostname if literal is None else str(literal)
 
             request_headers = _hop_request_headers(effective_headers, resolved, max_bytes)
 

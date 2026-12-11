@@ -7,6 +7,7 @@ import gzip
 import inspect
 import ipaddress
 import re
+import ssl
 import zlib
 from collections.abc import AsyncIterator, Callable
 from importlib.metadata import version
@@ -624,6 +625,14 @@ class TestExtractHostAndPort:
         assert port == 443
         assert is_https is True
 
+    def test_semicolon_parameters_preserved(self) -> None:
+        """A `;params` segment is part of the path, so it has to survive the rebuild of the request path."""
+        hostname, path, port, is_https = extract_host_and_port('https://example.com/path;param?x=1#frag')
+        assert hostname == 'example.com'
+        assert path == '/path;param?x=1#frag'
+        assert port == 443
+        assert is_https is True
+
     def test_empty_path(self) -> None:
         hostname, path, port, is_https = extract_host_and_port('https://example.com')
         assert hostname == 'example.com'
@@ -703,6 +712,22 @@ class TestResolveRedirectUrl:
         """Test that protocol-relative URLs preserve query strings and fragments."""
         result = resolve_redirect_url('https://example.com/path', '//cdn.example.com/file.txt?token=abc#section')
         assert result == 'https://cdn.example.com/file.txt?token=abc#section'
+
+    @pytest.mark.parametrize(
+        ('location', 'expected'),
+        [
+            # A query-only reference replaces the query and keeps the path, rather than the directory index.
+            ('?new=2', 'https://example.com/a/file?new=2'),
+            # A fragment-only reference changes nothing the server sees, so the query has to survive too.
+            ('#section', 'https://example.com/a/file?old=1#section'),
+            # A network-path reference keeps its `;params` segment (RFC 3986 §3.3).
+            ('//other.example/path;param?x=1', 'https://other.example/path;param?x=1'),
+        ],
+        ids=['query-only', 'fragment-only', 'params-preserved'],
+    )
+    def test_relative_reference_keeps_the_parts_it_does_not_restate(self, location: str, expected: str) -> None:
+        """Reference resolution follows RFC 3986 section 5, so a partial reference keeps what it omits."""
+        assert resolve_redirect_url('https://example.com/a/file?old=1', location) == expected
 
 
 class TestResolveHostname:
@@ -812,10 +837,15 @@ class TestValidateAndResolveUrl:
             await validate_and_resolve_url('http://attacker.example.com/path', allow_local=True)
 
     async def test_zone_scoped_link_local_still_reachable_with_allow_local(self) -> None:
-        """A zone is dropped for classification only; the connection still carries it."""
+        """A zone is dropped for classification only, and reaches the socket layer in the spelling it reads.
+
+        A URL writes the zone identifier's `%` as `%25` (RFC 6874), and `socket` reads the digits after a bare
+        `%` as the zone number, so `%251` names zone 1: the connect URL has to say `%1` or the request goes out
+        of interface 251.
+        """
         resolved = await validate_and_resolve_url('http://[fe80::1%251]/status', allow_local=True)
-        assert resolved.resolved_ip == 'fe80::1%251'
-        assert build_url_with_ip(resolved) == 'http://[fe80::1%251]/status'
+        assert resolved.resolved_ip == 'fe80::1%1'
+        assert build_url_with_ip(resolved) == 'http://[fe80::1%1]/status'
 
     async def test_zone_scoped_private_ip_blocked_by_default(self) -> None:
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
@@ -1708,8 +1738,14 @@ class TestSafeDownload:
         [
             ('/new-path/file.txt', 'https://93.184.215.14/new-path/file.txt'),
             ('file2.txt', 'https://93.184.215.14/old-path/file2.txt'),
+            # A query-only or fragment-only reference keeps the current path, rather than resolving to the
+            # directory index (RFC 3986 §5.3).
+            ('?page=2', 'https://93.184.215.14/old-path/file.txt?page=2'),
+            ('#section', 'https://93.184.215.14/old-path/file.txt#section'),
+            # A network-path reference keeps the scheme and its `;params` segment.
+            ('//other.example/path;param?x=1', 'https://93.184.215.14/path;param?x=1'),
         ],
-        ids=['absolute-path', 'relative-path'],
+        ids=['absolute-path', 'relative-path', 'query-only', 'fragment-only', 'network-path-with-params'],
     )
     async def test_relative_redirect_resolved(
         self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, location: str, expected_url: str
@@ -2394,3 +2430,44 @@ class TestDnsRebindingPrevention:
         ]
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
             await validate_and_resolve_url('http://attacker.com/path', allow_local=False)
+
+
+class TestTlsServerNameForIpLiterals:
+    """The TLS server name an HTTPS request sends: none for an IP literal, zone-scoped or not, the hostname for a DNS name."""
+
+    @pytest.mark.parametrize(
+        ('url', 'sni_hostname', 'sends_server_name'),
+        [
+            ('https://93.184.215.14/', '93.184.215.14', False),
+            ('https://[fe80::1%25eth0]/', 'fe80::1', False),
+            ('https://example.com/', 'example.com', True),
+        ],
+        ids=['ipv4-literal', 'zone-scoped-ipv6-literal', 'dns-name'],
+    )
+    async def test_https_server_name_never_carries_a_zone(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, url: str, sni_hostname: str, sends_server_name: bool
+    ) -> None:
+        """The ClientHello is built below HTTPX, so no cassette records it: build it from the `sni_hostname` `safe_download` passes.
+
+        The DNS-name case is the control: it shows this capture sees a server name when one is sent.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
+
+        async def get(request_url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'ok', request=httpx2.Request('GET', request_url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        await safe_download(url, allow_local=True)
+
+        extensions = client.get.call_args.kwargs['extensions']
+        assert extensions == {'sni_hostname': sni_hostname}
+
+        # `httpcore2` passes this value to `ssl` as `server_hostname`; only a DNS name ends up in the ClientHello.
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        connection = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(incoming, outgoing, server_hostname=sni_hostname)
+        with pytest.raises(ssl.SSLWantReadError):
+            connection.do_handshake()
+        assert (sni_hostname.encode() in outgoing.read()) is sends_server_name
