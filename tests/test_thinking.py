@@ -561,9 +561,9 @@ async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_ca
         model = ZaiModel(name, provider=zai)
         for label, settings in _THINKING_SETTINGS.items():
             body = await _sent(request_capture, model, settings)
-            sent[f'{name} {label}'] = {k: body[k] for k in ('thinking', 'reasoning_effort') if k in body}
+            sent[f'{name} {label}'] = {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
     body = await _sent(request_capture, ZaiModel('glm-4-32b-0414-128k', provider=zai), ModelSettings(thinking=True))
-    sent['glm-4-32b (no thinking) True'] = {k: body[k] for k in ('thinking', 'reasoning_effort') if k in body}
+    sent['glm-4-32b (no thinking) True'] = {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
     snowflake_gpt = SnowflakeModel(
         'openai-gpt-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
     )
