@@ -23,7 +23,7 @@ REPO = 'pydantic/pydantic-ai'
 PREFIX = 'test-durations-3.12-all-extras-'
 CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
-HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=20'
+HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
     ('3.11-all-extras', 4),
     ('3.11-lowest-versions', 2),
@@ -364,7 +364,7 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
     )
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
     assert api.paths[0] == (
-        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=20'
+        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=100'
     )
 
 

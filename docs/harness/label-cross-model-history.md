@@ -65,8 +65,12 @@ The notice is an instruction block named `notice` with `on_change='append'`, ret
 ## Composition
 
 - The notice and its withdrawal are appended where they apply instead of rewriting the instructions, so the cached prompt prefix doesn't move, including when a conversation returns to an earlier model. Models also follow an appended change more reliably than one rewritten into a prompt they continue their own history under. The message history you pass in is not changed; the run's new messages carry the appended change.
-- It adds no tools, model settings, or spans. The appended change is part of the recorded message history, which core's spans include when content is included in traces.
+- It adds no tools or model settings.
 - Its default `id` is `'label_cross_model_history'`, which qualifies the block's id as `capability:label_cross_model_history:notice`. Two instances merge into one, so the notice is stated once.
+
+## Telemetry
+
+`LabelCrossModelHistory` emits no spans, events, or callbacks. The notice is an instruction block appended to the message history when it starts to apply and withdrawn when it stops, so the `chat` span's messages show when a request carried it, with the content behind the usual instrumentation settings.
 
 ## API reference
 

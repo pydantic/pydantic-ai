@@ -56,15 +56,13 @@ def effort_completions(context: CommandContext, args: list[str], *, model: str) 
 
 def _effort_settings(context: CommandContext, *, model: str) -> tuple['ModelSettingsSource', 'FieldRow | None']:
     # Model settings and menus load provider SDKs; keep them off the startup path.
-    from pydantic_ai_pax.models.model_options import model_options
+    from pydantic_ai_pax.models.model_options import effort_control
     from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 
     settings_as = context.settings_model(model)
     source = ModelSettingsSource(context.store, model, settings_as=settings_as)
-    options = model_options(model=settings_as)
+    control = effort_control(model=settings_as)
+    if control is None:
+        return source, None
     rows = {row.key: row for row in source.rows()}
-    # GLM's native effort wins over a control offered by its OpenAI-compatible transport.
-    for key in ('glm_reasoning_effort', 'anthropic_effort', 'openai_reasoning_effort'):
-        if key in options:
-            return source, rows[key]
-    return source, None
+    return source, rows[control[0]]

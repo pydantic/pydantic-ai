@@ -11,10 +11,10 @@ from pydantic import ConfigDict, PydanticSchemaGenerationError, TypeAdapter, wit
 from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
-from pydantic_ai import ModelMessage, ModelResponse, models
+from pydantic_ai import ModelMessage, ModelResponse, _run_user, models
 from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
-from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponsePart, repair_messages
@@ -42,7 +42,7 @@ from ._durability import (
     IMAGE_OUTPUT_UNSUPPORTED_MESSAGE,
     _RequestParams,  # pyright: ignore[reportPrivateUsage]
 )
-from ._run_context import TemporalRunContext, deserialize_run_context
+from ._run_context import TemporalRunContext, activity_run_context, deserialize_run_context
 from ._toolset import model_response_payload_errors
 from ._transports import restore_telemetry_mcp_url_ids
 
@@ -119,22 +119,22 @@ class TemporalModel(WrapperModel):
                 params.telemetry_mcp_url_tool_names,
                 self._agent,
             )
-            run_context = deserialize_run_context(
+            with activity_run_context(
                 self.run_context_type, params.serialized_run_context, deps=deps, agent=self._agent
-            )
-            model_for_request = self._resolve_model_id(params.model_id, run_context)
-            with durable_unit_scope():
-                async with managed_model_scope(
-                    model_for_request, owned=not self._is_registered_model(model_for_request)
-                ) as active_model:
-                    messages = self._reprepare_messages(params, active_model)
-                    response = await active_model.request(
-                        messages,
-                        cast(ModelSettings | None, params.model_settings),
-                        params.model_request_parameters,
-                    )
-                    mark_context_window(response, active_model.model_name, active_model.context_window)
-                    return response
+            ) as run_context:
+                model_for_request = self._resolve_model_id(params.model_id, run_context)
+                with durable_unit_scope():
+                    async with managed_model_scope(
+                        model_for_request, owned=not self._is_registered_model(model_for_request)
+                    ) as active_model:
+                        messages = self._reprepare_messages(params, active_model)
+                        response = await active_model.request(
+                            messages,
+                            cast(ModelSettings | None, params.model_settings),
+                            params.model_request_parameters,
+                        )
+                        mark_context_window(response, active_model.model_name, active_model.context_window)
+                        return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -152,29 +152,29 @@ class TemporalModel(WrapperModel):
                 params.telemetry_mcp_url_tool_names,
                 self._agent,
             )
-            run_context = deserialize_run_context(
+            with activity_run_context(
                 self.run_context_type, params.serialized_run_context, deps=deps, agent=self._agent
-            )
-            model_for_request = self._resolve_model_id(params.model_id, run_context)
-            with durable_unit_scope():
-                async with managed_model_scope(
-                    model_for_request, owned=not self._is_registered_model(model_for_request)
-                ) as active_model:
-                    messages = self._reprepare_messages(params, active_model)
-                    async with open_durable_unit_stream(
-                        active_model,
-                        messages,
-                        cast(ModelSettings | None, params.model_settings),
-                        params.model_request_parameters,
-                        run_context,
-                    ) as streamed_response:
-                        await self.event_stream_handler(run_context, streamed_response)
+            ) as run_context:
+                model_for_request = self._resolve_model_id(params.model_id, run_context)
+                with durable_unit_scope():
+                    async with managed_model_scope(
+                        model_for_request, owned=not self._is_registered_model(model_for_request)
+                    ) as active_model:
+                        messages = self._reprepare_messages(params, active_model)
+                        async with open_durable_unit_stream(
+                            active_model,
+                            messages,
+                            cast(ModelSettings | None, params.model_settings),
+                            params.model_request_parameters,
+                            run_context,
+                        ) as streamed_response:
+                            await self.event_stream_handler(run_context, streamed_response)
 
-                        async for _ in streamed_response:
-                            pass
-                    response = streamed_response.get()
-                    mark_context_window(response, active_model.model_name, active_model.context_window)
-            return response
+                            async for _ in streamed_response:
+                                pass
+                        response = streamed_response.get()
+                        mark_context_window(response, active_model.model_name, active_model.context_window)
+                return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -206,10 +206,15 @@ class TemporalModel(WrapperModel):
                     agent=self._agent,
                 )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            async with managed_model_scope(
-                model_for_request, owned=not self._is_registered_model(model_for_request)
-            ) as active_model:
-                await active_model.cancel_suspended_response(params.response)
+            # An old payload carries no context, and then none is current, as before. Bound like
+            # `request_activity`, so the cancel goes out for the run's user (say, as the Gateway's end-user
+            # header); an old payload carries no user either.
+            user_id = None if run_context is None else run_context.user_id
+            with set_current_run_context(run_context), _run_user.bind_user_id(user_id):
+                async with managed_model_scope(
+                    model_for_request, owned=not self._is_registered_model(model_for_request)
+                ) as active_model:
+                    await active_model.cancel_suspended_response(params.response)
 
         self.cancel_suspended_response_activity = activity.defn(
             name=f'{activity_name_prefix}__model_cancel_suspended_response'

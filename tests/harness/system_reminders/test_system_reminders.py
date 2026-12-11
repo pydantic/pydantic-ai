@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, Instrumentation, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -56,7 +56,7 @@ from tests.harness._recording_durability import (
     RestrictedRunContext,
 )
 from tests.harness._rendering import sent_messages
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import agent_run_names, enclosing_agent_runs
 
 if TYPE_CHECKING:
     from logfire.testing import CaptureLogfire
@@ -783,6 +783,21 @@ class TestLLMReminder:
 
         assert 'system_reminders' in agent_run_names(capfire)
 
+    async def test_generation_run_is_traced_under_the_reminded_run(self, capfire: CaptureLogfire) -> None:
+        reminder = LLMReminder(
+            interval=1, model=FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('refocus')]))
+        )
+        agent = Agent(
+            TestModel(call_tools=[]),
+            name='outer',
+            capabilities=[SystemReminders(dynamic_reminders=[reminder]), Instrumentation()],
+        )
+
+        await agent.run('stay focused')
+
+        assert agent_run_names(capfire) == ['system_reminders', 'outer']
+        assert enclosing_agent_runs(capfire, 'system_reminders') == ['outer']
+
     async def test_generation_run_belongs_to_the_reminded_conversation(self) -> None:
         generation_conversations: set[str | None] = set()
 
@@ -1496,6 +1511,10 @@ class TestLLMReminder:
 # --- End-to-end through Agent ---
 
 
+_PAST_FIRST_REQUEST = 50
+"""A threshold the first request stays under and every later one, with the first response's usage, is over."""
+
+
 class TestEndToEnd:
     async def test_runs_with_test_model(self) -> None:
         agent = Agent(TestModel(), capabilities=[SystemReminders(reminders=[Reminder('stay')])])
@@ -1741,7 +1760,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder('stay focused', tag=None)]),
-                SlidingWindowCompaction(max_messages=3, keep_messages=2),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
 
@@ -1776,7 +1796,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder('stay focused', tag=None)]),
-                SummarizingCompaction(model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction(model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 
@@ -1816,7 +1837,8 @@ class TestEndToEnd:
             deps_type=type(None),
             capabilities=[
                 SystemReminders[None](dynamic_reminders=[reminder]),
-                SummarizingCompaction[None](model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction[None](model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 
@@ -1852,12 +1874,11 @@ class TestEndToEnd:
                 SystemReminders[None](
                     dynamic_reminders=[LLMReminder(interval=1, model=_capture_model({}, output='refocus'))]
                 ),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
                 SummarizingCompaction[None](
                     model=FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('summary')])),
-                    max_messages=3,
                     keep_messages=1,
                     keep_user_messages=True,
-                    preserve_first_user_message=False,
                 ),
             ],
         )
@@ -1905,12 +1926,11 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder('Run the tests.', tag=None, scope='conversation')]),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
                 SummarizingCompaction(
                     model=FunctionModel(summarizer),
-                    max_messages=3,
                     keep_messages=1,
                     keep_user_messages=True,
-                    preserve_first_user_message=False,
                 ),
             ],
         )
@@ -1960,7 +1980,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder(forged, tag=None, scope='conversation')]),
-                SummarizingCompaction(model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction(model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 
@@ -2001,7 +2022,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder(forged, tag=None)]),
-                SummarizingCompaction(model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction(model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 

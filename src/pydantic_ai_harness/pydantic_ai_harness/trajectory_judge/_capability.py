@@ -15,6 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -42,7 +43,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._judge import claim_offset_limits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
 
@@ -275,7 +275,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 instructions = f'{_JUDGE_INSTRUCTIONS}\n\nYour review focus:\n{self.instructions}'
             # No `output_type` here: `_evaluate` sets it per run, the one seam that
             # enforces the verdict contract for built-in and caller-supplied judges alike.
-            self._judge = Agent(self.model, instructions=instructions)
+            self._judge = Agent(self.model, name='trajectory_judge', instructions=instructions)
         else:
             if self.model is not None:
                 raise ValueError('Provide either a judge `model` or a full judge `agent`, not both.')
@@ -300,7 +300,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Reject an id-less judged run inside a durable workflow or flow, before any budget is spent."""
-        if self.id is None and in_durable_context(ctx):
+        if self.id is None and ctx.durability.active:
             raise UserError(
                 '`TrajectoryJudge` needs an `id` inside a durable workflow or flow, so its evaluations can be '
                 "checkpointed: construct it as `TrajectoryJudge(..., id='...')`."
@@ -332,7 +332,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             # Set on every request the agent makes; a context built by hand has only the request itself.
             messages = request_context.messages if hooked is None else hooked
             prompt = _judge_prompt([*messages, response], self.window, ctx.run_id)
-            if in_durable_context(ctx):
+            if ctx.durability.active:
                 # The claim stands in for the parent's request, committed only after this hook returns.
                 await self._evaluate(ctx, prompt, ctx.usage_limits)
             else:
@@ -412,6 +412,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
                 usage_limits=usage_limits,
+                # The built-in judge is traced under the run's instrumentation; a caller-supplied `agent` keeps its own.
+                capabilities=parent_instrumentation(ctx) if self.agent is None else None,
             )
         return result.output, secrets.token_hex(8)
 

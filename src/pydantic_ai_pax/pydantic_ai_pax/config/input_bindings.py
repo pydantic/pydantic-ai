@@ -115,10 +115,21 @@ class InputBindings(BaseModel):
 
     def label(self, action: InputAction, *, keyboard: KeyboardLabels = 'neutral') -> str:
         """Label keys for the user's keyboard, independent of the remote machine's OS."""
-        parts = canonical_key(self.key(action)).split('-')
-        labels = {
-            'alt': 'Option' if keyboard == 'mac' else 'Alt',
-            'super': 'Cmd' if keyboard == 'mac' else 'Win' if keyboard == 'pc' else 'Super',
-            'enter': 'Return' if keyboard == 'mac' else 'Enter',
-        }
-        return '+'.join(labels.get(part, part.capitalize()) for part in parts)
+        return key_label(canonical_key(self.key(action)), keyboard=keyboard)
+
+
+def key_label(key: str, *, keyboard: KeyboardLabels = 'neutral') -> str:
+    """Name a decoded key for the user's keyboard, including Apple compact navigation keys."""
+    if len(key) == 1:
+        return key
+    labels: dict[str, str] = {
+        'alt': 'Option' if keyboard == 'mac' else 'Alt',
+        'super': 'Cmd' if keyboard == 'mac' else 'Win' if keyboard == 'pc' else 'Super',
+        'enter': 'Return' if keyboard == 'mac' else 'Enter',
+        'escape': 'Esc',
+        'pageup': 'Fn+↑' if keyboard == 'mac' else 'PgUp' if keyboard == 'pc' else 'PgUp/Fn+↑',
+        'pagedown': 'Fn+↓' if keyboard == 'mac' else 'PgDn' if keyboard == 'pc' else 'PgDn/Fn+↓',
+        'up': '↑',
+        'down': '↓',
+    }
+    return '+'.join(labels.get(part, part.capitalize()) for part in key.split('-'))
