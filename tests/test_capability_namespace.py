@@ -701,6 +701,10 @@ def test_the_strict_policy_allows_only_built_ins():
     agent = Agent.from_spec(_spec('IncludeToolReturnSchemas'), spec_policy=SpecPolicy.strict())
     assert [type(c) for c in _loaded(agent)] == [IncludeToolReturnSchemas]
 
+    # A capability that isn't a built-in has a target outside the preset's `pydantic_ai.capabilities` patterns.
+    with pytest.raises(UserError, match='does not allow'):
+        Agent.from_spec(_spec('Greeting'), custom_capability_types=[Greeting], spec_policy=SpecPolicy.strict())
+
 
 @pytest.mark.parametrize(
     'name',
@@ -806,15 +810,30 @@ class Listing(AbstractCapability):
         return cls(names)
 
 
-def test_a_policy_refuses_to_check_positional_only_arguments():
-    agent = Agent.from_spec(_spec({'Listing': 'a'}), custom_capability_types=[Listing])
-    assert [c.names for c in _loaded(agent) if isinstance(c, Listing)] == [('a',)]
+@dataclass
+class Salute(AbstractCapability):
+    greeting: str = 'hello'
+
+    @classmethod
+    def from_spec(cls, greeting: str, /) -> Salute:
+        return cls(greeting)
+
+
+_POSITIONAL_CAPABILITIES = {'Listing': Listing, 'Salute': Salute}
+"""A `from_spec` taking a variadic positional parameter, and one taking a positional-only parameter."""
+
+
+@pytest.mark.parametrize('name', ['Listing', 'Salute'])
+def test_a_policy_refuses_to_check_positional_only_arguments(name: str):
+    capability = _POSITIONAL_CAPABILITIES[name]
+    agent = Agent.from_spec(_spec({name: 'a'}), custom_capability_types=[capability])
+    assert [type(c) for c in _loaded(agent)] == [capability]
 
     with pytest.raises(UserError, match='takes keyword arguments only'):
         Agent.from_spec(
-            _spec({'Listing': 'a'}),
-            custom_capability_types=[Listing],
-            spec_policy=SpecPolicy(config={'Listing': lambda arguments: arguments}),
+            _spec({name: 'a'}),
+            custom_capability_types=[capability],
+            spec_policy=SpecPolicy(config={name: lambda arguments: arguments}),
         )
 
 
