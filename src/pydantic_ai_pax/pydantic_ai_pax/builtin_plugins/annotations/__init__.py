@@ -23,6 +23,7 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionStart,
+    TranscriptBlock,
     TranscriptSelection,
     TurnEnd,
 )
@@ -119,7 +120,7 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
                 quote=event.text,
                 reaction=reaction,
                 reply=reply,
-                target=_target(event, messages),
+                target=_target(event, self.host.transcript_blocks()),
             )
             await self._store.add(conversation_id, annotation)
             await self._recount(conversation_id)
@@ -172,12 +173,16 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         return f'{count} pending note{"s" if count != 1 else ""}' if count else ''
 
 
-def _target(event: TranscriptSelection, messages: Sequence[ModelMessage]) -> QuoteTarget:
+def _target(event: TranscriptSelection, blocks: Sequence[TranscriptBlock]) -> QuoteTarget:
+    """Where the selection is: the transcript lists responses of the running turn too, which the saved history lacks."""
     response = event.block.response
-    siblings = [m for m in messages if isinstance(m, ModelResponse) and m.run_id == response.run_id]
+    responses: list[ModelResponse] = []
+    for block in blocks:
+        if block.response.run_id == response.run_id and not any(block.response is seen for seen in responses):
+            responses.append(block.response)
     return QuoteTarget(
         run_id=response.run_id,
-        response_index=next((i for i, m in enumerate(siblings) if m is response), 0),
+        response_index=next((i for i, seen in enumerate(responses) if seen is response), 0),
         part_index=event.block.part_index,
         start=event.start,
         end=event.end,

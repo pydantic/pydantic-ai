@@ -70,7 +70,12 @@ def history(*texts: str) -> list[ModelMessage]:
 
 
 def loaded(
-    tmp_path: Path, *, messages: Sequence[ModelMessage] = (), conversation_id: str = 'c1', database: bool = True
+    tmp_path: Path,
+    *,
+    messages: Sequence[ModelMessage] = (),
+    conversation_id: str = 'c1',
+    database: bool = True,
+    blocks: Sequence[TranscriptBlock] = (),
 ) -> tuple[LoadedPlugin[None], Transcript, PendingAnnotationStore]:
     conversation = Transcript(messages=messages, conversation_id=conversation_id)
     host = PluginHost[None](
@@ -79,6 +84,7 @@ def loaded(
         settings={},
         conversation=conversation,
         settings_database=tmp_path / 'config.db' if database else None,
+        transcript_blocks=lambda: blocks,
     )
     return load_plugin(AnnotationsPlugin, host), conversation, PendingAnnotationStore(tmp_path / 'sessions.db')
 
@@ -220,6 +226,24 @@ async def test_a_selection_reacts_and_the_note_waits_for_the_next_turn(
     await plugin.dispatch(TurnEnd(text='next', outcome='completed'))
     assert await store.pending('c1') == []
     assert plugin.status_segments[0]() == ''
+
+
+async def test_the_target_counts_the_responses_the_transcript_shows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The running turn's responses are in the transcript before they are saved in the history."""
+    earlier = ModelResponse(parts=[TextPart('Earlier words here.')], run_id='run-2')
+    running = ModelResponse(parts=[TextPart('Running words here.')], run_id='run-2')
+    other = ModelResponse(parts=[TextPart('Other run.')], run_id='run-1')
+    blocks = [TranscriptBlock(response=r, part_index=0) for r in (other, earlier, earlier, running)]
+    plugin, _, store = loaded(tmp_path, messages=[earlier], blocks=blocks)
+    answering(monkeypatch, '+', '+')
+    await plugin.dispatch(TranscriptSelection(block=blocks[3], start=0, end=7))
+    unlisted = TranscriptBlock(response=ModelResponse(parts=[TextPart('Unlisted words.')]), part_index=0)
+    await plugin.dispatch(TranscriptSelection(block=unlisted, start=0, end=8))
+    first, second = await store.pending('c1')
+    assert first.target == QuoteTarget(run_id='run-2', response_index=1, part_index=0, start=0, end=7)
+    assert second.target is not None and second.target.response_index == 0
 
 
 async def test_a_note_made_while_the_agent_works_joins_its_next_request(
