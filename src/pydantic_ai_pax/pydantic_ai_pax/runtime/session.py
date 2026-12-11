@@ -12,7 +12,6 @@ from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, n
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path, PurePath
 from typing import Generic, Literal, TypeVar, cast
@@ -20,7 +19,15 @@ from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
 
-from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext, capture_run_messages
+from pydantic_ai import (
+    Agent,
+    AgentModelSettings,
+    AgentRunResult,
+    AgentStreamEvent,
+    CompactionRunResult,
+    RunContext,
+    capture_run_messages,
+)
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
@@ -36,9 +43,11 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
+    CompactionReason,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -50,8 +59,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -81,6 +89,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.processes import git_executable
@@ -333,9 +342,17 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         (`agent_workspace`), with that workspace's `id`, `env` and root, which under `--agent` is the agent's folder.
 
         Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
-        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        while the wrapper changes how commands run there. `!` lines run in it too (`local_shell_line_workspace`).
         """
         return None
+
+    def local_shell_line_workspace(self, local: WorkspaceBackend) -> 'ShellLineWorkspace':
+        """Where a `!command` line runs while `local_wrapper` wraps the session's directory: `local`, wrapped alike.
+
+        `local` is the workspace the run's commands get there, unwrapped. Raises `UserError` unless overridden,
+        so a `!` line never runs outside the wrapper.
+        """
+        raise UserError("This folder's commands run in a wrapper that does not run `!` lines. Nothing ran.")
 
 
 LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
@@ -367,6 +384,37 @@ def shell_line_workspace(
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
     return None
+
+
+def wrapped_shell_line_workspace(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    directory: str | Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    attaches: bool = True,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+) -> ShellLineWorkspace | None:
+    """Where a `!command` line runs while a `ConversationWorkspace.local_wrapper` wraps the folder; `None` when none does.
+
+    It's the workspace a run's commands get, wrapped the same way: the agent's own `LocalWorkspace` in `folder`,
+    the folder Pax picked, with its root and `env`, else Pax's own at `directory` when Pax attaches it (`attaches`,
+    false for `--agent`). `None` too where the wrapper wraps no workspace of the run's, as for an `--agent` that brings
+    none, so the line runs on this machine as it did before. Resolves links, so call it off the event loop.
+    """
+    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
+    if not wrapping:
+        return None
+    if (own := _promotable(configured, folder, run_level)) is not None:
+        local: WorkspaceBackend = LocalWorkspaceBackend(own.working_dir, env=own.env)
+    elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        local = LocalWorkspaceBackend(directory, env=command_env())
+    else:
+        return None
+    place = wrapping[0].local_shell_line_workspace(local)
+    for supplier in wrapping[1:]:
+        place = supplier.local_shell_line_workspace(place.workspace)
+    return place
 
 
 def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
@@ -512,7 +560,7 @@ class _WindowsFallback(_LocalFallback[DepsT], WindowsWorkspace[DepsT]):
     """`_LocalFallback` on Windows."""
 
 
-def _requested_model(ctx: RunContext[DepsT]) -> str:
+def requested_model(ctx: RunContext[DepsT]) -> str:
     """The name a request's model goes by: what it was selected as, or its own name for an instance."""
     return ctx.model_id or ctx.model.model_name
 
@@ -534,7 +582,7 @@ class ModelDefaults(AbstractCapability[DepsT]):
         return CapabilityOrdering(position='outermost', wraps=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[DepsT]], ModelSettings]:
-        return lambda ctx: self.defaults(_requested_model(ctx)) or ModelSettings()
+        return lambda ctx: self.defaults(requested_model(ctx)) or ModelSettings()
 
 
 @dataclass
@@ -554,7 +602,7 @@ class SavedContextWindows(AbstractCapability[DepsT]):
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        name = request_context.model_id or _requested_model(ctx)
+        name = request_context.model_id or requested_model(ctx)
         window = await to_thread.run_sync(self.window, name, abandon_on_cancel=True)
         if window is None:
             return request_context
@@ -673,17 +721,13 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
         return None
 
 
-def _command_env() -> dict[str, str]:
+def command_env() -> dict[str, str]:
     """The environment clai's commands get: this process's, minus LLM API keys.
 
     clai is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
-    return {
-        name: value
-        for name, value in os.environ.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
+    return without_api_keys(os.environ)
 
 
 def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
@@ -917,10 +961,10 @@ def local_workspace(
     if supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
         fallback = wrapped(
-            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
+            fallback_type(directory, env=command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
+    return wrapped(local(directory, env=command_env(), authority=authority, path_authority=path_authority))
 
 
 def agent_workspace(
@@ -1498,23 +1542,78 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._messages = list(messages)
 
+    async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
+        if self.conversations is not None:
+            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
+            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            self._unsaved_turn = False
+        self._messages = list(messages)
+
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._running = True
         try:
-            if self.conversations is not None:
-                summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-                self.summary = await self.conversations.save(
-                    summary=await self._with_checkout(summary), messages=messages
-                )
-                self._unsaved_turn = False
-            self._messages = list(messages)
+            await self._persist_messages(messages)
         finally:
             self._running = False
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+
+    async def compact_history(
+        self,
+        *,
+        focus: str | None = None,
+        reason: CompactionReason = 'manual',
+        capabilities: Sequence[AgentCapability[DepsT]] = (),
+    ) -> CompactionRunResult:
+        """Compact the retained history through the session's agent, committing only when compacted.
+
+        Mirrors `prompt` setup (model resolution, settings, instructions, workspace, and bound delegations) so
+        compaction sees the same request context as a turn. Commits and persists the result only when at least
+        one capability compacts (`result.compactions` is non-empty).
+        """
+        if self._running:
+            raise RuntimeError('Cannot compact a running conversation')
+        self._running = self._in_turn = True
+        committed = False
+        try:
+            with (
+                session_context(self.summary.id),
+                self._folder_authority(),
+                self.delegations.bind() if self.delegations is not None else nullcontext(),
+            ):
+                models = await self._models()
+                run_model, run_capabilities = self._bind(models)
+                await self._add_local_workspace(run_capabilities)
+                run_capabilities.extend(capabilities)
+                result = await self.agent.compact_history(
+                    self._messages,
+                    focus=focus,
+                    reason=reason,
+                    conversation_id=self.summary.id,
+                    model=run_model,
+                    instructions=self._user_instructions if self.agent is self._base_agent else None,
+                    deps=self.deps,
+                    model_settings=self._run_settings(models),
+                    usage_limits=self.usage_limits,
+                    capabilities=run_capabilities,
+                )
+                if result.compactions:
+                    await self._persist_messages(result.all_messages())
+                    committed = True
+        except Exception as exc:
+            self._report_setup_errors(exc)
+            raise
+        finally:
+            self._running = False
+            await self._end_turn_models()
+        if committed:
+            if self.on_usage_changed is not None:
+                self.on_usage_changed()
+            release_freed_memory_soon()
+        return result
 
     async def resume(
         self,
@@ -1730,7 +1829,7 @@ class Session(Generic[DepsT, OutputT]):
             return settings
 
         def for_own_model(ctx: RunContext[DepsT]) -> ModelSettings:
-            if _requested_model(ctx) not in names:
+            if requested_model(ctx) not in names:
                 return ModelSettings()
             return settings(ctx) if callable(settings) else settings
 
@@ -2185,7 +2284,7 @@ class Session(Generic[DepsT, OutputT]):
     async def _context_window(self, ctx: RunContext[DepsT]) -> int | None:
         """The streamed request's window: the one `/model settings` saved for its model, else its profile's."""
         if self.saved_context_window is not None:
-            name = _requested_model(ctx)
+            name = requested_model(ctx)
             if saved := await to_thread.run_sync(self.saved_context_window, name, abandon_on_cancel=True):
                 return saved
         return ctx.model.context_window

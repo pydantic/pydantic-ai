@@ -1428,16 +1428,13 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-_JOURNAL_CONTEXT: Mapping[str, Any] = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-"""The validation context durable execution decodes its own journal with.
-
-A journal entry written before tool results recorded their files carries no record, and the worker that
-wrote it is the application's own, so it loads as it did then rather than losing files mid-run.
-"""
-
-
 def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`."""
+    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
+
+    Only an application passes it, for history it vouches for. Pydantic AI's own loaders, such as durable
+    execution's journal codec and the harness's stores, don't, so record-less tool results load there by
+    the default rules in `_check_file_provenance`.
+    """
     if not isinstance(context, Mapping):
         return False
     options = cast(Mapping[str, Any], context).get('pydantic_ai')
@@ -2926,6 +2923,19 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     the provider's prompt cache.
     """
 
+    answered_by: str | None = None
+    """Who answered the deferred call this return belongs to: an approval, a denial, a question, an external result, a failure or a retry.
+
+    Copied from [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by], so a
+    run resumed from stored history, or audited later, can still tell who answered. `None` when the call wasn't
+    deferred or nobody was named. Pydantic AI doesn't check the value, so authorize whoever answers before you
+    rely on it.
+
+    Metadata for your code only: it is never sent to the model, so it doesn't change the request or
+    the provider's prompt cache. It is only kept in server-held history: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    resets it on history a client sent.
+    """
+
     part_kind: Literal['tool-return'] = 'tool-return'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -3867,7 +3877,9 @@ class ToolAvailabilityDeltaPart:
         call something is unreadable without them.
         """
         changes = ', '.join(f'+{name}' for name in self.tools_added)
-        return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3902,7 +3914,9 @@ class CapabilityLoadDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
         changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
-        return [_otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3937,7 +3951,7 @@ class ModelSettingsDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: it's configuration rather than user content, so it's always recorded."""
         changes = ', '.join(f'{key}={value!r}' for key, value in self.settings.items())
-        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}')]
+        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}', kind=self.part_kind)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -7239,6 +7253,9 @@ def sanitize_messages(
       resetting it to `None`. It decides what a [UI adapter](../ui/overview.md#tool-visibility) sends a client of a
       tool's result, so only the server sets it: a call from this history that the run executes, such as one the
       user approved, is stamped again from its tool's definition before it runs.
+    - [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by], resetting it to `None`.
+      It says who answered a deferred tool call, so only the server records it: a client could otherwise name
+      itself or anyone else as the approver of a call.
     - The framework-reserved `__pydantic_ai__` key from
       [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
       [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
@@ -7840,7 +7857,7 @@ def _sanitize_tool_return_part(
     dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
-    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
+    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility` and `answered_by`.
 
     See `_sanitize_tool_return_content` for the content. Typed parts are sanitized too: neither a
     client-claimed `tool_kind` nor a declared content shape guarantees the content is free of file
@@ -7859,6 +7876,9 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
+    # Only a server records who answered a deferred call, so a client's claim is dropped.
+    if isinstance(part, ToolReturnPart) and part.answered_by is not None:
+        part = replace(part, answered_by=None)
     if type(part) is base:
         return replace(part, content=content, ui_visibility=None)
     if content == part.content:
@@ -9006,6 +9026,72 @@ class DeferredToolResultsEvent:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitStartEvent:
+    """Deferred tool calls are waiting inside the run for an answer that will arrive through a resume token.
+
+    Emitted when a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that
+    takes a resume token has handed the token on by returning `None`, right before the run starts waiting.
+    It reaches stream consumers while the run waits, so a frontend can show the pending calls and offer to
+    answer them. It isn't emitted when the handler answers in place, or when the token was already resolved
+    by the time the handler returned. A
+    [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] with the same
+    `name` and the same tool call IDs follows once the wait ends, unless the run is cancelled while it waits.
+
+    The event deliberately carries no resume token. Events reach every `event_stream_handler`, `iter()` and
+    `run_stream_events()` consumer, and, on Temporal, the Workflow Stream topic, and an app that forwards raw
+    events to a client would hand over the token, which lets whoever holds it decide the calls. The handler
+    receives the token, so your server keeps it with a record of the pending request under an ID of its own,
+    since tool call IDs can repeat across runs, and the client answers by that ID once your server has
+    authorized it.
+
+    In a durable run, the engine must support it: currently the default in-process wait and Temporal
+    with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
+    support waiting, the run waits without this event.
+
+    See [Showing the wait in a stream](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream).
+    """
+
+    requests: DeferredToolRequests
+    """The calls the answer will resolve: those still pending when the handler was called."""
+
+    name: str
+    """The wait's name, [`HandleDeferredToolCalls.name`][pydantic_ai.capabilities.HandleDeferredToolCalls.name]."""
+
+    event_kind: Literal['deferred_tool_calls_wait_start'] = 'deferred_tool_calls_wait_start'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitEndEvent:
+    """A wait a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] announced has ended.
+
+    The token was resolved, failed, or the wait timed out. It's emitted before the answer is checked, so a
+    frontend can clear the pending calls even when the answer turns out to be invalid and the run fails.
+    The run then goes on as it does after any handler: a
+    [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] for the whole handler chain,
+    and a [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for each resolved call.
+
+    Like the start event, it carries no resume token: correlate the two by `name` and the tool call IDs.
+    """
+
+    name: str
+    """The wait's name, as on its start event."""
+
+    tool_call_ids: list[str]
+    """The IDs of the calls the wait was for, in the order of its start event's `requests` (approvals first)."""
+
+    error: str | None = None
+    """Why no answer arrived, when the wait timed out or the token was failed; `None` when it was resolved."""
+
+    event_kind: Literal['deferred_tool_calls_wait_end'] = 'deferred_tool_calls_wait_end'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 @dataclass(repr=False)
 class RealtimeTurnCompleteEvent:
     """The model exchange is over: what `RealtimeSession.wait_for_reply()` waits for has come.
@@ -9228,6 +9314,8 @@ HandleResponseEvent = Annotated[
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]

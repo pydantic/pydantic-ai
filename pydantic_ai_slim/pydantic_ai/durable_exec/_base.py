@@ -928,7 +928,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return
 
         async def handler(params: WorkspaceCallParams) -> WorkspaceCallResult:
-            return await execute_call(self._unit_workspace(params), params.call)
+            # So the backend, which takes no `ctx`, finds the run's context inside the unit, as it does in-process.
+            with self._tool_run_context_scope(params.run_context):
+                return await execute_call(self._unit_workspace(params), params.call, create_token=params.create_token)
 
         backend = self.get_durable_operation_backend()
         self._bound_workspace_operation = backend.bind(
@@ -945,6 +947,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _call_workspace(self, params: WorkspaceCallParams) -> WorkspaceCallResult:
         assert self._bound_workspace_operation is not None
         return await self._bound_workspace_operation(params)
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        """A random token that every retry and replay of this point in the run gets again, or `None`.
+
+        Drawn in workflow code for an `ensure` that may create an environment, and carried in its unit's
+        input, so a backend can name what it creates from it and a retried `ensure` finds it. Engines that can
+        record a random value override this. Engines that replay workflow code gate the draw by a patch marker,
+        so a history recorded before replays without it. An engine that returns a token must carry
+        `WorkspaceCallParams.create_token` across its workspace transport. `None` leaves the backend to name a
+        new environment itself.
+        """
+        return None
 
     def _unit_workspace(self, params: WorkspaceCallParams) -> Workspace:
         """The workspace a unit calls, without the durable wrapper.
