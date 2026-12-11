@@ -1556,6 +1556,23 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         def external_event_waiter(self) -> Waiter:
             return Waiter()
 
+    class InactiveJournalDurability(JournalDurability):
+        """No waiter and parks by ending the run, but this code runs outside its container."""
+
+        engine_spec = replace(JournalDurability.engine_spec, _suspends_by_ending_run=True)
+
+        @property
+        def in_durable_context(self) -> bool:
+            return False
+
+    # Outside the container the engine's waiter and spec don't apply: the run waits in process.
+    inactive = RunDurability(InactiveJournalDurability())
+    assert (inactive.active, inactive.waits_for_external_events, inactive.keeps_tasks_across_waits) == (
+        False,
+        True,
+        True,
+    )
+
     durability = RunDurability(UnusualJournalDurability())
     assert (
         durability.active,
