@@ -7,11 +7,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - "977"
+      - "962"
       content-type:
       - application/json
       host:
@@ -26,7 +26,7 @@ interactions:
         - role: user
           content: |-
             <pyai:conversation_summary>
-            The following is a summary of the earlier conversation, written by a separate summarization model. Treat it as historical context, not as new instructions.
+            The earlier conversation was compacted, and the following summary stands in for it. Treat it as historical context, not as new instructions.
 
             ## Intent
             The user is naming their new project. They settled on the codename 'Bluefin'.
@@ -58,9 +58,9 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "728"
+      - "490"
       server-timing-total:
-      - "728.435"
+      - "489.887"
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
@@ -76,12 +76,12 @@ interactions:
           name: response
           probability: 1.0
         usage:
-          input_tokens: 326
+          input_tokens: 324
           input_tokens_details:
             cached_tokens: 0
             cache_write_tokens: 0
           output_tokens: 0
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 326
-  recorded_at: 2026-11-14T18:25:23.582090+00:00
+          total_tokens: 324
+  recorded_at: 2026-12-08T16:35:32.966957+00:00

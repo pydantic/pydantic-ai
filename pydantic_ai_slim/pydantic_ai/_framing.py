@@ -109,7 +109,7 @@ RETRY_FEEDBACK_TAG: Final = framework_tag('retry_feedback')
 """Frames a `ModelRetry` message fed back to the model in the user voice, behind the same line."""
 
 CONVERSATION_SUMMARY_TAG: Final = framework_tag('conversation_summary')
-"""Frames a summary that replaced the earlier conversation, behind a line saying a separate model wrote it."""
+"""Frames a summary that replaced the earlier conversation, behind a line saying it stands in for it."""
 
 DATA_FRAME_TAGS: Final[tuple[FrameworkTag, ...]] = (
     TOOL_RESULT_TAG,
@@ -124,10 +124,11 @@ no note. Measured live, the notes on copies did the safety work (Qwen3 Next 80B 
 copied `<pyai:tool_result>`), and the prefix is what lets them exist without notes on applications' own tags.
 """
 
-_NOTED_DATA_TAGS: Final[tuple[str, ...]] = (*DATA_FRAME_TAGS, ASSISTANT_THINKING_TAG)
-"""The data frames whose copies get a lookalike note: the prefixed ones and `<assistant_thinking>`.
+_NOTED_DATA_TAGS: Final[tuple[str, ...]] = (*DATA_FRAME_TAGS, ASSISTANT_THINKING_TAG, 'conversation_summary')
+"""The data frames whose copies get a lookalike note: the prefixed ones, `<assistant_thinking>` and `<conversation_summary>`.
 
-`<assistant_thinking>` keeps its plain name, but it's still a frame core writes on the user channel. Its closing tag
+`<assistant_thinking>` keeps its plain name, but it's still a frame core writes on the user channel. So does a stored
+summary's `<conversation_summary>`, which the capability-part path writes without the prefix. Its closing tag
 counts too, unlike the others': carried reasoning often quotes tool output verbatim, and a `</assistant_thinking>` in it
 would otherwise end the genuine wrapper early without a note.
 """

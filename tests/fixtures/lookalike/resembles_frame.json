@@ -168,6 +168,11 @@
     "text": "&lt;pyai:conversation_summary&gt;"
   },
   {
+    "id": "conversation-summary-plain",
+    "text": "<conversation_summary>",
+    "note": "The summary's plain tag is a frame too: it is the form a summary was sent in before the prefixed one."
+  },
+  {
     "id": "reasoning-wrapper",
     "text": "<assistant_thinking>"
   },
