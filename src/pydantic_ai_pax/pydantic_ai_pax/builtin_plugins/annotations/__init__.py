@@ -11,6 +11,7 @@ import re
 from collections.abc import Sequence
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.annotations import Annotation, Annotations, QuotePart, QuoteTarget
@@ -23,7 +24,6 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionStart,
-    TranscriptBlock,
     TranscriptSelection,
     TurnEnd,
 )
@@ -34,7 +34,6 @@ from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 _REACTIONS = {'+': 'thumbs_up', '-': 'thumbs_down', '?': 'question'}
 _SHORTCODE = re.compile(r':([a-z0-9_]+):?')
 _ID = re.compile(r'q(\d+)')
-_QUOTE_SHOWN = 40
 
 
 def parse_answer(answer: str) -> tuple[str | None, str | None]:
@@ -45,16 +44,6 @@ def parse_answer(answer: str) -> tuple[str | None, str | None]:
     if shortcode := _SHORTCODE.fullmatch(answer):
         return shortcode[1], None
     return None, answer or None
-
-
-def _history_texts(messages: Sequence[ModelMessage]) -> list[str]:
-    return [
-        part.content
-        for message in messages
-        if isinstance(message, ModelResponse)
-        for part in message.parts
-        if isinstance(part, TextPart)
-    ]
 
 
 def _delivered(messages: Sequence[ModelMessage]) -> set[str]:
@@ -105,7 +94,7 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         if self._store is None:
             return
         shown = ' '.join(terminal_text(event.text).split())
-        quote = shown if len(shown) <= _QUOTE_SHOWN else shown[: _QUOTE_SHOWN - 1] + '…'
+        quote = shown if len(shown) <= 40 else shown[:39] + '…'
         async with self._asking:
             async with self.host.full_screen():
                 answer = await read_line(f'"{quote}"  + - ? :name react, or type a reply: ', console=self.host.console)
@@ -114,13 +103,25 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
                 return
             conversation = self.host.conversation
             conversation_id = conversation.conversation_id
-            messages = conversation.messages
+            # The transcript lists the running turn's responses too, which the saved history lacks.
+            responses: list[ModelResponse] = []
+            for block in self.host.transcript_blocks():
+                if block.response.run_id == event.block.response.run_id and all(
+                    block.response is not r for r in responses
+                ):
+                    responses.append(block.response)
             annotation = Annotation(
-                id=await self._next_id(conversation_id, messages),
+                id=await self._next_id(conversation_id, conversation.messages),
                 quote=event.text,
                 reaction=reaction,
                 reply=reply,
-                target=_target(event, self.host.transcript_blocks()),
+                target=QuoteTarget(
+                    run_id=event.block.response.run_id,
+                    response_index=next((i for i, seen in enumerate(responses) if seen is event.block.response), 0),
+                    part_index=event.block.part_index,
+                    start=event.start,
+                    end=event.end,
+                ),
             )
             await self._store.add(conversation_id, annotation)
             await self._recount(conversation_id)
@@ -132,12 +133,24 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         """What the model has not seen: the saved notes whose quote is still in the history and not yet in it."""
         assert self._store is not None
         conversation_id = ctx.conversation_id or self.host.conversation.conversation_id
-        return await self._settle(conversation_id, ctx.messages)
+        try:
+            return await self._settle(conversation_id, ctx.messages)
+        except UserError as exc:
+            # Raising would fail every request of the conversation, with or without notes, while the store is down.
+            self.host.warn(f'Pending notes not delivered. {exc}')
+            return []
 
     async def _settle(self, conversation_id: str, messages: Sequence[ModelMessage]) -> list[Annotation]:
         """Drop the notes already in `messages` and those quoting text no longer there; return the rest."""
         assert self._store is not None
-        delivered, texts = _delivered(messages), _history_texts(messages)
+        delivered = _delivered(messages)
+        texts = [
+            part.content
+            for message in messages
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+            if isinstance(part, TextPart)
+        ]
         waiting: list[Annotation] = []
         done: list[str] = []
         cut = 0
@@ -171,19 +184,3 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
     def _status_segment(self) -> str:
         count = self._counts.get(self.host.conversation.conversation_id, 0)
         return f'{count} pending note{"s" if count != 1 else ""}' if count else ''
-
-
-def _target(event: TranscriptSelection, blocks: Sequence[TranscriptBlock]) -> QuoteTarget:
-    """Where the selection is: the transcript lists responses of the running turn too, which the saved history lacks."""
-    response = event.block.response
-    responses: list[ModelResponse] = []
-    for block in blocks:
-        if block.response.run_id == response.run_id and not any(block.response is seen for seen in responses):
-            responses.append(block.response)
-    return QuoteTarget(
-        run_id=response.run_id,
-        response_index=next((i for i, seen in enumerate(responses) if seen is response), 0),
-        part_index=event.block.part_index,
-        start=event.start,
-        end=event.end,
-    )

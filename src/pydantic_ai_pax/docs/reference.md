@@ -4137,7 +4137,7 @@ Drag over words of an answer in the transcript (alternate screen only). The drag
 `annotations` plugin also asks, on a pinned line under the transcript, what to do with the words:
 
 - `+`, `-` or `?` reacts with a thumbs up, a thumbs down or a question.
-- A name between two colons, such as shipit, reacts with that name.
+- A shortcode in colons, such as shipit, reacts with that name; the closing colon is optional.
 - Any other text is a reply. Esc or an empty line saves nothing.
 
 The note joins the model's next request: while a turn runs, the turn's next model request, else the next turn's

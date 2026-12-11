@@ -298,6 +298,15 @@ async def test_a_rewind_keeps_a_note_whose_text_survives_and_drops_one_that_was_
     assert 'Dropped 1 pending note: the text it quotes is no longer in the conversation.' in printed(plugin)
 
 
+async def test_a_store_that_fails_costs_the_run_nothing(tmp_path: Path) -> None:
+    plugin, conversation, _ = loaded(tmp_path, messages=history(ANSWER))
+    (tmp_path / 'sessions.db').write_bytes(b'not a database' * 100)
+    seen: list[list[ModelMessage]] = []
+    await agent_with(plugin, recording(seen)).run('next', message_history=conversation.messages, conversation_id='c1')
+    assert shown_quotes(seen[0]) == []
+    assert 'Pending notes not delivered. Could not read or save pending annotations' in printed(plugin)
+
+
 async def test_a_rewind_past_a_delivery_does_not_bring_the_note_back(tmp_path: Path) -> None:
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
     await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))

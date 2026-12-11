@@ -17,13 +17,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.annotations import Annotation, QuoteTarget
 from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 
-_TABLE = (
-    'CREATE TABLE IF NOT EXISTS pax_annotations_pending ('
-    'conversation_id TEXT NOT NULL, id TEXT NOT NULL, quote TEXT NOT NULL, reaction TEXT, reply TEXT, '
-    'run_id TEXT, response_index INTEGER, part_index INTEGER, start INTEGER, stop INTEGER, '
-    'PRIMARY KEY (conversation_id, id))'
-)
-
 
 class PendingAnnotationStore:
     """Each conversation's pending annotations, read and changed off the event loop.
@@ -62,7 +55,12 @@ class PendingAnnotationStore:
                 return
             with closing(sqlite3.connect(self.database, timeout=30)) as connection, connection:
                 if create:
-                    connection.execute(_TABLE)
+                    connection.execute(
+                        'CREATE TABLE IF NOT EXISTS pax_annotations_pending ('
+                        'conversation_id TEXT NOT NULL, id TEXT NOT NULL, quote TEXT NOT NULL, reaction TEXT, '
+                        'reply TEXT, run_id TEXT, response_index INTEGER, part_index INTEGER, start INTEGER, '
+                        'stop INTEGER, PRIMARY KEY (conversation_id, id))'
+                    )
                 elif not connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pax_annotations_pending'"
                 ).fetchone():
