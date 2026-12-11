@@ -24,6 +24,7 @@ def literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+# The status line written here must stay in sync with `finished_status_pattern` in `_jobs.py`.
 _PUBLISH = """function Publish($code, $owner = $PID) {
   $tmp = Join-Path $dir 'status.tmp'
   [IO.File]::WriteAllText($tmp, ('{"pid": ' + $owner + ', "exit_code": ' + $code + '}'))

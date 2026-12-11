@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import re
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -97,6 +98,16 @@ step. Windows refuses an open that does not share delete while it does, and `os.
 reports that refusal and an access denial alike, so a refusal that outlasts these attempts is raised. They match the
 retry `_powershell`'s `Publish` gives its replace. Counted rather than timed, so a durable engine replays the reads.
 """
+
+
+def finished_status_pattern(pid: int) -> re.Pattern[str]:
+    """Pattern matching job `pid`'s finished `status.json` line as the wrappers publish it.
+
+    `_WRAPPER`'s `publish` below and `_powershell.Publish` write `{"pid": N, "exit_code": C}`; the watcher
+    settles a job only when a tool result carries this line with a numeric `C`, so keep all three in sync.
+    """
+    return re.compile(rf'"pid": {pid}, "exit_code": -?\d')
+
 
 _WRAPPER = f"""{LIMIT_FUNCTION}
 dir=$1

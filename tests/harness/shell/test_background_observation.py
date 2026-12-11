@@ -711,6 +711,37 @@ async def test_bare_toolset_lifecycle_is_best_effort_without_events(tmp_path: Pa
 class TestShellJobWatcherAndReports:
     """`ShellJobWatcher` and `ShellJobReports` edge cases, pause semantics, and structured settlement."""
 
+    async def test_note_shell_observed_truncated_status_line_neither_raises_nor_settles(self) -> None:
+        """A result ending right after the status marker records nothing; a later finished line for the same job does."""
+        cid = 'conv-observed'
+
+        async def status_running() -> tuple[bool, int | None]:
+            return True, None
+
+        watcher = ShellJobWatcher(
+            conversation_id=lambda: cid,
+            can_wake=lambda: True,
+            wake=lambda: None,
+            poll_min=0.01,
+            poll_max=0.01,
+            liveness_check_interval=0.01,
+        )
+        job = _fake_job(job_id='f' * 32, conversation_id=cid, pid=1234, status=status_running)
+        call = ToolCallPart('read_file', {'path': '/tmp/status.json'}, tool_call_id='read_1')
+        async with watcher.opened():
+            watcher.on_job_started(job)
+            # Truncated exactly at the marker: must not raise (this runs on every tool call) nor settle.
+            watcher._note_shell_observed(cid, call, 'garbage {"pid": 1234, "exit_code": ')  # pyright: ignore[reportPrivateUsage]
+            assert watcher._observed.get(cid, set()) == set()  # pyright: ignore[reportPrivateUsage]
+            # Another job's finished line does not settle this one.
+            watcher._note_shell_observed(cid, call, '{"pid": 9999, "exit_code": 0}')  # pyright: ignore[reportPrivateUsage]
+            assert watcher._observed.get(cid, set()) == set()  # pyright: ignore[reportPrivateUsage]
+            # A null line first, then this job's own finished line: the finished one records it.
+            watcher._note_shell_observed(  # pyright: ignore[reportPrivateUsage]
+                cid, call, '{"pid": 1234, "exit_code": null}\n{"pid": 1234, "exit_code": 3}'
+            )
+            assert watcher._observed[cid] == {job.job_id}  # pyright: ignore[reportPrivateUsage]
+
     async def test_deferred_tool_requests_pause_skips_when_idle_drain_and_delivers_on_resume(self) -> None:
         """A run pausing on `DeferredToolRequests` leaves pending notices undrained until the approval resumes."""
         cid = 'conv-deferred'

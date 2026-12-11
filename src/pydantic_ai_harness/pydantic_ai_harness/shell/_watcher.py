@@ -43,7 +43,7 @@ from pydantic_ai_harness.shell._events import (
     CommandCollectedEvent,
     ShellLaunchTool,
 )
-from pydantic_ai_harness.shell._jobs import POLL_MIN
+from pydantic_ai_harness.shell._jobs import POLL_MIN, finished_status_pattern
 from pydantic_graph import End
 
 _LOGGER = logging.getLogger(__name__)
@@ -334,9 +334,7 @@ class ShellJobWatcher:
         if not isinstance(content, str):
             return
         for job in self._named_jobs(conversation_id, call, content):
-            marker = f'"pid": {job.pid}, "exit_code": '
-            at = content.find(marker)
-            if at >= 0 and content[at + len(marker)] not in 'n}':
+            if finished_status_pattern(job.pid).search(content):
                 self._observed.setdefault(conversation_id, set()).add(job.job_id)
 
     def _named_jobs(self, conversation_id: str, call: ToolCallPart, content: str) -> list[BackgroundShellJob]:
