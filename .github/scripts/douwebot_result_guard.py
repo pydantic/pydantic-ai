@@ -20,7 +20,7 @@ import base64
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TypeGuard
 from urllib.parse import quote
@@ -86,13 +86,16 @@ def texts(result: str) -> list[str]:
     return [result, *_strings(decoded)]
 
 
-def matching_secrets(result: str, secrets: dict[str, str]) -> list[str]:
-    """The names of the secrets whose masked values occur in `result`."""
+def matching_secrets(result: str, secrets: Mapping[str, str]) -> list[str]:
+    """The names of the secrets whose masked values occur in `result`.
+
+    The names come from `SECRET_NAMES`, never from the secrets mapping, so no value flows into what `main` prints.
+    """
     haystacks = texts(result)
     return [
         name
-        for name, secret in secrets.items()
-        if any(value in text for value in masked_values(name, secret) for text in haystacks)
+        for name in SECRET_NAMES
+        if any(value in text for value in masked_values(name, secrets.get(name, '')) for text in haystacks)
     ]
 
 
@@ -100,7 +103,7 @@ def main() -> None:
     """Write the result to `RESULT_PATH` unless it holds a secret value of this job."""
     env = os.environ
     result = env['REVIEW_RESULT']
-    matches = matching_secrets(result, {name: env.get(name, '') for name in SECRET_NAMES})
+    matches = matching_secrets(result, env)
     if matches:
         print(f'::error::The review result holds the value of {", ".join(matches)}; nothing was published.')
         sys.exit(1)
