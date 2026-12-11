@@ -221,8 +221,8 @@ _INSTRUCTION_SOURCE_TYPES = (
     RunInstructionSource,
 )
 
-_OPERATOR_AUTHORITY_EXCLUDED_FIELDS = frozenset({'authority'})
-"""An instruction change's `authority` at its default, left out so the keys of changes recorded before it was added hold."""
+_OPERATOR_SOURCE_EXCLUDED_FIELDS = frozenset({'source'})
+"""An instruction change's `source` at its default, the operator's, left out so the keys of operator changes hold."""
 
 _SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
 """The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
@@ -282,8 +282,8 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
-        # A lowered authority changes how the block is rendered, so it stays in the key.
-        excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
+        # A lowered source changes how the block is rendered, so it stays in the key.
+        excluded_fields |= _OPERATOR_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, ModelRequestParameters):
         # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
         # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.

@@ -36,6 +36,7 @@ from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall
@@ -49,6 +50,7 @@ from ..capability_cases import (
 )
 from ._contracts import CASES
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
+from .computer_use.display_fakes import ScreenBackend
 
 PROMPT = 'go'
 """The prompt a case's run starts with, which tells its requests apart from a nested run's."""
@@ -109,7 +111,7 @@ def journal_breaks(
     recorded: Sequence[str],
     *,
     prefix: str,
-    model_request: str,
+    model_requests: tuple[str, ...],
     calls: int,
     follow_ups: int,
     expected: tuple[str, ...],
@@ -117,19 +119,19 @@ def journal_breaks(
 ) -> list[str]:
     """How the durable units a run recorded differ from what its case's `durable_steps` lists for `engine`.
 
-    `recorded` holds the units' names, each starting with `prefix`. The run's own model requests are left out of
-    the comparison, but there must be one per call, one per follow-up its case's `follow_ups` counts, and one to
-    answer.
+    `recorded` holds the units' names, each starting with `prefix`. The run's own model requests, under any of the
+    `model_requests` names, are left out of the comparison, but there must be one per call, one per follow-up its
+    case's `follow_ups` counts, and one to answer: a case whose capability listens for events streams them, under the
+    streamed request's name.
     """
     units = [unit.removeprefix(prefix) for unit in recorded]
-    requests = units.count(model_request)
-    journaled = tuple(unit for unit in units if unit != model_request)
+    requests = sum(unit in model_requests for unit in units)
+    journaled = tuple(unit for unit in units if unit not in model_requests)
+    names = '/'.join(f'`{name}`' for name in model_requests)
     counted = (
         []
         if requests == calls + follow_ups + 1
-        else [
-            f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and one to answer'
-        ]
+        else [f'the run recorded {requests} {names} units, not one per call, one per follow-up and one to answer']
     )
     drifted = (
         []
@@ -178,6 +180,10 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
+    # An action on the fake screen is what recovery must not perform again.
+    monkeypatch.setattr(ScreenBackend, 'act', _counted('display.act', ScreenBackend.act))
+    # Each response's spend is accrued to the store once; recovery must not accrue it again.
+    monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 
     original_log_read = InMemoryWorkLogStore.read
 
@@ -203,9 +209,9 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     return snapshot
 
 
-def streaming_one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel:
+def streaming_one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
     """`one_call_per_response` that also streams, which a run with an event listener needs."""
-    respond = one_call_per_response(made).function
+    respond = one_call_per_response(made, profile).function
     assert respond is not None
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -218,7 +224,7 @@ def streaming_one_call_per_response(made: tuple[ToolCall, ...]) -> FunctionModel
                 assert isinstance(part, ToolCallPart)
                 yield {0: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
 
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(respond, stream_function=stream, profile=profile)
 
 
 _EVENTS: dict[str, list[str]] = {}

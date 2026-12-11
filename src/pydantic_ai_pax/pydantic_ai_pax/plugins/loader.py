@@ -96,6 +96,7 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
+from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -212,6 +213,7 @@ class SessionPlugins(Generic[DepsT]):
         queued: Callable[[], int] = lambda: 0,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
+        title_state: Callable[[], TerminalTitleState | None] = lambda: None,
         live_id: str | None = None,
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
@@ -332,6 +334,7 @@ class SessionPlugins(Generic[DepsT]):
             forks=forks,
             idle=idle,
             consoles=lambda: (session.live_session.host.console for session in self._process.sessions),
+            title_state=title_state,
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
 

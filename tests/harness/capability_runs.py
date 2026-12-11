@@ -9,8 +9,9 @@ across the routes a tool call can take, and the wire suite (`test_capability_voi
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from pydantic_ai import Agent, AgentRunResult, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.messages import (
     CapabilityPart,
+    CapabilitySource,
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -106,14 +108,22 @@ class Seen:
     """What a capability part tells the model, compared only for the probes, whose content is fixed."""
 
 
+def _stable(capability_id: str) -> str:
+    """A capability id without the random suffix the framework gives one with no `id`, which differs every run."""
+    return re.sub(r'^<(\w+):[0-9a-f]{6}>$', r'<\1>', capability_id)
+
+
 def seen_part(part: object, *, with_content: bool = False) -> Seen:
     """What the model sees of `part`."""
     if not isinstance(part, CapabilityPart):
         return Seen(type(part).__name__)
+    source = part.source
     return Seen(
         part.kind,
-        part.source,
-        part.capability_id,
+        replace(source, capability_id=_stable(source.capability_id))
+        if isinstance(source, CapabilitySource)
+        else source,
+        None if part.capability_id is None else _stable(part.capability_id),
         part.source.authority,
         (part.rendering.voice, part.rendering.tag),
         part.scope,
