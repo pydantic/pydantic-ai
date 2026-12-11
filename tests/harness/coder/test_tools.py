@@ -879,6 +879,7 @@ Available sub-agents:
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert "if any, that it loads as instructions are already in your context; don't search for them." in text
+        assert "if any, are already in your context; don't search for them." not in text
 
     async def test_a_delegate_below_operator_authority_is_not_told_the_instruction_files_are_loaded(
         self, tmp_path: Path
@@ -905,7 +906,7 @@ Available sub-agents:
     async def test_a_path_authority_zone_below_operator_qualifies_the_sentence_without_looking_anything_up(
         self, tmp_path: Path
     ) -> None:
-        """The guidance follows the configured zones, so no file is read and no workspace method is called in `for_run`."""
+        """The guidance follows the configured zones, so `for_run` neither resolves the working directory nor asks a path's authority."""
         calls: list[str] = []
 
         class ProbeFreeWorkspace(AuthorityWorkspace):
