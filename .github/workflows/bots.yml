@@ -686,6 +686,8 @@ jobs:
           # the base tools always include the read-only `Grep`, which is the same
           # ripgrep without the `--pre` surface. Audit anything added here the same
           # way: does any flag of this binary take a command or a pager?
+          # Or write a file: `git log`, `git diff` and `git show` take `--output`, so no
+          # `git` entry is here; `gh pr diff` and `gh pr view` give the diff and commits.
           #
           # Note this list is NOT what contains arbitrary *reads*, and trimming it
           # cannot be: the always-included `Read` tool takes absolute paths, so
@@ -699,7 +701,7 @@ jobs:
             --model claude-opus-5-5[1m]
             --add-dir pr-head
             --json-schema '{"$defs":{"Finding":{"description":"One inline finding; GitHub validates the position against the pinned diff.","properties":{"path":{"title":"Path","type":"string"},"line":{"exclusiveMinimum":0,"title":"Line","type":"integer"},"side":{"enum":["LEFT","RIGHT"],"title":"Side","type":"string"},"body":{"minLength":1,"title":"Body","type":"string"}},"required":["path","line","side","body"],"title":"Finding","type":"object"}},"description":"Structured review judgment; source identity is supplied by the host.","properties":{"verdict":{"enum":["APPROVE","REQUEST_CHANGES","INCOMPLETE"],"title":"Verdict","type":"string"},"comments":{"items":{"$ref":"#/$defs/Finding"},"title":"Comments","type":"array"},"discussion":{"title":"Discussion","type":"string"}},"required":["verdict","comments","discussion"],"title":"ReviewResult","type":"object"}'
-            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh run view:*),Bash(gh run list:*),Bash(gh api repos/${{ github.repository }}/pulls/comments/:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews:*),Bash(gh api repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*),Bash(jq:*),Bash(cat:*),Bash(ls:*),Bash(tree:*),Bash(grep:*),WebSearch,WebFetch"
+            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh run view:*),Bash(gh run list:*),Bash(gh api repos/${{ github.repository }}/pulls/comments/:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews:*),Bash(gh api repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments:*),Bash(jq:*),Bash(cat:*),Bash(ls:*),Bash(tree:*),Bash(grep:*),WebSearch,WebFetch"
 
           prompt: &douwebot-prompt |
             REPO: ${{ github.repository }}
