@@ -2113,7 +2113,7 @@ NESTED BODY
         assert await self._nested_copilot_notes(tmp_path) == []
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
-    async def test_a_link_retargeted_into_a_submodule_after_the_read_is_judged_by_where_it_was_read(
+    async def test_a_link_retargeted_away_from_a_nested_clone_after_the_read_is_judged_by_where_it_was_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Git and exclusion checks look at the directory the bytes came from, not at where the link points by then."""
