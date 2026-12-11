@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, overload
 
 import anyio
 
@@ -36,7 +36,10 @@ except ImportError as _import_error:  # pragma: lax no cover
 class _KernelManager(Protocol):
     """The part of `AsyncKernelManager` used here, typed: jupyter-client leaves its async methods' results unknown."""
 
+    @overload
     def start_kernel(self, *, cwd: str | None) -> Awaitable[None]: ...
+    @overload
+    def start_kernel(self, *, cwd: str | None, env: dict[str, str]) -> Awaitable[None]: ...
     def shutdown_kernel(self, now: bool = False) -> Awaitable[None]: ...
     def is_alive(self) -> Awaitable[bool]: ...
     def interrupt_kernel(self) -> Awaitable[None]: ...
@@ -51,13 +54,13 @@ _IMAGE_MIMES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 MAX_OUTPUT_CHARS = 10 * 1024 * 1024
 """Printed and displayed text kept per cell; the rest is dropped and counted."""
 
-_LIVENESS_POLL_SECS = 1.0
+_LIVENESS_POLL_SECONDS = 1.0
 """How often a running cell checks that the kernel process is still alive."""
 
-_INTERRUPT_GRACE_SECS = 5.0
+_INTERRUPT_GRACE_SECONDS = 5.0
 """How long an interrupted cell gets to stop before the kernel is shut down."""
 
-_SHUTDOWN_WAIT_SECS = 5.0
+_SHUTDOWN_WAIT_SECONDS = 5.0
 """How long `shutdown()` waits for a running cell, before interrupting it and again before killing its kernel."""
 
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
@@ -206,11 +209,11 @@ class _CellDeadline:
 
     def start_grace(self) -> None:
         self.interrupted = True
-        self.at = time.monotonic() + _INTERRUPT_GRACE_SECS
+        self.at = time.monotonic() + _INTERRUPT_GRACE_SECONDS
 
     def poll_ms(self) -> int:
         """How long to wait for a message: the liveness poll interval, cut short by the deadline."""
-        wait = _LIVENESS_POLL_SECS
+        wait = _LIVENESS_POLL_SECONDS
         if self.at is not None:
             wait = max(min(wait, self.at - time.monotonic()), 0)
         return int(wait * 1000)
@@ -296,6 +299,9 @@ class IPythonKernel:
     cwd: str | Path | None = None
     """Working directory of the kernel process; unset, it inherits the agent process's."""
 
+    env: Mapping[str, str] | None = field(default=None, repr=False)
+    """The kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's."""
+
     startup_timeout: float = 60.0
     """Seconds to wait for a new kernel to answer before giving up."""
 
@@ -330,18 +336,25 @@ class IPythonKernel:
         so this returns within about 10 seconds.
         """
         with anyio.CancelScope(shield=True):
-            with anyio.move_on_after(_SHUTDOWN_WAIT_SECS):
-                async with self._lock:
-                    await self._stop()
+            if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
+                await self._interrupt()
+                if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
+                    # The run still holding the lock, in a cell or a tool call it made, finds the process gone the
+                    # next time it polls the kernel, and finishes stopping it.
+                    await self._kill()
                     return
-            await self._interrupt()
-            with anyio.move_on_after(_SHUTDOWN_WAIT_SECS):
-                async with self._lock:
-                    await self._stop()
-                    return
-            # The run still holding the lock, in a cell or a tool call it made, finds the process gone the
-            # next time it polls the kernel, and finishes stopping it.
-            await self._kill()
+            # Outside the wait's deadline: once stopping has started, cutting it short would leave the process
+            # running with nothing left to stop it.
+            try:
+                await self._stop()
+            finally:
+                self._lock.release()
+
+    async def _acquire_lock_within(self, seconds: float) -> bool:
+        with anyio.move_on_after(seconds):
+            await self._lock.acquire()
+            return True
+        return False
 
     async def _interrupt(self) -> None:
         # Unset only while the run holding the lock is starting or stopping the kernel.
@@ -375,8 +388,12 @@ class IPythonKernel:
             return
         context = zmq.asyncio.Context()
         manager = _kernel_manager(self.kernel_name, context)
+        cwd = None if self.cwd is None else str(self.cwd)
         try:
-            await manager.start_kernel(cwd=None if self.cwd is None else str(self.cwd))
+            if self.env is not None:
+                await manager.start_kernel(cwd=cwd, env=dict(self.env))
+            else:
+                await manager.start_kernel(cwd=cwd)
         except BaseException:
             context.destroy(linger=0)
             raise
@@ -531,7 +548,7 @@ class IPythonKernel:
         manager, client = self._manager, self._client
         assert manager is not None and client is not None, 'only called while the kernel is running'
         await manager.interrupt_kernel()
-        with anyio.move_on_after(_INTERRUPT_GRACE_SECS):
+        with anyio.move_on_after(_INTERRUPT_GRACE_SECONDS):
             while True:
                 message = await client.get_iopub_msg()
                 content = message['content']

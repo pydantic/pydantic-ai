@@ -110,6 +110,7 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
     TruncateOutput,
+    UpdateTools,
 )
 from pydantic_ai.realtime.profiles import merge_realtime_profile
 from pydantic_ai.realtime.xai import map_conversation_event as _map_conversation_wire_event
@@ -118,6 +119,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from ..conftest import IsDatetime, legacy_retry_prompt_part, try_import
+from ..models.conftest import serve_images
 from ..realtime_connections import lifecycle_events
 from .test_session import FakeRealtimeModel, make_tool_manager
 from .ws_helpers import collect_codec_events, collect_session_events
@@ -136,7 +138,7 @@ with try_import() as imports_successful:
     )
     from openai.types.realtime.realtime_audio_config_output import Voice as SDKVoice, VoiceID
 
-    from pydantic_ai.models.openai import _map_usage as _map_standard_usage  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.models.openai._response_fields import map_usage as _map_standard_usage
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.gateway import gateway_provider
@@ -1787,7 +1789,7 @@ async def test_connect_seeds_message_history(monkeypatch: pytest.MonkeyPatch) ->
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         return {'data': b'url-image', 'data_type': 'image/png'}
 
-    monkeypatch.setattr('pydantic_ai.realtime._utils.download_item', download_image)
+    monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     ws = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
     history = [
@@ -1912,9 +1914,9 @@ async def test_connect_seeds_message_history(monkeypatch: pytest.MonkeyPatch) ->
                             'type': 'input_text',
                             'text': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<retry_feedback>
+<pyai:retry_feedback>
 answer in prose
-</retry_feedback>\
+</pyai:retry_feedback>\
 """,
                         }
                     ],
@@ -1930,9 +1932,9 @@ answer in prose
                             'type': 'input_text',
                             'text': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<retry_feedback>
+<pyai:retry_feedback>
 answer in prose
-</retry_feedback>\
+</pyai:retry_feedback>\
 """,
                         }
                     ],
@@ -1948,9 +1950,9 @@ answer in prose
                             'type': 'input_text',
                             'text': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<validation_errors>
+<pyai:validation_errors>
 [{"type":"int_parsing","loc":["count"],"msg":"not an integer","input":"lots"}]
-</validation_errors>\
+</pyai:validation_errors>\
 """,
                         }
                     ],
@@ -1993,7 +1995,7 @@ async def test_connect_seeds_multimodal_user_prompt_as_native_image(monkeypatch:
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         return {'data': b'png', 'data_type': 'image/png'}
 
-    monkeypatch.setattr('pydantic_ai.realtime._utils.download_item', download_image)
+    monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     ws = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
     history = [
@@ -2021,6 +2023,7 @@ async def test_connect_seeds_multimodal_tool_return(monkeypatch: pytest.MonkeyPa
                     tool_call_id='call-image',
                     content=[
                         'done',
+                        {'temp': 20},
                         BinaryContent(data=b'result-image', media_type='image/png', identifier='result.png'),
                     ],
                 )
@@ -2047,7 +2050,7 @@ async def test_connect_seeds_multimodal_tool_return(monkeypatch: pytest.MonkeyPa
                 'item': {
                     'type': 'function_call_output',
                     'call_id': 'call-image',
-                    'output': '["done","See file result.png."]',
+                    'output': '["done",{"temp":20},"See file result.png."]',
                 },
             },
             {
@@ -2058,10 +2061,10 @@ async def test_connect_seeds_multimodal_tool_return(monkeypatch: pytest.MonkeyPa
                     'content': [
                         {
                             'type': 'input_text',
-                            'text': '<tool_result tool_name="inspect" tool_call_id="call-image" file_id="result.png">',
+                            'text': '<pyai:tool_result tool_name="inspect" tool_call_id="call-image" file_id="result.png">',
                         },
                         {'type': 'input_image', 'image_url': 'data:image/png;base64,cmVzdWx0LWltYWdl'},
-                        {'type': 'input_text', 'text': '</tool_result>'},
+                        {'type': 'input_text', 'text': '</pyai:tool_result>'},
                     ],
                 },
             },
@@ -2271,9 +2274,12 @@ async def test_connect_rejects_orphan_tool_return(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
     history = [ModelRequest(parts=[ToolReturnPart(tool_name='weather', content='sunny', tool_call_id='missing')])]
 
-    with pytest.raises(UserError, match=r"tool 'weather' with call ID 'missing'.*no preceding `ToolCallPart`"):
+    with pytest.raises(UserError) as exc_info:
         async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
             pass  # pragma: no cover
+    assert str(exc_info.value) == snapshot(
+        "Cannot seed output for tool 'weather' with call ID 'missing': no preceding `ToolCallPart` with that ID was included in `message_history`."
+    )
 
 
 async def test_connect_seeds_retained_user_audio(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2301,25 +2307,39 @@ async def test_connect_seeds_retained_user_audio(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.parametrize(
-    ('audio', 'match'),
+    ('audio', 'message'),
     [
-        (BinaryContent(data=_wav_bytes(b'pcm-audio!', 16000), media_type='audio/wav'), 'recorded at 16000 Hz'),
-        (BinaryContent(data=b'pcm-audio', media_type='audio/pcm'), "media type 'audio/pcm'"),
-        (BinaryContent(data=b'not a wav', media_type='audio/wav'), 'not valid WAV audio'),
+        (
+            BinaryContent(data=_wav_bytes(b'pcm-audio!', 16000), media_type='audio/wav'),
+            snapshot(
+                'Cannot seed retained audio into openai realtime history: it was recorded at 16000 Hz, but the session expects 24000 Hz. Resample it first.'
+            ),
+        ),
+        (
+            BinaryContent(data=b'pcm-audio', media_type='audio/pcm'),
+            snapshot(
+                "`SpeechPart.audio` with media type 'audio/pcm' cannot be seeded into openai realtime history. Use WAV audio matching the target session input format."
+            ),
+        ),
+        (
+            BinaryContent(data=b'not a wav', media_type='audio/wav'),
+            snapshot('Cannot seed retained audio into openai realtime history: it is not valid WAV audio.'),
+        ),
     ],
 )
 async def test_connect_rejects_retained_audio_incompatible_with_input_format(
     monkeypatch: pytest.MonkeyPatch,
     audio: BinaryContent,
-    match: str,
+    message: str,
 ) -> None:
     ws = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
     history = [ModelRequest(parts=[SpeechPart(speaker='user', audio=audio)])]
 
-    with pytest.raises(UserError, match=re.escape(match)):
+    with pytest.raises(UserError) as exc_info:
         async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
             pass  # pragma: no cover
+    assert str(exc_info.value) == message
 
 
 async def test_connect_rejects_non_mono_retained_wav(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2337,13 +2357,52 @@ async def test_connect_rejects_non_mono_retained_wav(monkeypatch: pytest.MonkeyP
         )
     ]
 
-    with pytest.raises(UserError, match='expected mono 16-bit PCM WAV'):
+    with pytest.raises(UserError) as exc_info:
         async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
             pass  # pragma: no cover
+    assert str(exc_info.value) == snapshot(
+        "Cannot seed retained audio into openai realtime history: expected mono 16-bit PCM WAV, got 2 channel(s), 16-bit samples, compression 'NONE'."
+    )
 
 
-@pytest.mark.parametrize('content_kind', ['audio-url', 'video-url', 'document-url', 'binary', 'uploaded'])
-async def test_connect_rejects_unseedable_user_content(monkeypatch: pytest.MonkeyPatch, content_kind: str) -> None:
+@pytest.mark.parametrize(
+    ('content_kind', 'message'),
+    [
+        (
+            'audio-url',
+            snapshot(
+                '`AudioUrl` cannot be sent to openai in a realtime session. Convert it to text or an inline image, or remove it from `message_history` or the tool result.'
+            ),
+        ),
+        (
+            'video-url',
+            snapshot(
+                '`VideoUrl` cannot be sent to openai in a realtime session. Convert it to text or an inline image, or remove it from `message_history` or the tool result.'
+            ),
+        ),
+        (
+            'document-url',
+            snapshot(
+                '`DocumentUrl` cannot be sent to openai in a realtime session. Convert it to text or an inline image, or remove it from `message_history` or the tool result.'
+            ),
+        ),
+        (
+            'binary',
+            snapshot(
+                "`BinaryContent` with media type 'application/pdf' cannot be sent to openai in a realtime session. Convert it to text or an image, or remove it from `message_history` or the tool result."
+            ),
+        ),
+        (
+            'uploaded',
+            snapshot(
+                '`UploadedFile` cannot be sent to openai in a realtime session. Convert it to text or an inline image, or remove it from `message_history` or the tool result.'
+            ),
+        ),
+    ],
+)
+async def test_connect_rejects_unseedable_user_content(
+    monkeypatch: pytest.MonkeyPatch, content_kind: str, message: str
+) -> None:
     content = {
         'audio-url': AudioUrl(url='https://example.com/a.mp3'),
         'video-url': VideoUrl(url='https://example.com/a.mp4'),
@@ -2355,23 +2414,27 @@ async def test_connect_rejects_unseedable_user_content(monkeypatch: pytest.Monke
     monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
     history = [ModelRequest(parts=[UserPromptPart(content=[content])])]
 
-    with pytest.raises(UserError, match='cannot be sent to openai in a realtime session'):
+    with pytest.raises(UserError) as exc_info:
         async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
             pass  # pragma: no cover
+    assert str(exc_info.value) == message
 
 
 async def test_connect_rejects_image_url_returning_non_image(monkeypatch: pytest.MonkeyPatch) -> None:
     async def download_document(*args: Any, **kwargs: Any) -> Any:
         return {'data': b'not-image', 'data_type': 'application/pdf'}
 
-    monkeypatch.setattr('pydantic_ai.realtime._utils.download_item', download_document)
+    monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_document)
     ws = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
     history = [ModelRequest(parts=[UserPromptPart(content=[ImageUrl(url='https://example.com/a.png')])])]
 
-    with pytest.raises(UserError, match='`ImageUrl` resolved to unsupported media type'):
+    with pytest.raises(UserError) as exc_info:
         async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
             pass  # pragma: no cover
+    assert str(exc_info.value) == snapshot(
+        "`ImageUrl` resolved to media type 'application/pdf', which cannot be sent to openai in a realtime session. Use a URL that returns an image, or remove it."
+    )
 
 
 async def test_connect_rejects_unseedable_speech_and_response_parts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2387,7 +2450,9 @@ async def test_connect_rejects_unseedable_speech_and_response_parts(monkeypatch:
                     ]
                 )
             ],
-            '`SpeechPart.audio` with media type',
+            snapshot(
+                "`SpeechPart.audio` with media type 'application/pdf' cannot be seeded into realtime history. Use retained audio bytes or filter the part from `message_history` before connecting."
+            ),
         ),
         (
             [
@@ -2400,11 +2465,15 @@ async def test_connect_rejects_unseedable_speech_and_response_parts(monkeypatch:
                     ]
                 )
             ],
-            'assistant `SpeechPart` without a transcript',
+            snapshot(
+                'An assistant `SpeechPart` without a transcript cannot be seeded into openai realtime history. Enable output transcription or filter the part from `message_history` before connecting.'
+            ),
         ),
         (
             [ModelResponse(parts=[FilePart(content=BinaryContent(data=b'file', media_type='application/pdf'))])],
-            '`FilePart`',
+            snapshot(
+                '`FilePart` cannot be seeded into openai realtime history. Convert it to text or filter it from `message_history` before connecting.'
+            ),
         ),
     ]
     ws = FakeWebSocket([_created(), _updated()])
@@ -2420,12 +2489,13 @@ async def test_connect_rejects_unseedable_speech_and_response_parts(monkeypatch:
         pass
     assert not any(json.loads(item).get('type') == 'conversation.item.create' for item in ws.sent)
 
-    for history, match in histories:
+    for history, message in histories:
         ws = FakeWebSocket([_created(), _updated()])
         monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
-        with pytest.raises(UserError, match=re.escape(match)):
+        with pytest.raises(UserError) as exc_info:
             async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
                 pass  # pragma: no cover
+        assert str(exc_info.value) == message
 
 
 async def test_connect_captures_server_reported_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2590,6 +2660,46 @@ async def test_connection_send_tool_result_unsupported_media_raises_with_nothing
                 content=['This is file doc.pdf:', BinaryContent(data=b'pdf', media_type='application/pdf')],
             )
         )
+    assert ws.sent == []
+
+
+async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images seeded from `message_history` share one download total for the whole seed, across turns.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    first, second, third = serve_images(monkeypatch)
+    ws = FakeWebSocket([_created(), _updated()])
+    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    # Each turn stays under the total on its own; only a total shared by the whole seed is exceeded.
+    history = [
+        ModelRequest(parts=[UserPromptPart(content=[first, second, 'describe these'])]),
+        ModelResponse(parts=[TextPart('two charts')]),
+        ModelRequest(parts=[UserPromptPart(content=[third, 'and this one'])]),
+    ]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
+            pass  # pragma: no cover
+
+
+async def test_connection_send_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result share one download total.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    images = serve_images(monkeypatch)
+    ws = FakeWebSocket([])
+    conn = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await conn.send(ToolResult(tool_call_id='call_1', output='See files.', content=images))
     assert ws.sent == []
 
 
@@ -2810,7 +2920,7 @@ async def test_socket_oserror_is_reported_like_a_drop() -> None:
     error = events[0]
     assert isinstance(error, RealtimeSessionErrorEvent)
     assert error.recoverable is False
-    assert 'connection reset by peer' in error.message
+    assert error.message == snapshot('OpenAI Realtime connection closed: connection reset by peer')
 
 
 async def test_response_done_without_response_object_is_recoverable() -> None:
@@ -3278,6 +3388,8 @@ async def test_connection_closed_yields_fatal_error() -> None:
     error = events[0]
     assert isinstance(error, RealtimeSessionErrorEvent)
     assert error.recoverable is False
+    # The drop's own description is `websockets`' wording.
+    assert error.message == f'OpenAI Realtime connection closed: {rt_openai.websockets.ConnectionClosed(None, None)}'
 
 
 class _ExpiredWebSocket(FakeWebSocket):
@@ -3429,6 +3541,50 @@ async def test_connect_reconnect_closes_previous_connection(monkeypatch: pytest.
     assert connect.closed == [dropped, good]
 
 
+async def test_tool_update_is_kept_for_a_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`UpdateTools` replaces the session's tools, and the configuration a re-dial sends, so a reconnect keeps them."""
+    dropped = _DroppableAfterHandshake()
+    redialed = FakeWebSocket([_created(), _updated()])
+    connect = _RecordingConnect([dropped, redialed])
+    monkeypatch.setattr(rt_openai.websockets, 'connect', connect)
+    loader = ToolDefinition(name='load_capability', description='Load a capability.')
+    forecast = ToolDefinition(name='get_forecast', description='Look up the forecast.')
+
+    model = OpenAIRealtimeModel('gpt-realtime', settings={'reconnect': {'base_delay': 0.0, 'max_attempts': 1}})
+    async with _connect(model, 'x', tools=[loader]) as conn:
+        await conn.send(UpdateTools(tools=[loader, forecast]))
+        dropped.dropped.set()
+        events = await collect_codec_events(conn)
+
+    assert events == [RealtimeSessionReconnectEvent(state_restored=False)]
+    # Only the tools, with the `type` the GA configuration needs: the rest of it stands.
+    assert json.loads(dropped.sent[-1]) == snapshot(
+        {
+            'type': 'session.update',
+            'session': {
+                'tools': [
+                    {
+                        'type': 'function',
+                        'name': 'load_capability',
+                        'description': 'Load a capability.',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                    {
+                        'type': 'function',
+                        'name': 'get_forecast',
+                        'description': 'Look up the forecast.',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                ],
+                'type': 'realtime',
+            },
+        }
+    )
+    (handshake,) = [json.loads(frame) for frame in redialed.sent if json.loads(frame)['type'] == 'session.update']
+    assert [tool['name'] for tool in handshake['session']['tools']] == ['load_capability', 'get_forecast']
+    assert handshake['session']['instructions'] == 'x'
+
+
 async def test_connect_webrtc_reconnect_closes_previous_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     updated = json.dumps({'type': 'session.updated', 'session': {'model': 'gpt-realtime'}})
     transcript = json.dumps({'type': 'response.audio_transcript.done', 'transcript': 'hi'})
@@ -3536,7 +3692,9 @@ async def test_reconnect_gives_up_after_max_attempts() -> None:
     error = events[0]
     assert isinstance(error, RealtimeSessionErrorEvent)
     assert error.recoverable is False
-    assert 'reconnect failed' in error.message
+    assert error.message == (
+        f'OpenAI Realtime connection closed; reconnect failed: {rt_openai.websockets.ConnectionClosed(None, None)}'
+    )
 
 
 async def test_reconnect_handshake_failure_consumes_an_attempt() -> None:
@@ -3562,7 +3720,9 @@ async def test_reconnect_handshake_failure_consumes_an_attempt() -> None:
     error = events[0]
     assert isinstance(error, RealtimeSessionErrorEvent)
     assert error.recoverable is False
-    assert 'reconnect failed' in error.message
+    assert error.message == (
+        f'OpenAI Realtime connection closed; reconnect failed: {rt_openai.websockets.ConnectionClosed(None, None)}'
+    )
 
 
 async def test_reconnect_replays_a_deferred_response_request() -> None:
@@ -3772,7 +3932,9 @@ async def test_reconnect_replay_failure_consumes_an_attempt() -> None:
     error = events[0]
     assert isinstance(error, RealtimeSessionErrorEvent)
     assert error.recoverable is False
-    assert 'reconnect failed' in error.message
+    assert error.message == (
+        f'OpenAI Realtime connection closed; reconnect failed: {rt_openai.websockets.ConnectionClosed(None, None)}'
+    )
 
 
 async def test_response_done_settles_a_response_whose_id_was_never_announced() -> None:
@@ -4323,7 +4485,7 @@ class PushWebSocket:
         return [json.loads(s).get('type') for s in self.sent]
 
 
-async def _settle() -> None:
+async def settle() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
 
@@ -4331,19 +4493,19 @@ async def _settle() -> None:
 async def test_tool_result_deferred_until_active_response_done() -> None:
     ws = PushWebSocket()
     conn = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
-    task = asyncio.create_task(_drain(conn))
+    task = asyncio.create_task(drain(conn))
 
     ws.push({'type': 'response.created'})  # a response is now generating
-    await _settle()
+    await settle()
 
     await conn.send(ToolResult(tool_call_id='c1', output='done'))
-    await _settle()
+    await settle()
     # the tool output is submitted, but the response is deferred (would collide otherwise)
     assert 'conversation.item.create' in ws.sent_types()
     assert 'response.create' not in ws.sent_types()
 
     ws.push({'type': 'response.done', 'response': {'status': 'completed', 'output': []}})
-    await _settle()
+    await settle()
     # once the active response finishes, the deferred response.create fires
     assert 'response.create' in ws.sent_types()
 
@@ -4355,18 +4517,18 @@ async def test_tool_result_deferred_until_active_response_done() -> None:
 async def test_create_response_waits_for_cancelled_response_done() -> None:
     ws = PushWebSocket()
     conn = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
-    task = asyncio.create_task(_drain(conn))
+    task = asyncio.create_task(drain(conn))
 
     ws.push({'type': 'response.created'})  # a response is now generating
-    await _settle()
+    await settle()
 
     await conn.send(CancelResponse())
     await conn.send(CreateResponse())
-    await _settle()
+    await settle()
     assert 'response.create' not in ws.sent_types()
 
     ws.push({'type': 'response.done', 'response': {'status': 'cancelled', 'output': []}})
-    await _settle()
+    await settle()
     assert ws.sent_types().count('response.create') == 1
 
     task.cancel()
@@ -4377,19 +4539,19 @@ async def test_create_response_waits_for_cancelled_response_done() -> None:
 async def test_deferred_response_dropped_when_active_response_cancelled_by_server() -> None:
     ws = PushWebSocket()
     conn = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
-    task = asyncio.create_task(_drain(conn))
+    task = asyncio.create_task(drain(conn))
 
     ws.push({'type': 'response.created'})  # a response is now generating
-    await _settle()
+    await settle()
 
     await conn.send(ToolResult(tool_call_id='c1', output='done'))
-    await _settle()
+    await settle()
     assert 'response.create' not in ws.sent_types()
 
     # The user barges in and the *server* cancels the active response (no client `interrupt()`): a new
     # user turn is starting, so the deferred response must not replay over it.
     ws.push({'type': 'response.done', 'response': {'status': 'cancelled', 'output': []}})
-    await _settle()
+    await settle()
     assert 'response.create' not in ws.sent_types()
 
     task.cancel()
@@ -4400,21 +4562,21 @@ async def test_deferred_response_dropped_when_active_response_cancelled_by_serve
 async def test_late_cancelled_response_done_does_not_clear_new_response() -> None:
     ws = PushWebSocket()
     conn = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
-    task = asyncio.create_task(_drain(conn))
+    task = asyncio.create_task(drain(conn))
 
     ws.push({'type': 'response.created', 'response': {'id': 'resp_old'}})
-    await _settle()
+    await settle()
     await conn.send(CancelResponse())
     await conn.send('new turn')
     ws.push({'type': 'response.done', 'response': {'id': 'resp_old', 'status': 'cancelled', 'output': []}})
-    await _settle()
+    await settle()
     ws.push({'type': 'response.created', 'response': {'id': 'resp_new'}})
-    await _settle()
+    await settle()
     await conn.send(CreateResponse())
     assert ws.sent_types().count('response.create') == 1
 
     ws.push({'type': 'response.done', 'response': {'id': 'resp_new', 'status': 'completed', 'output': []}})
-    await _settle()
+    await settle()
     assert ws.sent_types().count('response.create') == 2
 
     task.cancel()
@@ -4430,7 +4592,7 @@ async def test_tool_result_triggers_response_when_idle() -> None:
     assert 'response.create' in ws.sent_types()
 
 
-async def _drain(conn: OpenAIRealtimeConnection) -> None:
+async def drain(conn: OpenAIRealtimeConnection) -> None:
     async for _ in conn:
         pass
 
@@ -5085,7 +5247,7 @@ async def test_a_stale_response_request_failing_after_the_redial_keeps_the_repla
     )
     async with _connect(model, 'be brief') as conn:
         sender = asyncio.ensure_future(conn.send('hi'))  # its `response.create` is stuck on the old socket
-        await _settle()
+        await settle()
         first.drop()
         async for event in conn:  # pragma: no branch
             assert isinstance(event, RealtimeSessionReconnectEvent)
@@ -5122,7 +5284,7 @@ async def test_requests_joining_a_deferred_response_create_share_it() -> None:
     assert [json.loads(frame)['type'] for frame in ws.sent].count('response.create') == 2
 
 
-class _QueuedWebSocket(FakeWebSocket):
+class QueuedWebSocket(FakeWebSocket):
     """A fake socket fed frame by frame, so a test can interleave server frames with the session's sends."""
 
     def __init__(self) -> None:
@@ -5148,7 +5310,7 @@ class _QueuedWebSocket(FakeWebSocket):
             yield await self.frames.get()
 
 
-def _response_frames(response_id: str, transcript: str) -> list[dict[str, Any]]:
+def response_frames(response_id: str, transcript: str) -> list[dict[str, Any]]:
     common = {'response_id': response_id, 'item_id': f'item-{response_id}', 'output_index': 0, 'content_index': 0}
     return [
         {'type': 'response.created', 'response': {'id': response_id, 'status': 'in_progress', 'output': []}},
@@ -5163,7 +5325,7 @@ def _response_frames(response_id: str, transcript: str) -> list[dict[str, Any]]:
 @pytest.mark.anyio
 async def test_image_history_cap_evicts_the_oldest_image_the_provider_added() -> None:
     """Both session cores drop the oldest retained image to keep within `retain_images_max`."""
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection,
@@ -5195,21 +5357,21 @@ async def test_text_turns_queued_behind_a_reply_are_answered_once_and_waited_for
     Each turn reserved a response of its own, so without the merge report one reservation leaked and
     every later `wait_for_reply()` hung for the rest of the session.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager()
     )
     async with session:
         await session.send('France?')
-        created, transcript, done = _response_frames('resp-1', 'Paris.')
+        created, transcript, done = response_frames('resp-1', 'Paris.')
         ws.push(created)
         await session.send('Spain?')
         await session.send('Italy?')
         ws.push(transcript)
         ws.push(done)
         await ws.wait_for_creates(2)
-        for frame in _response_frames('resp-2', 'Madrid. Rome.'):
+        for frame in response_frames('resp-2', 'Madrid. Rome.'):
             ws.push(frame)
         with anyio.fail_after(5):
             await session.wait_for_reply()
@@ -5232,7 +5394,7 @@ async def test_parallel_tool_calls_get_one_response_create() -> None:
     Asking for a response after each result had the model answer the first one while its siblings were
     still unanswered: it called them again and then spoke the answer twice.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     release = {name: asyncio.Event() for name in ('fast', 'slow')}
 
@@ -5283,7 +5445,7 @@ async def test_parallel_tool_calls_get_one_response_create() -> None:
 
         release['slow'].set()
         await ws.wait_for_creates(2)
-        for frame in _response_frames('resp-2', 'Both done.'):
+        for frame in response_frames('resp-2', 'Both done.'):
             ws.push(frame)
         with anyio.fail_after(5):
             await session.wait_for_reply()
@@ -5299,17 +5461,45 @@ async def test_parallel_tool_calls_get_one_response_create() -> None:
     ]
 
 
+_WEATHER_CALL_ITEM = {
+    'id': 'item-call-1',
+    'type': 'function_call',
+    'call_id': 'call-1',
+    'name': 'get_weather',
+    'arguments': '{}',
+    'status': 'completed',
+}
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize('status', ['completed', 'cancelled'])
-async def test_single_tool_call_frames_and_timing_are_unchanged_by_batching(status: str) -> None:
+@pytest.mark.parametrize(
+    'done_response',
+    [
+        pytest.param({'id': 'resp-1', 'status': 'completed', 'output': [_WEATHER_CALL_ITEM]}, id='completed'),
+        pytest.param({'id': 'resp-1', 'status': 'cancelled', 'output': [_WEATHER_CALL_ITEM]}, id='cancelled'),
+        pytest.param({'status': 'completed', 'output': [_WEATHER_CALL_ITEM]}, id='without-id'),
+        pytest.param(
+            {'id': 'resp-1', 'status': 'completed', 'output': [_WEATHER_CALL_ITEM], 'usage': 'bogus'},
+            id='unreadable-usage',
+        ),
+        pytest.param('garbled', id='unreadable'),
+    ],
+)
+async def test_single_tool_call_frames_and_timing_are_unchanged_by_batching(
+    done_response: dict[str, Any] | str,
+) -> None:
     """One call's result goes out as soon as it settles, and its `response.create` at the `response.done`.
 
     The same frames at the same moments as before tool results were batched: the connection already held
     an early result's `response.create` back until the calling response's `response.done`, and dropped it
     when the server cancelled that response (the user barged in), leaving the answer to the response the
     user's speech starts.
+
+    A `response.done` the connection can't read, or one without an id, still ends the calling response: its
+    status is unknown or completed, so the result is answered as after a completed one. No recorded session
+    has such a frame, so these cases are scripted.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
 
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
@@ -5325,14 +5515,6 @@ async def test_single_tool_call_frames_and_timing_are_unchanged_by_batching(stat
     async with session:
         await session.send('Weather?')
         ws.push({'type': 'response.created', 'response': {'id': 'resp-1', 'status': 'in_progress', 'output': []}})
-        call = {
-            'id': 'item-call-1',
-            'type': 'function_call',
-            'call_id': 'call-1',
-            'name': 'get_weather',
-            'arguments': '{}',
-            'status': 'completed',
-        }
         ws.push(
             {
                 'type': 'response.function_call_arguments.done',
@@ -5353,8 +5535,8 @@ async def test_single_tool_call_frames_and_timing_are_unchanged_by_batching(stat
         # The result is out while the calling response is still active; nothing more until it's done.
         assert sent_types()[1:] == ['response.create', 'conversation.item.create/output']
 
-        ws.push({'type': 'response.done', 'response': {'id': 'resp-1', 'status': status, 'output': [call]}})
-        if status == 'cancelled':
+        ws.push({'type': 'response.done', 'response': done_response})
+        if isinstance(done_response, dict) and done_response['status'] == 'cancelled':
             for _ in range(50):
                 await asyncio.sleep(0)
             assert sent_types()[1:] == ['response.create', 'conversation.item.create/output']
@@ -5363,7 +5545,7 @@ async def test_single_tool_call_frames_and_timing_are_unchanged_by_batching(stat
         else:
             await ws.wait_for_creates(2)
             assert sent_types()[1:] == ['response.create', 'conversation.item.create/output', 'response.create']
-        for frame in _response_frames('resp-2', 'Sunny.'):
+        for frame in response_frames('resp-2', 'Sunny.'):
             ws.push(frame)
         with anyio.fail_after(5):
             await session.wait_for_reply()
@@ -5376,7 +5558,7 @@ async def test_tool_batch_response_create_counts_as_one_request() -> None:
     Counted once per output, a turn sent before the answer started had its own reply taken as merged
     into the batch's, so `wait_for_reply()` returned before that turn was answered.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     release = asyncio.Event()
 
@@ -5419,7 +5601,7 @@ async def test_tool_batch_response_create_counts_as_one_request() -> None:
         release.set()
         await ws.wait_for_creates(2)
         await session.send('And also Spain?')  # before the batch's answer starts: deferred behind it
-        for frame in _response_frames('resp-2', 'Both sunny.'):
+        for frame in response_frames('resp-2', 'Both sunny.'):
             ws.push(frame)
         await ws.wait_for_creates(3)
         for _ in range(100):
@@ -5428,7 +5610,7 @@ async def test_tool_batch_response_create_counts_as_one_request() -> None:
         for _ in range(50):
             await asyncio.sleep(0)
         assert not waiting.done(), "returned before the second turn's answer started"
-        for frame in _response_frames('resp-3', 'Madrid.'):
+        for frame in response_frames('resp-3', 'Madrid.'):
             ws.push(frame)
         with anyio.fail_after(5):
             await waiting
@@ -5440,7 +5622,7 @@ async def test_a_reply_waits_for_the_transcript_of_the_turn_before_it_for_a_whil
 ) -> None:
     """History holds the reply back until the spoken turn before it is transcribed, but not for longer than that hold."""
     monkeypatch.setattr('pydantic_ai.realtime._session._TRANSCRIPT_HOLD_SECONDS', 0.05)
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager()
@@ -5495,7 +5677,7 @@ async def test_a_reply_waits_for_the_transcript_of_the_turn_before_it_for_a_whil
 @pytest.mark.anyio
 async def test_a_server_vad_reply_at_the_request_limit_is_not_counted_twice() -> None:
     """The core counts the reply as its terminal frame arrives; the limit check it makes then mustn't count it again."""
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection,
@@ -5547,7 +5729,7 @@ async def test_a_chat_spans_input_is_the_conversation_ahead_of_its_response(monk
         end_chat_span(self, response_id, input_messages, response)
 
     monkeypatch.setattr(SessionInstrumentation, 'end_chat_span', record)
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager()
@@ -5642,7 +5824,7 @@ async def test_reconnect_replays_a_reply_held_back_behind_a_missing_transcript(
 @pytest.mark.anyio
 async def test_a_conversation_id_resolved_late_reaches_the_core_history() -> None:
     """`RealtimeSession.conversation` mints the id late; the replies the session core recorded before carry it too."""
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager()
@@ -5676,7 +5858,7 @@ async def test_a_conversation_id_resolved_late_reaches_the_core_history() -> Non
 
 @pytest.mark.anyio
 async def test_audio_that_fails_to_go_out_never_reaches_the_core() -> None:
-    class _FailingAudio(_QueuedWebSocket):
+    class _FailingAudio(QueuedWebSocket):
         async def send(self, data: str) -> None:
             raise OSError('gone')  # (the audio is all this session sends)
 
@@ -5700,7 +5882,7 @@ async def test_audio_that_fails_to_go_out_never_reaches_the_core() -> None:
 async def test_a_failed_send_leaves_its_audio_out_while_another_waits_to_go_out() -> None:
     """Two chunks sent at once go out one after the other: the first failing never adds its audio, and the second's goes in."""
 
-    class _FirstAudioFails(_QueuedWebSocket):
+    class _FirstAudioFails(QueuedWebSocket):
         def __init__(self) -> None:
             super().__init__()
             self.sending = asyncio.Event()
@@ -5745,7 +5927,7 @@ async def test_audio_whose_send_fails_after_its_turn_is_recorded_stays_out_of_th
     its send succeeds: history and the streamed part both hold only the audio that went out ahead of the commit.
     """
 
-    class _SecondAudioFails(_QueuedWebSocket):
+    class _SecondAudioFails(QueuedWebSocket):
         def __init__(self) -> None:
             super().__init__()
             self.sending = asyncio.Event()
@@ -5805,7 +5987,7 @@ async def test_audio_whose_send_fails_after_its_turn_is_recorded_stays_out_of_th
     assert streamed_part.audio is not None and streamed_part.audio.data[44:] == sent
 
 
-def _push_to_talk_session(ws: _QueuedWebSocket) -> RealtimeSession:
+def _push_to_talk_session(ws: QueuedWebSocket) -> RealtimeSession:
     connection = OpenAIRealtimeConnection(ws, manual_turns=True)  # type: ignore[arg-type]
     return RealtimeSession(
         connection,
@@ -5819,7 +6001,7 @@ def _push_to_talk_session(ws: _QueuedWebSocket) -> RealtimeSession:
 async def test_push_to_talk_turn_closed_before_its_commit_is_acknowledged_keeps_its_audio() -> None:
     """A turn `commit_audio()` committed is recorded with its retained audio though the session closes before
     reading the provider's `input_audio_buffer.committed`: the provider has it, and no transcript is coming."""
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     session = _push_to_talk_session(ws)
     pcm = b'\x01\x00' * 2_400
     async with session:
@@ -5836,7 +6018,7 @@ async def test_push_to_talk_turn_closed_before_its_commit_is_acknowledged_keeps_
 async def test_push_to_talk_commits_the_provider_refuses_or_of_nothing_make_no_turn_at_close() -> None:
     """A commit with no audio sent since the last one, or one the provider refused as too short, is no turn when
     the session closes before anything acknowledges it."""
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     session = _push_to_talk_session(ws)
     async with session:
         await session.send_audio(b'\x01\x00' * 100)
@@ -5863,7 +6045,7 @@ async def test_retained_audio_is_kept_once_when_the_core_keeps_history() -> None
 
     The part streamed as an event keeps its audio too.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
     session = RealtimeSession(
         connection,
@@ -6230,7 +6412,7 @@ async def test_late_transcript_keeps_one_part_per_output_item(case: LateTranscri
     modality than the item's part opens a part of its own. Scripted frames rather than a recording: the
     provider's event order can't be produced on demand.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]  # a scripted socket stands in for the websocket
     session = RealtimeSession(
         connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager()
@@ -6283,7 +6465,7 @@ async def test_late_transcript_restarts_a_speech_part_without_its_audio() -> Non
     Retained audio arrives with the part's end, both times, and history keeps it on the item's one part. Scripted
     frames rather than a recording: the provider's event order can't be produced on demand.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]  # a scripted socket stands in for the websocket
     session = RealtimeSession(
         connection,
@@ -6335,7 +6517,7 @@ async def test_transcript_after_its_response_ended_changes_nothing_recorded() ->
 
     Scripted frames rather than a recording: the provider's event order can't be produced on demand.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]  # a scripted socket stands in for the websocket
     session = RealtimeSession(
         connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager()
@@ -6369,7 +6551,7 @@ async def test_evicted_output_audio_is_released() -> None:
     Nothing in the messages shows memory that is still held, so a weak reference to the evicted audio checks it,
     over scripted frames sized to the budget rather than a recording.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]  # a scripted socket stands in for the websocket
     session = RealtimeSession(
         connection,

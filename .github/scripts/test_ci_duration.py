@@ -50,6 +50,24 @@ import ci_duration
             ),
             id='durable-exec',
         ),
+        pytest.param(
+            {
+                'name': 'test harness-temporal on 3.12 (lowest)',
+                'completed_at': '2026-06-13T17:21:43Z',
+                'runner_name': 'GitHub Actions 1001364942',
+                'runner_group_name': 'GitHub Actions',
+                'labels': ['ubuntu-latest'],
+            },
+            (
+                'test-harness-temporal',
+                '3.12',
+                'lowest',
+                'github-hosted',
+                'job=test-harness-temporal / runner=github-hosted / py=3.12 / extra=lowest',
+                400,
+            ),
+            id='harness-temporal',
+        ),
     ],
 )
 def test_normalize_tracked_job(job: ci_duration.JsonObject, expected: tuple[str, str, str, str, str, float]):
@@ -87,7 +105,7 @@ def test_normalize_tracked_job(job: ci_duration.JsonObject, expected: tuple[str,
         'check',
         'test examples on 3.13',
         'test Temporal latest on Python 3.10',
-        'test FastMCP 4 compatibility',
+        'test FastMCP 3 compatibility (latest)',
     ],
 )
 def test_non_test_jobs_are_not_tracked(name: str):
@@ -178,7 +196,7 @@ def test_render_report_uses_sticky_marker_and_threshold_context():
     assert report.startswith('<!-- ci-duration-report -->\n## CI Duration Report')
     assert 'Tracked test jobs: 1' in report
     assert 'Total tracked test job duration: 10m 00s' in report
-    assert 'Baseline: up to 30 successful `main` CI runs and 60 successful PR CI runs' in report
+    assert 'Baseline: up to 30 successful merge-group CI runs and 60 successful PR CI runs' in report
     assert 'Minimum baseline sample: 10 successful matching jobs' in report
     assert '| test on 3.10 (all-extras) | 10m 00s | 6m 45s | 7m 08s | +3m 15s (+48%) | slow |' in report
     assert 'trigger:ci-duration-report' in report
@@ -217,7 +235,7 @@ def test_render_report_truncates_only_past_the_row_limit(row_count: int, expect_
 def test_collect_baselines_skips_unavailable_historical_run():
     class StubGitHubClient(ci_duration.GitHubClient):
         def request_paginated(self, path: str, *, max_items: int | None = None) -> list[ci_duration.JsonObject]:
-            if path == 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success':
+            if path == 'actions/workflows/ci.yml/runs?event=merge_group&status=success':
                 return [
                     {
                         'id': run_id,
@@ -279,7 +297,7 @@ def test_collect_baselines_keeps_families_and_runner_sizes_apart():
 
     class StubGitHubClient(ci_duration.GitHubClient):
         def request_paginated(self, path: str, *, max_items: int | None = None) -> list[ci_duration.JsonObject]:
-            if path == 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success':
+            if path == 'actions/workflows/ci.yml/runs?event=merge_group&status=success':
                 return [
                     {
                         'id': run_id,
@@ -320,7 +338,7 @@ def test_collect_baselines_keeps_families_and_runner_sizes_apart():
 def test_collect_baselines_stops_after_time_budget(monkeypatch: pytest.MonkeyPatch):
     class StubGitHubClient(ci_duration.GitHubClient):
         def request_paginated(self, path: str, *, max_items: int | None = None) -> list[ci_duration.JsonObject]:
-            if path == 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success':
+            if path == 'actions/workflows/ci.yml/runs?event=merge_group&status=success':
                 return [
                     {
                         'id': 1,

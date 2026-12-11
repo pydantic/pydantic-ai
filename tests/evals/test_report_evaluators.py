@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -250,6 +253,15 @@ def test_confusion_matrix_labels_requires_key():
         evaluator.evaluate(ctx)
 
 
+def test_confusion_matrix_labels_requires_key_without_cases():
+    """The missing key is reported even when no case reached the report, e.g. because every case failed."""
+    evaluator = ConfusionMatrixEvaluator(expected_from='labels')
+    ctx = ReportEvaluatorContext(name='test', report=_make_report([]), experiment_metadata=None)
+
+    with pytest.raises(ValueError, match="'key' is required when from_='labels'"):
+        evaluator.evaluate(ctx)
+
+
 # --- PrecisionRecallEvaluator tests ---
 
 
@@ -312,6 +324,29 @@ def test_precision_recall_evaluator_from_metrics():
     assert len(pr_result.curves) == 1
 
 
+def test_precision_recall_evaluator_anchor_threshold_selects_no_case():
+    """Every curve point's precision and recall are what applying `score >= threshold` gives."""
+    rows = [(0.9, False), (0.2, True)]
+    report = _make_report(
+        [
+            _make_report_case(str(index), expected_output=positive, scores={'s': score})
+            for index, (score, positive) in enumerate(rows)
+        ]
+    )
+    ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
+    pr, _ = PrecisionRecallEvaluator(score_key='s', positive_from='expected_output', n_thresholds=2).evaluate(ctx)
+
+    assert isinstance(pr, PrecisionRecall)
+    anchor = pr.curves[0].points[0]
+    assert all(score < anchor.threshold for score, _ in rows)
+    for point in pr.curves[0].points:
+        selected = [positive for score, positive in rows if score >= point.threshold]
+        # With nothing selected, the evaluator defines precision as 1
+        precision = sum(selected) / len(selected) if selected else 1.0
+        recall = sum(selected) / sum(positive for _, positive in rows)
+        assert (point.precision, point.recall) == (precision, recall)
+
+
 def test_precision_recall_evaluator_downsamples():
     """PrecisionRecallEvaluator downsamples when there are more unique thresholds than n_thresholds."""
     cases = [_make_report_case(f'c{i}', scores={'s': i * 0.1}, assertions={'p': i >= 5}) for i in range(10)]
@@ -362,7 +397,7 @@ def test_precision_recall_evaluator_empty():
             [(0.5, True), (0.5, False), (0.25, True), (0.25, False)],
             snapshot(
                 {
-                    'pr_thresholds': ['0.5', '0.5', '0.25'],
+                    'pr_thresholds': ['0.5000000000000001', '0.5', '0.25'],
                     'pr_points': [(1.0, 0.0), (0.5, 0.5), (0.5, 1.0)],
                     'pr_auc': 0.625,
                     'roc_points': [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
@@ -375,7 +410,7 @@ def test_precision_recall_evaluator_empty():
             [(-0.0, False), (0.0, True)],
             snapshot(
                 {
-                    'pr_thresholds': ['-0.0', '-0.0'],
+                    'pr_thresholds': ['5e-324', '-0.0'],
                     'pr_points': [(1.0, 0.0), (0.5, 1.0)],
                     'pr_auc': 0.75,
                     'roc_points': [(0.0, 0.0), (1.0, 1.0)],
@@ -388,7 +423,7 @@ def test_precision_recall_evaluator_empty():
             [(0.0, True), (-0.0, False)],
             snapshot(
                 {
-                    'pr_thresholds': ['0.0', '0.0'],
+                    'pr_thresholds': ['5e-324', '0.0'],
                     'pr_points': [(1.0, 0.0), (0.5, 1.0)],
                     'pr_auc': 0.75,
                     'roc_points': [(0.0, 0.0), (1.0, 1.0)],
@@ -409,6 +444,19 @@ def test_precision_recall_evaluator_empty():
                 }
             ),
             id='infinities',
+        ),
+        pytest.param(
+            [(sys.float_info.max, True), (0.0, False)],
+            snapshot(
+                {
+                    'pr_thresholds': ['1.7976931348623157e+308', '1.7976931348623157e+308', '0.0'],
+                    'pr_points': [(1.0, 0.0), (1.0, 1.0), (0.5, 1.0)],
+                    'pr_auc': 1.0,
+                    'roc_points': [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+                    'roc_auc': 1.0,
+                }
+            ),
+            id='largest-float',
         ),
     ],
 )
@@ -495,6 +543,15 @@ def test_precision_recall_labels_requires_key():
     ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
 
     with pytest.raises(ValueError, match="'positive_key' is required"):
+        evaluator.evaluate(ctx)
+
+
+def test_positive_key_required_without_cases():
+    """The missing key is reported even when no case reached the report, e.g. because every case failed."""
+    evaluator = ROCAUCEvaluator(score_key='s', positive_from='labels')
+    ctx = ReportEvaluatorContext(name='test', report=_make_report([]), experiment_metadata=None)
+
+    with pytest.raises(ValueError, match="'positive_key' is required when positive_from='labels'"):
         evaluator.evaluate(ctx)
 
 
@@ -895,6 +952,41 @@ async def test_async_report_evaluator():
 
     assert isinstance(result, ScalarResult)
     assert result.value == 42
+
+
+def _future_analysis() -> Awaitable[ReportAnalysis]:
+    future: asyncio.Future[ReportAnalysis] = asyncio.get_running_loop().create_future()
+    future.set_result(ScalarResult(title='Awaited', value=42))
+    return future
+
+
+def _task_analysis() -> Awaitable[ReportAnalysis]:
+    return asyncio.create_task(asyncio.sleep(0, result=ScalarResult(title='Awaited', value=42)))
+
+
+@pytest.mark.parametrize('make_awaitable', [_future_analysis, _task_analysis], ids=['future', 'task'])
+async def test_dataset_evaluate_awaits_report_evaluator_awaitable(
+    make_awaitable: Callable[[], Awaitable[ReportAnalysis]],
+):
+    """A sync `evaluate` returning a Future or Task has its result resolved into the report's analyses."""
+
+    @dataclass
+    class AwaitableEvaluator(ReportEvaluator):
+        def evaluate(self, ctx: ReportEvaluatorContext) -> Awaitable[ReportAnalysis]:
+            return make_awaitable()
+
+    dataset = Dataset[TaskInput, str, None](
+        name='test',
+        cases=[Case(name='c1', inputs=TaskInput(text='a'))],
+        report_evaluators=[AwaitableEvaluator()],
+    )
+
+    async def task(inputs: TaskInput) -> str:
+        return 'x'
+
+    report = await dataset.evaluate(task, progress=False)
+
+    assert report.analyses == snapshot([ScalarResult(title='Awaited', value=42)])
 
 
 def test_report_evaluator_build_serialization_arguments_with_default_factory():

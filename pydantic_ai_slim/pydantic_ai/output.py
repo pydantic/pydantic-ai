@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import copy
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Protocol, TypeGuard, cast, overload
 
 from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
@@ -12,9 +13,18 @@ from typing_extensions import TypeAliasType, TypeForm, TypeVar
 
 from . import _utils, exceptions
 from ._json_schema import InlineDefsJsonSchemaTransformer
+from ._json_schema_validation import json_schema_validator
 from ._removed_names import removed_names_getattr
 from ._run_context import RunContext
-from .messages import ModelResponse, ToolCallPart
+from .messages import (
+    _OUTPUT_TOOL_PART_KIND,  # pyright: ignore[reportPrivateUsage]
+    ModelRequestPart,
+    ModelResponse,
+    ModelResponsePart,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    ToolCallPart,
+    ToolReturnPart,
+)
 from .tools import ObjectJsonSchema, ToolDefinition
 
 __all__ = (
@@ -37,6 +47,8 @@ __all__ = (
     'OutputSpec',
     'OutputTypeOrFunction',
     'TextOutputFunc',
+    'DEFAULT_OUTPUT_TOOL_NAME',
+    'is_output_tool_part',
 )
 
 T = TypeVar('T')
@@ -399,14 +411,27 @@ class TextOutput(Generic[OutputDataT]):
 
 
 def StructuredDict(
-    json_schema: JsonSchemaValue, name: str | None = None, description: str | None = None
+    json_schema: JsonSchemaValue,
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    validate: bool = False,
 ) -> type[JsonSchemaValue]:
     """Returns a `dict[str, Any]` subclass with a JSON schema attached that will be used for structured output.
+
+    By default the model's output isn't validated against the JSON schema. With `validate=True`, a missing required
+    field, a value outside an `enum` or a property that `additionalProperties: false` forbids is sent back to the model
+    to fix, like any other output validation error.
 
     Args:
         json_schema: A JSON schema of type `object` defining the structure of the dictionary content.
         name: Optional name of the structured output. If not provided, the `title` field of the JSON schema will be used if it's present.
         description: Optional description of the structured output. If not provided, the `description` field of the JSON schema will be used if it's present.
+        validate: Whether to validate the output against the JSON schema. Values are not converted: `"42"` where the
+            schema asks for an integer is an error, not `42`. Partial outputs streamed before the run ends aren't
+            checked, so they can be incomplete; the final output is. `pattern` and `patternProperties` are checked with a
+            linear-time regex engine, so a pattern that uses lookarounds or backreferences raises a `UserError` here.
+            Requires the `jsonschema` package, installed with `pip install "pydantic-ai-slim[jsonschema]"`.
 
     Example:
     ```python {title="structured_dict.py"}
@@ -428,6 +453,9 @@ def StructuredDict(
     ```
     """
     json_schema = _utils.check_object_json_schema(json_schema)
+    # Validation uses the schema as given: inlining `$defs` below overwrites a `$ref`'s sibling keywords, which
+    # Draft 2020-12 applies alongside the referenced schema.
+    validate_json_schema = json_schema_validator(copy.deepcopy(json_schema)) if validate else None
 
     # Pydantic `TypeAdapter` fails when `object.__get_pydantic_json_schema__` has `$defs`, so we inline them
     # See https://github.com/pydantic/pydantic/issues/12145
@@ -451,10 +479,13 @@ def StructuredDict(
         def __get_pydantic_core_schema__(
             cls, source_type: Any, handler: GetCoreSchemaHandler
         ) -> core_schema.CoreSchema:
-            return core_schema.dict_schema(
+            dict_schema = core_schema.dict_schema(
                 keys_schema=core_schema.str_schema(),
                 values_schema=core_schema.any_schema(),
             )
+            if validate_json_schema is None:
+                return dict_schema
+            return core_schema.no_info_after_validator_function(validate_json_schema, dict_schema)
 
         @classmethod
         def __get_pydantic_json_schema__(
@@ -554,7 +585,7 @@ class _ChoicesActions:
     keys_type: ClassVar[type[Any]]
     """The same set of keys with no values attached, which is what validates the model's pick."""
 
-    values: ClassVar[Mapping[str, Any]]
+    values: ClassVar[Mapping[str | int, Any]]
     """What each key stands for, resolved once the pick is final."""
 
     @staticmethod
@@ -573,7 +604,16 @@ def Choices(
 
 @overload
 def Choices(
-    choices: Mapping[str, Choice[T_co]], *, name: str | None = None, description: str | None = None
+    choices: Sequence[int] | Mapping[int, str], *, name: str | None = None, description: str | None = None
+) -> type[int]: ...
+
+
+@overload
+def Choices(
+    choices: Mapping[str, Choice[T_co]] | Mapping[int, Choice[T_co]],
+    *,
+    name: str | None = None,
+    description: str | None = None,
 ) -> type[T_co]: ...
 
 
@@ -583,8 +623,14 @@ def Choices(
 ) -> type[str | T_co]: ...
 
 
+@overload
 def Choices(
-    choices: Sequence[str] | Mapping[str, str | Choice[Any]],
+    choices: Mapping[int, str | Choice[T_co]], *, name: str | None = None, description: str | None = None
+) -> type[int | T_co]: ...
+
+
+def Choices(
+    choices: Sequence[str] | Sequence[int] | Mapping[str, str | Choice[Any]] | Mapping[int, str | Choice[Any]],
     *,
     name: str | None = None,
     description: str | None = None,
@@ -599,10 +645,13 @@ def Choices(
     Like [`StructuredDict`][pydantic_ai.output.StructuredDict] it returns a type, so it works as an
     `output_type`, as a field of a Pydantic model, and as a tool parameter.
 
+    The keys are strings, or whole numbers, and the value is the picked key with its own type:
+    `Choices({200: 'It worked.', 404: 'There is nothing there.'})` gives an `int`.
+
     Args:
         choices: The choices, as a sequence of keys, a mapping from key to its description, or a mapping from
             key to a [`Choice`][pydantic_ai.output.Choice] carrying both a description and what the key stands
-            for.
+            for. The keys are all strings or all whole numbers.
         name: Name of the output tool or structured output. Defaults to `'Choices'`.
         description: What the model is being asked to pick, e.g. `'Which action to take next.'`.
 
@@ -627,7 +676,7 @@ def Choices(
     ```
     """
     resolved = _resolve_choices(choices)
-    choice_values: dict[str, Any] = {
+    choice_values: dict[str | int, Any] = {
         key: choice.value if _utils.is_set(choice.value) else key for key, choice in resolved.items()
     }
     # The values are only worth resolving when at least one of them isn't the key itself.
@@ -676,24 +725,32 @@ def Choices(
     return _ChoicesWithActions
 
 
-def _resolve_choices(choices: Sequence[str] | Mapping[str, str | Choice[Any]]) -> dict[str, Choice[Any]]:
+def _resolve_choices(
+    choices: Sequence[str] | Sequence[int] | Mapping[str, str | Choice[Any]] | Mapping[int, str | Choice[Any]],
+) -> dict[str | int, Choice[Any]]:
     """Each of `choices` as a `Choice`, keyed by its key."""
     if isinstance(choices, str):
         raise exceptions.UserError('`Choices` takes a sequence or mapping of choices, not a single string.')
 
-    resolved: dict[str, Choice[Any]] = (
-        {key: Choice(choice) if isinstance(choice, str) else choice for key, choice in choices.items()}
-        if isinstance(choices, Mapping)
-        else {key: Choice() for key in choices}
-    )
-    if not resolved:
+    # Checked before the keys go into a dict, where `True` would merge into an equal `1` and go unseen.
+    keys: list[str | int] = list(choices)
+    if not keys:
         raise exceptions.UserError('`Choices` requires at least one choice.')
-    return resolved
+    # `bool` is an `int` in Python, but `True` is not a whole number a model picks or scores.
+    if not (
+        all(isinstance(key, str) for key in keys)
+        or all(isinstance(key, int) and not isinstance(key, bool) for key in keys)
+    ):
+        raise exceptions.UserError(f'`Choices` keys are all strings or all whole numbers, but got {keys!r}.')
+    if isinstance(choices, Mapping):
+        return {key: Choice(choice) if isinstance(choice, str) else choice for key, choice in choices.items()}
+    return {key: Choice() for key in choices}
 
 
-def _choices_json_schema(choices: dict[str, Choice[Any]], description: str | None) -> JsonSchemaValue:
-    """The JSON schema of a string that is one of `choices`' keys, with what each key means where it says."""
+def _choices_json_schema(choices: dict[str | int, Choice[Any]], description: str | None) -> JsonSchemaValue:
+    """The JSON schema of a string or whole number that is one of `choices`' keys, with what each key means."""
     descriptions = {key: choice.description for key, choice in choices.items() if choice.description}
+    json_type = 'string' if all(isinstance(key, str) for key in choices) else 'integer'
     if descriptions:
         # The same `anyOf`-of-`const`s shape `GenerateToolJsonSchema.enum_schema` emits for an enum whose
         # members carry docstrings, so that "pick one of these, and here is what each means" has one shape on
@@ -704,9 +761,9 @@ def _choices_json_schema(choices: dict[str, Choice[Any]], description: str | Non
             if choice_description := descriptions.get(key):
                 option['description'] = choice_description
             options.append(option)
-        json_schema: JsonSchemaValue = {'type': 'string', 'anyOf': options}
+        json_schema: JsonSchemaValue = {'type': json_type, 'anyOf': options}
     else:
-        json_schema = {'type': 'string', 'enum': list(choices)}
+        json_schema = {'type': json_type, 'enum': list(choices)}
     if description:
         json_schema['description'] = description
     return json_schema
@@ -801,6 +858,39 @@ You should not need to import or use this type directly.
 
 See [output docs](../output.md) for more information.
 """
+
+DEFAULT_OUTPUT_TOOL_NAME: Final = 'final_result'
+"""The name of the output tool a [`ToolOutput`][pydantic_ai.output.ToolOutput] gets when it doesn't set `name`.
+
+With several output types, each tool gets a suffix: `final_result_{type name}`. To tell an output tool's parts
+apart in a message history, use [`is_output_tool_part`][pydantic_ai.output.is_output_tool_part] rather than this name.
+"""
+
+
+def is_output_tool_part(
+    part: ModelRequestPart | ModelResponsePart,
+) -> TypeGuard[ToolCallPart | ToolReturnPart | RetryPromptPart]:  # pyright: ignore[reportDeprecated]
+    """Whether `part` is the call to an output tool, or the result answering one, rather than a function tool's.
+
+    Output tool parts carry `tool_kind='output'`, whatever the tool is named. Parts recorded before Pydantic AI
+    marked them have no `tool_kind`, so those are recognized by the default output tool name,
+    [`DEFAULT_OUTPUT_TOOL_NAME`][pydantic_ai.output.DEFAULT_OUTPUT_TOOL_NAME], instead: an unmarked part of an
+    output tool with a custom name or a suffixed default name isn't recognized, and a function tool you named
+    `final_result` yourself is taken for an output tool.
+
+    A part it returns `True` for is narrowed to a tool call or return part, so its `tool_name` and `tool_call_id`
+    can be read without another `isinstance` check.
+
+    See [Output tool parts in message history](../output.md#output-tool-parts-in-message-history).
+    """
+    # TODO(v3): drop `RetryPromptPart` along with it
+    if not isinstance(part, ToolCallPart | ToolReturnPart | RetryPromptPart):  # pyright: ignore[reportDeprecated]
+        return False
+    tool_kind = None if isinstance(part, RetryPromptPart) else part.tool_kind  # pyright: ignore[reportDeprecated]
+    if tool_kind is not None:
+        return tool_kind == _OUTPUT_TOOL_PART_KIND
+    return part.tool_name == DEFAULT_OUTPUT_TOOL_NAME
+
 
 _REMOVED_IN_V2 = {
     'DeferredToolCalls': 'use `pydantic_ai.tools.DeferredToolRequests`, whose `calls` replaces `tool_calls`.',

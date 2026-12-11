@@ -7,9 +7,10 @@ from typing import Literal, cast
 import httpx2
 
 from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
+from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
@@ -20,7 +21,15 @@ from .settings import EmbeddingSettings
 
 try:
     from google.genai import Client, errors
-    from google.genai.types import Content, ContentListUnion, EmbedContentConfig, EmbedContentResponse, Part
+    from google.genai.types import (
+        Content,
+        ContentListUnion,
+        CountTokensConfig,
+        EmbedContentConfig,
+        EmbedContentResponse,
+        HttpOptions,
+        Part,
+    )
 except ImportError as _import_error:
     raise ImportError(
         'Please install `google-genai` to use the Google embeddings model, '
@@ -35,22 +44,19 @@ def _map_api_errors(model_name: str) -> Generator[None]:
 
     except errors.APIError as e:
         if (status_code := e.code) >= 400:
-            status = e.status if isinstance(e.status, str) else None
-            raise ModelHTTPError.for_category(
-                _model_errors.google_status_category(
-                    status,
-                    e.message,
-                    cast(object, e.details),  # pyright: ignore[reportUnknownMemberType]
-                )
-                or _model_errors.http_status_category(status_code, e.message),
+            raise _model_errors.google_status_error(
+                model_name,
                 status_code=status_code,
-                model_name=model_name,
+                status=e.status if isinstance(e.status, str) else None,
+                message=e.message,
                 body=cast(object, e.details),  # pyright: ignore[reportUnknownMemberType]
                 headers=dict(e.response.headers) if e.response is not None else None,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-                provider_error_code=status,
             ) from e
 
         raise
+    except httpx2.HTTPStatusError as e:
+        # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
+        raise _model_errors.google_transport_status_error(model_name, e.response) from e
     except httpx2.TransportError as e:
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
         timeout = isinstance(e, httpx2.TimeoutException)
@@ -258,6 +264,7 @@ class GoogleEmbeddingModel(EmbeddingModel):
             texts, config = self._task_type_request(inputs, input_type, settings)
 
         contents: ContentListUnion = [Content(parts=[Part(text=text)]) for text in texts]
+        config.http_options = self._http_options()
 
         with _map_api_errors(self._model_name), map_decode_errors(self._model_name, errors.UnknownApiResponseError):
             response = await self._client.aio.models.embed_content(
@@ -329,6 +336,11 @@ class GoogleEmbeddingModel(EmbeddingModel):
         )
         return inputs, config
 
+    def _http_options(self) -> HttpOptions | None:
+        """Per-request HTTP options: the API version a client the caller built is sent on, if it needs one."""
+        api_version = caller_api_version(self._client)
+        return None if api_version is None else HttpOptions(api_version=api_version)
+
     async def max_input_tokens(self) -> int | None:
         return _MAX_INPUT_TOKENS.get(self._model_name)
 
@@ -339,6 +351,7 @@ class GoogleEmbeddingModel(EmbeddingModel):
             response = await self._client.aio.models.count_tokens(
                 model=self._model_name,
                 contents=text,
+                config=CountTokensConfig(http_options=self._http_options()),
             )
 
         if response.total_tokens is None:
@@ -355,7 +368,8 @@ def _map_usage(
     """Map Google embedding response to RequestUsage.
 
     Note: The Gemini API doesn't return token usage information.
-    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics.
+    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics, or for several texts in
+    the response's usage metadata.
     """
     total_tokens = 0
     usage_reported = provider != 'google'
@@ -365,5 +379,15 @@ def _map_usage(
                 # Requires Vertex AI.
                 total_tokens += int(emb.statistics.token_count)  # pragma: lax no cover
                 usage_reported = True
+    # google-genai 3 sends several texts on Google Cloud to `:batchEmbedContents`, which reports their tokens once, in
+    # `usage_metadata`, not per embedding. google-genai 2.x has no `usage_metadata` field.
+    usage_metadata = getattr(response, 'usage_metadata', None)
+    if (
+        provider != 'google'
+        and not total_tokens
+        and usage_metadata is not None
+        and usage_metadata.prompt_token_count is not None
+    ):
+        total_tokens = usage_metadata.prompt_token_count  # pragma: lax no cover
 
     return RequestUsage(input_tokens=total_tokens, unmeasured_requests=int(not usage_reported))

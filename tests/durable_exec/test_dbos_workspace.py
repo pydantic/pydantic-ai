@@ -8,7 +8,6 @@ adds what only DBOS has.
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -18,10 +17,10 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
-from pydantic_ai.capabilities import SetToolMetadata
+from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 
-from ..conftest import without_admin_server
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
 
@@ -46,20 +45,12 @@ async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
         'enable_otlp': False,
     }
-    dbos = DBOS(config=without_admin_server(dbos_config))
+    dbos = DBOS(config=dbos_config)
     DBOS.launch()
     try:
         yield dbos
     finally:
         DBOS.destroy()
-        # DBOS leaves its log filter on every logger, and the filter's emit path imports
-        # `dbos._context`, which is fatal inside the Temporal workflow sandbox when an xdist
-        # worker later runs the Temporal suite. See the `dbos` fixture in `test_dbos.py`.
-        from dbos import _logger as dbos_logger_module
-
-        for logger in [logging.root, *(logging.getLogger(name) for name in logging.root.manager.loggerDict)]:
-            for log_filter in [f for f in logger.filters if isinstance(f, dbos_logger_module.DBOSLogTransformer)]:
-                logger.removeFilter(log_filter)
 
 
 # Function tools run inline in the workflow, so only a step may reach the environment.
@@ -96,6 +87,8 @@ async def test_dbos_workspace_calls_are_steps_and_a_fork_replays_them(dbos: DBOS
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == snapshot(
         [
+            'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
+            'dbos_fresh.workspace_create_token',
             'dbos_fresh__capability__workspace.call',
             'dbos_fresh__capability__workspace.call',
             'dbos_fresh__model.request',
@@ -197,9 +190,9 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     handle = await DBOS.resume_workflow_async(workflow_id)
     assert await handle.get_result() == snapshot(['left', 'right', 'changed', 'Final result processed.'])
     assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1', 'attach:env-1'])
-    # Each child workflow is named by the parent step that started it.
+    # Each child workflow is named by its run and tool call.
     steps = {
-        w.workflow_id.removeprefix(workflow_id): [
+        w.workflow_id.removeprefix(f'{workflow_id}-{workflow_id}:1-1-0-').removeprefix(workflow_id): [
             step['function_name'] for step in await dbos.list_workflow_steps_async(w.workflow_id)
         ]
         for w in workflows
@@ -207,7 +200,10 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     assert steps == snapshot(
         {
             '': [
+                'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
+                'dbos_parallel.workspace_create_token',
                 'dbos_parallel__capability__workspace.call',
+                'DBOS.patch-pydantic_ai:child_workflow_usage',
                 'dbos_parallel__model.request',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
                 'DBOS.getResult',
@@ -216,15 +212,120 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__model.request',
             ],
-            '-5': [
+            'pyd_ai_tool_call_id__left': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
             ],
-            '-3': [
+            'pyd_ai_tool_call_id__right': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
             ],
         }
     )
+
+
+in_flight_errors: list[str] = []
+
+
+class _StartsWork(AbstractCapability[None]):
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        in_flight_errors.append(str(exc_info.value))
+
+
+in_flight_agent = Agent(
+    TestModel(call_tools=[]),
+    name='dbos_in_flight_workspace',
+    deps_type=type(None),
+    capabilities=[provider.capability(), _StartsWork(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def in_flight_workflow() -> str:
+    return (await in_flight_agent.run('go')).output
+
+
+async def test_dbos_with_a_workspace_rejects_in_flight(dbos: DBOS) -> None:
+    """A workspace makes the run execute tool calls sequentially, and DBOS still refuses `ctx.in_flight` for its start order."""
+    in_flight_errors.clear()
+    provider.reset()
+    await in_flight_workflow()
+    assert in_flight_errors == snapshot(
+        [
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        ]
+    )
+
+
+# --- The replay-stable workspace create token ---------------------------------------------------
+
+named_provider = InMemoryProvider('named', in_unit=lambda: DBOS.step_id is not None, named_creates=True)
+token_agent = Agent(TestModel(), name='dbos_token', capabilities=[named_provider.capability(), DBOSDurability()])
+
+
+@DBOS.workflow()
+async def token_workflow(run_id: str) -> str | None:
+    ref = (await token_agent.run('go', run_id=run_id)).workspace.ref
+    return ref.id if ref else None
+
+
+async def test_dbos_recovery_after_a_crash_in_ensure_finds_the_environment_it_created(dbos: DBOS) -> None:
+    """The token is a recorded step, so the recovered `ensure` names its environment as the crashed one did."""
+    named_provider.reset()
+    named_provider.crash_after_create = _ProcessCrash()
+    workflow_id = f'token-crash-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await token_workflow('run-1')
+    [created] = named_provider.environments
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == created
+    assert named_provider.log == [f'create:{created}', f'found:{created}']
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == snapshot(
+        [
+            'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
+            'dbos_token.workspace_create_token',
+            'dbos_token__capability__workspace.call',
+            'dbos_token__model.request',
+        ]
+    )
+
+
+async def test_dbos_workflows_given_the_same_run_id_create_their_own_environments(dbos: DBOS) -> None:
+    named_provider.reset()
+    first = await token_workflow('chosen')
+    second = await token_workflow('chosen')
+    assert first != second
+    assert len(named_provider.environments) == 2
+
+
+async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the_token_step(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before the patch has its `ensure` step where the probe looks, so it replays without a token.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+    """
+    named_provider.reset()
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    workflow_id = f'token-unpatched-{uuid.uuid4()}'
+    with monkeypatch.context() as patch:
+        patch.setattr(DBOS, 'patch_async', before_the_patch)
+        with SetWorkflowID(workflow_id):
+            output = await token_workflow('run-1')
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == snapshot(['dbos_token__capability__workspace.call', 'dbos_token__model.request'])
+    # Without a token the environment is named as before.
+    assert output == 'env-1'
+
+    # Re-executing it replays the recorded `ensure`, so nothing is created again.
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    assert await handle.get_result() == output
+    assert named_provider.log == ['create:env-1']

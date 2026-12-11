@@ -32,6 +32,7 @@ try:
         ReadTimeoutError,
     )
     from botocore.model import StructureShape
+    from botocore.response import StreamingBody
     from urllib3.exceptions import HTTPError as Urllib3HTTPError, TimeoutError as Urllib3TimeoutError
 except ImportError as _import_error:
     raise ImportError(
@@ -59,6 +60,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -76,14 +78,16 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._gateway_cost import fill_gateway_header_cost
-from pydantic_ai._output import DEFAULT_OUTPUT_TOOL_NAME
+from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
+from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
     ModelNotFoundError,
+    ModelSchemaTooComplexError,
+    ModelServerError,
     UserError,
 )
 from pydantic_ai.messages import (
@@ -95,6 +99,7 @@ from pydantic_ai.models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -104,8 +109,9 @@ from pydantic_ai.models import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
+from pydantic_ai.models._anthropic_max_tokens import cap_max_tokens
+from pydantic_ai.models._anthropic_sampling import drop_conflicting_sampling_settings
 from pydantic_ai.models._anthropic_schema_limits import (
     SCHEMA_TOO_COMPLEX_HINT,
     default_output_mode_within_limits,
@@ -129,12 +135,14 @@ from pydantic_ai.models._tool_choice import (
 )
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool
-from pydantic_ai.output import StructuredOutputMode
+from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, StructuredOutputMode
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.anthropic import (
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
+    AnthropicThinkingDisplay,
     resolve_anthropic_effort,
+    resolve_anthropic_thinking_display,
 )
 from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
 from pydantic_ai.providers import Provider, infer_provider
@@ -224,6 +232,8 @@ def _map_api_errors(
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+    except _model_errors.aws_credential_retrieval_errors() as e:
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.
@@ -235,6 +245,17 @@ def _map_api_errors(
         raise ModelAPIError(model_name=model_name, message=f'Failed to decode response as an event stream: {e}') from e
 
 
+def _model_error_category(e: ClientError, message: str | None) -> _model_errors.HTTPErrorCategory:
+    """A 424 `ModelErrorException` is the model failing; the model's own status, when present, says more than the 424."""
+    original_status_code = e.response.get('originalStatusCode')
+    category = (
+        _model_errors.http_status_category(original_status_code, message)
+        if isinstance(original_status_code, int)
+        else None
+    )
+    return category or ModelServerError
+
+
 def _map_client_error(
     e: ClientError, model_name: str, model_id_namespace: str, *, strict_schema_limits: bool
 ) -> ModelAPIError:
@@ -244,6 +265,8 @@ def _map_client_error(
     code, message = error.get('Code'), error.get('Message')
     provider_error_code = code if isinstance(code, str) else None
     category = _model_errors.bedrock_code_category(provider_error_code, message)
+    if provider_error_code == 'ModelErrorException':
+        category = _model_error_category(e, message)
     # An exception event inside a `ConverseStream` response carries no status code; it gets the status the same
     # exception has before the stream opens.
     in_stream = not isinstance(status_code, int)
@@ -257,7 +280,7 @@ def _map_client_error(
             suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
         hint = _DATA_RETENTION_HINT if isinstance(message, str) and 'data retention mode' in message.lower() else None
         if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
-            hint = SCHEMA_TOO_COMPLEX_HINT
+            category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
             status_code=status_code,
@@ -300,21 +323,26 @@ class _BotocoreRequestParams(TypedDict):
 
 
 @dataclass
-class _ExtraHeadersState:
+class _BedrockCallState:
     client_id: int
     headers: dict[str, str]
+    abandoned: threading.Event
     claimed: bool = False
 
 
-_EXTRA_HEADERS_REGISTRATION_LOCK = Lock()
+class _RequestAbandoned(Exception):
+    """Ends botocore's retry loop in a thread whose request was given up on."""
+
+
+_CALL_HANDLERS_REGISTRATION_LOCK = Lock()
 _EXTRA_HEADERS_CONTEXT_KEY = 'pydantic_ai_extra_headers'
-_EXTRA_HEADERS_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
-_extra_headers_var: ContextVar[_ExtraHeadersState | None] = ContextVar('_extra_headers_var', default=None)
+_BEDROCK_CALL_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens', 'InvokeModel')
+_bedrock_call_var: ContextVar[_BedrockCallState | None] = ContextVar('_bedrock_call_var', default=None)
 _BedrockCallResult = TypeVar('_BedrockCallResult', bound=Mapping[str, object])
 
 
 def _claim_extra_headers(client_id: int, context: dict[str, Any], **_: Any) -> None:
-    if (active := _extra_headers_var.get()) and active.client_id == client_id and not active.claimed:
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and not active.claimed:
         active.claimed = True
         context[_EXTRA_HEADERS_CONTEXT_KEY] = active.headers
 
@@ -329,12 +357,25 @@ def _inject_extra_headers(params: _BotocoreRequestParams, context: dict[str, Any
         headers[key] = value
 
 
-def _register_extra_headers(client: BedrockRuntimeClient) -> None:
-    """Register request-scoped header handlers once per client."""
+def _stop_abandoned_request(client_id: int, **_: object) -> None:
+    # botocore creates each attempt's request right before sending it, retries included, so raising here sends no
+    # attempt once the request was given up on. A `needs-retry` handler would check too early: botocore decides on a
+    # retry, then sleeps before sending it, and the request can be given up on during that sleep.
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and active.abandoned.is_set():
+        raise _RequestAbandoned
+
+
+def _register_call_handlers(client: BedrockRuntimeClient) -> None:
+    """Register request-scoped handlers once per client."""
     # botocore's first registration mutates an unsynchronized handler trie and lookup cache; serialize it so a
     # concurrent pydantic-ai request can't emit against a half-updated cache.
-    with _EXTRA_HEADERS_REGISTRATION_LOCK:
-        for operation in _EXTRA_HEADERS_OPERATIONS:
+    with _CALL_HANDLERS_REGISTRATION_LOCK:
+        for operation in _BEDROCK_CALL_OPERATIONS:
+            client.meta.events.register_first(
+                f'request-created.bedrock-runtime.{operation}',
+                functools.partial(_stop_abandoned_request, id(client)),
+                unique_id=f'pydantic-ai-stop-abandoned-request-{operation}',
+            )
             client.meta.events.register_first(
                 f'provide-client-params.bedrock-runtime.{operation}',
                 functools.partial(_claim_extra_headers, id(client)),
@@ -353,27 +394,30 @@ async def _call_bedrock(
     params: Mapping[str, Any],
     extra_headers: dict[str, str] | None,
 ) -> _BedrockCallResult:
-    _register_extra_headers(client)
+    _register_call_handlers(client)
     headers = dict(extra_headers or {})
 
     # botocore blocks its thread until the provider answers or its `read_timeout` passes, so a request that's
-    # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. What the
-    # thread then gets, like a `ConverseStream` response's open event stream, is closed rather than left open: by the
-    # thread when it sees the request was given up on, or by the request when the thread had already finished. Both
-    # may close it, which is harmless; neither can miss it.
+    # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. The thread
+    # then sends no further attempt (`_stop_abandoned_request`), and what it gets, like a `ConverseStream` response's
+    # open event stream or an `InvokeModel` response's unread body, is closed rather than left open: by the thread when
+    # it sees the request was given up on, or by the request when the thread had already finished. Both may close it,
+    # which is harmless; neither can miss it.
     abandoned = threading.Event()
     results: list[_BedrockCallResult] = []
 
     def close_abandoned_result(result: Mapping[str, object]) -> None:
         if (stream := result.get('stream')) is not None:
             cast('EventStream[Any]', stream).close()
+        if isinstance(body := result.get('body'), StreamingBody):
+            body.close()
 
     def call() -> _BedrockCallResult:
-        context_token = _extra_headers_var.set(_ExtraHeadersState(id(client), headers))
+        context_token = _bedrock_call_var.set(_BedrockCallState(id(client), headers, abandoned))
         try:
             result = method(**params)
         finally:
-            _extra_headers_var.reset(context_token)
+            _bedrock_call_var.reset(context_token)
         results.append(result)
         if abandoned.is_set():
             close_abandoned_result(result)
@@ -421,6 +465,45 @@ _QWEN_REASONING_CONFIG_MAP: dict[ThinkingLevel, str] = {
 Converse accepts `none`, `low`, `medium`, and `high`, but only `high` produced reasoning in live checks, so `medium`
 folds up to it rather than sending a level that doesn't reason.
 """
+
+_HIGH_ONLY_REASONING_EFFORT_MAP: dict[ThinkingLevel, str] = {
+    False: 'none',
+    True: 'high',
+    'minimal': 'high',
+    'low': 'high',
+    'medium': 'high',
+    'high': 'high',
+    'xhigh': 'high',
+    'max': 'high',
+}
+"""Maps unified thinking values to `reasoning_effort` for models where only `high` reasons on Converse.
+
+Used for Z.AI GLM-4.7/GLM-4.7-flash/GLM-5 and DeepSeek V3.2: Converse accepts `none`, `low`, `medium`, and `high`,
+but in live checks only `high` produced reasoning, so every enabled level folds up to it.
+"""
+
+_GLM_EFFORT_REASONING_EFFORT_MAP: dict[ThinkingLevel, str] = {
+    # GLM-5.3 always reasons on Converse and accepts `low`/`medium`/`high`/`xhigh`/`max`, rejecting `none` and
+    # `minimal`, so `thinking=False` and `minimal` reason as little as it can. `True` sends `max`, the level the
+    # model uses when the field is left out (per the AWS model card).
+    False: 'low',
+    True: 'max',
+    'minimal': 'low',
+    'low': 'low',
+    'medium': 'medium',
+    'high': 'high',
+    'xhigh': 'xhigh',
+    'max': 'max',
+}
+"""Maps unified thinking values to `reasoning_effort` for Z.AI GLM models with effort levels on Converse (GLM-5.3)."""
+
+_REASONING_EFFORT_MAPS: dict[str, dict[ThinkingLevel, str]] = {
+    'openai': _GPT_OSS_REASONING_EFFORT_MAP,
+    'deepseek': _HIGH_ONLY_REASONING_EFFORT_MAP,
+    'zai': _HIGH_ONLY_REASONING_EFFORT_MAP,
+    'zai_effort': _GLM_EFFORT_REASONING_EFFORT_MAP,
+}
+"""The `reasoning_effort` table for each thinking variant that takes that field on Converse."""
 
 _GROK_REASONING_EFFORT_MAP: dict[ThinkingLevel, str] = {
     # Grok always reasons on Converse and accepts `low`/`medium`/`high`/`xhigh`, so `thinking=False` and `minimal`
@@ -484,7 +567,7 @@ _ALL_TOOL_RESULT_COLOCATABLE_CONTENT: frozenset[Literal['text', 'image', 'docume
 
 LatestBedrockModelNames = Literal[
     # Anthropic
-    'global.anthropic.claude-fable-5-1',
+    'global.anthropic.claude-fable-5-2',
     'global.anthropic.claude-opus-5-5',
     'global.anthropic.claude-sonnet-5-5',
     'global.anthropic.claude-haiku-5-5',
@@ -492,7 +575,10 @@ LatestBedrockModelNames = Literal[
     'global.anthropic.claude-sonnet-4-6',
     'global.anthropic.claude-haiku-4-5-20251001-v1:0',
     # OpenAI
+    'global.openai.gpt-6.2-sol',
+    'global.openai.gpt-6.2-astra',
     'global.openai.gpt-6.1-sol',
+    'global.openai.gpt-6.1-terra',
     'global.openai.gpt-6-luna',
     'global.openai.gpt-6-astra',
     'global.openai.gpt-5.6-sol',
@@ -510,6 +596,7 @@ LatestBedrockModelNames = Literal[
     'global.zai.glm-5.3',
     'zai.glm-4.7',
     # Amazon
+    'global.amazon.ergo-1.0',
     'global.amazon.nova-2-lite-v1:0',
     'us.amazon.nova-premier-v1:0',
     'us.amazon.nova-pro-v1:0',
@@ -757,6 +844,20 @@ class BedrockModelSettings(ModelSettings, total=False):
     See more about it on <https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html>.
     """
 
+    bedrock_thinking_display: AnthropicThinkingDisplay
+    """Whether to receive a summary of a Claude model's thinking or only thinking signatures.
+
+    Takes precedence over the unified [`thinking_summary`][pydantic_ai.settings.ModelSettings.thinking_summary]
+    setting, which covers the same choice portably and is what most code should set. Honored only for Claude
+    models (the Anthropic thinking variant), and applied to the thinking block built from the unified
+    `thinking` setting (or, on models that think without one, to an explicit adaptive block); ignored when a
+    raw `thinking` dict is supplied via `bedrock_additional_model_requests_fields` (the raw dict wins).
+
+    The model still thinks (and is billed for) the same number of tokens either way.
+
+    See [the Anthropic docs](https://platform.claude.com/docs/en/build-with-claude/extended-thinking#summarized-thinking) for more information.
+    """
+
     bedrock_cache_tool_definitions: bool | Literal['5m', '1h']
     """Whether to add a cache point after the last tool definition.
 
@@ -821,8 +922,12 @@ _CACHE_SETTINGS_KEYS = (
 class BedrockConverseModel(Model[BaseClient]):
     """A model that uses the Bedrock Converse API."""
 
-    # The Converse API has no audio content block.
+    # The Converse API has no audio content block, and names each image's and video's format, which only the media
+    # types core knows have.
     _unsupported_file_inputs = frozenset({'audio'})
+    _supported_media_types = {'image': KNOWN_IMAGE_MEDIA_TYPES, 'video': KNOWN_VIDEO_MEDIA_TYPES}
+    # A tool's files that a tool result can't carry here go on the user channel, framed.
+    _relocates_tool_files = True
 
     unsupported_settings = frozenset(
         {
@@ -932,6 +1037,23 @@ class BedrockConverseModel(Model[BaseClient]):
             return 'anthropic'
         return super().canonical_system
 
+    def _classifies_schema_too_complex(self) -> bool:
+        # Only a model that compiles strict schemas with Anthropic's limits, i.e. Claude, gets its 400 for a schema
+        # that's too complex classified as `ModelSchemaTooComplexError`.
+        return self.profile.get('anthropic_enforces_strict_schema_limits', False)
+
+    @property
+    def _canonical_system_stamp(self) -> str | None:
+        """Also stamp `'bedrock'` on responses from models with the `openai_responses` thinking variant.
+
+        Their encrypted reasoning would otherwise be accepted by name by a Claude model on Bedrock, which can't
+        verify it. Other responses are stamped only when their canonical system differs from `system`, so one from a
+        model the name doesn't identify, which may be Claude, stays acceptable to Claude models by name.
+        """
+        if self.profile.get('bedrock_thinking_variant') == 'openai_responses':
+            return self.canonical_system
+        return super()._canonical_system_stamp
+
     def _has_provider_cache_settings(self, merged_settings: ModelSettings) -> bool:
         return any(key in merged_settings for key in _CACHE_SETTINGS_KEYS)
 
@@ -978,13 +1100,32 @@ class BedrockConverseModel(Model[BaseClient]):
         )
         if (
             (variant == 'anthropic' and ('thinking' in fields or effort_replaced))
-            or (variant == 'openai' and 'reasoning_effort' in fields)
+            or (variant in _REASONING_EFFORT_MAPS and 'reasoning_effort' in fields)
             or (variant == 'openai_responses' and 'reasoning' in fields)
             or (variant == 'qwen' and 'reasoning_config' in fields)
             or (variant == 'xai' and 'reasoning' in fields)
         ):
             return ('bedrock_additional_model_requests_fields',)
         return ()
+
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_add_thinking_fields` leaves alone the fields the user set, and `bedrock_thinking_display` wins over the
+        # unified setting on Claude models.
+        variant = self.profile.get('bedrock_thinking_variant', None)
+        overriding: list[str] = []
+        if variant == 'anthropic' and model_settings.get('bedrock_thinking_display'):
+            overriding.append('bedrock_thinking_display')
+        fields = model_settings.get('bedrock_additional_model_requests_fields')
+        thinking_summary = model_settings.get('thinking_summary')
+        # gpt-oss only takes `False` (as `include_reasoning`), and GPT-5.6 and GPT-6 only take `True` (as
+        # `reasoning.summary`).
+        if isinstance(fields, Mapping) and (
+            (variant == 'anthropic' and 'thinking' in fields)
+            or (variant == 'openai' and thinking_summary is False and 'include_reasoning' in fields)
+            or (variant == 'openai_responses' and thinking_summary is True and 'reasoning' in fields)
+        ):
+            overriding.append('bedrock_additional_model_requests_fields')
+        return tuple(overriding)
 
     def _default_structured_output_mode(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
@@ -1054,17 +1195,32 @@ class BedrockConverseModel(Model[BaseClient]):
         prepared_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
         if exceeded := self._strict_schema_limit_exceeded(prepared_settings, model_request_parameters):
             raise limit_exceeded_error(exceeded, self.model_name)
-        if prepared_settings and (
-            self.profile.get('anthropic_disallows_sampling_settings', False)
-            or self.profile.get('bedrock_disallows_sampling_settings', False)
-        ):
-            filtered: ModelSettings = {**prepared_settings}
-            self._drop_unsupported_sampling_settings(filtered)
-            prepared_settings = filtered or None
+        prepared_settings = cap_max_tokens(prepared_settings, self.profile.get('anthropic_max_output_tokens'))
+        if prepared_settings:
+            prepared_settings = self._drop_rejected_sampling_settings(prepared_settings, model_request_parameters)
+        if prepared_settings and 'stop_sequences' in self._unsupported_settings():
+            # `super().prepare_request()` has already warned that it's ignored.
+            without_stop_sequences: ModelSettings = {**prepared_settings}
+            without_stop_sequences.pop('stop_sequences', None)
+            prepared_settings = without_stop_sequences or None
         # Explicit `bedrock_cache_*` settings take precedence over the unified `cache` setting.
         if (cache := model_request_parameters.cache) and not self._has_provider_cache_settings(prepared_settings or {}):
             prepared_settings = self._translate_cache(cast(BedrockModelSettings, prepared_settings or {}), cache)
         return prepared_settings, model_request_parameters
+
+    def _drop_rejected_sampling_settings(
+        self, model_settings: ModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> ModelSettings | None:
+        """Drop the sampling settings the model rejects alone or with the rest of the request, like `AnthropicModel`."""
+        profile = cast(BedrockModelProfile, self.profile)
+        if profile.get('anthropic_disallows_sampling_settings', False) or profile.get(
+            'bedrock_disallows_sampling_settings', False
+        ):
+            filtered: ModelSettings = {**model_settings}
+            self._drop_unsupported_sampling_settings(filtered)
+            return filtered or None
+        thinking = _effective_thinking_type(model_settings, model_request_parameters, profile) is not None
+        return drop_conflicting_sampling_settings(model_settings, profile, thinking=thinking) or None
 
     def _check_output_mode(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
@@ -1084,8 +1240,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if (
             model_request_parameters.output_mode == 'tool'
             and not model_request_parameters.allow_text_output
-            and profile.get('bedrock_thinking_variant') not in (None, 'anthropic')
-            and _thinking_rejects_tool_forcing(
+            and _thinking_rejects_output_tools(
                 _effective_thinking_type(model_settings, model_request_parameters, profile), profile
             )
         ):
@@ -1097,6 +1252,11 @@ class BedrockConverseModel(Model[BaseClient]):
                 'Bedrock does not support thinking and output tools at the same time. '
                 f'Use `output_type={suggested_output_type}(...)` instead.'
             )
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        if self.profile.get('bedrock_supports_stop_sequences', True):
+            return self.unsupported_settings
+        return self.unsupported_settings | {'stop_sequences'}
 
     def _drop_unsupported_sampling_settings(self, model_settings: ModelSettings) -> None:
         """Drop the sampling settings a flagged model rejects, warning like `AnthropicModel` does.
@@ -1454,8 +1614,7 @@ class BedrockConverseModel(Model[BaseClient]):
             # blocks; Claude honors its native field when the Converse one is omitted.
             existing['tool_choice'] = {'type': 'none'}
 
-        if (thinking := model_request_parameters.thinking) is not None:
-            _add_thinking_fields(existing, thinking, profile)
+        _add_thinking_fields(existing, model_settings, model_request_parameters.thinking, profile)
 
         return existing or None
 
@@ -1523,7 +1682,7 @@ class BedrockConverseModel(Model[BaseClient]):
         with _map_api_errors(
             self.model_name,
             self._provider.model_id_namespace,
-            strict_schema_limits=self.profile.get('anthropic_enforces_strict_schema_limits', False),
+            strict_schema_limits=self._classifies_schema_too_complex(),
         ):
             if stream:
                 model_response = await _call_bedrock(
@@ -1708,8 +1867,9 @@ class BedrockConverseModel(Model[BaseClient]):
         # system prompt/instructions) always needs a synthetic user turn. Beyond that, most model
         # families also reject a conversation that starts with an assistant turn (e.g. a
         # `message_history` that begins with a `ModelResponse`) with "A conversation must start with
-        # a user message...", so we synthesize a leading user turn for them too. Anthropic and Qwen
-        # accept a leading assistant turn, so we leave their history untouched.
+        # a user message...", so we synthesize a leading user turn for them too. Models with
+        # `bedrock_supports_leading_assistant_message` (e.g. Anthropic and Qwen) accept a leading
+        # assistant turn, so we leave their history untouched.
         # Note: several models reject whitespace-only text, so we use a period.
         if not processed_messages or (
             processed_messages[0]['role'] != 'user'
@@ -1749,6 +1909,24 @@ class BedrockConverseModel(Model[BaseClient]):
                 raise _unconverted_speech_part_error()
             else:
                 assert_never(part)
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        """The files `_map_tool_return_file` can't put in a `toolResult`, judged by the kind of block each maps to."""
+        supported = self.profile.get('bedrock_supported_media_kinds_in_tool_returns', frozenset({'image'}))
+        named: list[MultiModalContent] = []
+        for file in part.files:
+            match file:
+                case ImageUrl() | BinaryContent(is_image=True):
+                    kind = 'image'
+                case DocumentUrl() | BinaryContent(is_document=True):
+                    kind = 'document'
+                case VideoUrl() | BinaryContent(is_video=True):
+                    kind = 'video'
+                case _:
+                    continue
+            if kind not in supported:
+                named.append(file)
+        return named
 
     async def _map_tool_return(self, part: ToolReturnPart, ctx: _MapMessagesContext) -> None:
         assert part.tool_call_id is not None
@@ -1931,7 +2109,7 @@ class BedrockConverseModel(Model[BaseClient]):
             content.append({'reasoningContent': reasoning_content})
         else:
             thinking_text, carry_in_user_turn = render_replayed_thinking(part.content, profile)
-            if not carry_in_user_turn:
+            if not carry_in_user_turn and part.content:
                 content.append({'text': thinking_text})
             elif part.content:
                 # A redacted block arrives with its reasoning stripped (`content=''`), and
@@ -2117,7 +2295,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
         else:
-            downloaded = await download_item(file, data_format='bytes', type_format='extension')
+            downloaded = await _download_item(file, data_format='bytes', type_format='extension')
             source = (
                 _make_document_source(downloaded['data'], file.media_type, include_citations=include_citations)
                 if isinstance(file, DocumentUrl)
@@ -2126,7 +2304,7 @@ class BedrockConverseModel(Model[BaseClient]):
 
         try:
             format = file.format
-        except (KeyError, ValueError):
+        except ValueError:
             format = file.media_type.split('/', 1)[1]
 
         if isinstance(file, ImageUrl):
@@ -2325,8 +2503,8 @@ def _merge_consecutive_user_messages(
     """Merge together sequential user messages.
 
     Some models reject a user message that co-locates a `toolResult` block with other content: Anthropic rejects
-    documents and video next to it, while Llama and Mistral reject anything sharing the turn (the `toolResult` must be
-    alone). When the combined content isn't co-locatable (per `colocatable_content`), split the turns instead of
+    documents and video next to it, while Llama and Pixtral Large reject anything sharing the turn (the `toolResult`
+    must be alone). When the combined content isn't co-locatable (per `colocatable_content`), split the turns instead of
     merging. See https://github.com/pydantic/pydantic-ai/issues/6081 and `bedrock_tool_result_colocatable_content`.
     `cachePoint` blocks are cache markers, not content, so they never force a split.
     """
@@ -2443,6 +2621,11 @@ class BedrockStreamedResponse(StreamedResponse):
                 raw_finish_reason = message_stop['stopReason']
                 self.provider_details = {**(self.provider_details or {}), 'finish_reason': raw_finish_reason}
                 self.finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
+                # The gateway reports the stream's cost here. The `metadata` event's usage, which usually comes after,
+                # carries no cost, so adding it keeps this one.
+                response_fields = message_stop.get('additionalModelResponseFields')
+                if (cost := gateway_reported_cost({'usage': response_fields})) is not None:
+                    self._usage.cost = cost
             case {'metadata': metadata}:
                 if 'usage' in metadata:  # pragma: no branch
                     self._add_usage(
@@ -2634,15 +2817,28 @@ class _AsyncIteratorWrapper(Generic[T]):
                 raise e  # pragma: lax no cover
 
 
-def _add_anthropic_thinking_fields(existing: dict[str, Any], thinking: ThinkingLevel, profile: ModelProfile) -> None:
-    """Translate unified `thinking` into the Anthropic `thinking` (and `output_config.effort`) request fields."""
+def _add_anthropic_thinking_fields(
+    existing: dict[str, Any],
+    thinking: ThinkingLevel,
+    profile: ModelProfile,
+    display: AnthropicThinkingDisplay | None,
+) -> None:
+    """Translate unified `thinking` into the Anthropic `thinking` (and `output_config.effort`) request fields.
+
+    `display` is the one the settings ask for, if any; enabled thinking asks for summaries unless told otherwise, as
+    on the direct Anthropic API.
+    """
     if not profile.get('bedrock_supports_adaptive_thinking', False):
         if thinking is False:
             existing['thinking'] = {'type': 'disabled'}
         else:
-            existing['thinking'] = {'type': 'enabled', 'budget_tokens': ANTHROPIC_THINKING_BUDGET_MAP[thinking]}
+            existing['thinking'] = {
+                'type': 'enabled',
+                'budget_tokens': ANTHROPIC_THINKING_BUDGET_MAP[thinking],
+                'display': display or 'summarized',
+            }
     elif thinking is not False:
-        existing['thinking'] = {'type': 'adaptive'}
+        existing['thinking'] = {'type': 'adaptive', 'display': display or 'summarized'}
         # Bedrock puts effort in output_config (a sibling of thinking), matching the direct Anthropic API shape.
         # The merged profile carries the Anthropic xhigh flag, so `xhigh` passes through on the same
         # models as the direct API. Bedrock rejects it on the other models, where it maps to `max`.
@@ -2658,11 +2854,8 @@ def _add_anthropic_thinking_fields(existing: dict[str, Any], thinking: ThinkingL
             )
             existing['output_config'] = {'effort': effort}
     elif profile.get('thinking_always_enabled', False):
-        # A model that can't turn thinking off thinks as little as it can: adaptively at the lowest effort.
-        # A model without an effort setting is left at its default.
-        if profile.get('bedrock_supports_effort', False):
-            existing['thinking'] = {'type': 'adaptive'}
-            existing.setdefault('output_config', {'effort': 'low'})
+        _add_anthropic_minimal_thinking_fields(existing, profile, display)
+    # `display` is rejected on the `between_tools` and `disabled` blocks.
     elif profile.get('anthropic_disables_thinking_with_between_tools', False):
         existing['thinking'] = {'type': 'between_tools'}
     elif profile.get('thinking_enabled_by_default', False):
@@ -2683,43 +2876,117 @@ def _add_top_k_field(existing: dict[str, Any], top_k: int, profile: ModelProfile
             existing['inferenceConfig'] = {**inference_config, 'topK': top_k}
 
 
-def _add_thinking_fields(existing: dict[str, Any], thinking: ThinkingLevel, profile: ModelProfile) -> None:
-    """Translate unified `thinking` into the thinking variant's request fields, unless the user set them."""
+def _add_thinking_fields(
+    existing: dict[str, Any],
+    model_settings: BedrockModelSettings,
+    thinking: ThinkingLevel | None,
+    profile: ModelProfile,
+) -> None:
+    """Translate unified `thinking` and `thinking_summary` into the thinking variant's request fields.
+
+    A field the caller already set in `bedrock_additional_model_requests_fields` wins.
+    """
+    thinking_summary = model_settings.get('thinking_summary')
     variant = profile.get('bedrock_thinking_variant', None)
     match variant:
         case 'anthropic':
             if 'thinking' not in existing:
-                _add_anthropic_thinking_fields(existing, thinking, profile)
-        case 'openai':
-            if 'reasoning_effort' not in existing:
-                existing['reasoning_effort'] = _GPT_OSS_REASONING_EFFORT_MAP[thinking]
+                display = resolve_anthropic_thinking_display(
+                    model_settings.get('bedrock_thinking_display'), thinking_summary
+                )
+                _add_anthropic_thinking_or_display_fields(existing, thinking, profile, display)
+        case str() if (effort_map := _REASONING_EFFORT_MAPS.get(variant)) is not None:
+            _add_reasoning_effort_fields(
+                existing, effort_map, thinking, hide_reasoning=thinking_summary is False and variant == 'openai'
+            )
         case 'openai_responses':
-            if 'reasoning' not in existing:
-                existing['reasoning'] = {'effort': _openai_responses_reasoning_effort(thinking, profile)}
+            if 'reasoning' not in existing and (
+                reasoning := _openai_responses_reasoning(thinking, thinking_summary, profile)
+            ):
+                existing['reasoning'] = reasoning
         case 'qwen':
-            if 'reasoning_config' not in existing:
+            if thinking is not None and 'reasoning_config' not in existing:
                 existing['reasoning_config'] = _QWEN_REASONING_CONFIG_MAP[thinking]
         case 'xai':
-            # `True` leaves the effort out where the profile records that the model's own default applies then
-            # (Grok 4.7: `high`).
-            if 'reasoning' not in existing and not (
-                thinking is True and profile.get('grok_default_effort_omitted', False)
-            ):
-                existing['reasoning'] = {'effort': _GROK_REASONING_EFFORT_MAP[thinking]}
+            if thinking is not None and 'reasoning' not in existing:
+                _add_grok_reasoning_fields(existing, thinking, profile)
         case _:
             # No thinking variant, or one set in `profile=` that this adapter doesn't know: no thinking fields.
             pass
 
 
-def _openai_responses_reasoning_effort(thinking: ThinkingLevel, profile: ModelProfile) -> str:
-    if thinking is False and profile.get('thinking_always_enabled', False):
+def _add_anthropic_minimal_thinking_fields(
+    existing: dict[str, Any], profile: ModelProfile, display: AnthropicThinkingDisplay | None
+) -> None:
+    """Make a Claude model that can't turn thinking off think as little as it can, for `thinking=False`.
+
+    It thinks adaptively at the lowest effort; a model without an effort setting is left at its default. Summaries are
+    only asked for here when requested, since `thinking=False` asked for no thinking.
+    """
+    if display is not None:
+        existing['thinking'] = {'type': 'adaptive', 'display': display}
+    elif profile.get('bedrock_supports_effort', False):
+        existing['thinking'] = {'type': 'adaptive'}
+    if profile.get('bedrock_supports_effort', False):
+        existing.setdefault('output_config', {'effort': 'low'})
+
+
+def _add_anthropic_thinking_or_display_fields(
+    existing: dict[str, Any],
+    thinking: ThinkingLevel | None,
+    profile: ModelProfile,
+    display: AnthropicThinkingDisplay | None,
+) -> None:
+    """Translate unified `thinking`, or on its own the `display` the settings ask for, into a Claude `thinking` field."""
+    if thinking is not None:
+        _add_anthropic_thinking_fields(existing, thinking, profile, display)
+    elif display is not None and profile.get('thinking_enabled_by_default', False):
+        # These models think without a `thinking` field, so choosing what they return takes the adaptive block
+        # they'd use anyway, as on the direct Anthropic API.
+        existing['thinking'] = {'type': 'adaptive', 'display': display}
+
+
+def _add_reasoning_effort_fields(
+    existing: dict[str, Any],
+    effort_map: dict[ThinkingLevel, str],
+    thinking: ThinkingLevel | None,
+    *,
+    hide_reasoning: bool,
+) -> None:
+    """Translate unified `thinking` into `reasoning_effort`, and hide gpt-oss's reasoning when asked."""
+    if thinking is not None and 'reasoning_effort' not in existing:
+        existing['reasoning_effort'] = effort_map[thinking]
+    # Any `include_reasoning` value drops the reasoning block from gpt-oss's response (`True` included),
+    # so only `False` is sent.
+    if hide_reasoning and 'include_reasoning' not in existing:
+        existing['include_reasoning'] = False
+
+
+def _add_grok_reasoning_fields(existing: dict[str, Any], thinking: ThinkingLevel, profile: ModelProfile) -> None:
+    # `True` leaves the effort out where the profile records that the model's own default applies then
+    # (Grok 4.7: `high`).
+    if not (thinking is True and profile.get('grok_default_effort_omitted', False)):
+        existing['reasoning'] = {'effort': _GROK_REASONING_EFFORT_MAP[thinking]}
+
+
+def _openai_responses_reasoning(
+    thinking: ThinkingLevel | None, thinking_summary: bool | None, profile: ModelProfile
+) -> dict[str, str]:
+    """Build the Responses API `reasoning` object GPT-5.6 and GPT-6 take on Converse."""
+    reasoning: dict[str, str] = {}
+    reasons_anyway = profile.get('thinking_always_enabled', False)
+    if thinking is False and reasons_anyway:
         # GPT-6 Astra and GPT-6.1 Sol reject `effort='none'`, so they reason as little as they can.
-        return 'low'
+        reasoning['effort'] = 'low'
     elif thinking == 'minimal':
         # GPT-5.6 and GPT-6 reject `effort='minimal'`, so it maps to the closest level they accept.
-        return 'low'
-    else:
-        return OPENAI_REASONING_EFFORT_MAP[thinking]
+        reasoning['effort'] = 'low'
+    elif thinking is not None:
+        reasoning['effort'] = OPENAI_REASONING_EFFORT_MAP[thinking]
+    if thinking_summary and (thinking is not False or reasons_anyway):
+        # Converse returns the summary as `reasoningText`.
+        reasoning['summary'] = 'auto'
+    return reasoning
 
 
 def _effective_thinking_type(
@@ -2773,11 +3040,25 @@ def _thinking_rejects_tool_forcing(
     """Whether this request's thinking rejects the forced tool choice Tool Output relies on.
 
     Extended thinking and thinking on the non-Anthropic variants do, except two. xAI Grok always reasons, and Converse
-    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6 and
-    GPT-6 accept output tools while they think, offered without a forced `toolChoice` as their profile doesn't enable
-    forcing.
+    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6, GPT-6,
+    GPT-6.1 and GPT-6.2 accept output tools while they think, forced where their profile enables forcing. Z.AI GLM is
+    not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in text instead.
     """
     return thinking_type == 'enabled' and profile.get('bedrock_thinking_variant') not in ('xai', 'openai_responses')
+
+
+def _thinking_rejects_output_tools(
+    thinking_type: Literal['adaptive', 'enabled'] | None, profile: BedrockModelProfile
+) -> bool:
+    """Whether this request's thinking rules out an explicit Tool Output on a non-Anthropic variant.
+
+    Z.AI GLM is the exception: Converse accepts its output tools while it reasons, so only its default output mode
+    falls back. An explicit `ToolOutput` is offered with `toolChoice: auto`, as forcing is off while thinking, and
+    relies on output retries when GLM answers in text instead.
+    """
+    if profile.get('bedrock_thinking_variant') in (None, 'anthropic', 'zai', 'zai_effort'):
+        return False
+    return _thinking_rejects_tool_forcing(thinking_type, profile)
 
 
 def _support_tool_forcing(

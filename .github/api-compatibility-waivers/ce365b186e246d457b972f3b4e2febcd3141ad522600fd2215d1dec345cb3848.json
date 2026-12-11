@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Harness 0.x, additive: `PGTaskDurability.engine_spec` sets the new `DurabilityEngineSpec.replays_orchestrator_code=True`. It doesn't change what the engine does today.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14975"
+}

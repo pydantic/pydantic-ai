@@ -8,7 +8,24 @@ Let an agent query Logfire telemetry and manage Logfire projects. `LogfireMCP` g
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-![Inside your agent, the LogfireMCP capability connects to Logfire's hosted MCP server, US region by default or EU with LOGFIRE_EU_MCP_URL, sending the API key as a bearer token. The model sees the server's tools under the logfire_ prefix, such as logfire_query_run. The capability also adds guidance to the agent's instructions: the current UTC hour, that queries cover a short time window, that links are made only when asked, and the logfire_ prefix.](../img/harness/logfire-mcp.svg)
+```mermaid
+flowchart TB
+    accTitle: Logfire MCP: query traces and telemetry through Logfire's MCP server
+    accDescr: Inside your agent, the model calls LogfireMCP tools such as logfire_query_run and gets their results. The capability adds guidance to the instructions: the current UTC hour, a short query window and links only if asked. Your auth function gives it a token for each run, and it sends tools/call with a Bearer token to the Logfire MCP server, US by default, or EU or self-hosted.
+    subgraph agent["Your agent"]
+        model(["model"])
+        auth["auth function"]
+        logfire["LogfireMCP()<br/>logfire_query_run,<br/>logfire_&lt;tool&gt;"]:::capability
+        guidance["current UTC hour,<br/>short query window,<br/>links only if asked"]:::capability
+    end
+    server["Logfire MCP server<br/>US by default, or EU<br/>or self-hosted"]:::external
+    model <-->|"tool call, result"| logfire
+    auth -->|"token for each run"| logfire
+    logfire -->|"adds to the instructions"| guidance
+    logfire <-->|"tools/call, Bearer token"| server
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
 
 ## Install and connect
 
@@ -135,3 +152,7 @@ Pass `client` when you need control of the connection itself: your own FastMCP c
 A `client` is one connection shared by every run; see [Per-user credentials](#per-user-credentials) to connect each user separately. To use two connections, give each a distinct `id` and `tool_prefix`.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/logfire_mcp/)
+
+## Telemetry
+
+`LogfireMCP` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each Logfire tool call as a tool span. The guidance it adds to the instructions, including the current UTC hour, appears on the `chat` span; when the hour changes mid-conversation, the new hour is appended to the message history. With `read_only=True`, a server that marks none of its tools as read-only gives the agent no tools and emits an `MCPReadOnlyNoToolsWarning`.

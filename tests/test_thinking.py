@@ -10,35 +10,37 @@ from __future__ import annotations
 import json
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal, get_args
 from unittest.mock import MagicMock
 
+import httpx2
 import pytest
+from pydantic import JsonValue
 
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, DeprecatedModelWarning, ModelHTTPError, ModelRetry, RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, SelectModel, Thinking
+from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.output import OutputObjectDefinition
-from pydantic_ai.profiles import ModelProfile, merge_profile
-from pydantic_ai.profiles.anthropic import AnthropicModelProfile, resolve_anthropic_effort
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles.anthropic import resolve_anthropic_effort
 from pydantic_ai.profiles.cohere import cohere_model_profile
 from pydantic_ai.profiles.google import GoogleModelProfile, google_model_profile
 from pydantic_ai.profiles.grok import GrokModelProfile, grok_model_profile
 from pydantic_ai.profiles.groq import GROQ_GPT_OSS_REASONING_EFFORT_MAP, groq_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
-from pydantic_ai.profiles.openai import OpenAIModelProfile, OpenAIReasoningEffort, openai_model_profile
+from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import ModelSettings, ThinkingEffort, ThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 
 from ._inline_snapshot import snapshot
-from .conftest import try_import
+from .conftest import RequestCapture, try_import
 from .models.test_model_settings_support import (
     PROBE_KEY,
     Probe,
@@ -49,50 +51,38 @@ from .models.test_model_settings_support import (
 )
 
 with try_import() as anthropic_imports:
-    from anthropic import omit as anthropic_omit
-    from anthropic.types.beta import BetaThinkingConfigParam
-
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as openai_imports:
-    from openai import AsyncOpenAI, omit as openai_omit
+    from openai import AsyncOpenAI
     from openai.types.chat import ChatCompletionMessage
 
-    from pydantic_ai.models.cerebras import (
-        CerebrasModel,
-        CerebrasModelSettings,
-        _cerebras_settings_to_openai_settings,
-    )
+    from pydantic_ai.models.cerebras import CerebrasModel, CerebrasModelSettings
+    from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.models.openai import (
         OpenAIChatModel,
         OpenAIChatModelSettings,
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
     )
-    from pydantic_ai.models.openrouter import (
-        _OPENROUTER_EFFORT_MAP,
-        OpenRouterModel,
-        OpenRouterModelSettings,
-        _openrouter_settings_to_openai_settings,
-    )
-    from pydantic_ai.models.snowflake import (
-        _REASONING_EFFORT_MAP as _SNOWFLAKE_REASONING_EFFORT_MAP,
-        SnowflakeModel,
-        SnowflakeModelSettings,
-    )
-    from pydantic_ai.models.zai import ZaiModel, _zai_settings_to_openai_settings
-    from pydantic_ai.profiles.zai import _GLM_5_3_REASONING_EFFORT_MAPPING
+    from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
+    from pydantic_ai.models.snowflake import SnowflakeModel, SnowflakeModelSettings
+    from pydantic_ai.models.zai import ZaiModel
     from pydantic_ai.providers.cerebras import CerebrasProvider
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
+    from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
     from pydantic_ai.providers.snowflake import SnowflakeProvider
+    from pydantic_ai.providers.vllm import VLLMProvider
     from pydantic_ai.providers.zai import ZaiProvider
 
     from .models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as google_imports:
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 
 with try_import() as groq_imports:
@@ -116,6 +106,8 @@ with try_import() as cohere_imports:
     from pydantic_ai.models.cohere import _THINKING_TOKEN_BUDGETS
 
 pytestmark = []
+
+_SKIP_WITHOUT_OPENAI = pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 
 
 # ---------------------------------------------------------------------------
@@ -209,471 +201,617 @@ class TestPrepareRequestThinkingResolution:
 # ---------------------------------------------------------------------------
 
 
-def _anthropic_model(profile: AnthropicModelProfile) -> AnthropicModel:
-    return AnthropicModel('claude-opus-4-7', provider=AnthropicProvider(api_key='mock-api-key'), profile=profile)
+_THINKING_SETTINGS: dict[str, ModelSettings] = {
+    'unset': ModelSettings(),
+    **{repr(level): ModelSettings(thinking=level) for level in (False, True, *get_args(ThinkingEffort))},
+}
+"""Every unified `thinking` value, `'unset'` included: iterating `ThinkingEffort` catches a level a mapping skips."""
 
 
-@pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
-class TestAnthropicThinkingTranslation:
-    """Test Anthropic _translate_thinking and _build_output_config translation."""
+def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
+    """Answers every request with an error, for tests that only read the request.
 
-    @pytest.fixture
-    def adaptive_model(self):
-        return FunctionModel(
-            _echo,
-            profile=AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_adaptive_thinking=True,
+    Not VCR tests: cassettes match on method and URI only, so a request body that changed would still replay. These
+    assert on the request the code builds, which is decided before any response.
+    """
+    reject = httpx2.MockTransport(lambda _: httpx2.Response(400, json={'error': {'message': 'no'}}))
+    return capture.http_client(transport=reject)
+
+
+def _request_fields(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Everything but the conversation, so that a field no test expects fails it too."""
+    return {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
+
+
+async def _sent(capture: RequestCapture, model: Model, settings: ModelSettings) -> dict[str, JsonValue]:
+    with pytest.raises(ModelHTTPError):
+        await Agent(model).run('hi', model_settings=settings)
+    return capture.bodies()[-1]
+
+
+@_SKIP_WITHOUT_OPENAI
+@pytest.mark.filterwarnings("ignore:Model 'openai.gpt-5.3-chat-latest' is deprecated")
+async def test_openai_chat_reasoning_effort(allow_model_requests: None, request_capture: RequestCapture):
+    """The `reasoning_effort` each unified `thinking` value sends over Chat Completions, per model profile."""
+    client = _rejecting_client(request_capture)
+    openai = OpenAIProvider(api_key='key', http_client=client)
+    vllm = VLLMProvider(base_url='http://localhost:8000/v1', api_key='key', http_client=client)
+    models: dict[str, Model] = {
+        # No accepted efforts known: levels map one to one, `'max'` to `'xhigh'`.
+        'vllm-qwen3': OpenAIChatModel('Qwen/Qwen3-32B', provider=vllm),
+        # Always on with no accepted efforts known: `thinking=False` keeps the model's default.
+        'vllm-qwen3-thinking': OpenAIChatModel('Qwen/Qwen3-235B-A22B-Thinking-2507', provider=vllm),
+        # Chat Completions takes `'max'`.
+        'deepseek-flash': OpenAIChatModel(
+            'deepseek-flash', provider=DeepSeekProvider(api_key='key', http_client=client)
+        ),
+        # Built through `openai_client=`, the other way to hand the provider a client.
+        'ollama-gemma4': OllamaModel(
+            'gemma4:31b',
+            provider=OllamaProvider(
+                openai_client=AsyncOpenAI(base_url='http://localhost:11434/v1', api_key='key', http_client=client)
             ),
-        )
+        ),
+        # `minimal` unsupported, no accepted efforts pinned.
+        'gpt-5.6-sol': OpenAIChatModel('gpt-5.6-sol', provider=openai),
+        'gpt-6.1-terra': OpenAIChatModel('gpt-6.1-terra', provider=openai),
+        # Accepted efforts pinned.
+        'o3': OpenAIChatModel('o3', provider=openai),
+        'gpt-5': OpenAIChatModel('gpt-5', provider=openai),
+        'gpt-5-pro': OpenAIChatModel('gpt-5-pro', provider=openai),
+        'gpt-5.5-pro': OpenAIChatModel('gpt-5.5-pro', provider=openai),
+        'gpt-6-astra': OpenAIChatModel('gpt-6-astra', provider=openai),
+        'gpt-5.3-chat-latest': OpenAIChatModel('gpt-5.3-chat-latest', provider=openai),
+        # No effort knob at all.
+        'gpt-5-search-api': OpenAIChatModel('gpt-5-search-api', provider=openai),
+    }
 
-    @pytest.fixture
-    def non_adaptive_model(self):
-        return FunctionModel(
-            _echo,
-            profile=AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_adaptive_thinking=False,
-            ),
-        )
+    sent: dict[str, JsonValue] = {}
+    for name, model in models.items():
+        for label, settings in _THINKING_SETTINGS.items():
+            sent[f'{name} {label}'] = (await _sent(request_capture, model, settings)).get('reasoning_effort')
 
-    def test_thinking_true_adaptive(self, adaptive_model: FunctionModel):
-        """thinking=True with adaptive model -> {'type': 'adaptive'}."""
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result == snapshot({'type': 'adaptive'})
-
-    def test_thinking_true_non_adaptive(self, non_adaptive_model: FunctionModel):
-        """thinking=True with non-adaptive model -> {'type': 'enabled', 'budget_tokens': 10000}."""
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(non_adaptive_model, settings, params)
-        assert result == snapshot({'type': 'enabled', 'budget_tokens': 10000})
-
-    def test_thinking_high_non_adaptive(self, non_adaptive_model: FunctionModel):
-        """thinking='high' with non-adaptive -> budget_tokens=16384."""
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(non_adaptive_model, settings, params)
-        assert result == snapshot({'type': 'enabled', 'budget_tokens': 16384})
-
-    def test_thinking_low_non_adaptive(self, non_adaptive_model: FunctionModel):
-        """thinking='low' with non-adaptive -> budget_tokens=2048."""
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(non_adaptive_model, settings, params)
-        assert result == snapshot({'type': 'enabled', 'budget_tokens': 2048})
-
-    def test_thinking_false_returns_omit(self, adaptive_model: FunctionModel):
-        """thinking=False -> OMIT (not sent to API)."""
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result is anthropic_omit
-
-    def test_thinking_false_disables_thinking_on_by_default(self):
-        """thinking=False -> {'type': 'disabled'} on a model that thinks when `thinking` is omitted."""
-        model = FunctionModel(
-            _echo,
-            profile=AnthropicModelProfile(
-                supports_thinking=True, anthropic_supports_adaptive_thinking=True, thinking_enabled_by_default=True
-            ),
-        )
-        params = ModelRequestParameters(thinking=False)
-        result = AnthropicModel._translate_thinking(model, {}, params)
-        assert result == snapshot({'type': 'disabled'})
-
-    def test_thinking_false_between_tools(self):
-        """thinking=False -> {'type': 'between_tools'} on a model that turns thinking off that way."""
-        model = FunctionModel(
-            _echo,
-            profile=AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_adaptive_thinking=True,
-                thinking_enabled_by_default=True,
-                anthropic_disables_thinking_with_between_tools=True,
-            ),
-        )
-        params = ModelRequestParameters(thinking=False)
-        result = AnthropicModel._translate_thinking(model, {}, params)
-        assert result == snapshot({'type': 'between_tools'})
-
-    def test_thinking_false_always_on_uses_lowest_effort(self):
-        """thinking=False on a model that can't turn thinking off -> adaptive thinking at `low` effort."""
-        model = _anthropic_model(
-            AnthropicModelProfile(
-                supports_thinking=True,
-                thinking_always_enabled=True,
-                thinking_enabled_by_default=True,
-                anthropic_supports_adaptive_thinking=True,
-                anthropic_supports_effort=True,
-            ),
-        )
-        params = ModelRequestParameters(thinking=False)
-        assert model._translate_thinking({}, params) == snapshot({'type': 'adaptive'})
-        assert model._build_output_config(params, {}) == snapshot({'effort': 'low'})
-
-    def test_thinking_false_always_on_without_effort_sends_nothing(self):
-        """thinking=False on a model that can't turn thinking off and has no effort setting leaves its default."""
-        model = _anthropic_model(
-            AnthropicModelProfile(
-                supports_thinking=True,
-                thinking_always_enabled=True,
-                thinking_enabled_by_default=True,
-                anthropic_supports_adaptive_thinking=True,
-                anthropic_supports_effort=False,
-            ),
-        )
-        params = ModelRequestParameters(thinking=False)
-        assert model._translate_thinking({}, params) is anthropic_omit
-        assert model._build_output_config(params, {}) is None
-
-    def test_thinking_none_returns_omit(self, adaptive_model: FunctionModel):
-        """thinking=None -> OMIT (not sent to API)."""
-        params = ModelRequestParameters(thinking=None)
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result is anthropic_omit
-
-    def test_provider_specific_takes_precedence(self, adaptive_model: FunctionModel):
-        """anthropic_thinking set -> unified thinking ignored."""
-        params = ModelRequestParameters(thinking=True)
-        settings = {'anthropic_thinking': {'type': 'disabled'}}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result == snapshot({'type': 'disabled'})
-
-    def test_effort_level_on_output_config(self):
-        """thinking='high' sets effort on output_config when model supports it."""
-        model = _anthropic_model(
-            AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_effort=True,
-            )
-        )
-
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-        result = model._build_output_config(params, settings)
-        assert result == snapshot({'effort': 'high'})
-
-    def test_output_config_no_effort_for_bool(self):
-        """thinking=True does NOT set effort on output_config (only str values do)."""
-        model = _anthropic_model(
-            AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_effort=True,
-            )
-        )
-
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
-        result = model._build_output_config(params, settings)
-        assert result is None
-
-    def test_adaptive_model_with_effort_level(self):
-        """thinking='high' on adaptive+effort model uses adaptive thinking and output_config effort."""
-        model = _anthropic_model(
-            AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_adaptive_thinking=True,
-                anthropic_supports_effort=True,
-            )
-        )
-
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-
-        # All truthy thinking values use adaptive on adaptive models
-        thinking_param = AnthropicModel._translate_thinking(model, settings, params)
-        assert thinking_param == snapshot({'type': 'adaptive'})
-
-        # output_config: effort controls depth separately
-        output_config = model._build_output_config(params, settings)
-        assert output_config == snapshot({'effort': 'high'})
-
-    def test_task_budget_coexists_with_effort(self):
-        """Anthropic task budgets share the same output_config object as effort."""
-        model = _anthropic_model(
-            AnthropicModelProfile(
-                supports_thinking=True,
-                anthropic_supports_effort=True,
-                anthropic_supports_task_budgets=True,
-            )
-        )
-
-        params = ModelRequestParameters(thinking='high')
-        settings = AnthropicModelSettings(anthropic_task_budget={'type': 'tokens', 'total': 2_000})
-        output_config = model._build_output_config(params, settings)
-        assert output_config == snapshot({'effort': 'high', 'task_budget': {'type': 'tokens', 'total': 2_000}})
-
-    def test_medium_uses_adaptive(self, adaptive_model: FunctionModel):
-        """thinking='medium' on adaptive model -> adaptive (not budget)."""
-        params = ModelRequestParameters(thinking='medium')
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result == {'type': 'adaptive'}
-
-    def test_low_uses_adaptive_on_adaptive(self, adaptive_model: FunctionModel):
-        """thinking='low' on adaptive model -> adaptive (effort controlled via output_config)."""
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result == {'type': 'adaptive'}
-
-    def test_high_uses_adaptive_on_adaptive(self, adaptive_model: FunctionModel):
-        """thinking='high' on adaptive model -> adaptive (effort controlled via output_config)."""
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-        result = AnthropicModel._translate_thinking(adaptive_model, settings, params)
-        assert result == {'type': 'adaptive'}
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenAIChatThinkingTranslation:
-    """Test OpenAI Chat model _translate_thinking translation."""
-
-    def test_thinking_true(self):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
-
-        # We need a model-like object to call the method; use a FunctionModel with the right profile
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'medium'
-
-    def test_thinking_high(self):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'high'
-
-    def test_thinking_false(self):
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'none'
-
-    def test_thinking_minimal_maps_to_low_for_gpt_5_6(self):
-        """Not a VCR test: pins the pre-request fallback for an effort GPT-5.6 does not support."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5.6-sol'))
-
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'low'
-
-    def test_thinking_minimal_passes_through_when_supported(self):
-        """Not a VCR test: pins the capability-on side using a model that supports minimal effort."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5'))
-
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'minimal'
-
-    def test_thinking_minimal_passes_through_with_sparse_profile(self):
-        """Not a VCR test: pins the default for sparse OpenAI-compatible profiles."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=OpenAIModelProfile())
-
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'minimal'
-
-    def test_thinking_none_returns_omit(self):
-        params = ModelRequestParameters(thinking=None)
-        settings: ModelSettings = {}
-
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result is openai_omit
-
-    def test_provider_specific_takes_precedence(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'low'}
-
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'low'
-
-    def test_provider_specific_minimal_is_not_clamped(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'minimal'}
-        model = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(openai_supports_minimal_reasoning_effort=False),
-        )
-
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'minimal'
-
-    @pytest.mark.parametrize(
-        ('model_name', 'thinking', 'expected'),
-        [
-            # `thinking=False` on a model that can't stop reasoning sends its lowest effort.
-            pytest.param('o3', False, 'low', id='o-series-false'),
-            pytest.param('gpt-5', False, 'minimal', id='gpt-5-false'),
-            pytest.param('gpt-5-pro', False, 'high', id='gpt-5-pro-false'),
-            pytest.param('gpt-5.5-pro', False, 'medium', id='gpt-5.5-pro-false'),
-            pytest.param('gpt-6-astra', False, 'low', id='gpt-6-astra-false'),
-            pytest.param('gpt-5.3-chat-latest', False, 'medium', id='chat-latest-false'),
-            # A model that can turn reasoning off still gets `'none'`.
-            pytest.param('gpt-5.6-sol', False, 'none', id='can-disable-false'),
-            pytest.param('gpt-6.1-terra', False, 'none', id='gpt-6.1-terra-false'),
-            # Other levels resolve to the lowest accepted effort at or above them, else the highest.
-            pytest.param('o3', 'minimal', 'low', id='o-series-minimal'),
-            pytest.param('o3', 'xhigh', 'high', id='o-series-xhigh'),
-            pytest.param('gpt-5-pro', True, 'high', id='gpt-5-pro-true'),
-            pytest.param('gpt-5.5-pro', 'low', 'medium', id='gpt-5.5-pro-low'),
-            pytest.param('gpt-5.5-pro', 'xhigh', 'xhigh', id='gpt-5.5-pro-xhigh'),
-            pytest.param('gpt-6-astra', 'minimal', 'low', id='gpt-6-astra-minimal'),
-            pytest.param('gpt-6.1-terra', 'minimal', 'low', id='gpt-6.1-terra-minimal'),
-            # `'max'` resolves like `'xhigh'` where the API doesn't take `max` (OpenAI's Chat Completions never does).
-            pytest.param('o3', 'max', 'high', id='o-series-max'),
-            pytest.param('gpt-6-astra', 'max', 'xhigh', id='gpt-6-astra-max'),
-            pytest.param('gpt-6.1-terra', 'max', 'xhigh', id='gpt-6.1-terra-max'),
-        ],
+    assert sent == snapshot(
+        {
+            'vllm-qwen3 unset': None,
+            'vllm-qwen3 False': 'none',
+            'vllm-qwen3 True': 'medium',
+            "vllm-qwen3 'minimal'": 'minimal',
+            "vllm-qwen3 'low'": 'low',
+            "vllm-qwen3 'medium'": 'medium',
+            "vllm-qwen3 'high'": 'high',
+            "vllm-qwen3 'xhigh'": 'xhigh',
+            "vllm-qwen3 'max'": 'xhigh',
+            'vllm-qwen3-thinking unset': None,
+            'vllm-qwen3-thinking False': None,
+            'vllm-qwen3-thinking True': 'medium',
+            "vllm-qwen3-thinking 'minimal'": 'minimal',
+            "vllm-qwen3-thinking 'low'": 'low',
+            "vllm-qwen3-thinking 'medium'": 'medium',
+            "vllm-qwen3-thinking 'high'": 'high',
+            "vllm-qwen3-thinking 'xhigh'": 'xhigh',
+            "vllm-qwen3-thinking 'max'": 'xhigh',
+            'deepseek-flash unset': None,
+            'deepseek-flash False': 'none',
+            'deepseek-flash True': 'medium',
+            "deepseek-flash 'minimal'": 'minimal',
+            "deepseek-flash 'low'": 'low',
+            "deepseek-flash 'medium'": 'medium',
+            "deepseek-flash 'high'": 'high',
+            "deepseek-flash 'xhigh'": 'xhigh',
+            "deepseek-flash 'max'": 'max',
+            'ollama-gemma4 unset': None,
+            'ollama-gemma4 False': 'none',
+            'ollama-gemma4 True': 'medium',
+            "ollama-gemma4 'minimal'": 'minimal',
+            "ollama-gemma4 'low'": 'low',
+            "ollama-gemma4 'medium'": 'medium',
+            "ollama-gemma4 'high'": 'high',
+            "ollama-gemma4 'xhigh'": 'xhigh',
+            "ollama-gemma4 'max'": 'xhigh',
+            'gpt-5.6-sol unset': None,
+            'gpt-5.6-sol False': 'none',
+            'gpt-5.6-sol True': 'medium',
+            "gpt-5.6-sol 'minimal'": 'low',
+            "gpt-5.6-sol 'low'": 'low',
+            "gpt-5.6-sol 'medium'": 'medium',
+            "gpt-5.6-sol 'high'": 'high',
+            "gpt-5.6-sol 'xhigh'": 'xhigh',
+            "gpt-5.6-sol 'max'": 'xhigh',
+            'gpt-6.1-terra unset': None,
+            'gpt-6.1-terra False': 'none',
+            'gpt-6.1-terra True': 'medium',
+            "gpt-6.1-terra 'minimal'": 'low',
+            "gpt-6.1-terra 'low'": 'low',
+            "gpt-6.1-terra 'medium'": 'medium',
+            "gpt-6.1-terra 'high'": 'high',
+            "gpt-6.1-terra 'xhigh'": 'xhigh',
+            "gpt-6.1-terra 'max'": 'xhigh',
+            'o3 unset': None,
+            'o3 False': 'low',
+            'o3 True': 'medium',
+            "o3 'minimal'": 'low',
+            "o3 'low'": 'low',
+            "o3 'medium'": 'medium',
+            "o3 'high'": 'high',
+            "o3 'xhigh'": 'high',
+            "o3 'max'": 'high',
+            'gpt-5 unset': None,
+            'gpt-5 False': 'minimal',
+            'gpt-5 True': 'medium',
+            "gpt-5 'minimal'": 'minimal',
+            "gpt-5 'low'": 'low',
+            "gpt-5 'medium'": 'medium',
+            "gpt-5 'high'": 'high',
+            "gpt-5 'xhigh'": 'high',
+            "gpt-5 'max'": 'high',
+            'gpt-5-pro unset': None,
+            'gpt-5-pro False': 'high',
+            'gpt-5-pro True': 'high',
+            "gpt-5-pro 'minimal'": 'high',
+            "gpt-5-pro 'low'": 'high',
+            "gpt-5-pro 'medium'": 'high',
+            "gpt-5-pro 'high'": 'high',
+            "gpt-5-pro 'xhigh'": 'high',
+            "gpt-5-pro 'max'": 'high',
+            'gpt-5.5-pro unset': None,
+            'gpt-5.5-pro False': 'medium',
+            'gpt-5.5-pro True': 'medium',
+            "gpt-5.5-pro 'minimal'": 'medium',
+            "gpt-5.5-pro 'low'": 'medium',
+            "gpt-5.5-pro 'medium'": 'medium',
+            "gpt-5.5-pro 'high'": 'high',
+            "gpt-5.5-pro 'xhigh'": 'xhigh',
+            "gpt-5.5-pro 'max'": 'xhigh',
+            'gpt-6-astra unset': None,
+            'gpt-6-astra False': 'low',
+            'gpt-6-astra True': 'medium',
+            "gpt-6-astra 'minimal'": 'low',
+            "gpt-6-astra 'low'": 'low',
+            "gpt-6-astra 'medium'": 'medium',
+            "gpt-6-astra 'high'": 'high',
+            "gpt-6-astra 'xhigh'": 'xhigh',
+            "gpt-6-astra 'max'": 'xhigh',
+            'gpt-5.3-chat-latest unset': None,
+            'gpt-5.3-chat-latest False': 'medium',
+            'gpt-5.3-chat-latest True': 'medium',
+            "gpt-5.3-chat-latest 'minimal'": 'medium',
+            "gpt-5.3-chat-latest 'low'": 'medium',
+            "gpt-5.3-chat-latest 'medium'": 'medium',
+            "gpt-5.3-chat-latest 'high'": 'medium',
+            "gpt-5.3-chat-latest 'xhigh'": 'medium',
+            "gpt-5.3-chat-latest 'max'": 'medium',
+            'gpt-5-search-api unset': None,
+            'gpt-5-search-api False': None,
+            'gpt-5-search-api True': None,
+            "gpt-5-search-api 'minimal'": None,
+            "gpt-5-search-api 'low'": None,
+            "gpt-5-search-api 'medium'": None,
+            "gpt-5-search-api 'high'": None,
+            "gpt-5-search-api 'xhigh'": None,
+            "gpt-5-search-api 'max'": None,
+        }
     )
-    def test_thinking_resolves_to_accepted_effort(self, model_name: str, thinking: ThinkingLevel, expected: str):
-        """Not a VCR test: pins the resolution against each model's accepted efforts, which were verified live."""
-        params = ModelRequestParameters(thinking=thinking)
-        model = FunctionModel(_echo, profile=openai_model_profile(model_name))
 
-        assert OpenAIChatModel._translate_thinking(model, {}, params) == expected
 
-    def test_thinking_max_resolves_to_max_where_accepted(self):
-        """An accepted `max` is sent where the API takes it, and skipped where it doesn't."""
-        params = ModelRequestParameters(thinking='max')
-        efforts = frozenset[OpenAIReasoningEffort](('low', 'high', 'max'))
-        with_max = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(
-                openai_reasoning_efforts=efforts, openai_chat_supports_max_reasoning_effort=True
-            ),
+@_SKIP_WITHOUT_OPENAI
+async def test_openai_chat_explicit_effort_and_sampling(allow_model_requests: None, request_capture: RequestCapture):
+    """An explicit `openai_reasoning_effort` goes out as given, and `thinking=False` keeps sampling parameters only
+    where it turns reasoning off."""
+    provider = OpenAIProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    sol = OpenAIChatModel('gpt-5.6-sol', provider=provider)
+    o3 = OpenAIChatModel('o3', provider=provider)
+
+    explicit_low = await _sent(
+        request_capture, sol, OpenAIChatModelSettings(thinking=True, openai_reasoning_effort='low')
+    )
+    explicit_minimal = await _sent(
+        request_capture, sol, OpenAIChatModelSettings(thinking=True, openai_reasoning_effort='minimal')
+    )
+    disabled = await _sent(request_capture, sol, ModelSettings(thinking=False, temperature=0.5))
+    with pytest.warns(UserWarning, match='Sampling parameters'):
+        always_on = await _sent(request_capture, o3, ModelSettings(thinking=False, temperature=0.5))
+
+    assert [_request_fields(b) for b in (explicit_low, explicit_minimal, disabled, always_on)] == snapshot(
+        [
+            {'reasoning_effort': 'low'},
+            {'reasoning_effort': 'minimal'},
+            {'reasoning_effort': 'none', 'temperature': 0.5},
+            {'reasoning_effort': 'low'},
+        ]
+    )
+
+
+@_SKIP_WITHOUT_OPENAI
+async def test_openai_responses_reasoning(allow_model_requests: None, request_capture: RequestCapture):
+    """The Responses API's `reasoning`: effort per unified level, `context`, `'max'`, and `thinking_summary`."""
+    client = _rejecting_client(request_capture)
+    openai = OpenAIProvider(api_key='key', http_client=client)
+    vllm = VLLMProvider(base_url='http://localhost:8000/v1', api_key='key', http_client=client)
+    by_level: dict[str, Model] = {
+        'vllm-qwen3': OpenAIResponsesModel('Qwen/Qwen3-32B', provider=vllm),
+        'gpt-5.6-sol': OpenAIResponsesModel('gpt-5.6-sol', provider=openai),
+        'gpt-5': OpenAIResponsesModel('gpt-5', provider=openai),
+    }
+    sent: dict[str, JsonValue] = {}
+    for name, model in by_level.items():
+        for label, settings in _THINKING_SETTINGS.items():
+            sent[f'{name} {label}'] = (await _sent(request_capture, model, settings)).get('reasoning')
+
+    sol_61 = OpenAIResponsesModel('gpt-6.1-sol', provider=openai)
+    gpt_56 = OpenAIResponsesModel('gpt-5.6', provider=openai)
+    cases: dict[str, tuple[Model, ModelSettings]] = {
+        'explicit effort wins': (
+            by_level['gpt-5'],
+            OpenAIResponsesModelSettings(thinking=True, openai_reasoning_effort='high'),
+        ),
+        'explicit minimal not clamped': (
+            by_level['gpt-5.6-sol'],
+            OpenAIResponsesModelSettings(thinking=True, openai_reasoning_effort='minimal'),
+        ),
+        'summary with thinking': (sol_61, ModelSettings(thinking='high', thinking_summary=True)),
+        'summary, reasons by default': (sol_61, ModelSettings(thinking_summary=True)),
+        'summary, reasoning off': (gpt_56, ModelSettings(thinking=False, thinking_summary=True)),
+        'summary, cannot stop reasoning': (sol_61, ModelSettings(thinking=False, thinking_summary=True)),
+        'summary unset': (sol_61, ModelSettings(thinking=True)),
+        'summary false': (sol_61, ModelSettings(thinking=True, thinking_summary=False)),
+        'openai_reasoning_summary wins': (
+            sol_61,
+            OpenAIResponsesModelSettings(thinking=True, thinking_summary=True, openai_reasoning_summary='detailed'),
+        ),
+    }
+    for label, (model, settings) in cases.items():
+        sent[label] = (await _sent(request_capture, model, settings)).get('reasoning')
+
+    assert sent == snapshot(
+        {
+            'vllm-qwen3 unset': None,
+            'vllm-qwen3 False': {'effort': 'none'},
+            'vllm-qwen3 True': {'effort': 'medium'},
+            "vllm-qwen3 'minimal'": {'effort': 'minimal'},
+            "vllm-qwen3 'low'": {'effort': 'low'},
+            "vllm-qwen3 'medium'": {'effort': 'medium'},
+            "vllm-qwen3 'high'": {'effort': 'high'},
+            "vllm-qwen3 'xhigh'": {'effort': 'xhigh'},
+            "vllm-qwen3 'max'": {'effort': 'xhigh'},
+            'gpt-5.6-sol unset': {'context': 'all_turns'},
+            'gpt-5.6-sol False': {'effort': 'none', 'context': 'all_turns'},
+            'gpt-5.6-sol True': {'effort': 'medium', 'context': 'all_turns'},
+            "gpt-5.6-sol 'minimal'": {'effort': 'low', 'context': 'all_turns'},
+            "gpt-5.6-sol 'low'": {'effort': 'low', 'context': 'all_turns'},
+            "gpt-5.6-sol 'medium'": {'effort': 'medium', 'context': 'all_turns'},
+            "gpt-5.6-sol 'high'": {'effort': 'high', 'context': 'all_turns'},
+            "gpt-5.6-sol 'xhigh'": {'effort': 'xhigh', 'context': 'all_turns'},
+            "gpt-5.6-sol 'max'": {'effort': 'max', 'context': 'all_turns'},
+            'gpt-5 unset': None,
+            'gpt-5 False': {'effort': 'minimal'},
+            'gpt-5 True': {'effort': 'medium'},
+            "gpt-5 'minimal'": {'effort': 'minimal'},
+            "gpt-5 'low'": {'effort': 'low'},
+            "gpt-5 'medium'": {'effort': 'medium'},
+            "gpt-5 'high'": {'effort': 'high'},
+            "gpt-5 'xhigh'": {'effort': 'high'},
+            "gpt-5 'max'": {'effort': 'high'},
+            'explicit effort wins': {'effort': 'high'},
+            'explicit minimal not clamped': {'effort': 'minimal', 'context': 'all_turns'},
+            'summary with thinking': {'effort': 'high', 'context': 'all_turns', 'summary': 'auto'},
+            'summary, reasons by default': {'context': 'all_turns', 'summary': 'auto'},
+            'summary, reasoning off': {'effort': 'none', 'context': 'all_turns'},
+            'summary, cannot stop reasoning': {'effort': 'low', 'context': 'all_turns', 'summary': 'auto'},
+            'summary unset': {'effort': 'medium', 'context': 'all_turns'},
+            'summary false': {'effort': 'medium', 'context': 'all_turns'},
+            'openai_reasoning_summary wins': {'effort': 'medium', 'context': 'all_turns', 'summary': 'detailed'},
+        }
+    )
+
+
+@_SKIP_WITHOUT_OPENAI
+async def test_openrouter_reasoning(allow_model_requests: None, request_capture: RequestCapture):
+    """OpenRouter's `reasoning` body field from `thinking`, `thinking_summary` and `openrouter_reasoning`."""
+    provider = OpenRouterProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    hybrid = OpenRouterModel('anthropic/claude-sonnet-5', provider=provider)
+
+    sent: dict[str, JsonValue] = {}
+    for label, settings in _THINKING_SETTINGS.items():
+        sent[f'claude-sonnet-5 {label}'] = _request_fields(await _sent(request_capture, hybrid, settings))
+    routes = [
+        'moonshotai/kimi-k2.6',
+        'qwen/qwen3-235b-a22b',
+        'z-ai/glm-4.6',
+        'anthropic/claude-sonnet-4.5',
+        'x-ai/grok-3-mini',
+        'openai/o3',
+        'openai/gpt-5',
+        'mistralai/magistral-medium-2509',
+        'deepseek/deepseek-r1',
+        'openai/gpt-oss-120b',
+    ]
+    for route in routes:
+        body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking=False))
+        sent[f'{route} False'] = _request_fields(body)
+
+    cases: dict[str, ModelSettings] = {
+        'summary false, no thinking': ModelSettings(thinking_summary=False),
+        'summary false, high': ModelSettings(thinking='high', thinking_summary=False),
+        'summary true': ModelSettings(thinking_summary=True),
+        'openrouter_reasoning wins over summary': OpenRouterModelSettings(
+            thinking_summary=False, openrouter_reasoning={'effort': 'low'}
+        ),
+    }
+    for label, settings in cases.items():
+        sent[label] = _request_fields(await _sent(request_capture, hybrid, settings))
+    body = await _sent(request_capture, hybrid, OpenAIChatModelSettings(thinking='high', openai_reasoning_effort='low'))
+    sent['openai_reasoning_effort beside thinking'] = _request_fields(body)
+
+    assert sent == snapshot(
+        {
+            'claude-sonnet-5 unset': {},
+            'claude-sonnet-5 False': {'reasoning': {'effort': 'none'}},
+            'claude-sonnet-5 True': {'reasoning': {'effort': 'medium', 'enabled': True}},
+            "claude-sonnet-5 'minimal'": {'reasoning': {'effort': 'low', 'enabled': True}},
+            "claude-sonnet-5 'low'": {'reasoning': {'effort': 'low', 'enabled': True}},
+            "claude-sonnet-5 'medium'": {'reasoning': {'effort': 'medium', 'enabled': True}},
+            "claude-sonnet-5 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "claude-sonnet-5 'xhigh'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "claude-sonnet-5 'max'": {'reasoning': {'effort': 'max', 'enabled': True}},
+            'moonshotai/kimi-k2.6 False': {'reasoning': {'effort': 'none'}},
+            'qwen/qwen3-235b-a22b False': {'reasoning': {'effort': 'none'}},
+            'z-ai/glm-4.6 False': {'reasoning': {'effort': 'none'}},
+            'anthropic/claude-sonnet-4.5 False': {'reasoning': {'effort': 'none'}},
+            'x-ai/grok-3-mini False': {'reasoning': {'effort': 'none'}},
+            'openai/o3 False': {'reasoning': {'effort': 'low'}},
+            'openai/gpt-5 False': {'reasoning': {'effort': 'low'}},
+            'mistralai/magistral-medium-2509 False': {'reasoning': {'effort': 'low'}},
+            'deepseek/deepseek-r1 False': {'reasoning': {'effort': 'low'}},
+            'openai/gpt-oss-120b False': {'reasoning': {'effort': 'minimal'}},
+            'summary false, no thinking': {'reasoning': {'exclude': True}},
+            'summary false, high': {'reasoning': {'effort': 'high', 'enabled': True, 'exclude': True}},
+            'summary true': {},
+            'openrouter_reasoning wins over summary': {'reasoning': {'effort': 'low'}},
+            'openai_reasoning_effort beside thinking': {
+                'reasoning': {'effort': 'high', 'enabled': True},
+                'reasoning_effort': 'low',
+            },
+        }
+    )
+
+
+@_SKIP_WITHOUT_OPENAI
+async def test_cerebras_reasoning_effort_overrides(allow_model_requests: None, request_capture: RequestCapture):
+    """What wins on Cerebras: an explicit effort on a model that always reasons, and the deprecated disable."""
+    client = _rejecting_client(request_capture)
+    # Built through `openai_client=`, the other way to hand the provider a client.
+    provider = CerebrasProvider(
+        openai_client=AsyncOpenAI(base_url='https://api.cerebras.ai/v1', api_key='key', http_client=client)
+    )
+    gpt_oss = CerebrasModel('gpt-oss-120b', provider=provider)
+    glm = CerebrasModel('zai-glm-4.7', provider=provider)
+    by_level: dict[str, JsonValue] = {}
+    other_fields: dict[str, dict[str, JsonValue]] = {}
+    for model in (gpt_oss, glm, CerebrasModel('zai-glm-5.3', provider=provider)):
+        for label, settings in _THINKING_SETTINGS.items():
+            fields = _request_fields(await _sent(request_capture, model, settings))
+            by_level[f'{model.model_name} {label}'] = fields.pop('reasoning_effort', None)
+            # `thinking` changes the effort alone: every other field matches the `'unset'` request, which comes first.
+            assert fields == other_fields.setdefault(model.model_name, fields), label
+    assert other_fields == snapshot(
+        {'gpt-oss-120b': {}, 'zai-glm-4.7': {'clear_thinking': False}, 'zai-glm-5.3': {'clear_thinking': False}}
+    )
+    assert by_level == snapshot(
+        {
+            'gpt-oss-120b unset': None,
+            'gpt-oss-120b False': 'low',
+            'gpt-oss-120b True': None,
+            "gpt-oss-120b 'minimal'": None,
+            "gpt-oss-120b 'low'": None,
+            "gpt-oss-120b 'medium'": None,
+            "gpt-oss-120b 'high'": None,
+            "gpt-oss-120b 'xhigh'": None,
+            "gpt-oss-120b 'max'": None,
+            'zai-glm-4.7 unset': None,
+            'zai-glm-4.7 False': 'none',
+            'zai-glm-4.7 True': None,
+            "zai-glm-4.7 'minimal'": None,
+            "zai-glm-4.7 'low'": None,
+            "zai-glm-4.7 'medium'": None,
+            "zai-glm-4.7 'high'": None,
+            "zai-glm-4.7 'xhigh'": None,
+            "zai-glm-4.7 'max'": None,
+            'zai-glm-5.3 unset': None,
+            'zai-glm-5.3 False': 'low',
+            'zai-glm-5.3 True': 'high',
+            "zai-glm-5.3 'minimal'": 'low',
+            "zai-glm-5.3 'low'": 'low',
+            "zai-glm-5.3 'medium'": 'high',
+            "zai-glm-5.3 'high'": 'high',
+            "zai-glm-5.3 'xhigh'": 'max',
+            "zai-glm-5.3 'max'": 'max',
+        }
+    )
+
+    explicit = await _sent(
+        request_capture, gpt_oss, OpenAIChatModelSettings(thinking=False, openai_reasoning_effort='high')
+    )
+    with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
+        disable_over_thinking = await _sent(
+            request_capture, glm, CerebrasModelSettings(thinking=True, cerebras_disable_reasoning=True)
         )
-        without_max = FunctionModel(_echo, profile=OpenAIModelProfile(openai_reasoning_efforts=efforts))
-
-        assert OpenAIChatModel._translate_thinking(with_max, {}, params) == 'max'
-        assert OpenAIChatModel._translate_thinking(without_max, {}, params) == 'high'
-
-    def test_thinking_false_omitted_without_known_efforts_on_always_on_model(self):
-        """An always-on model whose accepted efforts aren't known (e.g. Qwen3 Thinking on vLLM) keeps its default."""
-        params = ModelRequestParameters(thinking=False)
-        model = FunctionModel(_echo, profile=OpenAIModelProfile(supports_thinking=True, thinking_always_enabled=True))
-
-        assert OpenAIChatModel._translate_thinking(model, {}, params) is openai_omit
-
-    def test_thinking_omitted_without_effort_knob(self):
-        """An empty set of accepted efforts means the model has no effort knob, so no level is sent."""
-        model = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(
-                supports_thinking=True, thinking_always_enabled=True, openai_reasoning_efforts=frozenset()
-            ),
+    with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
+        disable_over_effort = await _sent(
+            request_capture, glm, {'cerebras_disable_reasoning': True, 'openai_reasoning_effort': 'low'}
         )
 
-        assert OpenAIChatModel._translate_thinking(model, {}, ModelRequestParameters(thinking=False)) is openai_omit
-        assert OpenAIChatModel._translate_thinking(model, {}, ModelRequestParameters(thinking='high')) is openai_omit
-
-    def test_thinking_false_keeps_reasoning_active_on_always_on_model(self):
-        """`thinking=False` on a model that can't stop reasoning still reasons, so it counts as thinking."""
-        params = ModelRequestParameters(thinking=False)
-        always_on = FunctionModel(_echo, profile=openai_model_profile('o3'))
-        can_disable = FunctionModel(_echo, profile=openai_model_profile('gpt-5.6-sol'))
-
-        assert OpenAIChatModel._request_thinks(always_on, {}, params) is True
-        assert OpenAIChatModel._request_thinks(can_disable, {}, params) is False
+    assert [_request_fields(b) for b in (explicit, disable_over_thinking, disable_over_effort)] == snapshot(
+        [
+            {'reasoning_effort': 'high'},
+            {'reasoning_effort': 'none', 'clear_thinking': False},
+            {'reasoning_effort': 'none', 'clear_thinking': False},
+        ]
+    )
 
 
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenAIResponsesThinkingTranslation:
-    """Test OpenAI Responses model _translate_thinking translation."""
+@_SKIP_WITHOUT_OPENAI
+async def test_cerebras_model_settings_survive_repeated_requests(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """The model's own `cerebras_*` settings reach every request, not only the first.
 
-    def test_thinking_true(self):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
+    Through `direct.model_request`, which hands the model its own settings dict, so an in-place pop shows on the
+    second request. `Agent.run` hands it a copy, which hides that.
+    """
+    model = CerebrasModel(
+        'zai-glm-4.7',
+        provider=CerebrasProvider(api_key='key', http_client=_rejecting_client(request_capture)),
+        settings=CerebrasModelSettings(cerebras_clear_thinking=True, cerebras_disable_reasoning=True),
+    )
+    for _ in range(2):
+        with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
+            with pytest.raises(ModelHTTPError):
+                await model_request(model, [ModelRequest.user_text_prompt('hi')])
+    sent = [_request_fields(b) for b in request_capture.bodies()]
+    assert sent == snapshot(
+        [{'clear_thinking': True, 'reasoning_effort': 'none'}, {'clear_thinking': True, 'reasoning_effort': 'none'}]
+    )
 
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'effort': 'medium'})
 
-    def test_thinking_high(self):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
+@_SKIP_WITHOUT_OPENAI
+async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_capture: RequestCapture):
+    """Snowflake's Claude `reasoning` and Z.AI's `thinking`/`reasoning_effort`, per unified level."""
+    client = _rejecting_client(request_capture)
+    snowflake = SnowflakeModel(
+        'claude-sonnet-4-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
+    )
+    zai = ZaiProvider(api_key='key', http_client=client)
+    sent: dict[str, JsonValue] = {}
+    for label, settings in _THINKING_SETTINGS.items():
+        sent[f'snowflake-claude {label}'] = _request_fields(await _sent(request_capture, snowflake, settings))
+    for name in ('glm-5.2', 'glm-5.3'):
+        model = ZaiModel(name, provider=zai)
+        for label, settings in _THINKING_SETTINGS.items():
+            body = await _sent(request_capture, model, settings)
+            sent[f'{name} {label}'] = _request_fields(body)
+    body = await _sent(request_capture, ZaiModel('glm-4-32b-0414-128k', provider=zai), ModelSettings(thinking=True))
+    sent['glm-4-32b (no thinking) True'] = _request_fields(body)
+    snowflake_gpt = SnowflakeModel(
+        'openai-gpt-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
+    )
+    body = await _sent(request_capture, snowflake_gpt, ModelSettings(thinking='high'))
+    sent['snowflake-gpt-5 high'] = _request_fields(body)
+    assert sent == snapshot(
+        {
+            'snowflake-claude unset': {},
+            'snowflake-claude False': {},
+            'snowflake-claude True': {'temperature': 1, 'reasoning': {'effort': 'medium'}},
+            "snowflake-claude 'minimal'": {'temperature': 1, 'reasoning': {'effort': 'low'}},
+            "snowflake-claude 'low'": {'temperature': 1, 'reasoning': {'effort': 'low'}},
+            "snowflake-claude 'medium'": {'temperature': 1, 'reasoning': {'effort': 'medium'}},
+            "snowflake-claude 'high'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            "snowflake-claude 'xhigh'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            "snowflake-claude 'max'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            'glm-5.2 unset': {'thinking': {'clear_thinking': False}},
+            'glm-5.2 False': {'thinking': {'type': 'disabled', 'clear_thinking': False}},
+            'glm-5.2 True': {'thinking': {'type': 'enabled', 'clear_thinking': False}},
+            "glm-5.2 'minimal'": {
+                'thinking': {'type': 'enabled', 'clear_thinking': False},
+                'reasoning_effort': 'minimal',
+            },
+            "glm-5.2 'low'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            "glm-5.2 'medium'": {
+                'thinking': {'type': 'enabled', 'clear_thinking': False},
+                'reasoning_effort': 'medium',
+            },
+            "glm-5.2 'high'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'high'},
+            "glm-5.2 'xhigh'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'xhigh'},
+            "glm-5.2 'max'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
+            'glm-5.3 unset': {'thinking': {'clear_thinking': False}},
+            'glm-5.3 False': {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            'glm-5.3 True': {'thinking': {'type': 'enabled', 'clear_thinking': False}},
+            "glm-5.3 'minimal'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            "glm-5.3 'low'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            "glm-5.3 'medium'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'high'},
+            "glm-5.3 'high'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'high'},
+            "glm-5.3 'xhigh'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
+            "glm-5.3 'max'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
+            'glm-4-32b (no thinking) True': {},
+            'snowflake-gpt-5 high': {'reasoning_effort': 'high'},
+        }
+    )
 
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'effort': 'high'})
 
-    def test_thinking_false(self):
-        """thinking=False -> reasoning_effort='none'."""
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
+@_SKIP_WITHOUT_OPENAI
+async def test_chat_thinking_summary_body_fields(allow_model_requests: None, request_capture: RequestCapture):
+    """`thinking_summary=False` on Chat Completions hosts that declare a switch, and what an explicit body wins."""
+    client = _rejecting_client(request_capture)
+    vllm = OpenAIChatModel(
+        'Qwen/Qwen3-32B', provider=VLLMProvider(base_url='http://localhost:8000/v1', api_key='key', http_client=client)
+    )
+    cerebras = CerebrasProvider(api_key='key', http_client=client)
+    cases: dict[str, tuple[Model, ModelSettings]] = {
+        'vllm false': (vllm, ModelSettings(thinking_summary=False)),
+        'vllm explicit extra_body wins': (
+            vllm,
+            ModelSettings(thinking_summary=False, extra_body={'include_reasoning': True, 'top_k': 5}),
+        ),
+        'vllm unset': (vllm, ModelSettings()),
+        'vllm true': (vllm, ModelSettings(thinking_summary=True)),
+        'openai false': (
+            OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='key', http_client=client)),
+            ModelSettings(thinking_summary=False),
+        ),
+        'cerebras gpt-oss false': (
+            CerebrasModel('gpt-oss-120b', provider=cerebras),
+            ModelSettings(thinking_summary=False),
+        ),
+        'cerebras glm false': (CerebrasModel('zai-glm-4.7', provider=cerebras), ModelSettings(thinking_summary=False)),
+    }
+    sent: dict[str, JsonValue] = {}
+    for label, (model, settings) in cases.items():
+        body = await _sent(request_capture, model, settings)
+        sent[label] = _request_fields(body)
+    assert sent == snapshot(
+        {
+            'vllm false': {'include_reasoning': False},
+            'vllm explicit extra_body wins': {'include_reasoning': True, 'top_k': 5},
+            'vllm unset': {},
+            'vllm true': {},
+            'openai false': {},
+            'cerebras gpt-oss false': {'reasoning_format': 'hidden'},
+            'cerebras glm false': {'clear_thinking': False},
+        }
+    )
 
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        # 'none' is falsy for dict truthiness check, but the effort_map maps False -> 'none'
-        # which gets set as reasoning_effort. Then `if reasoning_effort:` is truthy for 'none'.
-        assert result == snapshot({'effort': 'none'})
 
-    def test_thinking_minimal_maps_to_low_for_gpt_5_6(self):
-        """Not a VCR test: pins the pre-request fallback for an effort GPT-5.6 does not support."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5.6-sol'))
+@_SKIP_WITHOUT_OPENAI
+async def test_vllm_leaves_an_extra_body_it_cannot_merge_alone(allow_model_requests: None):
+    """A non-dict `extra_body` reaches the SDK as given. A mocked client, as the SDK can't send it."""
+    client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    model = OpenAIChatModel('Qwen/Qwen3-32B', provider=VLLMProvider(openai_client=client))
+    await Agent(model).run('hello', model_settings=ModelSettings(thinking_summary=False, extra_body=['opaque']))
+    assert get_mock_chat_completion_kwargs(client)[0]['extra_body'] == ['opaque']
 
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
 
-        assert result == snapshot({'effort': 'low', 'context': 'all_turns'})
-
-    def test_thinking_minimal_passes_through_when_supported(self):
-        """Not a VCR test: pins the capability-on side using a model that supports minimal effort."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5'))
-
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-
-        assert result == snapshot({'effort': 'minimal'})
-
-    def test_thinking_minimal_passes_through_with_sparse_profile(self):
-        """Not a VCR test: pins the default for sparse OpenAI-compatible profiles."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=OpenAIModelProfile())
-
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-
-        assert result == snapshot({'effort': 'minimal'})
-
-    def test_provider_specific_takes_precedence(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'high'}
-
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'effort': 'high'})
-
-    def test_provider_specific_minimal_is_not_clamped(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'minimal'}
-        model = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(openai_supports_minimal_reasoning_effort=False),
+@_SKIP_WITHOUT_OPENAI
+async def test_openrouter_summary_false_does_not_read_as_reasoning(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """`thinking_summary=False` alone keeps an explicit forcing `tool_choice` on a Claude route."""
+    model = OpenRouterModel(
+        'anthropic/claude-opus-5',
+        provider=OpenRouterProvider(api_key='key', http_client=_rejecting_client(request_capture)),
+    )
+    tool = ToolDefinition(name='get_weather')
+    output_tool = ToolDefinition(name='final_result', kind='output')
+    with pytest.raises(ModelHTTPError):
+        await model_request(
+            model,
+            [ModelRequest.user_text_prompt('hi')],
+            model_settings=OpenRouterModelSettings(thinking_summary=False, tool_choice='required'),
+            model_request_parameters=ModelRequestParameters(function_tools=[tool], output_tools=[output_tool]),
         )
-
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-
-        assert result == snapshot({'effort': 'minimal'})
+    body = request_capture.body()
+    assert {k: body.get(k) for k in ('tool_choice', 'reasoning')} == snapshot(
+        {'tool_choice': 'required', 'reasoning': {'exclude': True}}
+    )
 
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
@@ -846,6 +984,29 @@ class TestGoogleThinkingTranslation:
         result = GoogleModel._translate_thinking(flash_lite_image_model, settings, params)
         assert result == snapshot({'include_thoughts': True, 'thinking_level': 'HIGH'})
 
+    @pytest.mark.parametrize(
+        ('model_name', 'effort', 'expected'),
+        [
+            ('gemini-3-flash-preview', 'xhigh', 'HIGH'),
+            ('gemini-3-flash-preview', 'max', 'HIGH'),
+            ('gemini-4-hydrogen', 'high', 'HIGH'),
+            ('gemini-4-hydrogen', 'xhigh', 'XHIGH'),
+            ('gemini-4-hydrogen', 'max', 'XHIGH'),
+            ('gemini-4-neon', 'high', 'HIGH'),
+            ('gemini-4-neon', 'xhigh', 'XHIGH'),
+            ('gemini-4-neon', 'max', 'XHIGH'),
+        ],
+    )
+    def test_thinking_xhigh_reaches_only_models_that_list_it(
+        self, model_name: str, effort: ThinkingEffort, expected: str
+    ):
+        """Only a model that lists `XHIGH` gets it: Gemini 3 models reject it, so they snap to `HIGH`."""
+        model = FunctionModel(_echo, profile=google_model_profile(model_name))
+        params = ModelRequestParameters(thinking=effort)
+        settings: ModelSettings = {}
+        result = GoogleModel._translate_thinking(model, settings, params)
+        assert result == {'include_thoughts': True, 'thinking_level': expected}
+
     def test_thinking_false_maps_to_lowest_supported_level(self, flash_lite_image_model: FunctionModel):
         """`thinking=False` resolves through the lowest supported level, here `MINIMAL`."""
         params = ModelRequestParameters(thinking=False)
@@ -997,656 +1158,10 @@ class TestGroqThinkingTranslation:
         assert result == 'raw'
 
 
-def _thinking_settings(anthropic_thinking: BetaThinkingConfigParam | None) -> ModelSettings:
-    """Provider-specific thinking when a config is given, unified `thinking='high'` otherwise.
-
-    The settings are built here rather than in the `parametrize` decorators because
-    `AnthropicModelSettings` is imported behind `try_import`, and a decorator argument is evaluated
-    at collection time — before the class's skip mark can spare a shard that lacks the SDK.
-    """
-    if anthropic_thinking:
-        return AnthropicModelSettings(anthropic_thinking=anthropic_thinking)
-    return ModelSettings(thinking='high')
-
-
-@pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
-class TestAnthropicThinkingOutputToolsConflict:
-    """Tool Output resolves to a forced `tool_choice`, which Anthropic rejects alongside extended thinking and
-    answers without thinking alongside adaptive thinking, so a bare structured `output_type` switches to Native
-    Output whenever the request thinks, including on models that think without a thinking setting.
-
-    These are pre-request decisions, so no request is ever made and there is nothing to record. Real
-    model names are used so the shipped profile flags — not hand-built ones — decide each case.
-    """
-
-    @pytest.fixture
-    def output_tool_params(self) -> ModelRequestParameters:
-        return ModelRequestParameters(
-            output_tools=[ToolDefinition(name='output', description='', parameters_json_schema={}, kind='output')],
-            output_object=OutputObjectDefinition(json_schema={'type': 'object', 'properties': {}}),
-            output_mode='auto',
-        )
-
-    @pytest.mark.parametrize(
-        'model_name,anthropic_thinking,expected_output_mode',
-        [
-            pytest.param(
-                'claude-opus-4-6',
-                None,
-                'native',
-                id='unified_thinking_on_adaptive_profile_switches_to_native',
-            ),
-            pytest.param(
-                'claude-sonnet-4-5',
-                None,
-                'native',
-                id='unified_thinking_on_non_adaptive_profile_switches_to_native',
-            ),
-            pytest.param(
-                'claude-fable-5-1',
-                None,
-                'native',
-                id='adaptive_profile_that_cannot_force_switches_to_native',
-            ),
-            pytest.param(
-                'claude-opus-4-6',
-                {'type': 'adaptive'},
-                'native',
-                id='explicit_adaptive_switches_to_native',
-            ),
-            pytest.param(
-                'claude-opus-4-6',
-                {'type': 'enabled', 'budget_tokens': 1024},
-                'native',
-                id='explicit_extended_thinking_switches_to_native',
-            ),
-        ],
-    )
-    def test_auto_output_mode(
-        self,
-        anthropic_api_key: str,
-        output_tool_params: ModelRequestParameters,
-        model_name: str,
-        anthropic_thinking: BetaThinkingConfigParam | None,
-        expected_output_mode: str,
-    ):
-        model = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
-
-        _, resolved_params = model.prepare_request(_thinking_settings(anthropic_thinking), output_tool_params)
-
-        assert resolved_params.output_mode == expected_output_mode
-
-    @pytest.mark.parametrize(
-        'model_name,thinking,expected_output_mode',
-        [
-            pytest.param('claude-opus-4-6', None, 'tool', id='opus_4_6_thinks_only_when_asked'),
-            pytest.param('claude-opus-5', None, 'native', id='opus_5_thinks_by_default'),
-            pytest.param('claude-sonnet-5', False, 'tool', id='sonnet_5_thinking_turned_off'),
-            pytest.param('claude-opus-5-5', False, 'native', id='opus_5_5_cannot_turn_thinking_off'),
-        ],
-    )
-    def test_auto_output_mode_follows_the_model_default(
-        self,
-        anthropic_api_key: str,
-        output_tool_params: ModelRequestParameters,
-        model_name: str,
-        thinking: bool | None,
-        expected_output_mode: str,
-    ):
-        model = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
-        settings = ModelSettings() if thinking is None else ModelSettings(thinking=thinking)
-
-        _, resolved_params = model.prepare_request(settings, output_tool_params)
-
-        assert resolved_params.output_mode == expected_output_mode
-
-    @pytest.mark.parametrize(
-        'model_name,anthropic_thinking',
-        [
-            pytest.param('claude-fable-5-1', None, id='model_that_cannot_force'),
-            pytest.param('claude-opus-4-6', {'type': 'enabled', 'budget_tokens': 1024}, id='extended_thinking'),
-        ],
-    )
-    def test_explicit_tool_output_is_kept(
-        self,
-        anthropic_api_key: str,
-        output_tool_params: ModelRequestParameters,
-        model_name: str,
-        anthropic_thinking: BetaThinkingConfigParam | None,
-    ):
-        """An explicit `ToolOutput` keeps Tool Output where forcing isn't available; the output tool is then
-        offered with `tool_choice='auto'`, and a text response is retried."""
-        settings = _thinking_settings(anthropic_thinking)
-        model = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
-        params = replace(output_tool_params, output_mode='tool', allow_text_output=False)
-
-        _, resolved_params = model.prepare_request(settings, params)
-
-        assert resolved_params.output_mode == 'tool'
-
-
 def _bedrock_model(profile: ModelProfile) -> BedrockConverseModel:
     client = MagicMock()
     client.meta.endpoint_url = 'https://bedrock-runtime.us-east-1.amazonaws.com'
     return BedrockConverseModel('test-model', provider=BedrockProvider(bedrock_client=client), profile=profile)
-
-
-@pytest.mark.skipif(not bedrock_imports(), reason='boto3 not installed')
-class TestBedrockThinkingTranslation:
-    """Test Bedrock thinking translation in `_build_additional_model_request_fields` for each variant."""
-
-    def test_anthropic_variant_thinking_true(self):
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='anthropic',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'thinking': {'type': 'enabled', 'budget_tokens': 10000}}
-
-    def test_anthropic_variant_thinking_false(self):
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='anthropic',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'thinking': {'type': 'disabled'}}
-
-    @pytest.mark.parametrize(
-        ('level', 'effort'),
-        [(False, 'low'), ('minimal', 'low'), ('low', 'low'), (True, 'medium'), ('high', 'high'), ('xhigh', 'high')],
-    )
-    def test_openai_variant_effort_map(self, level: ThinkingLevel, effort: str):
-        """gpt-oss accepts only `low`, `medium`, and `high`, so `thinking=False` and `'minimal'` send `low`."""
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='openai',
-                supports_thinking=True,
-                thinking_always_enabled=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=level)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning_effort': effort}
-
-    def test_openai_variant_thinking_high(self):
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='openai',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning_effort': 'high'}
-
-    def test_qwen_variant_thinking_true(self):
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='qwen',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning_config': 'high'}
-
-    def test_qwen_variant_thinking_false(self):
-        """thinking=False on Qwen sends `reasoning_config='none'`."""
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='qwen',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning_config': 'none'}
-
-    @pytest.mark.parametrize(
-        ('thinking', 'expected_effort'),
-        [
-            (True, 'medium'),
-            ('minimal', 'low'),
-            ('low', 'low'),
-            ('medium', 'medium'),
-            ('high', 'high'),
-            ('xhigh', 'xhigh'),
-        ],
-    )
-    def test_xai_variant_thinking_levels(self, thinking: ThinkingLevel, expected_effort: str):
-        """Grok on Converse takes effort nested as `reasoning.effort`, not the flat gpt-oss `reasoning_effort`.
-
-        Not a VCR test: the recording account has no Grok access on Converse.
-        """
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='xai',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=thinking)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning': {'effort': expected_effort}}
-
-    def test_xai_variant_thinking_false(self):
-        """thinking=False on the xAI Bedrock variant sends Grok's lowest effort, as it always reasons.
-
-        Not a VCR test: the recording account has no Grok access on Converse.
-        """
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='xai',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning': {'effort': 'low'}}
-
-    def test_xai_variant_thinking_true_keeps_model_default(self):
-        """thinking=True on Grok 4.7 omits `reasoning` so its documented `high` default applies.
-
-        Not a VCR test: the recording account has no Grok access on Converse.
-        """
-        profile = BedrockProvider.model_profile('us.xai.grok-4.7')
-        assert profile is not None
-        model = _bedrock_model(profile)
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result is None
-
-    def test_xai_variant_user_reasoning_wins(self):
-        """A user-supplied `reasoning` in `bedrock_additional_model_requests_fields` is left untouched.
-
-        Not a VCR test: the recording account has no Grok access on Converse.
-        """
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='xai',
-                supports_thinking=True,
-            )
-        )
-
-        settings = BedrockModelSettings(bedrock_additional_model_requests_fields={'reasoning': {'effort': 'low'}})
-        params = ModelRequestParameters(thinking='high')
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result == {'reasoning': {'effort': 'low'}}
-
-    def test_no_variant_thinking_passthrough(self):
-        """When bedrock_thinking_variant is None, unified thinking is a no-op."""
-        model = _bedrock_model(BedrockModelProfile(bedrock_thinking_variant=None))
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        result = model._build_additional_model_request_fields(settings, params, [])
-        # No variant set, so no thinking fields are added
-        assert result is None
-
-    def test_thinking_none_returns_existing(self):
-        model = _bedrock_model(BedrockModelProfile(bedrock_thinking_variant='anthropic'))
-
-        settings = BedrockModelSettings()
-        params = ModelRequestParameters(thinking=None)
-        result = model._build_additional_model_request_fields(settings, params, [])
-        assert result is None
-
-    def _adaptive_model(self, *, supports_effort: bool = True):
-        return _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='anthropic',
-                bedrock_supports_adaptive_thinking=True,
-                bedrock_supports_effort=supports_effort,
-                supports_thinking=True,
-            )
-        )
-
-    def test_anthropic_variant_adaptive_thinking_true(self):
-        """Bare thinking=True enables adaptive but doesn't set effort (matches AnthropicModel)."""
-        model = self._adaptive_model()
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking=True), []
-        )
-        assert result == {'thinking': {'type': 'adaptive'}}
-
-    def test_anthropic_variant_adaptive_thinking_high_sets_effort(self):
-        """thinking='high' on adaptive model adds output_config.effort sibling per AWS docs."""
-        model = self._adaptive_model()
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking='high'), []
-        )
-        assert result == {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'high'}}
-
-    @pytest.mark.parametrize(
-        'level,effort',
-        [('minimal', 'low'), ('low', 'low'), ('medium', 'medium'), ('high', 'high'), ('xhigh', 'max')],
-    )
-    def test_anthropic_variant_adaptive_effort_map(self, level: ThinkingLevel, effort: str):
-        """Effort map: minimal/low → low, medium → medium, high → high, xhigh → max (best-effort)."""
-        model = self._adaptive_model()
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking=level), []
-        )
-        assert result == {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': effort}}
-
-    def test_anthropic_variant_adaptive_xhigh_passes_through_when_profile_supports_it(self):
-        """`xhigh` reaches the wire as `xhigh` when the merged profile carries `anthropic_supports_xhigh_effort`.
-
-        `BedrockProvider.model_profile` merges the downstream Anthropic profile into the Bedrock one, so the
-        flag is present for the same models the direct Anthropic path passes `xhigh` through for. Bedrock accepts
-        `xhigh` on exactly those models and rejects it on the rest, which the `max` fallback above covers.
-        """
-        model = _bedrock_model(
-            merge_profile(
-                BedrockModelProfile(
-                    bedrock_thinking_variant='anthropic',
-                    bedrock_supports_adaptive_thinking=True,
-                    bedrock_supports_effort=True,
-                    supports_thinking=True,
-                ),
-                AnthropicModelProfile(anthropic_supports_xhigh_effort=True),
-            )
-        )
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking='xhigh'), []
-        )
-        assert result == {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'xhigh'}}
-
-    def test_anthropic_variant_adaptive_no_effort_when_unsupported(self):
-        """Effort is omitted when the profile doesn't advertise bedrock_supports_effort."""
-        model = self._adaptive_model(supports_effort=False)
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking='high'), []
-        )
-        assert result == {'thinking': {'type': 'adaptive'}}
-
-    def test_anthropic_variant_adaptive_user_output_config_wins(self):
-        """User-provided output_config in bedrock_additional_model_requests_fields is preserved."""
-        model = self._adaptive_model()
-        settings = BedrockModelSettings(bedrock_additional_model_requests_fields={'output_config': {'effort': 'low'}})
-        result = model._build_additional_model_request_fields(settings, ModelRequestParameters(thinking='high'), [])
-        assert result == {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}}
-
-    def test_anthropic_variant_adaptive_thinking_false_omits(self):
-        """thinking=False on adaptive model omits both thinking and output_config."""
-        model = self._adaptive_model()
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking=False), []
-        )
-        assert result is None
-
-    def test_anthropic_variant_adaptive_thinking_false_disables_thinking_on_by_default(self):
-        """thinking=False on a model that thinks by default sends `disabled`, since omitting it leaves thinking on."""
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='anthropic',
-                bedrock_supports_adaptive_thinking=True,
-                supports_thinking=True,
-                thinking_enabled_by_default=True,
-            )
-        )
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking=False), []
-        )
-        assert result == {'thinking': {'type': 'disabled'}}
-
-    def test_anthropic_variant_adaptive_thinking_false_between_tools(self):
-        """thinking=False sends `between_tools` on a model that turns thinking off that way."""
-        model = _bedrock_model(
-            merge_profile(
-                BedrockModelProfile(
-                    bedrock_thinking_variant='anthropic',
-                    bedrock_supports_adaptive_thinking=True,
-                    supports_thinking=True,
-                    thinking_enabled_by_default=True,
-                ),
-                AnthropicModelProfile(anthropic_disables_thinking_with_between_tools=True),
-            )
-        )
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking=False), []
-        )
-        assert result == {'thinking': {'type': 'between_tools'}}
-
-    @pytest.mark.parametrize(
-        ('supports_effort', 'expected'),
-        [(True, {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}}), (False, None)],
-    )
-    def test_anthropic_variant_adaptive_thinking_false_always_on(
-        self, supports_effort: bool, expected: dict[str, Any] | None
-    ):
-        """thinking=False on a model that can't turn thinking off sends adaptive thinking at `low` effort, or nothing
-        when the model has no effort setting."""
-        model = _bedrock_model(
-            BedrockModelProfile(
-                bedrock_thinking_variant='anthropic',
-                bedrock_supports_adaptive_thinking=True,
-                bedrock_supports_effort=supports_effort,
-                supports_thinking=True,
-                thinking_enabled_by_default=True,
-                thinking_always_enabled=True,
-            )
-        )
-        result = model._build_additional_model_request_fields(
-            BedrockModelSettings(), ModelRequestParameters(thinking=False), []
-        )
-        assert result == expected
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenRouterThinkingTranslation:
-    """Test OpenRouter unified thinking fallback in _openrouter_settings_to_openai_settings."""
-
-    def test_thinking_true(self):
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = _openrouter_settings_to_openai_settings(settings, params)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'medium', 'enabled': True}
-
-    def test_thinking_high(self):
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        result = _openrouter_settings_to_openai_settings(settings, params)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'high', 'enabled': True}
-
-    def test_thinking_false_emits_effort_none(self):
-        """`thinking=False` is forwarded as `reasoning.effort='none'` — the documented OpenRouter disable signal."""
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _openrouter_settings_to_openai_settings(settings, params)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'none'}
-
-    def test_thinking_false_emits_lowest_effort_when_always_enabled(self):
-        """A route that can't stop reasoning gets the lowest effort, without asking for reasoning to be enabled."""
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _openrouter_settings_to_openai_settings(settings, params, thinking_always_enabled=True)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'low'}
-
-    @pytest.mark.parametrize(
-        ('model_name', 'expected_always_enabled'),
-        [
-            # Hybrid routes — upstream can honor `effort='none'`; gate forwards `thinking=False`.
-            pytest.param('moonshotai/kimi-k2.6', False, id='kimi-k2-hybrid'),
-            pytest.param('qwen/qwen3-235b-a22b', False, id='qwen3-hybrid'),
-            pytest.param('z-ai/glm-4.6', False, id='glm-hybrid'),
-            pytest.param('anthropic/claude-sonnet-4.5', False, id='claude-hybrid'),
-            # Grok 3 Mini takes Grok 4.3's efforts, `'none'` included (verified live on xAI).
-            pytest.param('x-ai/grok-3-mini', False, id='grok-3-mini-hybrid'),
-            # Always-on routes — upstream cannot disable, so `thinking=False` sends the lowest effort,
-            # matching the same model's direct-route behavior.
-            pytest.param('openai/o3', True, id='o3-always-on'),
-            pytest.param('openai/gpt-5', True, id='gpt-5-always-on'),
-            pytest.param('mistralai/magistral-medium-2509', True, id='magistral-always-on'),
-            pytest.param('deepseek/deepseek-r1', True, id='deepseek-r1-always-on'),
-            # OpenRouter makes reasoning mandatory on gpt-oss, though it takes `effort='none'` elsewhere.
-            pytest.param('openai/gpt-oss-120b', True, id='gpt-oss-mandatory-on-openrouter'),
-        ],
-    )
-    def test_provider_profile_propagates_thinking_capability(self, model_name: str, expected_always_enabled: bool):
-        """OpenRouter's base profile sets `supports_thinking=True` so the gate forwards
-        `thinking` to the transformer for every routed model; `thinking_always_enabled`
-        propagates from the sub-profile via `merge_profile` so always-on upstream routes
-        send their lowest effort for `thinking=False` — matching their direct-route behavior
-        per the `ModelProfile.thinking_always_enabled` docstring."""
-        profile = OpenRouterProvider.model_profile(model_name)
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('thinking_always_enabled', False) is expected_always_enabled
-
-    def test_openai_reasoning_effort_passthrough(self):
-        """Explicit openai_reasoning_effort on OpenRouter is passed through."""
-        model = OpenRouterModel(
-            'openai/gpt-5',
-            provider=OpenRouterProvider(api_key='mock-api-key'),
-            profile=ModelProfile(supports_thinking=True),
-        )
-
-        settings: dict[str, Any] = {'openai_reasoning_effort': 'low'}
-        params = ModelRequestParameters(thinking='high')
-        result = model._translate_thinking(settings, params)
-        assert result == 'low'
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestCerebrasThinkingTranslation:
-    """Test Cerebras unified thinking fallback.
-
-    Disabling is emitted as the standard `reasoning_effort='none'` rather than the upstream-deprecated
-    `extra_body['disable_reasoning']`; other unified thinking levels are omitted because Cerebras reasons by default.
-    """
-
-    def test_thinking_false_sets_reasoning_effort_none(self):
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _cerebras_settings_to_openai_settings(settings, params)
-        assert result.get('openai_reasoning_effort') == 'none'
-        assert 'extra_body' not in result
-
-    def test_thinking_false_sets_lowest_effort_when_always_enabled(self):
-        """gpt-oss can't turn reasoning off, so `thinking=False` sends its lowest documented effort."""
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _cerebras_settings_to_openai_settings(settings, params, thinking_always_enabled=True)
-        assert result.get('openai_reasoning_effort') == 'low'
-
-    def test_thinking_false_keeps_explicit_effort_when_always_enabled(self):
-        """An explicit `openai_reasoning_effort` wins over the lowest effort `thinking=False` would send."""
-        settings: dict[str, Any] = {'openai_reasoning_effort': 'high'}
-        params = ModelRequestParameters(thinking=False)
-        result = _cerebras_settings_to_openai_settings(settings, params, thinking_always_enabled=True)
-        assert result.get('openai_reasoning_effort') == 'high'
-
-    def test_thinking_true_omits_reasoning_effort(self):
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = _cerebras_settings_to_openai_settings(settings, params)
-        assert 'openai_reasoning_effort' not in result
-
-    def test_thinking_effort_omits_reasoning_effort(self):
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        result = _cerebras_settings_to_openai_settings(settings, params)
-        assert 'openai_reasoning_effort' not in result
-
-    def test_explicit_cerebras_disable_takes_precedence(self):
-        settings = CerebrasModelSettings(cerebras_disable_reasoning=True)
-        params = ModelRequestParameters(thinking=True)
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            result = _cerebras_settings_to_openai_settings(settings, params)
-        assert result.get('openai_reasoning_effort') == 'none'
-
-    def test_disable_overrides_explicit_reasoning_effort(self):
-        """Disabling reasoning wins over an explicit `openai_reasoning_effort`, forcing `'none'`."""
-        settings: dict[str, Any] = {'cerebras_disable_reasoning': True, 'openai_reasoning_effort': 'low'}
-        params = ModelRequestParameters()
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            result = _cerebras_settings_to_openai_settings(settings, params)
-        assert result.get('openai_reasoning_effort') == 'none'
-
-    def test_explicit_openai_reasoning_effort_passthrough(self):
-        """Explicit openai_reasoning_effort on Cerebras is passed through."""
-        model = CerebrasModel(
-            'zai-glm-4.7',
-            provider=CerebrasProvider(api_key='mock-api-key'),
-            profile=ModelProfile(supports_thinking=True),
-        )
-
-        settings: dict[str, Any] = {'openai_reasoning_effort': 'low'}
-        params = ModelRequestParameters(thinking='high')
-        result = model._translate_thinking(settings, params)
-        assert result == 'low'
-
-    def test_clear_thinking_survives_repeated_requests(self):
-        """`prepare_request` must not mutate the model's own `settings` dict.
-
-        `merge_model_settings(self.settings, None)` returns `self.settings` by identity when there's no
-        run-level override, so popping `cerebras_clear_thinking` in place would drop it on the next request.
-        Driven through `prepare_request` rather than VCR because the footgun is a cross-request mutation of
-        in-memory settings that no single recorded request can exercise.
-        """
-        model = CerebrasModel(
-            'zai-glm-4.7',
-            provider=CerebrasProvider(api_key='mock-api-key'),
-            settings=CerebrasModelSettings(cerebras_clear_thinking=False),
-        )
-        params = ModelRequestParameters()
-
-        first, _ = model.prepare_request(None, params)
-        second, _ = model.prepare_request(None, params)
-
-        assert first is not None and second is not None
-        assert first.get('extra_body') == {'clear_thinking': False}
-        assert second.get('extra_body') == {'clear_thinking': False}
-        assert model._settings is not None
-        assert 'cerebras_clear_thinking' in model._settings
-
-    def test_disable_reasoning_survives_repeated_requests(self):
-        """Same non-mutation guarantee for the deprecated `cerebras_disable_reasoning` pop."""
-        model = CerebrasModel(
-            'zai-glm-4.7',
-            provider=CerebrasProvider(api_key='mock-api-key'),
-            settings=CerebrasModelSettings(cerebras_disable_reasoning=True),
-        )
-        params = ModelRequestParameters()
-
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            first, _ = model.prepare_request(None, params)
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            second, _ = model.prepare_request(None, params)
-
-        assert first is not None and second is not None
-        assert first.get('openai_reasoning_effort') == 'none'
-        assert second.get('openai_reasoning_effort') == 'none'
-        assert model._settings is not None
-        assert 'cerebras_disable_reasoning' in model._settings
 
 
 @pytest.mark.skipif(not xai_imports(), reason='xai_sdk not installed')
@@ -1710,6 +1225,19 @@ class TestThinkingCapability:
     def test_get_model_settings_low(self):
         cap = Thinking(effort='low')
         assert cap.get_model_settings() == snapshot(ModelSettings(thinking='low'))
+
+    @pytest.mark.parametrize('summary', [True, False])
+    def test_get_model_settings_summary(self, summary: bool):
+        cap = Thinking(effort='high', summary=summary)
+        assert cap.get_model_settings() == ModelSettings(thinking='high', thinking_summary=summary)
+
+    def test_summary_unset_leaves_thinking_summary_out(self):
+        assert 'thinking_summary' not in (Thinking().get_model_settings() or {})
+
+    def test_from_spec_with_summary(self):
+        cap = Thinking.from_spec(summary=True)
+        assert isinstance(cap, Thinking)
+        assert cap.summary is True
 
     def test_serialization_name(self):
         assert Thinking.get_serialization_name() == 'Thinking'
@@ -2222,10 +1750,165 @@ class TestPrepareRequestNoMutationDetailed:
 
 
 # ---------------------------------------------------------------------------
+# Unified `thinking_summary`
+# ---------------------------------------------------------------------------
+# Unit-pinned like the translation tests above: the cassette matchers don't read the body, so asserting the
+# translated field directly is what catches drift. The headline paths are recorded in
+# `tests/test_thinking_summary.py`.
+
+
+@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+class TestGoogleThinkingSummary:
+    """`thinking_summary` as Gemini's `include_thoughts`."""
+
+    @staticmethod
+    def _model(**profile: Any) -> FunctionModel:
+        return FunctionModel(_echo, profile=GoogleModelProfile(supports_thinking=True, **profile))
+
+    @pytest.mark.parametrize(
+        ('profile', 'thinking_summary', 'expected'),
+        [
+            pytest.param(
+                {'google_supports_thinking_level': False, 'thinking_always_enabled': True},
+                True,
+                {'include_thoughts': True, 'thinking_budget': 128},
+                id='2.5-pro-min-budget-true',
+            ),
+            pytest.param(
+                {'google_supports_thinking_level': False, 'thinking_always_enabled': True},
+                None,
+                {'thinking_budget': 128},
+                id='2.5-pro-min-budget-unset',
+            ),
+            pytest.param(
+                {'google_supports_thinking_level': False}, True, {'thinking_budget': 0}, id='2.5-zero-budget-true'
+            ),
+            pytest.param({}, True, {'include_thoughts': True, 'thinking_level': 'MINIMAL'}, id='3-lowest-level-true'),
+            pytest.param({}, None, {'thinking_level': 'MINIMAL'}, id='3-lowest-level-unset'),
+            pytest.param(
+                {'google_disables_thinking_with_zero_budget': True},
+                True,
+                {'thinking_budget': 0},
+                id='3-zero-budget-true',
+            ),
+        ],
+    )
+    def test_thinking_false(self, profile: dict[str, Any], thinking_summary: bool | None, expected: dict[str, Any]):
+        """`thinking=False` configs that leave the model thinking include thoughts when asked; a zero budget doesn't."""
+        settings: dict[str, Any] = {} if thinking_summary is None else {'thinking_summary': thinking_summary}
+        result = GoogleModel._translate_thinking(
+            self._model(**profile), settings, ModelRequestParameters(thinking=False)
+        )
+        assert result == expected
+
+    def test_false_keeps_the_level(self):
+        result = GoogleModel._translate_thinking(
+            self._model(), {'thinking_summary': False}, ModelRequestParameters(thinking='high')
+        )
+        assert result == {'include_thoughts': False, 'thinking_level': 'HIGH'}
+
+    def test_false_keeps_the_budget(self):
+        result = GoogleModel._translate_thinking(
+            self._model(google_supports_thinking_level=False),
+            {'thinking_summary': False},
+            ModelRequestParameters(thinking='high'),
+        )
+        assert result == {'include_thoughts': False, 'thinking_budget': 24576}
+
+    def test_false_with_bare_thinking(self):
+        result = GoogleModel._translate_thinking(
+            self._model(), {'thinking_summary': False}, ModelRequestParameters(thinking=True)
+        )
+        assert result == {'include_thoughts': False}
+
+    def test_true_on_a_model_that_thinks_by_default(self):
+        result = GoogleModel._translate_thinking(
+            self._model(thinking_enabled_by_default=True), {'thinking_summary': True}, ModelRequestParameters()
+        )
+        assert result == {'include_thoughts': True}
+
+    def test_true_on_a_model_that_does_not_think_by_default(self):
+        """`gemini-2.5-flash-image` 400s on any thinking config, so nothing is sent where the model doesn't think."""
+        result = GoogleModel._translate_thinking(self._model(), {'thinking_summary': True}, ModelRequestParameters())
+        assert result is None
+
+    def test_false_without_thinking_sends_nothing(self):
+        """Thoughts are left out by default, so there is nothing to ask for."""
+        result = GoogleModel._translate_thinking(
+            self._model(thinking_enabled_by_default=True), {'thinking_summary': False}, ModelRequestParameters()
+        )
+        assert result is None
+
+    def test_google_thinking_config_wins(self):
+        settings: dict[str, Any] = {'thinking_summary': False, 'google_thinking_config': {'include_thoughts': True}}
+        result = GoogleModel._translate_thinking(self._model(), settings, ModelRequestParameters(thinking=True))
+        assert result == {'include_thoughts': True}
+
+    @pytest.mark.parametrize(
+        ('model_name', 'thinks_by_default'),
+        [
+            ('gemini-2.5-flash', True),
+            ('gemini-2.5-pro', True),
+            ('gemini-3.8-flash', True),
+            ('gemini-3-pro-image-preview', True),
+            ('gemini-2.5-flash-lite', False),
+            ('gemini-3.1-flash-lite', False),
+            ('gemini-2.5-flash-image', False),
+            ('gemini-3.1-flash-image', False),
+            ('gemini-2.0-flash', False),
+        ],
+    )
+    def test_profile_thinks_by_default(self, model_name: str, thinks_by_default: bool):
+        """Verified live by the thinking tokens a request without a thinking config reports."""
+        profile = google_model_profile(model_name)
+        assert profile is not None
+        assert profile.get('thinking_enabled_by_default', False) is thinks_by_default
+
+
+@pytest.mark.skipif(not groq_imports(), reason='groq not installed')
+class TestGroqThinkingSummary:
+    """`thinking_summary` as Groq's `reasoning_format`."""
+
+    @pytest.fixture
+    def reasoning_model(self):
+        return FunctionModel(_echo, profile=ModelProfile(supports_thinking=True, thinking_always_enabled=True))
+
+    @pytest.mark.parametrize(('thinking_summary', 'fmt'), [(True, 'parsed'), (False, 'hidden')], ids=['true', 'false'])
+    def test_without_thinking(self, reasoning_model: FunctionModel, thinking_summary: bool, fmt: str):
+        """Groq's reasoning models all reason by default."""
+        result = GroqModel._translate_thinking(
+            reasoning_model, {'thinking_summary': thinking_summary}, ModelRequestParameters(), False
+        )
+        assert result == fmt
+
+    def test_false_with_thinking(self, reasoning_model: FunctionModel):
+        result = GroqModel._translate_thinking(
+            reasoning_model, {'thinking_summary': False}, ModelRequestParameters(thinking='high'), False
+        )
+        assert result == 'hidden'
+
+    def test_non_reasoning_model_sends_nothing(self):
+        """Groq rejects `reasoning_format` on models that don't reason."""
+        result = GroqModel._translate_thinking(
+            FunctionModel(_echo), {'thinking_summary': False}, ModelRequestParameters(), False
+        )
+        assert result is groq_NOT_GIVEN
+
+    def test_disabled_reasoning_sends_nothing(self, reasoning_model: FunctionModel):
+        result = GroqModel._translate_thinking(
+            reasoning_model, {'thinking_summary': True}, ModelRequestParameters(thinking=False), True
+        )
+        assert result is groq_NOT_GIVEN
+
+    def test_groq_reasoning_format_wins(self, reasoning_model: FunctionModel):
+        settings: dict[str, Any] = {'thinking_summary': False, 'groq_reasoning_format': 'raw'}
+        assert GroqModel._translate_thinking(reasoning_model, settings, ModelRequestParameters(), False) == 'raw'
+
+
+# ---------------------------------------------------------------------------
 # Every effort level through every provider mapping
 # ---------------------------------------------------------------------------
 
-_SKIP_WITHOUT_OPENAI = pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 _SKIP_WITHOUT_ANTHROPIC = pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
 _SKIP_WITHOUT_GOOGLE = pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
 _SKIP_WITHOUT_BEDROCK = pytest.mark.skipif(not bedrock_imports(), reason='boto3 not installed')
@@ -2240,64 +1923,6 @@ class EffortMapping:
 
 
 EFFORT_MAPPINGS = [
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIChatModel._translate_thinking(
-                FunctionModel(_echo), {}, ModelRequestParameters(thinking=level)
-            ),
-            {'minimal': 'minimal', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh'},
-        ),
-        id='openai-chat',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIChatModel._translate_thinking(
-                FunctionModel(_echo, profile=OpenAIModelProfile(openai_chat_supports_max_reasoning_effort=True)),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {'minimal': 'minimal', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'max'},
-        ),
-        id='openai-chat-max',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIResponsesModel._translate_thinking(
-                FunctionModel(_echo), {}, ModelRequestParameters(thinking=level)
-            ),
-            {
-                'minimal': {'effort': 'minimal'},
-                'low': {'effort': 'low'},
-                'medium': {'effort': 'medium'},
-                'high': {'effort': 'high'},
-                'xhigh': {'effort': 'xhigh'},
-                'max': {'effort': 'xhigh'},
-            },
-        ),
-        id='openai-responses',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIResponsesModel._translate_thinking(
-                FunctionModel(_echo, profile=OpenAIModelProfile(openai_responses_supports_max_reasoning_effort=True)),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {
-                'minimal': {'effort': 'minimal'},
-                'low': {'effort': 'low'},
-                'medium': {'effort': 'medium'},
-                'high': {'effort': 'high'},
-                'xhigh': {'effort': 'xhigh'},
-                'max': {'effort': 'max'},
-            },
-        ),
-        id='openai-responses-max',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
     pytest.param(
         EffortMapping(
             lambda level: resolve_anthropic_effort(level, supports_xhigh=True, supports_max=True),
@@ -2325,25 +1950,6 @@ EFFORT_MAPPINGS = [
             {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh'},
         ),
         id='anthropic-effort-without-max',
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: AnthropicModel._translate_thinking(
-                FunctionModel(_echo, profile=AnthropicModelProfile(supports_thinking=True)),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {
-                'minimal': {'type': 'enabled', 'budget_tokens': 1024},
-                'low': {'type': 'enabled', 'budget_tokens': 2048},
-                'medium': {'type': 'enabled', 'budget_tokens': 10000},
-                'high': {'type': 'enabled', 'budget_tokens': 16384},
-                'xhigh': {'type': 'enabled', 'budget_tokens': 32768},
-                'max': {'type': 'enabled', 'budget_tokens': 32768},
-            },
-        ),
-        id='anthropic-budget',
-        marks=_SKIP_WITHOUT_ANTHROPIC,
     ),
     pytest.param(
         EffortMapping(
@@ -2410,61 +2016,6 @@ EFFORT_MAPPINGS = [
     ),
     pytest.param(
         EffortMapping(
-            lambda level: _SNOWFLAKE_REASONING_EFFORT_MAP[level],
-            {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'high', 'max': 'high'},
-        ),
-        id='snowflake',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _OPENROUTER_EFFORT_MAP[level],
-            {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'high', 'max': 'max'},
-        ),
-        id='openrouter',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _zai_settings_to_openai_settings(
-                {},
-                ModelRequestParameters(thinking=level),
-                supports_thinking=False,
-                thinking_always_enabled=False,
-                supports_reasoning_effort=True,
-            ).get('extra_body'),
-            {
-                level: {'thinking': {'type': 'enabled'}, 'reasoning_effort': level}
-                for level in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-            },
-        ),
-        id='zai-glm-5.2',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _zai_settings_to_openai_settings(
-                {},
-                ModelRequestParameters(thinking=level),
-                supports_thinking=False,
-                thinking_always_enabled=True,
-                supports_reasoning_effort=True,
-                reasoning_effort_mapping=_GLM_5_3_REASONING_EFFORT_MAPPING,
-            ).get('extra_body'),
-            {
-                'minimal': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low'},
-                'low': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low'},
-                'medium': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'high'},
-                'high': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'high'},
-                'xhigh': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'max'},
-                'max': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'max'},
-            },
-        ),
-        id='zai-glm-5.3',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
             lambda level: _map_reasoning_effort(
                 level, GrokModelProfile(grok_reasoning_efforts=frozenset({'low', 'medium', 'high'}))
             ),
@@ -2475,107 +2026,19 @@ EFFORT_MAPPINGS = [
     ),
     pytest.param(
         EffortMapping(
-            lambda level: _bedrock_model(
-                BedrockModelProfile(bedrock_thinking_variant='qwen', supports_thinking=True)
-            )._build_additional_model_request_fields(
-                BedrockModelSettings(), ModelRequestParameters(thinking=level), []
-            ),
+            lambda level: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY)
+            )._generation_config({}, ModelRequestParameters(thinking=level)),
             {
-                'minimal': {'reasoning_config': 'low'},
-                'low': {'reasoning_config': 'low'},
-                'medium': {'reasoning_config': 'high'},
-                'high': {'reasoning_config': 'high'},
-                'xhigh': {'reasoning_config': 'high'},
-                'max': {'reasoning_config': 'high'},
+                level: {
+                    'thinking_level': 'high' if level in ('xhigh', 'max') else 'low' if level == 'minimal' else level,
+                    'thinking_summaries': 'auto',
+                }
+                for level in get_args(ThinkingEffort)
             },
         ),
-        id='bedrock-qwen',
-        marks=_SKIP_WITHOUT_BEDROCK,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _bedrock_model(
-                BedrockModelProfile(bedrock_thinking_variant='openai', supports_thinking=True)
-            )._build_additional_model_request_fields(
-                BedrockModelSettings(), ModelRequestParameters(thinking=level), []
-            ),
-            {
-                # gpt-oss on Converse accepts only `low`, `medium`, and `high`.
-                'minimal': {'reasoning_effort': 'low'},
-                'low': {'reasoning_effort': 'low'},
-                'medium': {'reasoning_effort': 'medium'},
-                'high': {'reasoning_effort': 'high'},
-                'xhigh': {'reasoning_effort': 'high'},
-                'max': {'reasoning_effort': 'high'},
-            },
-        ),
-        id='bedrock-openai',
-        marks=_SKIP_WITHOUT_BEDROCK,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _bedrock_model(
-                BedrockModelProfile(bedrock_thinking_variant='openai_responses', supports_thinking=True)
-            )._build_additional_model_request_fields(
-                BedrockModelSettings(), ModelRequestParameters(thinking=level), []
-            ),
-            {
-                'minimal': {'reasoning': {'effort': 'low'}},
-                'low': {'reasoning': {'effort': 'low'}},
-                'medium': {'reasoning': {'effort': 'medium'}},
-                'high': {'reasoning': {'effort': 'high'}},
-                'xhigh': {'reasoning': {'effort': 'xhigh'}},
-                'max': {'reasoning': {'effort': 'xhigh'}},
-            },
-        ),
-        id='bedrock-openai-responses',
-        marks=_SKIP_WITHOUT_BEDROCK,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _bedrock_model(
-                BedrockModelProfile(bedrock_thinking_variant='xai', supports_thinking=True)
-            )._build_additional_model_request_fields(
-                BedrockModelSettings(), ModelRequestParameters(thinking=level), []
-            ),
-            {
-                'minimal': {'reasoning': {'effort': 'low'}},
-                'low': {'reasoning': {'effort': 'low'}},
-                'medium': {'reasoning': {'effort': 'medium'}},
-                'high': {'reasoning': {'effort': 'high'}},
-                'xhigh': {'reasoning': {'effort': 'xhigh'}},
-                'max': {'reasoning': {'effort': 'xhigh'}},
-            },
-        ),
-        id='bedrock-xai',
-        marks=_SKIP_WITHOUT_BEDROCK,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _bedrock_model(
-                merge_profile(
-                    BedrockModelProfile(
-                        bedrock_thinking_variant='anthropic',
-                        bedrock_supports_adaptive_thinking=True,
-                        bedrock_supports_effort=True,
-                        supports_thinking=True,
-                    ),
-                    AnthropicModelProfile(anthropic_supports_max_effort=False),
-                )
-            )._build_additional_model_request_fields(
-                BedrockModelSettings(), ModelRequestParameters(thinking=level), []
-            ),
-            {
-                'minimal': {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}},
-                'low': {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}},
-                'medium': {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'medium'}},
-                'high': {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'high'}},
-                'xhigh': {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'high'}},
-                'max': {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'high'}},
-            },
-        ),
-        id='bedrock-anthropic-without-max',
-        marks=_SKIP_WITHOUT_BEDROCK,
+        id='google-interactions',
+        marks=_SKIP_WITHOUT_GOOGLE,
     ),
 ]
 
@@ -2840,6 +2303,24 @@ _CROSS_SCOPE_CASES = [
         marks=_SKIP_WITHOUT_BEDROCK,
     ),
     _CrossScopeCase(
+        'bedrock-zai-reasoning-effort',
+        _bedrock_probe('zai.glm-5'),
+        lambda: BedrockModelSettings(bedrock_additional_model_requests_fields={'reasoning_effort': 'low'}),
+        'high',
+        _bedrock_sent,
+        overrides=True,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        'bedrock-deepseek-reasoning-effort',
+        _bedrock_probe('deepseek.v3.2'),
+        lambda: BedrockModelSettings(bedrock_additional_model_requests_fields={'reasoning_effort': 'low'}),
+        'high',
+        _bedrock_sent,
+        overrides=True,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
         'openrouter-reasoning',
         lambda s: http_probe(
             lambda c: OpenRouterModel(
@@ -2991,9 +2472,271 @@ async def test_cross_scope_thinking_override_warning_matches_the_wire(
         assert cross_scope_warnings == []
 
 
+def _vllm_probe(settings: ModelSettings | None) -> Probe:
+    return http_probe(
+        lambda c: OpenAIChatModel(
+            'qwen3',
+            provider=VLLMProvider(base_url='http://localhost:8000/v1', api_key=PROBE_KEY, http_client=c),
+            settings=settings,
+        )
+    )
+
+
+_CROSS_SCOPE_SUMMARY_CASES = [
+    _CrossScopeCase(
+        'anthropic-thinking-display',
+        lambda s: http_probe(
+            lambda c: AnthropicModel(
+                'claude-opus-5-5', provider=AnthropicProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: AnthropicModelSettings(anthropic_thinking_display='omitted'),
+        True,
+        lambda p: p['body'].get('thinking'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_ANTHROPIC,
+    ),
+    _CrossScopeCase(
+        'anthropic-thinking',
+        lambda s: http_probe(
+            lambda c: AnthropicModel(
+                'claude-opus-5-5', provider=AnthropicProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: AnthropicModelSettings(anthropic_thinking={'type': 'adaptive'}),
+        True,
+        lambda p: p['body'].get('thinking'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_ANTHROPIC,
+    ),
+    _CrossScopeCase(
+        'google-thinking-config',
+        lambda s: http_probe(
+            lambda c: GoogleModel(
+                'gemini-2.5-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleModelSettings(google_thinking_config={'thinking_budget': 1000}),
+        True,
+        lambda p: p['body']['generationConfig'].get('thinkingConfig'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_GOOGLE,
+    ),
+    _CrossScopeCase(
+        'groq-reasoning-format',
+        lambda s: legacy_http_probe(
+            lambda c: GroqModel(
+                'openai/gpt-oss-20b', provider=GroqProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GroqModelSettings(groq_reasoning_format='hidden'),
+        True,
+        lambda p: p['body'].get('reasoning_format'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_GROQ,
+    ),
+    _CrossScopeCase(
+        'openai-responses-reasoning-summary',
+        lambda s: http_probe(
+            lambda c: OpenAIResponsesModel(
+                'gpt-5', provider=OpenAIProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: OpenAIResponsesModelSettings(openai_reasoning_summary='detailed'),
+        True,
+        lambda p: p['body'].get('reasoning', {}).get('summary'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        # The effort sits beside the summary, so it doesn't replace what `thinking_summary` sends.
+        'openai-responses-reasoning-effort',
+        lambda s: http_probe(
+            lambda c: OpenAIResponsesModel(
+                'gpt-5', provider=OpenAIProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: OpenAIResponsesModelSettings(openai_reasoning_effort='high'),
+        True,
+        lambda p: p['body'].get('reasoning', {}).get('summary'),
+        overrides=False,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        'openrouter-reasoning',
+        lambda s: http_probe(
+            lambda c: OpenRouterModel(
+                'openai/gpt-5', provider=OpenRouterProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: OpenRouterModelSettings(openrouter_reasoning={'effort': 'low'}),
+        False,
+        lambda p: p['body'].get('reasoning'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        # `thinking_summary=True` isn't translated on OpenRouter, so there's nothing to replace.
+        'openrouter-reasoning-true',
+        lambda s: http_probe(
+            lambda c: OpenRouterModel(
+                'openai/gpt-5', provider=OpenRouterProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: OpenRouterModelSettings(openrouter_reasoning={'effort': 'low'}),
+        True,
+        lambda p: p['body'].get('reasoning', {}).get('exclude'),
+        overrides=False,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        'vllm-include-reasoning',
+        _vllm_probe,
+        lambda: ModelSettings(extra_body={'include_reasoning': True}),
+        False,
+        lambda p: p['body'].get('include_reasoning') is False,
+        overrides=True,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        # Only `False` is translated, so a `True` has nothing to be replaced.
+        'vllm-include-reasoning-true',
+        _vllm_probe,
+        lambda: ModelSettings(extra_body={'include_reasoning': True}),
+        True,
+        lambda p: p['body'].get('include_reasoning') is False,
+        overrides=False,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        'vllm-unrelated-extra-body',
+        _vllm_probe,
+        lambda: ModelSettings(extra_body={'top_k': 5}),
+        False,
+        lambda p: p['body'].get('include_reasoning') is False,
+        overrides=False,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        'bedrock-anthropic-thinking-display',
+        _bedrock_probe('us.anthropic.claude-opus-5-5'),
+        lambda: BedrockModelSettings(bedrock_thinking_display='omitted'),
+        True,
+        _bedrock_sent,
+        overrides=True,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        'bedrock-anthropic-thinking',
+        _bedrock_probe('us.anthropic.claude-opus-5-5'),
+        lambda: BedrockModelSettings(bedrock_additional_model_requests_fields={'thinking': {'type': 'adaptive'}}),
+        True,
+        _bedrock_sent,
+        overrides=True,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        'bedrock-openai-include-reasoning',
+        _bedrock_probe('openai.gpt-oss-120b-1:0'),
+        lambda: BedrockModelSettings(bedrock_additional_model_requests_fields={'include_reasoning': True}),
+        False,
+        _bedrock_sent,
+        overrides=True,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        'bedrock-openai-responses-reasoning',
+        _bedrock_probe('us.openai.gpt-5.6-luna'),
+        lambda: BedrockModelSettings(bedrock_additional_model_requests_fields={'reasoning': {'effort': 'low'}}),
+        True,
+        _bedrock_sent,
+        overrides=True,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        # GPT-5.6 and GPT-6 only take `True`, so a `False` has nothing to be replaced.
+        'bedrock-openai-responses-reasoning-false',
+        _bedrock_probe('us.openai.gpt-5.6-luna'),
+        lambda: BedrockModelSettings(bedrock_additional_model_requests_fields={'reasoning': {'effort': 'low'}}),
+        False,
+        lambda p: json.loads(p['body']).get('additionalModelRequestFields', {}).get('reasoning', {}).get('summary'),
+        overrides=False,
+        marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(c, id=c.id, marks=c.marks) for c in _CROSS_SCOPE_SUMMARY_CASES])
+async def test_cross_scope_thinking_summary_override_warning_matches_the_wire(
+    case: _CrossScopeCase, allow_model_requests: None
+):
+    """A model's setting warns over a request's `thinking_summary` exactly when, at one scope, it changes what's sent.
+
+    The `thinking_summary` counterpart of `test_cross_scope_thinking_override_warning_matches_the_wire`.
+    """
+    setting = case.setting()
+    key = next(iter(setting))
+    summary = ModelSettings(thinking_summary=bool(case.thinking))
+    same_scope = case.probe(None)
+    sent_summary, _ = await _send(same_scope, summary)
+    sent_setting, _ = await _send(same_scope, setting)
+    sent_both, same_scope_warnings = await _send(same_scope, {**setting, **summary})
+    _, cross_scope_warnings = await _send(case.probe(setting), summary)
+
+    assert same_scope_warnings == []
+    if case.overrides:
+        assert case.sent(sent_both) == case.sent(sent_setting) != case.sent(sent_summary)
+        assert cross_scope_warnings == [
+            f"`{key}` from the model's `settings` takes precedence over `thinking_summary={bool(case.thinking)!r}` "
+            f"from the request's `model_settings`. Set `{key}` in the request's `model_settings` instead of "
+            "`thinking_summary`, or remove it from the model's `settings`."
+        ]
+    else:
+        assert case.sent(sent_both) == case.sent(sent_summary)
+        assert cross_scope_warnings == []
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='boto3 not installed')
+@pytest.mark.parametrize(
+    ('variant', 'settings'),
+    [
+        # gpt-oss only takes `False`, so a `True` has nothing to be replaced.
+        ('openai', {'thinking_summary': True, 'bedrock_additional_model_requests_fields': {'include_reasoning': True}}),
+        ('openai', {'bedrock_thinking_display': 'omitted'}),
+        ('qwen', {'bedrock_additional_model_requests_fields': {'reasoning_config': 'high'}}),
+    ],
+)
+def test_bedrock_settings_not_overriding_thinking_summary(variant: Any, settings: dict[str, Any]):
+    """The Bedrock settings that leave `thinking_summary` alone, so nothing warns.
+
+    Not a wire test: on these variants `thinking_summary` sends nothing, so there's no field for
+    `test_cross_scope_thinking_summary_override_warning_matches_the_wire` to compare. The overriding cases are there.
+    """
+    model = _bedrock_model(BedrockModelProfile(bedrock_thinking_variant=variant, supports_thinking=True))
+    assert model._settings_overriding_thinking_summary(settings) == ()
+
+
+async def test_thinking_summary_on_a_model_without_a_switch_is_silent(allow_model_requests: None):
+    """A model class with no readable-thinking switch names no setting, so nothing warns."""
+    model = FunctionModel(_echo, settings=ModelSettings(extra_body={'include_reasoning': True}))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        await Agent(model).run('Hi', model_settings=ModelSettings(thinking_summary=False))
+    assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == []
+
+
 def _mock_openai_chat(model_name: str, settings: ModelSettings) -> tuple[OpenAIChatModel, AsyncOpenAI]:
     client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='4', role='assistant')))
     return OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=client), settings=settings), client
+
+
+def override_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    """The `UserWarning`s a run emitted, except the `DeprecatedModelWarning` for `gpt-5`."""
+    return [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, UserWarning) and w.category is not DeprecatedModelWarning
+    ]
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -3003,7 +2746,8 @@ class TestCrossScopeThinkingOverrideWarning:
     A mocked client stands in for recordings: the warning is decided before any request goes out, and the recorded
     runs in `tests/test_thinking_wire_contract.py` already pin the model, agent and direct-request scopes. Assertions
     keep only `UserWarning`s, since `simplefilter('always')` also records a `ResourceWarning` for any socket another
-    test left for the garbage collector.
+    test left for the garbage collector, and leave out the `DeprecatedModelWarning` for `gpt-5`, which
+    `replay_deprecated_models` otherwise ignores.
     """
 
     async def test_agent_thinking_overridden_by_model_setting(self, allow_model_requests: None):
@@ -3012,7 +2756,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await agent.run('What is 2+2?')
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
             "from the agent's `model_settings`. Set `openai_reasoning_effort` in the agent's `model_settings` "
             "instead of `thinking`, or remove it from the model's `settings`."
@@ -3025,7 +2769,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await agent.run('What is 2+2?', model_settings=ModelSettings(thinking='high'))
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
             "from the run's `model_settings`. Set `openai_reasoning_effort` in the run's `model_settings` "
             "instead of `thinking`, or remove it from the model's `settings`."
@@ -3038,12 +2782,31 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await agent.run('What is 2+2?', model_settings=ModelSettings(thinking='high'))
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
             "from the request's `model_settings`. Set `openai_reasoning_effort` in the request's `model_settings` "
             "instead of `thinking`, or remove it from the model's `settings`."
         ]
         assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'low'
+
+    async def test_fallback_child_setting_overriding_run_thinking_summary(self, allow_model_requests: None):
+        """As for `thinking`: the child warns once, not again from `FallbackModel`'s dry-run `prepare_request`."""
+        client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='4', role='assistant')))
+        model = OpenAIChatModel(
+            'qwen3',
+            provider=VLLMProvider(openai_client=client),
+            settings=OpenAIChatModelSettings(extra_body={'include_reasoning': True}),
+        )
+        agent = Agent(FallbackModel(model))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            await agent.run('What is 2+2?', model_settings=ModelSettings(thinking_summary=False))
+        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+            "`extra_body` from the model's `settings` takes precedence over `thinking_summary=False` "
+            "from the request's `model_settings`. Set `extra_body` in the request's `model_settings` "
+            "instead of `thinking_summary`, or remove it from the model's `settings`."
+        ]
+        assert get_mock_chat_completion_kwargs(client)[0]['extra_body'] == {'include_reasoning': True}
 
     async def test_fallback_agent_setting_overriding_run_thinking(self, allow_model_requests: None):
         """The agent's layers reach each model a `FallbackModel` may use."""
@@ -3052,7 +2815,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await agent.run('What is 2+2?', model_settings=ModelSettings(thinking='high'))
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the agent's `model_settings` takes precedence over `thinking='high'` "
             "from the run's `model_settings`. Set `openai_reasoning_effort` in the run's `model_settings` "
             "instead of `thinking`, or remove it from the agent's `model_settings`."
@@ -3068,7 +2831,7 @@ class TestCrossScopeThinkingOverrideWarning:
         ):
             warnings.simplefilter('always')
             await agent.run('What is 2+2?')
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
             'from `override(model_settings=...)`. Set `openai_reasoning_effort` in `override(model_settings=...)` '
             "instead of `thinking`, or remove it from the model's `settings`."
@@ -3080,7 +2843,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await agent.run('What is 2+2?')
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
             "from a capability. Remove `openai_reasoning_effort` from the model's `settings` to apply `thinking`."
         ]
@@ -3111,7 +2874,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await agent.run('What is 2+2?', model_settings=ModelSettings(thinking='high'))
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
             "from the run's `model_settings`. Set `openai_reasoning_effort` in the run's `model_settings` "
             "instead of `thinking`, or remove it from the model's `settings`."
@@ -3142,7 +2905,7 @@ class TestCrossScopeThinkingOverrideWarning:
             await Agent(replaced, capabilities=[ReplaceModel()], deps_type=type(None)).run(
                 'What is 2+2?', model_settings=ModelSettings(thinking='high')
             )
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == []
+        assert override_warnings(caught) == []
         assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'high'
 
     async def test_narrower_setting_over_broader_thinking_is_silent(self, allow_model_requests: None):
@@ -3153,7 +2916,7 @@ class TestCrossScopeThinkingOverrideWarning:
             await Agent(model).run(
                 'What is 2+2?', model_settings=OpenAIChatModelSettings(openai_reasoning_effort='low')
             )
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == []
+        assert override_warnings(caught) == []
         assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'low'
 
     async def test_thinking_the_model_ignores_is_silent(self, allow_model_requests: None):
@@ -3162,7 +2925,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await Agent(model).run('What is 2+2?', model_settings=ModelSettings(thinking='high'))
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == []
+        assert override_warnings(caught) == []
 
     async def test_disabling_thinking_on_an_always_on_model_is_overridden_too(self, allow_model_requests: None):
         """`gpt-5` always reasons, but `thinking=False` still asks for its lowest effort, which a broader setting replaces."""
@@ -3170,7 +2933,7 @@ class TestCrossScopeThinkingOverrideWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             await Agent(model).run('What is 2+2?', model_settings=ModelSettings(thinking=False))
-        assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
+        assert override_warnings(caught) == [
             "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking=False` "
             "from the run's `model_settings`. Set `openai_reasoning_effort` in the run's `model_settings` "
             "instead of `thinking`, or remove it from the model's `settings`."

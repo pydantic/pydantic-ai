@@ -7,6 +7,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -33,6 +34,8 @@ from pydantic_ai_harness.modal_sandbox import ModalSandbox, ModalSandboxBackend,
 from tests.realtime.simulation._loop import SimulatedLoop
 
 from .fake_modal import FakeImage, FakeModal, FileInfo
+
+posix_only = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 
 
 async def started(**settings: Any) -> ModalSandboxBackend:
@@ -706,6 +709,7 @@ class TestWorkingDir:
         await started(image='ubuntu:22.04')
         assert fake_modal.create_kwargs[-1]['workdir'] is None
 
+    @posix_only
     async def test_configured_working_dir_is_where_commands_start(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         home, project = tmp_path / 'home', tmp_path / 'project'
         home.mkdir()
@@ -826,10 +830,12 @@ class TestCreate:
             create_app_if_missing=False,
             sandbox_timeout=120,
             idle_timeout=60,
+            allow_internet_access=False,
             working_dir='/work',
             env={'FOO': 'bar'},
         )
         assert backend.ref == WorkspaceRef(provider='modal', id='sb-owned')
+        assert fake_modal.create_kwargs[-1]['block_network'] is True
         assert fake_modal.app_lookups[-1] == {'name': 'my-app', 'create_if_missing': False}
         assert fake_modal.image_tags[-1] == 'ubuntu:22.04'
         assert fake_modal.create_kwargs[-1]['timeout'] == 120
@@ -857,13 +863,13 @@ class TestCreate:
         # so it would end a conversation that pauses for a while.
         assert fake_modal.create_kwargs[-1]['timeout'] == 86_400
         assert fake_modal.create_kwargs[-1]['idle_timeout'] is None
+        assert fake_modal.create_kwargs[-1]['block_network'] is False
 
     @pytest.mark.parametrize(
         ('name', 'match'),
         [
             ('InvalidError', 'Could not start Modal sandbox: failed'),
             ('NotFoundError', 'Could not start Modal sandbox: failed'),
-            ('AlreadyExistsError', 'Could not start Modal sandbox: failed'),
             ('ExecutionError', 'Could not start Modal sandbox: failed'),
             ('AuthError', 'Modal rejected the credentials'),
         ],
@@ -876,6 +882,16 @@ class TestCreate:
         with pytest.raises(WorkspaceUnavailableError, match=match) as exc:
             await started()
         assert type(exc.value) is WorkspaceUnavailableError
+
+    async def test_a_taken_name_that_cannot_be_reattached_is_left_for_a_retry(self, fake_modal: FakeModal) -> None:
+        # Inside a durable `ensure` the name comes from its create token, so another attempt of it holds the
+        # name (outside one it is random, and taken only by chance). Recovery found nothing to reattach to
+        # now; the next attempt reattaches or creates.
+        error = fake_modal.exception('AlreadyExistsError')('taken')
+        fake_modal.create_error = error
+        with pytest.raises(type(error)) as exc:
+            await started()
+        assert exc.value is error
 
     async def test_create_timeout_mentions_image_build_or_pull(
         self, fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
@@ -1051,6 +1067,7 @@ class TestFilesystem:
             ('pkg', '/srv/pkg', True, None),
         ]
 
+    @posix_only
     async def test_reads_refuse_anything_but_a_regular_file(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         # A device can stream without end into this process, like a FIFO can block it; the local
         # backend refuses both, and so does this one. A link to one is refused too.
@@ -1097,6 +1114,7 @@ class TestFilesystem:
         with pytest.raises(WorkspaceUnavailableError, match='no longer running'):
             await backend.read_bytes('/tmp/a.txt')
 
+    @posix_only
     async def test_symlinks_follow_relative_chained_dangling_and_looping_targets(
         self, fake_modal: FakeModal, tmp_path: Path
     ) -> None:
@@ -1115,6 +1133,7 @@ class TestFilesystem:
             'relative': (False, 5),
         }
 
+    @posix_only
     async def test_list_dir_raises_a_link_target_failure_unwrapped(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         # Link targets resolve concurrently; a failure must reach error mapping, not an ExceptionGroup.
         fake_modal.host_root = tmp_path
@@ -1130,6 +1149,7 @@ class TestFilesystem:
         with pytest.raises(PermissionError):
             await backend.list_dir(str(tmp_path))
 
+    @posix_only
     async def test_parent_and_relative_leaf_symlink_write(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         fake_modal.host_root = tmp_path
         (tmp_path / 'a' / 'sub').mkdir(parents=True)
@@ -1152,6 +1172,7 @@ class TestFilesystem:
             await backend.write_bytes(str(tmp_path / 'abs' / 'loop'), b'no')
         assert (tmp_path / 'a' / 'sub' / 'loop').is_symlink()
 
+    @posix_only
     async def test_unresolved_kernel_link_is_not_replaced(
         self, fake_modal: FakeModal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1170,6 +1191,7 @@ class TestFilesystem:
             await backend.write_bytes(str(link), b'no')
         assert link.is_symlink()
 
+    @posix_only
     async def test_dangling_symlink_is_listed_but_does_not_exist(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         fake_modal.host_root = tmp_path
         (tmp_path / 'dangling').symlink_to('missing')
@@ -1180,6 +1202,7 @@ class TestFilesystem:
             await backend.stat(str(tmp_path / 'dangling'))
         assert await backend.exists(str(tmp_path / 'dangling')) is False
 
+    @posix_only
     async def test_list_dir_resolves_links_concurrently(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         fake_modal.host_root = tmp_path
         (tmp_path / 'target').write_bytes(b'x')
@@ -1205,6 +1228,7 @@ class TestFilesystem:
             entries = await backend.list_dir(str(tmp_path))
         assert len(entries) == 21
 
+    @posix_only
     async def test_symlink_loop_is_not_found(self, fake_modal: FakeModal, tmp_path: Path) -> None:
         fake_modal.host_root = tmp_path
         (tmp_path / 'loop').symlink_to('loop')
@@ -1221,6 +1245,7 @@ class TestFilesystem:
         await backend.remove('/tmp/pkg')
         assert fake_modal.sandboxes[0].removals == [('/tmp/pkg', True)]
 
+    @posix_only
     async def test_remove_refuses_the_working_dir_and_its_ancestors(
         self, fake_modal: FakeModal, tmp_path: Path
     ) -> None:

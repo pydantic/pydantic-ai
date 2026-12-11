@@ -1,5 +1,6 @@
 """xAI model implementation using [xAI SDK](https://github.com/xai-org/xai-sdk-python)."""
 
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
@@ -16,10 +17,10 @@ from ..exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelTimeoutError,
     TransportPhase,
-    UnexpectedModelBehavior,
     UserError,
 )
 from ..messages import (
@@ -42,6 +43,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -56,18 +58,19 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
     WebCitationSource,
+    _document_format,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from ..native_tools import (
     AbstractNativeTool,
@@ -368,8 +371,6 @@ _XAI_MODEL_SETTINGS_MAPPING: dict[str, str] = {
     'max_tokens': 'max_tokens',
     'stop_sequences': 'stop',
     'parallel_tool_calls': 'parallel_tool_calls',
-    'presence_penalty': 'presence_penalty',
-    'frequency_penalty': 'frequency_penalty',
     'seed': 'seed',
     'xai_logprobs': 'logprobs',
     'xai_top_logprobs': 'top_logprobs',
@@ -387,9 +388,22 @@ class XaiModel(Model[AsyncClient]):
 
     # The xAI SDK has no audio or video content.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
+    # Tool results are text-only here, so a tool's files go on the user channel, framed.
+    _relocates_tool_files = True
+    _names_every_tool_file = True
 
+    # Every Grok model rejects `presence_penalty` and `frequency_penalty` with a 400 (verified live 2026-11-04).
     unsupported_settings = frozenset(
-        {'extra_body', 'extra_headers', 'logit_bias', 'max_retries', 'service_tier', 'timeout', 'top_k'}
+        {
+            'extra_body',
+            'extra_headers',
+            'frequency_penalty',
+            'logit_bias',
+            'max_retries',
+            'presence_penalty',
+            'timeout',
+            'top_k',
+        }
     )
 
     _model_name: str
@@ -419,6 +433,10 @@ class XaiModel(Model[AsyncClient]):
 
         super().__init__(settings=settings, profile=profile)
 
+        # Uploaded document file IDs, keyed by a SHA-256 hash of the uploaded bytes,
+        # so the same document is uploaded only once per model instance.
+        self._uploaded_document_ids: dict[str, str] = {}
+
     @property
     def client(self) -> 'AsyncClient':
         return self._provider.client
@@ -436,6 +454,11 @@ class XaiModel(Model[AsyncClient]):
     @cached_property
     def profile(self) -> GrokModelProfile:
         return cast(GrokModelProfile, super().profile)
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        if self.profile.get('grok_supports_stop_sequences', True):
+            return self.unsupported_settings
+        return self.unsupported_settings | {'stop_sequences'}
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
@@ -539,6 +562,16 @@ class XaiModel(Model[AsyncClient]):
         ):  # pragma: no branch
             xai_messages.append(user_msg)
         return xai_messages
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The documents of user prompt `part`, which `_map_user_prompt` uploads under their identifier."""
+        if isinstance(part.content, str):
+            return ()
+        return [
+            item
+            for item in part.content
+            if isinstance(item, DocumentUrl) or (isinstance(item, BinaryContent) and item.is_document)
+        ]
 
     def _map_response_parts(self, response: ModelResponse) -> list[chat_types.chat_pb2.Message]:
         """Map ModelResponse parts to xAI assistant messages (one message per part).
@@ -690,12 +723,13 @@ class XaiModel(Model[AsyncClient]):
                 ),
             )
         elif item.tool_name == WebSearchTool.kind:
+            function_name = (item.provider_details or {}).get('function_name', WebSearchTool.kind)
             return chat_types.chat_pb2.ToolCall(
                 id=item.tool_call_id,
                 type=chat_types.chat_pb2.TOOL_CALL_TYPE_WEB_SEARCH_TOOL,
                 status=chat_types.chat_pb2.TOOL_CALL_STATUS_COMPLETED,
                 function=chat_types.chat_pb2.FunctionCall(
-                    name=WebSearchTool.kind,
+                    name=function_name,
                     arguments=item.args_as_json_str(),
                 ),
             )
@@ -755,6 +789,9 @@ class XaiModel(Model[AsyncClient]):
     async def _upload_file_to_xai(self, data: bytes, filename: str) -> str:
         """Upload a file to xAI files API and return the file ID.
 
+        Bytes this model instance already uploaded reuse the earlier file ID instead of uploading again,
+        so the file keeps the name it was first uploaded with.
+
         Args:
             data: The file content as bytes
             filename: The filename to use for the upload
@@ -762,8 +799,12 @@ class XaiModel(Model[AsyncClient]):
         Returns:
             The file ID from xAI
         """
+        cache_key = hashlib.sha256(data).hexdigest()
+        if (file_id := self._uploaded_document_ids.get(cache_key)) is not None:
+            return file_id
         with _map_api_errors(self.model_name):
             uploaded_file = await self._provider.client.files.upload(data, filename=filename)
+        self._uploaded_document_ids[cache_key] = uploaded_file.id
         return uploaded_file.id
 
     async def _map_user_prompt(self, part: UserPromptPart) -> chat_types.chat_pb2.Message | None:
@@ -817,7 +858,7 @@ class XaiModel(Model[AsyncClient]):
             detail = item.vendor_metadata['detail']
         image_url = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url = downloaded['data']
         return image(image_url, detail=detail)
 
@@ -841,12 +882,14 @@ class XaiModel(Model[AsyncClient]):
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
     async def _map_document_url(self, item: DocumentUrl) -> chat_types.Content:
-        # Download and upload to xAI files API
-        downloaded = await download_item(item, data_format='bytes')
+        # Download on every request, so each one is checked against its own `force_download` permission,
+        # then upload to xAI files API (skipped when these bytes were uploaded before)
+        downloaded = await _download_item(item, data_format='bytes')
         filename = item.identifier or 'document'
-        # Add extension if data_type is available from download
-        if 'data_type' in downloaded and downloaded['data_type']:
-            filename = f'{filename}.{downloaded["data_type"]}'
+        # Add the document extension for the downloaded media type, when one is known and the identifier lacks it
+        extension = _document_format(downloaded['data_type'])
+        if extension and not filename.lower().endswith(f'.{extension}'):
+            filename = f'{filename}.{extension}'
 
         file_id = await self._upload_file_to_xai(downloaded['data'], filename)
         return file(file_id)
@@ -961,7 +1004,7 @@ class XaiModel(Model[AsyncClient]):
             response_format = _map_json_object()
 
         # Map model settings to xAI SDK parameters
-        xai_settings = _map_model_settings(model_settings)
+        xai_settings = _map_model_settings(model_settings, self._unsupported_settings())
 
         # Fall back to unified thinking when xai_reasoning_effort is not set.
         if 'reasoning_effort' not in xai_settings and model_request_parameters.thinking is not None:
@@ -1117,6 +1160,7 @@ class XaiModel(Model[AsyncClient]):
             canonical_system=self._canonical_system_stamp,
             provider_response_id=response.id,
             finish_reason=_map_finish_reason(response),
+            provider_details=_service_tier_details(response),
         )
 
     def _map_text_output(self, output: chat_pb2.CompletionOutput) -> TextPart:
@@ -1169,7 +1213,7 @@ class XaiModel(Model[AsyncClient]):
         with _map_api_errors(self.model_name):
             first_item = await peekable_response.peek()
         if isinstance(first_item, _utils.Unset):
-            raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         first_response, _ = first_item
 
@@ -1249,6 +1293,9 @@ class XaiStreamedResponse(StreamedResponse):
         # reason arrived, so the guard also preserves the last real value.
         if (finish_reason := _map_finish_reason(response)) is not None:
             self.finish_reason = finish_reason
+
+        if details := _service_tier_details(response):
+            self.provider_details = {**(self.provider_details or {}), **details}
 
     def _collect_reasoning_events(self, chunk: chat_types.Chunk) -> Iterator[ModelResponseStreamEvent]:
         """Collect thinking events from this chunk's output deltas, one thinking part per output.
@@ -1483,13 +1530,25 @@ def _map_json_object() -> chat_pb2.ResponseFormat:
     return chat_pb2.ResponseFormat(format_type=chat_pb2.FORMAT_TYPE_JSON_OBJECT)
 
 
-def _map_model_settings(model_settings: XaiModelSettings) -> dict[str, Any]:
-    """Map pydantic_ai ModelSettings to xAI SDK parameters."""
-    return {
+def _map_model_settings(model_settings: XaiModelSettings, unsupported: frozenset[str]) -> dict[str, Any]:
+    """Map pydantic_ai ModelSettings to xAI SDK parameters, leaving out the ones the model doesn't support."""
+    xai_settings = {
         _XAI_MODEL_SETTINGS_MAPPING[key]: value
         for key, value in model_settings.items()
-        if key in _XAI_MODEL_SETTINGS_MAPPING
+        if key in _XAI_MODEL_SETTINGS_MAPPING and key not in unsupported
     }
+    # xAI has only a standard and a priority tier: `'auto'` and `'flex'` are omitted.
+    if (service_tier := model_settings.get('service_tier')) in ('default', 'priority'):
+        xai_settings['service_tier'] = service_tier
+    return xai_settings
+
+
+def _service_tier_details(response: chat_types.Response) -> dict[str, str] | None:
+    """The `provider_details` naming the tier xAI served `response` at, or `None` if xAI didn't report one.
+
+    The SDK reads an unset tier as `'default'`, so only a tier set on the proto is recorded.
+    """
+    return {'service_tier': response.service_tier} if response.proto.service_tier else None
 
 
 def _map_tools(tool_defs: dict[str, ToolDefinition]) -> list[chat_types.chat_pb2.Tool]:
@@ -1547,16 +1606,17 @@ def _get_native_tools(model_request_parameters: ModelRequestParameters) -> list[
                 )
             )
         elif isinstance(builtin_tool, FileSearchTool):
+            provider_settings = (builtin_tool.provider_settings or {}).get('xai', {})
             tools.append(
                 collections_search(
                     collection_ids=list(builtin_tool.file_store_ids),
                     limit=builtin_tool.max_num_results,
-                    instructions=builtin_tool.instructions,
-                    retrieval_mode=builtin_tool.retrieval_mode,
+                    instructions=provider_settings.get('instructions', builtin_tool.instructions),
+                    retrieval_mode=provider_settings.get('retrieval_mode', builtin_tool.retrieval_mode),
                 )
             )
         else:  # pragma: no cover
-            supported = ', '.join(t.__name__ for t in XaiModel.supported_native_tools())
+            supported = ', '.join(sorted(t.__name__ for t in XaiModel.supported_native_tools()))
             raise UserError(
                 f'`{builtin_tool.__class__.__name__}` is not supported by `XaiModel`. '
                 f'Supported built-in tools: {supported}.'
@@ -1777,7 +1837,7 @@ def _get_tool_result_content(content: str) -> dict[str, Any] | str | None:
     if content:
         try:
             return json.loads(content)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             return content
     return None
 
@@ -1793,7 +1853,7 @@ def _parse_tool_args(arguments: str) -> dict[str, Any]:
     """
     try:
         return json.loads(arguments)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
         return {}
 
 

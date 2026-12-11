@@ -1,5 +1,5 @@
-# Changes to these paths need an approving review from a code owner who is not the PR's author.
-# The `main` ruleset enforces it and dismisses the approval when a later push changes the diff.
+# GitHub requests a review from the owners of each path a PR changes.
+# The request is not a merge gate: the `main` ruleset has no `pull_request` rule, so it does not require code-owner review.
 # `.github/workflows/AGENTS.md` ("Code owners") explains the scopes.
 # `@pydantic/pydantic-ai-admin` is not an owner: it also holds repo admins outside the Pydantic AI team, so its admins are named instead.
 
@@ -7,12 +7,13 @@
 pyproject.toml            @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 
-# CI config
-/.github/workflows/       @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
-/.github/actions/         @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
-/.github/scripts/         @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
+# Build and lint config
 /.pre-commit-config.yaml  @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 /Makefile                 @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 
-# This file. Unowned, a PR could drop an owner and the next PR change that path unreviewed.
-/.github/CODEOWNERS       @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
+# GitHub config: workflows, actions, scripts and everything else under `.github/`
+/.github/                 @dsfaccini
+
+# This file, after `/.github/` because the last matching pattern wins.
+# The lead maintainers review it too, so every ownership change is seen.
+/.github/CODEOWNERS       @DouweM @adtyavrdhn @dsfaccini

@@ -4,23 +4,27 @@ import re
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
+from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES
 from .._json_schema import JsonSchema, JsonSchemaTransformer
 from ..exceptions import UserError
 from ..native_tools import WebSearchTool
-from . import ModelProfile
+from . import ModelProfile, merge_profile
 
 if TYPE_CHECKING:
     from ..realtime.google import GoogleRealtimeModelProfile
     from ..realtime.profiles import AsyncToolCallMode, RealtimeModelProfile
 
-GoogleThinkingLevel: TypeAlias = Literal['MINIMAL', 'LOW', 'MEDIUM', 'HIGH']
+GoogleThinkingLevel: TypeAlias = Literal['MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH']
 """Native Gemini `thinking_level` values."""
 
-GOOGLE_THINKING_LEVEL_SCALE: tuple[GoogleThinkingLevel, ...] = ('MINIMAL', 'LOW', 'MEDIUM', 'HIGH')
+GOOGLE_THINKING_LEVEL_SCALE: tuple[GoogleThinkingLevel, ...] = ('MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH')
 """The full thinking-level scale, cheapest first. The resolver's order map derives from this."""
 
-GOOGLE_THINKING_LEVELS: frozenset[GoogleThinkingLevel] = frozenset(GOOGLE_THINKING_LEVEL_SCALE)
-"""The full thinking-level scale as a set."""
+GOOGLE_THINKING_LEVELS: frozenset[GoogleThinkingLevel] = frozenset(('MINIMAL', 'LOW', 'MEDIUM', 'HIGH'))
+"""The levels assumed for a model without a documented level set: the scale without `XHIGH`.
+
+Only models whose `google_thinking_levels` list `XHIGH` take it; Gemini 3 models reject it with a 400.
+"""
 
 # MIME types supported in native FunctionResponseDict.parts for Gemini 3+.
 # See https://ai.google.dev/gemini-api/docs/function-calling?example=meeting#multimodal
@@ -30,6 +34,21 @@ _GOOGLE_NATIVE_TOOL_RETURN_MIME_TYPES: tuple[str, ...] = (
     'image/webp',
     'application/pdf',
     'text/plain',
+)
+
+_INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES: tuple[str, ...] = (
+    *_GOOGLE_NATIVE_TOOL_RETURN_MIME_TYPES,
+    'audio/mpeg',
+    'video/mp4',
+)
+_INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('gemini-3.8-flash', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
+    ('gemini-4-argon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
+    # Verified live 2026-11-18 on the Gemini API: PDF, MP3 and MP4 `function_result` items are read natively.
+    ('gemini-4-carbon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
+    ('gemini-4-hydrogen', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
+    # Verified live 2026-11-27 on the Gemini API: MP3 and MP4 `function_result` items are read natively.
+    ('gemini-4-neon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
 )
 
 _SCHEMA_VALUED_KEYWORDS = frozenset({'items', 'additionalProperties'})
@@ -139,7 +158,8 @@ class GoogleModelProfile(ModelProfile, total=False):
     """
 
     google_supported_mime_types_in_tool_returns: tuple[str, ...]
-    """MIME types supported in native FunctionResponseDict.parts. Default: `()`.
+    """MIME types supported in native tool results: GenerateContent's `FunctionResponseDict.parts`
+    or Interactions' `function_result`. Default: `()`.
     See https://ai.google.dev/gemini-api/docs/function-calling#multimodal-function-responses"""
 
     google_supports_thinking_level: bool
@@ -166,11 +186,19 @@ class GoogleModelProfile(ModelProfile, total=False):
     Gemini API rejects it for that model ("Budget 0 is invalid. This model only works in thinking mode.").
     """
 
+    google_minimal_thinking_budget: int
+    """The `thinking_budget` that unified `thinking='minimal'` sends on a model that takes `thinking_budget`.
+    Default: `128`, the smallest budget Gemini 2.5 Pro accepts.
+
+    `GoogleModel` sets 512 for `gemini-2.5-flash-lite` on the Gemini API, which rejects budgets below 512 there.
+    See https://ai.google.dev/gemini-api/docs/thinking#set-budget.
+    """
+
     google_thinking_levels: frozenset[GoogleThinkingLevel]
     """Thinking levels the model supports, from Google's per-model thinking table. Default: unset.
 
-    Unset means the full [`GOOGLE_THINKING_LEVELS`][pydantic_ai.profiles.google.GOOGLE_THINKING_LEVELS]
-    scale is assumed. Unified thinking efforts snap to the nearest supported level.
+    Unset means [`GOOGLE_THINKING_LEVELS`][pydantic_ai.profiles.google.GOOGLE_THINKING_LEVELS] is assumed: every
+    level but `XHIGH`. Unified thinking efforts snap to the nearest supported level.
     See https://ai.google.dev/gemini-api/docs/thinking.
     """
 
@@ -197,6 +225,14 @@ class GoogleModelProfile(ModelProfile, total=False):
     See <https://ai.google.dev/gemini-api/docs/google-search#pricing>.
     """
 
+    google_supports_penalties: bool
+    """Whether the model accepts `presence_penalty` and `frequency_penalty`. Default: `True`.
+
+    The Gemini API rejects them for every model, so `GoogleModel` turns this off when its client talks to the Gemini
+    API. On Google Cloud (Vertex AI), Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models
+    reject them with a 400.
+    """
+
     google_supports_batch_api: bool
     """Whether the endpoint serves the Gemini API's [Batch Mode](https://ai.google.dev/gemini-api/docs/batch-api).
     Default: `False`.
@@ -207,14 +243,29 @@ class GoogleModelProfile(ModelProfile, total=False):
     or BigQuery rather than the uploaded files `GoogleModel` submits.
     """
 
+    google_supports_computer_use: bool
+    """Whether the model takes Google's [computer use tool](https://ai.google.dev/gemini-api/docs/computer-use).
+    Default: `False`.
+
+    Without it, `GoogleModel` leaves [`ComputerTool`][pydantic_ai.native_tools.ComputerTool] out of
+    `supported_native_tools`, so a computer tool goes to the model as a function tool. `google_model_profile` sets it for
+    the models Google lists, and `GoogleModel` turns it off on Google Cloud (Vertex AI), where the tool is unverified.
+    Set it with `profile=` for a model you have checked.
+    """
+
+
+_COMPUTER_USE_MODEL_PREFIXES = ('gemini-4-', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview')
+"""The models Google lists for computer use: https://ai.google.dev/gemini-api/docs/computer-use#model-versions."""
 
 _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] = (
     # Documented per-model thinking levels, most specific prefix first. Gemini 3+ models not
-    # listed support the full `GOOGLE_THINKING_LEVELS` scale, except where only one API enforces
-    # the documented set: `GoogleModel.profile` applies that set by the client's transport, as it
-    # does for `gemini-3.1-flash-image` on the Gemini API.
+    # listed support the default `GOOGLE_THINKING_LEVELS`, except where a level set holds on the Gemini
+    # API only: `_google_common.GEMINI_API_THINKING_LEVELS` lists those, and both Google models apply them
+    # by the client's transport.
     # https://ai.google.dev/gemini-api/docs/thinking
     ('gemini-3.1-flash-lite-image', frozenset(('MINIMAL', 'HIGH'))),
+    # Both APIs 400 `LOW`: the Gemini API verified live 2026-12-07, Vertex `global` 2026-12-08.
+    ('gemini-nano-banana-3', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
     ('gemini-3.7-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
     ('gemini-3.8-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
     ('gemini-3.1-pro-preview', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
@@ -225,21 +276,101 @@ _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] =
     # minimal. Use low, medium, or high." Verified live 2026-10-13 against the Gemini API and Vertex `global`:
     # `LOW`, `MEDIUM` and `HIGH` are accepted, `MINIMAL` returns 400.
     ('gemini-4-argon', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
+    # Not probed live. Both thinking tables list `low`, `medium` and `high` for Gemini 4 Carbon:
+    # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
+    # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
+    ('gemini-4-carbon', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
+    # Verified live 2026-11-12 against the Gemini API: `LOW`, `MEDIUM`, `HIGH` and `XHIGH` are accepted, `MINIMAL`
+    # returns 400 `Thinking level MINIMAL is not supported for this model`. Vertex is not probed; both thinking tables
+    # list `low`, `medium`, `high` and `xhigh` for Gemini 4 Hydrogen:
+    # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
+    # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
+    ('gemini-4-hydrogen', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+    # Both APIs reject `MINIMAL` and accept `LOW` through `XHIGH`: the Gemini API 400s `Thinking level MINIMAL is not
+    # supported for this model` (verified live 2026-11-18 on GenerateContent and 2026-11-19 on `/interactions`), and
+    # Vertex 400s `Thinking level is unsupported: THINKING_LEVEL_MINIMAL` (verified live 2026-11-27 through the
+    # Gateway's Google Cloud route, which accepted `LOW` and `XHIGH`). Both thinking tables list `low`, `medium`,
+    # `high` and `xhigh` for Gemini 4 Neon:
+    # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
+    # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
+    ('gemini-4-neon', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+    # Verified live 2026-11-15 against the Gemini API on `gemma-4-31b-it` and `gemma-4-26b-a4b-it`: `MINIMAL` and
+    # `HIGH` are accepted, `LOW`, `MEDIUM` and `XHIGH` return 400 `Thinking level is not supported for this model`.
+    ('gemma-4', frozenset(('MINIMAL', 'HIGH'))),
 )
 """Model name prefixes mapped to their documented thinking levels."""
 
 _REALTIME_MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] = (
     # Verified live 2026-09-16 against the Gemini Developer API: `gemini-3.8-live-extended-thinking`
     # answers `1007 Thinking level MINIMAL is not supported for this model` and accepts the other
-    # three. Live models not listed here take the full scale.
+    # three. Live models not listed here take the default `GOOGLE_THINKING_LEVELS`.
     ('gemini-3.8-live-extended-thinking', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
 )
 """Live model name prefixes mapped to the thinking levels they accept."""
 
 
+_NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
+"""Image models whose ids don't say `image`.
+
+Like the `*-image` models, they take no function tools: Google's model pages mark function calling and structured
+outputs not supported. Unlike them, they think by default and read video input (verified live 2026-12-08 on the Gemini
+API and Vertex `global`).
+"""
+
+
+_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS = ('gemini-3.5-flash-lite', 'gemini-3.6', 'gemini-3.7', 'gemini-3.8', 'gemini-4')
+"""The models Google Cloud rejects `presence_penalty` and `frequency_penalty` for (verified live 2026-11-04).
+
+They answer `Penalty is not enabled for this model`, as do the Gemini 3 image models. The Gemini API answers that for
+every model. Other models, including ones this doesn't recognize, like a tuned model's endpoint, keep sending them.
+"""
+
+
+def _google_cloud_supports_penalties(model_name: str) -> bool:
+    """Whether Google Cloud accepts penalties for the model; apart from `google_model_profile` to keep it simple enough."""
+    if model_name.startswith(_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS):
+        return False
+    # Verified live 2026-12-08 on Vertex `global`: `Penalty is not enabled for this model`.
+    if model_name.startswith(_NANO_BANANA_MODELS):
+        return False
+    return not ('image' in model_name and model_name.startswith('gemini-3'))
+
+
+_GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif', 'image/avif', 'image/bmp'}
+"""Images Gemini reads, as checked live on the Gemini API and Vertex AI (2026-11-04).
+
+HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the Gemini
+API rejects it; `_with_google_cloud_media_types` adds it back for Vertex AI, which reads it.
+"""
+
+_OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
+    {
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/msword',
+        'application/vnd.ms-excel',
+    }
+)
+
+
+def _thinks_by_default(
+    model_name: str, *, supports_thinking: bool, thinking_always_enabled: bool, is_gemma: bool, is_image_model: bool
+) -> bool:
+    """Whether a model thinks when the request doesn't configure thinking.
+
+    Verified live 2026-10-22 against the Gemini API, by the thinking tokens a request without `thinking_config`
+    reports: Gemini 2.5 Flash and Pro, Gemini 3 Flash, Gemini 3.5 Flash and Gemini 3 Pro Image think, while the
+    Flash-Lite and Flash Image models don't. Whether Gemma 4 thinks by default depends on the host, so it's left out.
+    """
+    if thinking_always_enabled:
+        return True
+    return supports_thinking and not is_gemma and not is_image_model and 'flash-lite' not in model_name
+
+
 def google_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model."""
     is_image_model = 'image' in model_name
+    is_nano_banana = model_name.startswith(_NANO_BANANA_MODELS)
 
     # Older models (Gemini 2.5, Gemini 2.0, Gemini 1.x) or non-Gemini models (Gemma)
     is_gemini_2_5 = 'gemini-2.5' in model_name
@@ -249,12 +380,17 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
     is_older_gemini = is_gemini_2_5 or is_pre_gemini_2_5
     is_gemma = 'gemma' in model_name
 
-    # Thinking support: Gemini 3+ defaults to thinking enabled with thinking_level.
-    # Older models: Gemini 2.5 uses thinking_budget; Gemini 2.0, 1.x, and Gemma do not support thinking.
+    # Thinking support: Gemini 3+ and Gemma 4 use thinking_level; whether Gemma 4 thinks by default depends on
+    # the host. Gemma 4 rejects any `thinking_budget` on the Gemini API (`Thinking budget is not supported for this
+    # model`, verified live 2026-11-15).
+    # Older models: Gemini 2.5 uses thinking_budget; Gemini 2.0, 1.x, and Gemma up to 3 do not support thinking.
     # `gemini-2.5-flash-image` doesn't think either: verified live 2026-10-23, the Gemini API 400s any thinking
     # config with `Thinking is not enabled for this model`, and Vertex rejects `include_thoughts` and any nonzero
     # budget with `thinking is not supported by this model`.
-    if is_gemma or is_pre_gemini_2_5 or 'gemini-2.5-flash-image' in model_name:
+    # `gemma4` is Ollama's spelling. `_MODEL_THINKING_LEVELS` lists only `gemma-4`: its level sets matter only to
+    # `GoogleModel`, and the Gemini API names the model `gemma-4-*`.
+    is_gemma_4 = model_name.startswith(('gemma-4', 'gemma4'))
+    if (is_gemma and not is_gemma_4) or is_pre_gemini_2_5 or 'gemini-2.5-flash-image' in model_name:
         supports_thinking = False
         google_supports_thinking_level = False
     elif is_gemini_2_5:
@@ -268,11 +404,18 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
     is_modern_gemini = not is_older_gemini and not is_gemma
 
     # `VALIDATED` function-calling mode is available on thinking-capable Gemini models (2.5 and newer);
-    # image models don't support function tools, so leave it off there.
-    supports_strict_tool_definition = supports_thinking and not is_image_model
+    # image models don't support function tools, so leave it off there. Gemma 4 is not verified on it.
+    supports_strict_tool_definition = supports_thinking and not is_image_model and not is_gemma
     # Pro models have always-on thinking: Gemini 2.5 Pro rejects budget=0, Gemini 3+ Pro rejects MINIMAL
     is_pro = 'pro' in model_name and 'flash' not in model_name
     thinking_always_enabled = supports_thinking and is_pro
+    thinking_enabled_by_default = _thinks_by_default(
+        model_name,
+        supports_thinking=supports_thinking,
+        thinking_always_enabled=thinking_always_enabled,
+        is_gemma=is_gemma,
+        is_image_model=is_image_model,
+    )
     thinking_levels = next(
         (levels for prefix, levels in _MODEL_THINKING_LEVELS if model_name.startswith(prefix)),
         None,
@@ -282,14 +425,15 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
     # user-set TTL, which isn't a model-family fact. https://ai.google.dev/gemini-api/docs/caching
     profile = GoogleModelProfile(
         json_schema_transformer=GoogleJsonSchemaTransformer,
-        supports_image_output=is_image_model,
-        supports_json_schema_output=is_modern_gemini or not is_image_model,
-        supports_json_object_output=is_modern_gemini or not is_image_model,
-        supports_tools=not is_image_model,
-        supports_tool_return_schema=not is_image_model,
+        supports_image_output=is_image_model or is_nano_banana,
+        supports_json_schema_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
+        supports_json_object_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
+        supports_tools=not (is_image_model or is_nano_banana),
+        supports_tool_return_schema=not (is_image_model or is_nano_banana),
         supports_video_input=not is_image_model,
         supports_thinking=supports_thinking,
         thinking_always_enabled=thinking_always_enabled,
+        thinking_enabled_by_default=thinking_enabled_by_default,
         google_supports_tool_combination=is_modern_gemini,
         google_supports_server_side_tool_invocations=is_modern_gemini,
         google_supported_mime_types_in_tool_returns=_GOOGLE_NATIVE_TOOL_RETURN_MIME_TYPES if is_modern_gemini else (),
@@ -297,9 +441,46 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
         google_supports_minimal_thinking_level=thinking_levels is None or 'MINIMAL' in thinking_levels,
         google_supports_strict_tool_definition=supports_strict_tool_definition,
         google_web_search_billed_per_prompt=is_older_gemini,
+        google_supports_penalties=_google_cloud_supports_penalties(model_name),
+        google_supports_computer_use=model_name.startswith(_COMPUTER_USE_MODEL_PREFIXES),
     )
     if thinking_levels is not None:
         profile['google_thinking_levels'] = thinking_levels
+    _set_gemini_file_input(profile, is_gemma=is_gemma, is_gemini_2_5=is_gemini_2_5)
+    return profile
+
+
+def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
+    """`profile` with the image media types Vertex AI reads beyond the Gemini API: TIFF (checked live, 2026-11-04)."""
+    if (image_media_types := profile.get('supported_image_media_types')) is None:
+        return profile
+    return merge_profile(profile, ModelProfile(supported_image_media_types=image_media_types | {'image/tiff'}))
+
+
+def google_cloud_model_profile(model_name: str) -> ModelProfile | None:
+    """Get the model profile for a Google model served by Vertex AI."""
+    profile = google_model_profile(model_name)
+    return None if profile is None else _with_google_cloud_media_types(profile)
+
+
+def _set_gemini_file_input(profile: ModelProfile, *, is_gemma: bool, is_gemini_2_5: bool) -> None:
+    if not is_gemma:
+        profile['supported_image_media_types'] = _GEMINI_IMAGE_MEDIA_TYPES
+    if is_gemini_2_5:
+        # Gemini 2.5 answers Word and Excel files with a 500 on the Gemini API and Vertex AI alike, where
+        # Gemini 3 reads them (checked live 2026-11-04).
+        profile['supported_document_media_types'] = KNOWN_DOCUMENT_MEDIA_TYPES - _OFFICE_DOCUMENT_MEDIA_TYPES
+
+
+def google_interactions_model_profile(model_name: str) -> GoogleModelProfile:
+    """Profile overrides for Google's Interactions API, independent of GenerateContent."""
+    profile = GoogleModelProfile(supports_tool_return_schema=False)
+    model_name = model_name.rsplit('/', 1)[-1]
+    mime_types = next(
+        (types for prefix, types in _INTERACTIONS_TOOL_RETURN_MIME_TYPES if model_name.startswith(prefix)), None
+    )
+    if mime_types is not None:
+        profile['google_supported_mime_types_in_tool_returns'] = mime_types
     return profile
 
 
@@ -331,6 +512,53 @@ def _realtime_async_tool_call_mode(
     return 'never'
 
 
+_GEMINI_4_LIVE_PROFILE: GoogleRealtimeModelProfile = {
+    # Verified live 2026-12-03 against the Gemini Developer API: `gemini-4-live` accepts `MINIMAL`, `LOW`, `MEDIUM`
+    # and `HIGH`, and answers `1007 Thinking level XHIGH is not supported for this model.` to the rest. But `LOW`
+    # and above switch it into background reasoning like `gemini-3.8-live-extended-thinking`, which rejects
+    # `BLOCKING` declarations and function response scheduling (`1007 BLOCKING function calls are not supported
+    # for this model`, `1007 Function response scheduling is not supported for this model`), and a profile can't
+    # follow a session's level. So the unified `thinking` setting only goes to `MINIMAL`, the fast mode this
+    # profile describes (no level at all is the same mode); a session that wants the others sets
+    # `google_thinking_config` and corrects the profile to match.
+    'google_thinking_levels': frozenset(('MINIMAL',)),
+    # It rejects every `thinking_budget`, `0` (the shape `thinking=False` maps to) included: `1007 Thinking budget
+    # is not supported for this model. Use thinking level instead.` So `thinking=False` snaps to `MINIMAL`, the
+    # cheapest level, as it does for a model that requires one. Nothing requires one: no level and `MINIMAL`
+    # both connect and answer fast.
+    'google_thinking_always_enabled': True,
+    # `Behavior.NON_BLOCKING` is honored and an unset behavior defaults to it, as on `gemini-3.8-live`: a
+    # declaration with either completes the turn alongside the call (0.4s), while `BLOCKING` holds the turn
+    # until the result lands. `LOW` and above reject `BLOCKING`, which is why this is the fast mode's profile.
+    'async_tool_call_mode': 'optional',
+    'google_async_tool_calls_by_default': True,
+    # `INTERRUPT` (and `WHEN_IDLE` and `SILENT`) are accepted at `MINIMAL`, which is what a session sends, but not
+    # at `LOW` and above (`1007 Function response scheduling is not supported for this model`).
+    'google_supports_async_tool_call_scheduling': True,
+    # Text sent once a long reply's first audio arrived cut it off (`interrupted`, `turn_complete`) 3 times in 3,
+    # and speech did too, 2 in 2, with `voice_activity` first.
+    'google_input_cuts_off_reply': True,
+    # `enable_affective_dialog` is refused on `v1beta` and `v1alpha`: `1007 Request contains an invalid argument`.
+    'google_supports_affective_dialog': False,
+    # PNG, JPEG, WebP and text in `FunctionResponse.parts` are read, a solid-color image or a secret word 2 times
+    # in 2 each, while a PDF closes the session with `1007 Request contains an invalid argument`.
+    'google_supported_mime_types_in_tool_returns': ('image/png', 'image/jpeg', 'image/webp', 'text/plain'),
+    # Seeded function calls and results are recalled 3 times in 3 on a fresh session and 2 in 2 after a
+    # session-resumption re-dial. A seeded audio clip isn't heard, though: asked "What is my name?" after a
+    # spoken "my name is Alice", it said it didn't know 3 times in 3, so `supports_seeding_audio` stays off.
+    'google_supports_seeding_function_parts': True,
+    # A typed question sent right after an image answered that it couldn't see one (or invented a fruit) 3 times in
+    # 3, though one sent 1.5 seconds later saw it 3 times in 3, so it needs the image again like the other models.
+    'google_text_turns_see_video_frames': False,
+}
+"""The `gemini-4-live` flags, each verified live 2026-12-03, for the fast mode (no thinking level, or `MINIMAL`).
+
+The rest of its profile is the fallback's, which already matches: search grounding only (code execution and URL
+context answer `1007 ... tool is not supported for this model`) and no `TEXT` response modality (`1007 The
+requested combination of response modalities (TEXT) is not supported by the model`).
+"""
+
+
 def google_realtime_model_profile(model_name: str) -> RealtimeModelProfile:
     """Get the realtime model profile for a Gemini Live model."""
     # `models/gemini-3.8-live` is as valid an id as the bare spelling — `google-genai` passes a
@@ -341,6 +569,9 @@ def google_realtime_model_profile(model_name: str) -> RealtimeModelProfile:
     # A prefix match like every other id check here, so a dated or `-preview` snapshot of the model
     # gets the same flags: an exact match would send such a snapshot a thinking level it rejects.
     is_3_8_live = model_name.startswith('gemini-3.8-live') and not is_extended_thinking
+    # `gemini-4-live` and its dated or `-preview` snapshots, but not `gemini-4-live-translate`: Live Translate is a
+    # separate product (speech-to-speech translation) that keeps the fallback profile.
+    is_4_live = model_name.startswith('gemini-4-live') and not model_name.startswith('gemini-4-live-translate')
     # Vertex's half-cascade Live model (plus its pinned `-NNN`/`@` versions), which differs from the
     # native-audio ones in a few ways below.
     is_half_cascade = re.fullmatch(r'gemini-live-2\.5-flash(?:-\d{3}|@.+)?', model_name) is not None
@@ -469,6 +700,8 @@ def google_realtime_model_profile(model_name: str) -> RealtimeModelProfile:
     profile['google_text_turns_see_video_frames'] = not model_name.startswith(
         _REALTIME_MODELS_MISSING_VIDEO_IN_TEXT_TURNS
     )
+    if is_4_live:
+        profile.update(_GEMINI_4_LIVE_PROFILE)
     return profile
 
 

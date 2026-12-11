@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -13,8 +13,10 @@ import pydantic_core
 from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
-from ._deferred import filter_deferred_results
+from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._instrumentation import record_denied_tool_call
 from ._output import (
+    ObjectOutputProcessor,
     OutputSchema,
     OutputToolset,
     build_retried_tool_return,
@@ -22,7 +24,9 @@ from ._output import (
     run_output_process_hooks,
     run_output_validate_hooks,
 )
-from ._run_context import AgentDepsT, RunContext
+from ._parts_manager import tool_def_ui_visibility
+from ._run_context import AgentDepsT, RunContext, set_current_run_context
+from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -35,6 +39,7 @@ from .exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from .in_flight import external_waits_apply_on_end
 from .messages import (
     _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ToolCallPart,
@@ -73,30 +78,34 @@ def _check_tool_kinds(tools: Mapping[str, ToolsetTool[Any]]) -> None:
     stored by durable execution still loads after the module defining its kind is gone.
     """
     for tool in tools.values():
-        tool_def = tool.tool_def
-        kind_id = tool_def.tool_kind
-        if kind_id is None:
-            continue
-        kind = _TOOL_KINDS.get(kind_id)
-        if kind is None:
+        _check_tool_definition_kind(tool.tool_def)
+
+
+def _check_tool_definition_kind(tool_def: ToolDefinition) -> None:
+    """Refuse one tool's `tool_kind` the way `_check_tool_kinds` describes."""
+    kind_id = tool_def.tool_kind
+    if kind_id is None:
+        return
+    kind = _TOOL_KINDS.get(kind_id)
+    if kind is None:
+        raise UserError(
+            f'Tool {tool_def.name!r} declares `tool_kind={kind_id!r}`, which is not a defined `ToolKind`. '
+            'Import the module that defines the kind before running the agent.'
+        )
+    if kind.args is not None:
+        problems = _shape_mismatch(kind.args, pydantic_core.to_json(tool_def.parameters_json_schema), 'args')
+        if problems:
             raise UserError(
-                f'Tool {tool_def.name!r} declares `tool_kind={kind_id!r}`, which is not a defined `ToolKind`. '
-                'Import the module that defines the kind before running the agent.'
+                f"Tool {tool_def.name!r} declares `tool_kind={kind_id!r}`, but its parameters don't fit the "
+                f'arguments the kind declares ({_shape_name(kind.args)}): {"; ".join(problems)}.'
             )
-        if kind.args is not None:
-            problems = _shape_mismatch(kind.args, pydantic_core.to_json(tool_def.parameters_json_schema), 'args')
-            if problems:
-                raise UserError(
-                    f"Tool {tool_def.name!r} declares `tool_kind={kind_id!r}`, but its parameters don't fit the "
-                    f'arguments the kind declares ({_shape_name(kind.args)}): {"; ".join(problems)}.'
-                )
-        if kind.content is not None and tool_def.return_schema:
-            problems = _shape_mismatch(kind.content, pydantic_core.to_json(tool_def.return_schema), 'content')
-            if problems:
-                raise UserError(
-                    f"Tool {tool_def.name!r} declares `tool_kind={kind_id!r}`, but its return type doesn't fit the "
-                    f'content the kind declares ({_shape_name(kind.content)}): {"; ".join(problems)}.'
-                )
+    if kind.content is not None and tool_def.return_schema:
+        problems = _shape_mismatch(kind.content, pydantic_core.to_json(tool_def.return_schema), 'content')
+        if problems:
+            raise UserError(
+                f"Tool {tool_def.name!r} declares `tool_kind={kind_id!r}`, but its return type doesn't fit the "
+                f'content the kind declares ({_shape_name(kind.content)}): {"; ".join(problems)}.'
+            )
 
 
 def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
@@ -111,6 +120,16 @@ def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[st
     it names staying, so the rule given up is the other one: a tool can stay beside a tool it names. The
     result is deterministic from toolset order.
     """
+    suppliers = _suppliers_of_named_kinds(tools)
+    if not suppliers:
+        return tools
+    stays = _decide_which_tools_stay(list(tools), suppliers)
+    _restore_tools_without_a_replacement(stays, suppliers)
+    return {name: tool for name, tool in tools.items() if stays[name]}
+
+
+def _suppliers_of_named_kinds(tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> dict[str, list[str]]:
+    """Map each tool whose `unless_tool_kind` names another tool's kind to those other tools, in toolset order."""
     names_by_kind: dict[str, list[str]] = {}
     for name, tool in tools.items():
         if (kind := tool.tool_def.tool_kind) is not None:
@@ -121,21 +140,15 @@ def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[st
         if (unless_kind := tool.tool_def.unless_tool_kind) is not None:
             if others := [other for other in names_by_kind.get(unless_kind, ()) if other != name]:
                 suppliers[name] = others
-    if not suppliers:
-        return tools
+    return suppliers
 
-    stays: dict[str, bool] = {name: True for name in tools if name not in suppliers}
-    undecided = [name for name in tools if name in suppliers]
+
+def _decide_which_tools_stay(names: list[str], suppliers: Mapping[str, list[str]]) -> dict[str, bool]:
+    """Decide whether each tool stays, pinning the first tool on a cycle whenever no undecided tool can be decided."""
+    stays: dict[str, bool] = {name: True for name in names if name not in suppliers}
+    undecided = [name for name in names if name in suppliers]
     while undecided:
-        progressed = False
-        for name in undecided:
-            if any(stays.get(other) is True for other in suppliers[name]):
-                stays[name] = False
-                progressed = True
-            elif all(stays.get(other) is False for other in suppliers[name]):
-                stays[name] = True
-                progressed = True
-        if not progressed:
+        if not _decide_settled_tools(undecided, suppliers, stays):
             pinned = _first_on_a_cycle(undecided, suppliers)
             stays[pinned] = True
             # The pinned tool wins against every tool whose kind it names, so none can be kept beside it later,
@@ -143,8 +156,20 @@ def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[st
             for other in suppliers[pinned]:
                 stays.setdefault(other, False)
         undecided = [name for name in undecided if name not in stays]
-    _restore_tools_without_a_replacement(stays, suppliers)
-    return {name: tool for name, tool in tools.items() if stays[name]}
+    return stays
+
+
+def _decide_settled_tools(undecided: list[str], suppliers: Mapping[str, list[str]], stays: dict[str, bool]) -> bool:
+    """Decide, in order, each undecided tool its suppliers already settle; whether any was decided."""
+    progressed = False
+    for name in undecided:
+        if any(stays.get(other) is True for other in suppliers[name]):
+            stays[name] = False
+            progressed = True
+        elif all(stays.get(other) is False for other in suppliers[name]):
+            stays[name] = True
+            progressed = True
+    return progressed
 
 
 def _restore_tools_without_a_replacement(stays: dict[str, bool], suppliers: Mapping[str, list[str]]) -> None:
@@ -173,16 +198,23 @@ def _first_on_a_cycle(undecided: list[str], suppliers: Mapping[str, list[str]]) 
     """
     pending = set(undecided)
     for name in undecided:
-        seen: set[str] = set()
-        stack = [other for other in suppliers[name] if other in pending]
-        while stack:
-            other = stack.pop()
-            if other == name:
-                return name
-            if other not in seen:
-                seen.add(other)
-                stack.extend(supplier for supplier in suppliers[other] if supplier in pending)
+        if _leads_back_to_itself(name, suppliers, pending):
+            return name
     raise AssertionError('a stalled resolution always contains a cycle')  # pragma: no cover
+
+
+def _leads_back_to_itself(name: str, suppliers: Mapping[str, list[str]], pending: set[str]) -> bool:
+    """Whether following the suppliers in `pending` from `name` reaches `name` again."""
+    seen: set[str] = set()
+    stack = [other for other in suppliers[name] if other in pending]
+    while stack:
+        other = stack.pop()
+        if other == name:
+            return True
+        if other not in seen:
+            seen.add(other)
+            stack.extend(supplier for supplier in suppliers[other] if supplier in pending)
+    return False
 
 
 @lru_cache(maxsize=256)
@@ -198,9 +230,7 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
     declared = pydantic.TypeAdapter(shape).json_schema()
     schema: dict[str, Any] = pydantic_core.from_json(json_schema)
     if payload == 'content':
-        ref = schema.get('$ref')
-        if isinstance(ref, str) and ref.startswith('#/$defs/'):
-            schema = schema.get('$defs', {}).get(ref.removeprefix('#/$defs/'), schema)
+        schema = _resolve_top_level_ref(schema)
         expected, actual = _json_types(declared), _json_types(schema)
         if expected and actual and expected.isdisjoint(actual):
             return (f'it returns {"/".join(sorted(actual))}, not {"/".join(sorted(expected))}',)
@@ -210,6 +240,30 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
     required: list[str] = schema.get('required') or []
     field = 'parameter' if payload == 'args' else 'field'
     owner = 'its' if payload == 'args' else "its return value's"
+    return (
+        *_required_field_problems(declared, properties, required, payload, field=field, owner=owner),
+        *_field_type_problems(declared, properties, field=field, owner=owner),
+    )
+
+
+def _resolve_top_level_ref(schema: dict[str, Any]) -> dict[str, Any]:
+    """The `$defs` entry a schema's top-level `$ref` points at, or the schema itself."""
+    ref = schema.get('$ref')
+    if isinstance(ref, str) and ref.startswith('#/$defs/'):
+        return schema.get('$defs', {}).get(ref.removeprefix('#/$defs/'), schema)
+    return schema
+
+
+def _required_field_problems(
+    declared: dict[str, Any],
+    properties: dict[str, Any],
+    required: list[str],
+    payload: Literal['args', 'content'],
+    *,
+    field: str,
+    owner: str,
+) -> list[str]:
+    """Each field the declared shape requires that the tool's schema lacks or doesn't require."""
     problems: list[str] = []
     for name in declared.get('required', []):
         if name not in properties:
@@ -218,6 +272,12 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
             )
         elif name not in required:
             problems.append(f'{owner} {name!r} {field} is not required')
+    return problems
+
+
+def _field_type_problems(declared: dict[str, Any], properties: dict[str, Any], *, field: str, owner: str) -> list[str]:
+    """Each field both schemas type whose JSON types don't overlap."""
+    problems: list[str] = []
     for name, declared_property in declared.get('properties', {}).items():
         if name in properties:
             expected, actual = _json_types(declared_property), _json_types(properties[name])
@@ -225,7 +285,7 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
                 problems.append(
                     f'{owner} {name!r} {field} is of type {"/".join(sorted(actual))}, not {"/".join(sorted(expected))}'
                 )
-    return tuple(problems)
+    return problems
 
 
 def _json_types(property_schema: dict[str, Any]) -> set[str]:
@@ -242,6 +302,38 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     if 'number' in types:
         types.add('integer')
     return types
+
+
+def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
+    """Copy the dicts, lists and tuples in tool call arguments, so a tool stage can work on its own copy of them.
+
+    Other values are kept as they are: validated arguments can hold objects that can't be copied, or whose
+    identity matters to the tool, such as a client resolved by a validator.
+    """
+    memo = {} if memo is None else memo
+    pending: list[Any] = []
+
+    def copied(item: Any) -> Any:
+        # Exact classes only; comparing `cls` rather than narrowing `item` keeps it typed as `Any`.
+        cls = item.__class__
+        if cls not in (dict, list, tuple):
+            return item
+        if id(item) in memo:
+            return memo[id(item)]
+        if cls is tuple:
+            # A tuple that contains itself through a list or dict is copied again while its items are: keep that copy.
+            return memo.setdefault(id(item), tuple(_copy_args(v, memo=memo) for v in item))
+        memo[id(item)] = shallow = item.copy()
+        pending.append(shallow)
+        return shallow
+
+    result = copied(value)
+    # A loop rather than recursion, as the model decides how deeply dicts and lists are nested.
+    while pending:
+        container = pending.pop()
+        for key in container.keys() if container.__class__ is dict else range(len(container)):
+            container[key] = copied(container[key])
+    return result
 
 
 @dataclass
@@ -394,6 +486,8 @@ class ToolManager(Generic[AgentDepsT]):
 
     `None` before the manager has been prepared for a run step.
     """
+    _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
+    """Optional limiter shared by tool calls made by this agent."""
 
     @classmethod
     @contextmanager
@@ -467,6 +561,7 @@ class ToolManager(Generic[AgentDepsT]):
             # under-count the retries the next step's carry-over derives from them.
             failed_tools=self.failed_tools if same_step else set[str](),
             succeeded_tools=self.succeeded_tools if same_step else set[str](),
+            _tool_concurrency_limiter=self._tool_concurrency_limiter,
         )
         # Make the prepared ToolManager accessible from RunContext so that
         # wrapper toolsets (e.g. CodeModeToolset) can dispatch tool calls
@@ -499,6 +594,16 @@ class ToolManager(Generic[AgentDepsT]):
         run into serial execution.
         """
         return _parallel_execution_mode_ctx_var.get()
+
+    def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:
+        """Hold one of the run's `max_tool_concurrency` slots for a tool call while the returned context is open.
+
+        Every executor of the run's tool calls (the agent graph and a realtime session) enters it around each call.
+        The limiter sees the call as `tool:<tool_name>`, or `tool:unknown` for a name the model made up, so a waiting
+        span never carries arbitrary model output. Without a limit, the context does nothing.
+        """
+        source = f'tool:{tool_name}' if self.get_tool_def(tool_name) is not None else 'tool:unknown'
+        return get_concurrency_context(self._tool_concurrency_limiter, source)
 
     def is_sequential(self, call: ToolCallPart) -> bool:
         """Whether a tool call must run as a barrier (`sequential=True`), executing alone.
@@ -552,7 +657,12 @@ class ToolManager(Generic[AgentDepsT]):
         return _record_attempt(
             ToolRetryError(
                 build_retried_tool_return(
-                    error, tool_name=name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind, cause=cause
+                    error,
+                    tool_name=name,
+                    tool_call_id=call.tool_call_id,
+                    tool_kind=call.tool_kind,
+                    ui_visibility=call.ui_visibility,
+                    cause=cause,
                 )
             ),
             attempt=attempt,
@@ -567,6 +677,7 @@ class ToolManager(Generic[AgentDepsT]):
             content=error.message,
             tool_call_id=call.tool_call_id,
             tool_kind=call.tool_kind,
+            ui_visibility=call.ui_visibility,
             outcome='failed',
         )
         return ToolFailedError(m)
@@ -596,6 +707,8 @@ class ToolManager(Generic[AgentDepsT]):
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
+            _answered_by=None,
             partial_output=allow_partial,
         )
 
@@ -627,7 +740,7 @@ class ToolManager(Generic[AgentDepsT]):
             )
         else:
             args_dict = validator.validate_python(
-                raw_args or {}, allow_partial=pyd_allow_partial, context=ctx.validation_context
+                _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
 
         if tool.args_validator_func is not None:
@@ -663,39 +776,9 @@ class ToolManager(Generic[AgentDepsT]):
             async def lifecycle(args: str | dict[str, Any]) -> dict[str, Any]:
                 nonlocal handler_validated_args
                 handler_validated_args = None
-
-                try:
-                    raw_args = await cap.before_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
-                except (CallDeferred, ApprovalRequired) as e:
-                    raise _validate_hook_deferral_error('before_tool_validate', e) from e
-
-                deferral: _ValidationDeferral | None = None
-                try:
-                    validated_args = await self._validate_tool_args(
-                        call, tool, ctx, allow_partial=allow_partial, args_override=raw_args
-                    )
-                except _ValidationDeferral as e:
-                    # Hold validator deferrals until the policy gate has accepted the validated args.
-                    deferral = e
-                    validated_args = e.validated_args
-                except (ValidationError, ModelRetry) as e:
-                    try:
-                        validated_args = await cap.on_tool_validate_error(
-                            ctx, call=call, tool_def=tool_def, args=raw_args, error=e
-                        )
-                    except (CallDeferred, ApprovalRequired) as hook_deferral:
-                        raise _validate_hook_deferral_error('on_tool_validate_error', hook_deferral) from hook_deferral
-
-                try:
-                    validated_args = await cap.after_tool_validate(
-                        ctx, call=call, tool_def=tool_def, args=validated_args
-                    )
-                except (CallDeferred, ApprovalRequired) as e:
-                    raise _ValidationDeferral(e, validated_args) from e
-
-                if deferral is not None:
-                    raise _ValidationDeferral(deferral.deferral, validated_args) from deferral
-
+                validated_args = await self._run_validation_lifecycle(
+                    cap, ctx, call, tool, args, allow_partial=allow_partial
+                )
                 # A wrap deferral is valid only after its most recent handler call completed.
                 handler_validated_args = validated_args
                 return validated_args
@@ -705,7 +788,7 @@ class ToolManager(Generic[AgentDepsT]):
                     ctx,
                     call=call,
                     tool_def=tool_def,
-                    args=call.args if call.args is not None else {},
+                    args=_copy_args(call.args if call.args is not None else {}),
                     handler=lifecycle,
                 )
             except (CallDeferred, ApprovalRequired) as e:
@@ -723,6 +806,49 @@ class ToolManager(Generic[AgentDepsT]):
 
         return validated_args
 
+    async def _run_validation_lifecycle(
+        self,
+        cap: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        call: ToolCallPart,
+        tool: ToolsetTool[AgentDepsT],
+        args: str | dict[str, Any],
+        *,
+        allow_partial: bool,
+    ) -> dict[str, Any]:
+        """Run `before_tool_validate`, validation with `on_tool_validate_error`, then `after_tool_validate`."""
+        tool_def = tool.tool_def
+        try:
+            raw_args = await cap.before_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
+        except (CallDeferred, ApprovalRequired) as e:
+            raise _validate_hook_deferral_error('before_tool_validate', e) from e
+
+        deferral: _ValidationDeferral | None = None
+        try:
+            validated_args = await self._validate_tool_args(
+                call, tool, ctx, allow_partial=allow_partial, args_override=raw_args
+            )
+        except _ValidationDeferral as e:
+            # Hold validator deferrals until the policy gate has accepted the validated args.
+            deferral = e
+            validated_args = e.validated_args
+        except (ValidationError, ModelRetry) as e:
+            try:
+                validated_args = await cap.on_tool_validate_error(
+                    ctx, call=call, tool_def=tool_def, args=raw_args, error=e
+                )
+            except (CallDeferred, ApprovalRequired) as hook_deferral:
+                raise _validate_hook_deferral_error('on_tool_validate_error', hook_deferral) from hook_deferral
+
+        try:
+            validated_args = await cap.after_tool_validate(ctx, call=call, tool_def=tool_def, args=validated_args)
+        except (CallDeferred, ApprovalRequired) as e:
+            raise _ValidationDeferral(e, validated_args) from e
+
+        if deferral is not None:
+            raise _ValidationDeferral(deferral.deferral, validated_args) from deferral
+        return validated_args
+
     async def _run_execute_hooks(
         self,
         validated: ValidatedToolCall[AgentDepsT],
@@ -738,6 +864,9 @@ class ToolManager(Generic[AgentDepsT]):
         call = validated.call
         ctx = validated.ctx
 
+        # Execution works on its own copy of the validated arguments.
+        args = _copy_args(validated.validated_args)
+
         async def do_execute(args: dict[str, Any]) -> Any:
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
@@ -751,22 +880,11 @@ class ToolManager(Generic[AgentDepsT]):
             tool_def = validated.tool.tool_def
 
             async def lifecycle(args: dict[str, Any]) -> Any:
-                args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
-
-                try:
-                    tool_result = await do_execute(args)
-                except (SkipToolExecution, CallDeferred, ApprovalRequired, ToolRetryError, ToolFailedError):
-                    raise  # Control flow, not errors
-                except (ToolFailed, ModelRetry):
-                    raise  # Propagate to outer handler
-                except Exception as e:
-                    tool_result = await cap.on_tool_execute_error(ctx, call=call, tool_def=tool_def, args=args, error=e)
-
-                return await cap.after_tool_execute(ctx, call=call, tool_def=tool_def, args=args, result=tool_result)
+                return await self._run_execution_lifecycle(cap, ctx, call, tool_def, args, do_execute)
 
             try:
                 tool_result = await cap.wrap_tool_execute(
-                    ctx, call=call, tool_def=tool_def, args=validated.validated_args, handler=lifecycle
+                    ctx, call=call, tool_def=tool_def, args=args, handler=lifecycle
                 )
             except (ValidationError, ModelRetry) as e:
                 # Hook raised ValidationError or ModelRetry (e.g. before/after_tool_execute
@@ -784,25 +902,53 @@ class ToolManager(Generic[AgentDepsT]):
                     raise
                 raise self._wrap_error_as_failed(call.tool_name, call, e) from e
         else:
-            tool_result = await do_execute(validated.validated_args)
+            tool_result = await do_execute(args)
 
         return tool_result
 
-    def _with_tool_kind(self, call: ToolCallPart) -> ToolCallPart:
-        """Give a call its tool's `tool_kind` when it lacks one, promoted to the typed part registered for it.
+    async def _run_execution_lifecycle(
+        self,
+        cap: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        execute: Callable[[dict[str, Any]], Awaitable[Any]],
+    ) -> Any:
+        """Run `before_tool_execute`, execution with `on_tool_execute_error`, then `after_tool_execute`."""
+        args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
-        Calls the model issues are promoted from the same `ToolDefinition.tool_kind` before they get here;
-        this covers calls a dispatcher builds itself, like code mode's sandboxed calls, so hooks and
-        deferred-call handlers see the same typed part however the tool was called.
+        try:
+            tool_result = await execute(args)
+        except (SkipToolExecution, CallDeferred, ApprovalRequired, ToolRetryError, ToolFailedError):
+            raise  # Control flow, not errors
+        except (ToolFailed, ModelRetry):
+            raise  # Propagate to outer handler
+        except Exception as e:
+            tool_result = await cap.on_tool_execute_error(ctx, call=call, tool_def=tool_def, args=args, error=e)
+
+        return await cap.after_tool_execute(ctx, call=call, tool_def=tool_def, args=args, result=tool_result)
+
+    def _with_tool_kind_and_visibility(self, call: ToolCallPart, *, approved: bool) -> ToolCallPart:
+        """Give a call its tool's `tool_kind` and `ui_visibility` when it lacks them, promoted to the typed part registered for it.
+
+        Calls the model issues are promoted and stamped from the same `ToolDefinition` before they get here;
+        this covers calls a dispatcher builds itself, like code mode's sandboxed calls, and calls rebuilt from
+        history that lost their stamp, like a UI client's, so hooks, deferred-call handlers and the call's return
+        see the same part however the tool was called. An approved call was shown to the user to approve, so a
+        `'private'` one is `'redacted'`, as it was from the moment it deferred.
         """
-        if (
-            call.tool_kind is not None
-            or self.tools is None
-            or (tool := self.tools.get(call.tool_name)) is None
-            or (kind := tool.tool_def.tool_kind) is None
-        ):
+        if self.tools is None or (tool := self.tools.get(call.tool_name)) is None:
             return call
-        return ToolCallPart.narrow_type(call, tool_kind=kind)
+        tool_def = tool.tool_def
+        if (
+            call.ui_visibility is None
+            and (visibility := tool_def_ui_visibility(tool_def, approved=approved)) is not None
+        ):
+            call = replace(call, ui_visibility=visibility)
+        if call.tool_kind is None and (kind := tool_def.tool_kind) is not None:
+            call = ToolCallPart.narrow_type(call, tool_kind=kind)
+        return call
 
     def _resolve_tool(self, call: ToolCallPart) -> tuple[str, ToolsetTool[AgentDepsT]]:
         """Resolve tool name to ResolvedTool, raising ModelRetry for unknown or unavailable tools."""
@@ -944,6 +1090,8 @@ class ToolManager(Generic[AgentDepsT]):
         to be valid, which the caller is shown. That means the tool's `args_validator`,
         `after_tool_validate`, or `wrap_tool_validate` after its handler has returned; the same
         exception raised before validation has run raises a `UserError` naming the alternatives.
+        An external tool's call is executed outside the run, so `ApprovalRequired` for one raises a
+        `UserError` too.
 
         A permitted deferral is control flow rather than a validation failure: the returned
         `ValidatedToolCall` has `args_valid=True` and carries the exception on
@@ -969,12 +1117,15 @@ class ToolManager(Generic[AgentDepsT]):
         assert self.ctx is not None
         ctx = self.ctx
         tool: ToolsetTool[AgentDepsT] | None = None
-        call = self._with_tool_kind(call)
+        call = self._with_tool_kind_and_visibility(call, approved=approved)
 
         try:
             _name, tool = self._resolve_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
-            validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
+            # without a `RunContext` find the call they belong to, as in the execute phase.
+            with set_current_run_context(ctx):
+                validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
@@ -982,6 +1133,15 @@ class ToolManager(Generic[AgentDepsT]):
             return self._make_validation_success(call, tool, ctx, e.validated_args)
         except _ValidationDeferral as e:
             assert tool is not None
+            if isinstance(e.deferral, ApprovalRequired) and tool.tool_def.kind == 'external':
+                # Filing this call with the other external calls would hand it to their executor
+                # unapproved, and an approved external call can't be resumed (`execute_tool_call`).
+                raise UserError(
+                    f'`ApprovalRequired` was raised while validating a call to external tool {call.tool_name!r}, '
+                    'but an external tool call is executed outside the agent run, so the run cannot approve it. '
+                    'Raise `CallDeferred` instead to pass `metadata` to the code that executes the call, '
+                    'and approve it there.'
+                ) from e.deferral
             # The `args_validator` requested approval or deferred the call. The arguments passed
             # validation, so this is not a failure: the call is reported valid (no retry budget
             # consumed, no `on_tool_validate_error`) and the deferral is carried on the result for
@@ -1051,7 +1211,70 @@ class ToolManager(Generic[AgentDepsT]):
             validated, usage=self.ctx.usage, wrap_validation_errors=wrap_validation_errors
         )
 
+    async def after_tool_execute(
+        self, validated: ValidatedToolCall[AgentDepsT], result: Any, *, wrap_validation_errors: bool = True
+    ) -> Any:
+        """Pass a result the tool didn't return itself through the `after_tool_execute` hooks, as if it had.
+
+        Used for the answer to a question the tool deferred with `CallDeferred(kind='question')`, when a
+        `handle_deferred_tool_calls` hook answers it during the run, so result guards (redaction,
+        blocking, scanning) see the answer as they would see one the tool waited for itself.
+
+        Raises:
+            ToolRetryError: A hook raised `ModelRetry` or a `ValidationError`. Only when `wrap_validation_errors=True`.
+            ToolFailedError: A hook raised `ToolFailed`. Only when `wrap_validation_errors=True`.
+            ModelRetry / ValidationError / ToolFailed: When `wrap_validation_errors=False`, as raised by the hook.
+        """
+        cap = self.root_capability
+        # Deferred calls are only answered during a run by `handle_deferred_tool_calls` hooks on this capability.
+        assert cap is not None, 'after_tool_execute requires root_capability'
+        assert validated.tool is not None
+        assert validated.validated_args is not None
+        call = validated.call
+        try:
+            return await cap.after_tool_execute(
+                validated.ctx, call=call, tool_def=validated.tool.tool_def, args=validated.validated_args, result=result
+            )
+        except (ValidationError, ModelRetry) as e:
+            if not wrap_validation_errors:
+                raise
+            name = call.tool_name
+            max_retries = validated.tool.max_retries
+            attempt = self._check_max_retries(name, max_retries, e)
+            self.failed_tools.add(name)
+            raise self._wrap_error_as_retry(name, call, e, attempt=attempt, max_retries=max_retries) from e
+        except ToolFailed as e:
+            if not wrap_validation_errors:
+                raise
+            raise self._wrap_error_as_failed(call.tool_name, call, e) from e
+
     # --- Output tool methods (output hooks, no tool hooks) ---
+
+    def _resolve_output_tool(
+        self, call: ToolCallPart, *, allow_partial: bool
+    ) -> tuple[str, ToolsetTool[AgentDepsT], RunContext[AgentDepsT], ObjectOutputProcessor[Any]]:
+        """Resolve the name, tool, run context and output processor that an output tool call is validated with."""
+        # Output tool names are pre-classified by _classify_tool_calls, so _resolve_tool
+        # should never fail here. The assert documents this invariant.
+        name, tool = self._resolve_tool(call)
+        assert isinstance(tool.toolset, OutputToolset), f'Expected output tool, got {type(tool.toolset).__name__}'
+        ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
+        return name, tool, ctx, tool.toolset.processors[name]
+
+    def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
+        """Whether an output tool call's arguments pass the output processor's own validation.
+
+        Only the processor's `hook_validate` runs. The capabilities' output validate hooks (`before_output_validate`,
+        `wrap_output_validate`, `after_output_validate`) that `validate_output_tool_call` wraps around it are skipped,
+        so a hook that repairs or rejects the arguments isn't taken into account. No output function or output
+        validator runs either, and no retry is counted or failed tool recorded.
+        """
+        try:
+            _name, _tool, ctx, processor = self._resolve_output_tool(call, allow_partial=False)
+            processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+        except (ValidationError, ModelRetry):
+            return False
+        return True
 
     async def validate_output_tool_call(
         self,
@@ -1074,14 +1297,7 @@ class ToolManager(Generic[AgentDepsT]):
             UnexpectedModelBehavior: If max retries exceeded.
         """
         assert self.ctx is not None
-        # Output tool names are pre-classified by _classify_tool_calls, so _resolve_tool
-        # should never fail here. The assert documents this invariant.
-        name, tool = self._resolve_tool(call)
-        assert isinstance(tool.toolset, OutputToolset), f'Expected output tool, got {type(tool.toolset).__name__}'
-        ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
-
-        toolset = tool.toolset
-        processor = toolset.processors[name]
+        name, tool, ctx, processor = self._resolve_output_tool(call, allow_partial=allow_partial)
         output_context = processor.get_output_context(schema, mode='tool', tool_call=call, tool_def=tool.tool_def)
 
         # Output hooks see the semantic value (what the model was asked to produce), not the
@@ -1097,7 +1313,7 @@ class ToolManager(Generic[AgentDepsT]):
         assert cap is not None, 'validate_output_tool_call requires root_capability'
 
         try:
-            raw_args: str | dict[str, Any] = call.args if call.args is not None else {}
+            raw_args: str | dict[str, Any] = _copy_args(call.args if call.args is not None else {})
             semantic_value = await run_output_validate_hooks(
                 cap,
                 run_context=ctx,
@@ -1295,12 +1511,19 @@ class ToolManager(Generic[AgentDepsT]):
             raise RuntimeError('External tools cannot be called')
 
         try:
-            tool_result = await self._run_execute_hooks(
-                validated, usage=usage, wrap_validation_errors=wrap_validation_errors
-            )
+            # The tool call's own context, so the execute hooks, the tool and code they call without a
+            # `RunContext` find the call they belong to.
+            with set_current_run_context(validated.ctx):
+                tool_result = await self._run_execute_hooks(
+                    validated, usage=usage, wrap_validation_errors=wrap_validation_errors
+                )
         except SkipToolExecution as e:
             _usage_attribution.record_tool_call(usage)
             tool_result = e.result
+            # Only a call that ran can make the output it submitted the final result.
+            # Only a `RunContext` built outside an agent run has no submitter.
+            if (submitter := validated.ctx._live_output_submitter) is not None:  # pyright: ignore[reportPrivateUsage]  # pragma: no branch
+                submitter.discard_submission(validated.call.tool_call_id)
 
         # Only record success when wrapping is requested, mirroring the `failed_tools` gating:
         # raw-mode callers (e.g. sandboxed dispatch) leave retry-budget state untouched, so a
@@ -1402,7 +1625,7 @@ class ToolManager(Generic[AgentDepsT]):
             CallDeferred / ApprovalRequired: No handler resolved the call, or the
                 approved tool re-raised a deferral.
         """
-        call = self._with_tool_kind(call)
+        call = self._with_tool_kind_and_visibility(call, approved=approved)
         try:
             validated = await self.validate_tool_call(
                 call,
@@ -1447,6 +1670,7 @@ class ToolManager(Generic[AgentDepsT]):
             return await self._resolve_single_deferred(
                 call,
                 exc,
+                executed=validated,
                 wrap_validation_errors=wrap_validation_errors,
                 on_deferred_requests=on_deferred_requests,
                 on_inline_deferred=on_inline_deferred,
@@ -1467,7 +1691,11 @@ class ToolManager(Generic[AgentDepsT]):
         """
         if self.root_capability is None or self.ctx is None:
             return None
-        results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
+
+        # A handler that waits for an external event in a durable run applies the run's in-flight work's `on_end`.
+        # Read via `__dict__`, like `RunContext.in_flight`: the registry never crosses a durable boundary.
+        with external_waits_apply_on_end(self.ctx.__dict__.get('_in_flight')):
+            results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
         return filter_deferred_results(requests, results) if results is not None else None
 
     async def _resolve_single_deferred(
@@ -1475,11 +1703,16 @@ class ToolManager(Generic[AgentDepsT]):
         call: ToolCallPart,
         exc: CallDeferred | ApprovalRequired,
         *,
+        executed: ValidatedToolCall[AgentDepsT],
         wrap_validation_errors: bool = True,
         on_deferred_requests: InlineDeferredRequestsHandler | None = None,
         on_inline_deferred: InlineDeferredResultHandler | None = None,
     ) -> ToolDenied | ToolReturn[Any] | Any:
         """Resolve a single deferred tool call inline using the capability handler.
+
+        `executed` is the validated call whose execution raised `exc`: the request carries its validated
+        arguments, and the answer to a question the tool raised itself passes the tool's `after_tool_execute`
+        hooks, as the graph path's does.
 
         Dispatches the handler's result for `call` on the same set of
         [`DeferredToolResult`][pydantic_ai.tools.DeferredToolResult] variants as the
@@ -1520,6 +1753,8 @@ class ToolManager(Generic[AgentDepsT]):
             approvals=[call] if isinstance(exc, ApprovalRequired) else [],
             calls=[call] if isinstance(exc, CallDeferred) else [],
             metadata={call.tool_call_id: exc.metadata} if exc.metadata else {},
+            validated_args={call.tool_call_id: jsonable_validated_args(executed.validated_args)},
+            _kinds={call.tool_call_id: 'question'} if isinstance(exc, CallDeferred) and exc.kind == 'question' else {},
         )
         if on_deferred_requests is not None:
             # Before the handler, as the graph emits `DeferredToolRequestsEvent`: a handler may take a
@@ -1539,6 +1774,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
+            record_denied_tool_call(executed.ctx, call)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.
@@ -1558,21 +1794,50 @@ class ToolManager(Generic[AgentDepsT]):
                 metadata=call_metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
+            if (answered_by := deferred_results.answered_by.get(call.tool_call_id)) is not None:
+                # Carried on the call's context for its `execute_tool` span, as on the graph's batch path.
+                validated = replace(validated, ctx=replace(validated.ctx, _answered_by=answered_by))
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
         if isinstance(tool_call_result, ModelRetry):
             raise ToolRetryError(
                 build_retried_tool_return(
-                    tool_call_result, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
+                    tool_call_result,
+                    tool_name=call.tool_name,
+                    tool_call_id=call.tool_call_id,
+                    tool_kind=call.tool_kind,
+                    ui_visibility=call.ui_visibility,
                 )
             )
         # TODO(v3): remove `RetryPromptPart`
         if isinstance(tool_call_result, _messages.RetryPromptPart):  # pyright: ignore[reportDeprecated]
             raise ToolRetryError(
                 retried_return_from_legacy(
-                    tool_call_result, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
+                    tool_call_result,
+                    tool_name=call.tool_name,
+                    tool_call_id=call.tool_call_id,
+                    tool_kind=call.tool_kind,
+                    ui_visibility=call.ui_visibility,
                 )
             )
         # Must be a ToolReturn (the only remaining DeferredToolResult variant). Return
         # the handler's original value verbatim so handle_call's contract — "what the
         # tool would have returned" — is preserved for plain-vs-wrapped inputs.
-        return deferred_results.calls[call.tool_call_id]
+        return await self._answer_question(
+            executed, exc, deferred_results.calls[call.tool_call_id], wrap_validation_errors=wrap_validation_errors
+        )
+
+    async def _answer_question(
+        self,
+        executed: ValidatedToolCall[AgentDepsT],
+        exc: CallDeferred | ApprovalRequired,
+        answer: Any,
+        *,
+        wrap_validation_errors: bool,
+    ) -> Any:
+        """Pass the answer to a question the tool raised while executing through its `after_tool_execute` hooks.
+
+        Other results, and a question an `args_validator` raised before the tool ran, are returned as given.
+        """
+        if executed.deferral is not None or not isinstance(exc, CallDeferred) or exc.kind != 'question':
+            return answer
+        return await self.after_tool_execute(executed, answer, wrap_validation_errors=wrap_validation_errors)

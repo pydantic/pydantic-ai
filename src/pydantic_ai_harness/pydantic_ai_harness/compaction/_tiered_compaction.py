@@ -2,46 +2,56 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from contextvars import ContextVar
+from dataclasses import KW_ONLY, dataclass, field, replace
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
+from pydantic_ai_harness.compaction._handler import (
+    kept_tail_start,
+    reject_trigger_fields,
+    spent_earlier,
+    sum_usage,
+    traced_compaction,
+)
 from pydantic_ai_harness.compaction._shared import (
-    CompactionStrategy,
-    SupportsFocus,
-    compact_with_span,
-    context_for_request,
     estimate_context_tokens,
     estimate_token_count,
-    record_compaction_reclaim,
-    resolve_token_trigger,
+    record_span_attributes,
     validate_token_trigger,
 )
 
-if TYPE_CHECKING:
-    from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
+_logger = logging.getLogger(__name__)
+_escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
 
 
+@reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
+@positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
 class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
-    Runs each tier in order, re-measuring the token count after each, and stops as soon as
-    the conversation fits `target_tokens`.  Order tiers cheap-to-expensive (e.g. clear
-    tool results, deduplicate reads, then summarize) so the expensive summarization tier is
-    only reached when the cheap passes cannot reclaim enough.
+    When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the
+    token count after each, and stops as soon as the conversation fits `target_tokens`. Order tiers
+    cheap-to-expensive (e.g. clear tool results, deduplicate reads, then summarize) so the expensive
+    summarization tier is only reached when the cheap passes cannot reclaim enough. A compaction asked
+    for by hand or by the model (reasons `'manual'` and `'model_requested'`) runs at least one tier,
+    even when the history already fits.
 
-    Each tier's own trigger is bypassed -- `TieredCompaction` drives the tiers directly via
-    their `compact` method and decides when to stop.
+    A tier that can't compact, or fails on any reason but `'manual'`, returns `None` and escalation
+    moves on to the next tier. The compacted history is the last tier's; its usage is the tiers' summed,
+    and its metadata lists the handlers that ran, under `'tiers'`. It decides how far to compact, not
+    when: add `CompactionThreshold` to compact as the conversation grows.
 
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import (
             ClearToolResults,
             SummarizingCompaction,
@@ -50,20 +60,26 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
 
         agent = Agent(
             'openai:gpt-4o',
-            capabilities=[TieredCompaction(
-                tiers=[
-                    ClearToolResults(max_tokens=1),
-                    SummarizingCompaction(model='openai:gpt-4o-mini', max_messages=1),
-                ],
-                target_tokens=100_000,
-            )],
+            capabilities=[
+                CompactionThreshold(fraction=0.8),
+                TieredCompaction(
+                    tiers=[
+                        ClearToolResults(),
+                        SummarizingCompaction(model='openai:gpt-4o-mini'),
+                    ],
+                    target_fraction=0.5,
+                ),
+            ],
         )
         ```
     """
 
-    tiers: Sequence[CompactionStrategy[AgentDepsT]]
+    strategy_id = 'tiered'
+
+    tiers: Sequence[AbstractCapability[AgentDepsT]]
     """Strategies to apply in order, cheap-to-expensive.  The last is typically a summarizer."""
 
+    _: KW_ONLY
     target_tokens: int | None = None
     """Stop escalating once the estimated token count is at or below this value.
 
@@ -71,10 +87,11 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     """
 
     target_fraction: float | None = field(default=None, kw_only=True)
-    """Target expressed as a fraction of the model's context window, resolved per request.
+    """Target expressed as a fraction of the serving model's context window, resolved per request.
 
-    Use this instead of `target_tokens` when the same agent runs on models with
-    different windows. Mutually exclusive with `target_tokens`.
+    Use this instead of `target_tokens` when the same agent runs on models with different windows. The window is
+    the one the latest response from that model recorded under durable execution, so a replay escalates as far as
+    the recorded run did. Mutually exclusive with `target_tokens`.
     """
 
     context_window: int | None = field(default=None, kw_only=True)
@@ -95,7 +112,8 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Optional tokenizer for accurate token counting.
 
     A callable that returns the token count for a given string.
-    When `None`, uses a ~4 characters-per-token heuristic.
+    When `None`, uses the built-in text estimate, which counts dense text such as non-ASCII
+    scripts, base64 and compact JSON higher than prose.
     """
 
     def __post_init__(self) -> None:
@@ -112,109 +130,109 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             fraction_name='target_fraction',
         )
 
-    def with_focus(self, focus: str) -> TieredCompaction[AgentDepsT]:
-        """Return a copy whose focus-capable tiers prioritize `focus`.
+    def _target(self, request: CompactionRequest) -> int:
+        """Absolute token target, resolved against the serving model's window when expressed as a fraction."""
+        if self.target_tokens is not None:
+            return self.target_tokens
+        assert self.target_fraction is not None
+        window = target_window(
+            request.messages,
+            request.conversation_request.model,
+            context_window=self.context_window,
+            fallback_context_window=self.fallback_context_window,
+        )
+        return max(1, int(window * self.target_fraction))
 
-        A tiered strategy is focusable when any of its tiers is: the summarizing tier writes
-        the prose, so the hint has to reach it rather than stopping at this wrapper. Tiers that
-        cannot honour a focus are passed through unchanged.
-        """
-        return replace(
-            self,
-            tiers=[tier.with_focus(focus) if isinstance(tier, SupportsFocus) else tier for tier in self.tiers],
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """Apply tiers in order until the history fits the target or tiers run out. A `focus` reaches every tier."""
+        return await traced_compaction(
+            ctx,
+            strategy=self.strategy_id,
+            request=request,
+            compact=lambda: self._escalate(ctx, request),
+            tokenizer=self.tokenizer,
         )
 
-    def _target(self, model: AbstractModel | str) -> int | None:
-        """Absolute token target, resolved against *model* when expressed as a fraction.
-
-        Returns `None` when *model* is realtime (an `AbstractModel` that is not a request-response
-        `Model`): a realtime session never compacts, so this only guards the widened
-        `RunContext.model` type. `__post_init__` requires one of `target_tokens` /
-        `target_fraction`, so a request-response `Model` never resolves to `None`. #585
-        """
-        return resolve_token_trigger(
-            self.target_tokens, self.target_fraction, model, self.fallback_context_window, self.context_window
-        )
-
-    async def _escalate(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-        target: int,
-        model_request_parameters: ModelRequestParameters | None = None,
-    ) -> list[ModelMessage]:
-        """Apply tiers in order until the history fits *target* or tiers run out."""
-        original = messages
+    async def _escalate(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        target = self._target(request)
         # The usage anchor describes the request as it was sent, so a tier's rewrite of older
         # messages is invisible to re-anchoring. Subtract the estimated tokens of the text a
         # tier removed from the anchored baseline instead: the reclaim is measured only on
         # message text, so the baseline's fixed overhead (tool definitions, instructions) is
         # never treated as compacted away. On content the estimator undercounts, this
         # understates the reclaim and escalates a tier early -- the cheap direction.
-        baseline = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=model_request_parameters)
-        heuristic_baseline = estimate_token_count(messages, self.tokenizer)
+        baseline = estimate_context_tokens(
+            request.messages, self.tokenizer, model_request_parameters=request.conversation_request.parameters
+        )
+        heuristic_baseline = estimate_token_count(request.messages, self.tokenizer)
         estimate = baseline
-        for tier in self.tiers:
-            if estimate <= target:
-                break
-            messages = await tier.compact(messages, ctx)
-            # Before the next stop decision, so escalation measures the history it would return.
-            messages = reinject_pinned(original, messages)
-            after = estimate_token_count(messages, self.tokenizer)
-            reclaimed = heuristic_baseline - after
-            # The two counts are on different bases, and the anchor's can be the smaller one: content a
-            # provider's tokenizer merges costs it far fewer tokens than the heuristic charges it. Crediting
-            # that text's removal against the smaller baseline subtracts more than the anchor ever counted;
-            # flooring the result at 0 would then report the history the tier just rewrote as fitting while
-            # it still holds `after` tokens. Keep the surviving text's own count as the floor instead.
-            estimate = max(baseline - reclaimed, after)
-        return messages
-
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]:
-        """Apply tiers in order until the history fits the target or tiers run out."""
-        target = self._target(ctx.model)
-        if target is None:
-            # A realtime model has no token target to escalate toward; leave the history as-is.
-            return messages
-        return await self._escalate(messages, ctx, target)
-
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Escalate through the tiers when the conversation exceeds the target."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        # The tiers get the request's context, not the run's: a tier that resolves a model --
-        # a summarizing one, or a `TieredCompaction` nested inside this one -- has to reach the
-        # same conclusion this gate did.
-        request_ctx = context_for_request(ctx, request_context)
-        # Resolved once, so the gate and the escalation loop cannot disagree about the target.
-        target = self._target(request_ctx.model)
-        if target is None or (
-            estimate_context_tokens(
-                messages,
-                self.tokenizer,
-                model_request_parameters=request_context.model_request_parameters,
+        # Asked for by hand or by the model: compact even when the history already fits.
+        forced = request.reason in ('manual', 'model_requested')
+        results: list[CompactionResult] = []
+        current = request
+        nested = _escalating.get()
+        token = _escalating.set(True)
+        try:
+            for tier in self.tiers:
+                if estimate <= target and not (forced and not results):
+                    break
+                result = await _run_tier(ctx, tier, current, [result.usage for result in results])
+                if result is None:
+                    continue
+                results.append(result)
+                current = replace(current, messages=result.messages)
+                after = estimate_token_count(result.messages, self.tokenizer)
+                reclaimed = heuristic_baseline - after
+                # The two counts are on different bases, and the anchor's can be the smaller one: content a
+                # provider's tokenizer merges costs it far fewer tokens than the heuristic charges it. Crediting
+                # that text's removal against the smaller baseline subtracts more than the anchor ever counted;
+                # flooring the result at 0 would then report the history the tier just rewrote as fitting while
+                # it still holds `after` tokens. Keep the surviving text's own count as the floor instead.
+                estimate = max(baseline - reclaimed, after)
+        finally:
+            _escalating.reset(token)
+        if estimate > target and not nested:
+            # Every tier ran and the history is still over target: what the tiers keep (a `keep_tokens`
+            # floor, the first user message, the current turn) costs more than the target allows.
+            record_span_attributes(
+                {
+                    'compaction.target_unreached': True,
+                    'compaction.target_tokens': target,
+                    'compaction.estimate': estimate,
+                }
             )
-            <= target
-        ):
-            return request_context
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy='TieredCompaction',
-            messages=messages,
-            compact=lambda: self._escalate(messages, request_ctx, target, request_context.model_request_parameters),
-            tokenizer=self.tokenizer,
+            _logger.warning(
+                '`TieredCompaction` ran every tier and left the history at an estimated %d tokens, above its '
+                'target of %d. The messages its tiers keep cost more than the target.',
+                estimate,
+                target,
+            )
+        if not results:
+            return None
+        last = results[-1]
+        return CompactionResult(
+            messages=last.messages,
+            part=last.part,
+            handler=self.strategy_id,
+            kept_from=kept_tail_start(last.messages, request.messages, last.part),
+            usage=sum_usage([result.usage for result in results]),
+            metadata={'tiers': [result.handler for result in results]},
         )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+
+
+async def _run_tier(
+    ctx: RunContext[AgentDepsT],
+    tier: AbstractCapability[AgentDepsT],
+    request: CompactionRequest,
+    spent: Sequence[RequestUsage],
+) -> CompactionResult | None:
+    """Run *tier*, checked against the run's limits with what the earlier tiers *spent*.
+
+    When it raises, no result carries what the earlier tiers spent, so the run's usage counts it.
+    """
+    with spent_earlier(spent):
+        try:
+            return await tier.compact_history(ctx, request)
+        except Exception:
+            ctx.usage.incr(sum_usage(spent))
+            raise

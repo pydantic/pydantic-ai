@@ -19,10 +19,10 @@ from anyio.to_thread import run_sync
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceError
+from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand, WorkspaceError
 from pydantic_ai_harness.shell import (
     MAX_FOREGROUND_WAIT,
     RUN_SCOPED_TOOL_NAMES,
@@ -33,8 +33,9 @@ from pydantic_ai_harness.shell import (
     Shell,
 )
 from pydantic_ai_harness.shell._jobs import Job
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool, call_tools
+from .._tool_calls import call_tool, call_tools, scripted_model
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -105,6 +106,49 @@ class Recorder(AbstractCapability[None]):
         return last
 
 
+class SlowReads(LocalWorkspaceBackend):
+    """Records each call, and answers each file read (a job's status) `delay` seconds late, as a remote workspace does."""
+
+    def __init__(self, working_dir: Path, delay: float) -> None:
+        super().__init__(working_dir)
+        self.delay = delay
+        self.calls: list[str] = []
+
+    async def read_bytes(self, path: str) -> bytes:
+        self.calls.append(f'read_bytes {Path(path).name}')
+        await anyio.sleep(self.delay)
+        return await super().read_bytes(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        self.calls.append(f'stat {Path(path).name}')
+        return await super().stat(path)
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.calls.append('run')
+        return await super().run(command, shell=shell, env=env, timeout=timeout)
+
+
+class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
+    """Answers each file read (a job's status) only once no job directory is left in `working_dir`."""
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.jobs = working_dir / '.pydantic-ai-harness' / 'shell'
+
+    async def read_bytes(self, path: str) -> bytes:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while await run_sync(lambda: any(self.jobs.iterdir())):
+                await anyio.sleep(0.01)  # pragma: lax no cover
+        return await super().read_bytes(path)
+
+
 class TestToolSelection:
     async def test_default_tools_are_run_scoped(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
@@ -146,6 +190,23 @@ class TestShellTool:
             denied_env_patterns=['OPENAI_*'],
         )
         assert 'unset' in output and 'do-not-expose' not in output
+
+    async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(self, tmp_path: Path) -> None:
+        # A durable engine returns a run's recorded workspace calls by position, so a recovered run, on a
+        # workspace slower or faster than the first time, must make the same calls to be given their results.
+        calls: list[list[str]] = []
+        for delay in (0, 0.2):
+            work = tmp_path / str(delay)
+            work.mkdir()
+            workspace = SlowReads(work, delay)
+            capability = Shell[None](denied_commands=[], tools=['shell'])
+            output = await call_tool(
+                [capability], 'shell', {'command': 'sleep 30', 'timeout': 0.3}, workspace=workspace
+            )
+            os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGKILL)
+            assert '"exit_code": null' in output
+            calls.append(workspace.calls)
+        assert calls[0] == calls[1]
 
     @pytest.mark.parametrize('metadata_exists', [False, True])
     async def test_job_files_live_in_the_git_ignored_metadata_directory(
@@ -203,7 +264,7 @@ class TestShellTool:
         assert isinstance(started, CommandStartedEvent)
         assert started.command == 'printf hello'
         assert recorder.output == 'hello'
-        assert recorder.finished.total_lines == 1
+        assert recorder.finished.line_count == 1
         assert recorder.finished.exit_code == 0
         assert not recorder.finished.truncated
 
@@ -212,13 +273,47 @@ class TestShellTool:
         await shell(tmp_path, {'command': "printf '\\342\\202'"}, capabilities=[recorder])
         assert recorder.output == '\ufffd'
 
+    async def test_events_mask_secret_env_even_across_chunks(self, tmp_path: Path) -> None:
+        """The live output events mask `secret_env` as the result does, a secret split between two reads included."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The secret starts 6 bytes before the end of the first 4096-byte read.
+        command = 'printf "%4090s%s\\n" "" "$TMP_TOKEN"; printf "%s" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 4090 + '[REDACTED:TMP_TOKEN]\n[REDACTED:TMP_TOKEN]'
+
+    async def test_events_mask_overlapping_secrets_across_chunks(self, tmp_path: Path) -> None:
+        """A complete secret at the end of a read does not let out the start of an overlapping one still arriving."""
+        recorder = Recorder()
+        # The first read ends in `abcd`: `A` is complete, `B` is not.
+        command = 'printf "%4092s%s" "" "abcdef"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'A': 'abc', 'B': 'cdef'})
+        assert recorder.output == ' ' * 4092 + '[REDACTED:A]'
+
+    async def test_events_flush_held_text_at_command_end(self, tmp_path: Path) -> None:
+        """Text held back as a possible secret start is emitted once the command has exited and its log is read."""
+        recorder = Recorder()
+        command = 'printf "x %s sk-l" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': 'sk-live-0123'})
+        assert recorder.output == 'x [REDACTED:TMP_TOKEN] sk-l'
+
+    async def test_events_drop_held_text_when_the_log_is_not_fully_read(self, tmp_path: Path) -> None:
+        """When the event budget ends inside a secret, its start is dropped from the events, not emitted."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The 16,000-byte event budget ends one byte before the end of the secret.
+        command = 'printf "%15977s%s" "" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 15977
+        assert recorder.finished.truncated
+
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
         script = 'import os; os.ftruncate(1, 1 << 32)'
         command = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
         # Without a log limit, which would empty a log this size when the command ends.
         await shell(tmp_path, {'command': command}, capabilities=[recorder], max_log_bytes=None)
-        assert recorder.finished.total_lines is None
+        assert recorder.finished.line_count is None
         assert recorder.finished.truncated
 
     async def test_output_arrives_before_command_exit(self, tmp_path: Path) -> None:
@@ -239,6 +334,90 @@ class TestShellTool:
         )
         assert 'readydone' in result
         assert recorder.finished.exit_code == 0
+
+    async def test_exit_code_persisted_in_return_metadata(self, tmp_path: Path) -> None:
+        release = tmp_path / 'release.pipe'
+        os.mkfifo(release)
+        recorder = Recorder()
+        secret = 'sk-live-secret-token'
+        overwrite = (
+            'for job in .pydantic-ai-harness/shell/*; do '
+            'printf \'bad\\n{"exit_code": 2}\\n\' > "$job/status.json"; done; '
+            'read _ < release.pipe'
+        )
+        agent = Agent(
+            scripted_model(
+                [
+                    ('shell', {'command': 'exit 3'}),
+                    ('shell', {'command': 'yes | head -c 1000; printf "%s\\n" "$TMP_TOKEN"'}),
+                    ('shell', {'command': overwrite, 'timeout': 0.05}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[
+                Shell[None](
+                    denied_commands=[],
+                    allow_interactive=True,
+                    tools=['shell'],
+                    max_output_chars=500,
+                    secret_env={'TMP_TOKEN': secret},
+                ),
+                recorder,
+            ],
+        )
+        run = await agent.run('Run commands', workspace=LocalWorkspaceBackend(tmp_path))
+        finished = [event for event in recorder.events if isinstance(event, CommandFinishedEvent)]
+        try:
+            returns = [
+                part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            assert [event.exit_code for event in finished] == [3, 0, None]
+            assert [part.metadata for part in returns] == [{'exit_code': 3}, {'exit_code': 0}, {'exit_code': None}]
+            assert isinstance(returns[1].content, str)
+            assert returns[1].content.startswith('[... output truncated')
+            assert len(returns[1].content) <= 500
+            assert '[REDACTED:TMP_TOKEN]' in returns[1].content
+            assert secret not in returns[1].content
+            assert secret not in repr(returns[1].metadata)
+        finally:
+            await run_sync(release.write_text, 'go\n')
+            await wait_for_exit(finished[2].pid)
+
+    async def test_event_result_and_metadata_share_one_status_read(self, tmp_path: Path) -> None:
+        """A command exiting after the final status read keeps the event, result, and metadata in agreement."""
+        release = tmp_path / 'release.pipe'
+        os.mkfifo(release)
+        recorder = Recorder()
+
+        class ReleaseAfterFirstStatusRead(LocalWorkspaceBackend):
+            def __init__(self, working_dir: Path) -> None:
+                super().__init__(working_dir)
+                self.status_reads = 0
+
+            async def read_bytes(self, path: str) -> bytes:
+                assert Path(path).name == 'status.json'
+                data = await super().read_bytes(path)
+                self.status_reads += 1
+                if self.status_reads == 1:
+                    pid = int(json.loads(data)['pid'])
+                    await run_sync(release.write_text, 'go\n')
+                    await wait_for_exit(pid)
+                return data
+
+        workspace = ReleaseAfterFirstStatusRead(tmp_path)
+        agent = Agent(
+            scripted_model([('shell', {'command': 'read _ < release.pipe; exit 4', 'mode': 'background'})]),
+            deps_type=type(None),
+            capabilities=[Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+        )
+        run = await agent.run('Run command', workspace=workspace)
+        [part] = [part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert workspace.status_reads == 1
+        assert recorder.finished.exit_code is None
+        assert isinstance(part.content, str) and '"exit_code": null' in part.content
+        assert part.metadata == {'exit_code': None}
+        # Confirm the command really exited with 4 right after read 1, so a second read would have disagreed.
+        assert json.loads(await workspace.read_bytes(recorder.finished.status_path))['exit_code'] == 4
 
     @pytest.mark.parametrize('timeout', [0, 271])
     async def test_timeout_validation(self, tmp_path: Path, timeout: int) -> None:
@@ -367,15 +546,24 @@ class TestShellTool:
     async def test_job_files_removed_while_waiting(self, tmp_path: Path) -> None:
         # The model's command can delete the job directory; the call still returns its handles.
         recorder = Recorder()
-        output = await shell(
-            tmp_path,
-            {'command': 'rm -rf .pydantic-ai-harness/shell/*; sleep 0.3', 'timeout': 0.5},
-            capabilities=[recorder],
+        # The command removes the job directory once the launcher and the log watcher have written their last files
+        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. The call's
+        # status reads wait until it's gone, so its wait never ends first.
+        command = (
+            'for job in .pydantic-ai-harness/shell/*; do'
+            ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
+            ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
+        )
+        output = await call_tool(
+            [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+            'shell',
+            {'command': command, 'timeout': 0.5},
+            workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
         assert output.endswith('status.json')
         assert recorder.finished.exit_code is None
-        assert recorder.finished.total_lines == 0
+        assert recorder.finished.line_count == 0
         assert recorder.output == ''
 
     async def test_supervisor_exits_after_its_job_directory_is_removed(self, tmp_path: Path) -> None:

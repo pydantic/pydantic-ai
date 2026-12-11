@@ -56,9 +56,9 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import FileSystem, Shell
 from pydantic_ai_harness.experimental import HarnessExperimentalWarning
 from pydantic_ai_harness.experimental.acp import (
-    AcpSession,
-    AcpSessionConfig,
-    AcpTerminalToolset,
+    ACPSession,
+    ACPSessionConfig,
+    ACPTerminalToolset,
     InMemorySessionStore,
     PydanticAIACPAgent,
     ToolCallPresentation,
@@ -87,7 +87,8 @@ from pydantic_ai_harness.experimental.acp._serialize import (
     chunk_text,
 )
 from pydantic_ai_harness.experimental.acp._session import SessionState
-from pydantic_ai_harness.filesystem import FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.shell import SHELL_TOOL_NAMES, CommandFinishedEvent, CommandOutputEvent
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
@@ -252,11 +253,11 @@ class _PerRunApprovalCapability(AbstractCapability[None]):
         )
 
 
-def _for_run_approval_session(executed: list[str]) -> Callable[[AcpSession], AcpSessionConfig[None]]:
+def _for_run_approval_session(executed: list[str]) -> Callable[[ACPSession], ACPSessionConfig[None]]:
     """A `session_config` handing the adapter a capability that builds its approval tool per run."""
 
-    def session_config(_session: AcpSession) -> AcpSessionConfig[None]:
-        return AcpSessionConfig(deps=None, capabilities=[_PerRunApprovalCapability(executed)])
+    def session_config(_session: ACPSession) -> ACPSessionConfig[None]:
+        return ACPSessionConfig(deps=None, capabilities=[_PerRunApprovalCapability(executed)])
 
     return session_config
 
@@ -394,19 +395,19 @@ def _workspace_agent() -> Agent[_Workspace, str]:
 
 class TestSessionConfig:
     def test_config_is_an_immutable_value(self) -> None:
-        first = AcpSessionConfig(deps=_Workspace(cwd='/x'))
-        second = AcpSessionConfig(deps=_Workspace(cwd='/x'))
+        first = ACPSessionConfig(deps=_Workspace(cwd='/x'))
+        second = ACPSessionConfig(deps=_Workspace(cwd='/x'))
         assert first == second  # dataclass value equality
         assert first.toolsets is None  # documented default
         with pytest.raises(FrozenInstanceError):
             first.deps = _Workspace(cwd='/y')  # pyright: ignore[reportAttributeAccessIssue]  # frozen
 
     async def test_factory_receives_setup_and_supplies_deps(self) -> None:
-        seen: list[AcpSession] = []
+        seen: list[ACPSession] = []
 
-        def make(session: AcpSession) -> AcpSessionConfig[_Workspace]:
+        def make(session: ACPSession) -> ACPSessionConfig[_Workspace]:
             seen.append(session)
-            return AcpSessionConfig(deps=_Workspace(cwd=session.cwd))
+            return ACPSessionConfig(deps=_Workspace(cwd=session.cwd))
 
         # The factory's per-session deps must override this constructor fallback.
         adapter = PydanticAIACPAgent(_workspace_agent(), deps=_Workspace(cwd='/fallback'), session_config=make)
@@ -445,7 +446,7 @@ class TestSessionConfig:
         # during initialize, so an embedder whose session_config connects them must say so.
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
             Agent(TestModel()),
-            session_config=lambda _session: AcpSessionConfig(deps=None),
+            session_config=lambda _session: ACPSessionConfig(deps=None),
             mcp_capabilities=schema.McpCapabilities(http=True, sse=True),
         )
         capabilities = (await adapter.initialize(protocol_version=1)).agent_capabilities
@@ -468,7 +469,7 @@ class TestSessionConfig:
         adapter = PydanticAIACPAgent(
             _workspace_agent(),
             deps=_Workspace(cwd='/fallback'),
-            session_config=lambda s: AcpSessionConfig(deps=_Workspace(cwd=s.cwd)),
+            session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
         )
         client = FakeClient()
         adapter.on_connect(client)
@@ -482,8 +483,8 @@ class TestSessionConfig:
         assert [raw_output for _id, _status, raw_output in client.tool_completions()] == ['/a', '/b']
 
     async def test_async_factory_is_awaited(self) -> None:
-        async def make(session: AcpSession) -> AcpSessionConfig[_Workspace]:
-            return AcpSessionConfig(deps=_Workspace(cwd=session.cwd))
+        async def make(session: ACPSession) -> ACPSessionConfig[_Workspace]:
+            return ACPSessionConfig(deps=_Workspace(cwd=session.cwd))
 
         adapter = PydanticAIACPAgent(_workspace_agent(), deps=_Workspace(cwd='/fallback'), session_config=make)
         client = FakeClient()
@@ -504,7 +505,7 @@ class TestSessionConfig:
             return 'from-extra'
 
         adapter = PydanticAIACPAgent(
-            Agent(TestModel()), session_config=lambda _s: AcpSessionConfig(deps=None, toolsets=[extra])
+            Agent(TestModel()), session_config=lambda _s: ACPSessionConfig(deps=None, toolsets=[extra])
         )
         client = FakeClient()
         adapter.on_connect(client)
@@ -525,7 +526,7 @@ class TestSessionConfig:
         client = FakeClient()
         backend = LocalWorkspaceBackend(working_dir=tmp_path)
         adapter = PydanticAIACPAgent(
-            agent, session_config=lambda _session: AcpSessionConfig(deps=None, workspace=backend)
+            agent, session_config=lambda _session: ACPSessionConfig(deps=None, workspace=backend)
         )
         adapter.on_connect(client)
         await adapter.initialize(protocol_version=1)
@@ -1517,7 +1518,7 @@ class TestPermission:
     async def test_external_tool_calls_are_rejected(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         requests = DeferredToolRequests(calls=[ToolCallPart(tool_name='run_remote', tool_call_id='c1')])
-        state = SessionState(session_id='sid', config=AcpSessionConfig(deps=None), cwd='.')
+        state = SessionState(session_id='sid', config=ACPSessionConfig(deps=None), cwd='.')
         turn = _TurnState(conn=FakeClient(), session_id='sid', cwd='.', approval_names=frozenset())
         with pytest.raises(RequestError) as exc:
             await adapter._resolve_approvals(turn, state, requests)  # pyright: ignore[reportPrivateUsage]
@@ -1531,7 +1532,7 @@ class TestPermission:
         # `in_progress`.
 
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(_approval_agent([]))
-        config: AcpSessionConfig[None] = AcpSessionConfig(deps=None, toolsets=[CombinedToolset([])])
+        config: ACPSessionConfig[None] = ACPSessionConfig(deps=None, toolsets=[CombinedToolset([])])
 
         names, plain = adapter._scan_approval_names(config)  # pyright: ignore[reportPrivateUsage]
 
@@ -1644,9 +1645,9 @@ class TestCancellation:
         # regardless, so the late-learned terminal must still be killed and released.
         client = RecordingClient(block_create=True)
         agent = Agent(TestModel(call_tools=['run_command']))
-        toolset = AcpTerminalToolset[None](client=client, session_id='sid', cwd='/ws')
+        toolset = ACPTerminalToolset[None](client=client, session_id='sid', cwd='/ws')
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
-            agent, session_config=lambda _session: AcpSessionConfig(deps=None, toolsets=[toolset])
+            agent, session_config=lambda _session: ACPSessionConfig(deps=None, toolsets=[toolset])
         )
         adapter.on_connect(client)
         await adapter.initialize(protocol_version=1)
@@ -1981,7 +1982,11 @@ class TestSessionClose:
         # uncancellable (cancel no longer finds it) and would persist over the closed session.
         with pytest.raises(RequestError) as excinfo:
             await asyncio.wait_for(queued, timeout=5)
-        assert excinfo.value.code == -32602
+        assert excinfo.value.code == -32002
+        assert excinfo.value.data == {
+            'sessionId': session_id,
+            'reason': 'session was closed while the prompt was queued',
+        }
         assert await store.load(session_id) == snapshot
 
     async def test_close_awaits_the_in_flight_turn_before_returning(self) -> None:
@@ -2018,12 +2023,13 @@ class TestSessionClose:
 
 
 class TestErrors:
-    async def test_prompt_for_unknown_session_raises_invalid_params(self) -> None:
+    async def test_prompt_for_unknown_session_raises_resource_not_found(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         adapter.on_connect(FakeClient())
         with pytest.raises(RequestError) as excinfo:
             await adapter.prompt(prompt=[acp.text_block('hi')], session_id='missing')
-        assert excinfo.value.code == -32602  # invalid_params
+        assert excinfo.value.code == -32002  # resource_not_found
+        assert excinfo.value.data == {'sessionId': 'missing'}
 
     async def test_empty_prompt_is_handled(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='ok')))
@@ -2105,7 +2111,7 @@ class TestEntryPoints:
         await run_acp_stdio(
             _workspace_agent(),
             deps=_Workspace(cwd='/fallback'),
-            session_config=lambda s: AcpSessionConfig(deps=_Workspace(cwd=s.cwd)),
+            session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
             permission_policy=lambda call: call.tool_name,
         )
 
@@ -2329,11 +2335,11 @@ class TestEntryPoints:
                 1: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'echo hi'})),
             }
 
-        def session_config(session: AcpSession) -> AcpSessionConfig[None]:
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
             capabilities = [
                 capability for capability in (acp_filesystem(session), acp_terminal(session)) if capability is not None
             ]
-            return AcpSessionConfig(deps=None, capabilities=capabilities)
+            return ACPSessionConfig(deps=None, capabilities=capabilities)
 
         adapter = PydanticAIACPAgent(Agent(FunctionModel(stream_function=stream)), session_config=session_config)
         client = RecordingClient(files={'notes.txt': 'hello'}, output='hi')
@@ -2368,11 +2374,11 @@ class TestDefaultCodingPresenter:
     def test_handler_names_match_the_filesystem_and_shell_tools(self) -> None:
         # Recognition couples to tool names, so a rename in those capabilities would silently
         # degrade rich rendering to generic JSON. This fails loudly instead.
-        filesystem = FileSystem[None]().get_toolset()
+        filesystem = FileSystem[None](tools=FILE_SYSTEM_TOOL_NAMES).get_toolset()
         assert isinstance(filesystem, FileSystemToolset)
         fs_tools = set(filesystem.tools)
-        shell_tools = set(Shell[None]().get_toolset().tools)
-        assert set(_HANDLERS) <= fs_tools | shell_tools
+        shell_tools = set(Shell[None](tools=SHELL_TOOL_NAMES).get_toolset().tools)
+        assert set(_HANDLERS) == fs_tools | shell_tools
 
     def test_edit_file_yields_edit_kind_location_and_diff(self) -> None:
         presentation = default_coding_presenter(
@@ -2380,6 +2386,7 @@ class TestDefaultCodingPresenter:
         )
         assert presentation is not None
         assert presentation.kind == 'edit'
+        assert presentation.title == 'Edit a.py'
         assert [loc.path for loc in presentation.locations] == ['a.py']
         [diff] = presentation.content
         assert (diff.path, diff.old_text, diff.new_text) == ('a.py', 'x', 'y')
@@ -2388,6 +2395,7 @@ class TestDefaultCodingPresenter:
         presentation = default_coding_presenter(_tool_call('write_file', {'path': 'a.py', 'content': 'hello'}))
         assert presentation is not None
         assert presentation.kind == 'edit'
+        assert presentation.title == 'Write a.py'
         [diff] = presentation.content
         assert (diff.path, diff.old_text, diff.new_text) == ('a.py', None, 'hello')
 
@@ -2405,21 +2413,24 @@ class TestDefaultCodingPresenter:
         assert [loc.path for loc in presentation.locations] == ['src']
 
     def test_search_without_path_has_no_location(self) -> None:
-        presentation = default_coding_presenter(_tool_call('search_files', {'pattern': 'TODO'}))
+        presentation = default_coding_presenter(_tool_call('search_files', {'pattern': r'foo\d+'}))
         assert presentation is not None
         assert presentation.kind == 'search'
+        assert presentation.title == r"Search 'foo\d+'"
         assert presentation.locations == ()
 
     def test_create_directory_yields_other_kind(self) -> None:
         presentation = default_coding_presenter(_tool_call('create_directory', {'path': 'pkg'}))
         assert presentation is not None
         assert presentation.kind == 'other'
+        assert presentation.title == 'Create directory pkg'
         assert [loc.path for loc in presentation.locations] == ['pkg']
 
     def test_run_command_yields_execute_kind_without_location(self) -> None:
         presentation = default_coding_presenter(_tool_call('run_command', {'command': 'ls'}))
         assert presentation is not None
         assert presentation.kind == 'execute'
+        assert presentation.title == 'ls'
         assert presentation.locations == ()
 
     def test_unknown_tool_returns_none(self) -> None:
@@ -2542,20 +2553,129 @@ class TestPresenterArgValidation:
     def test_execute_requires_a_command(self) -> None:
         assert default_coding_presenter(_tool_call('run_command', {'foo': 'bar'})) is None
         assert default_coding_presenter(_tool_call('start_command', {})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': ''})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': 'pwd'})) == ToolCallPresentation(
+            kind='execute', title='pwd'
+        )
 
     def test_command_ref_requires_a_command_id(self) -> None:
-        assert default_coding_presenter(_tool_call('check_command', {'command_id': 'abc'})) is not None
+        assert default_coding_presenter(_tool_call('check_command', {'command_id': 'abc'})) == ToolCallPresentation(
+            kind='execute', title='Check command abc'
+        )
+        assert default_coding_presenter(_tool_call('stop_command', {'command_id': 'abc'})) == ToolCallPresentation(
+            kind='execute', title='Stop command abc'
+        )
         assert default_coding_presenter(_tool_call('check_command', {})) is None
         assert default_coding_presenter(_tool_call('stop_command', {'command': 'ls'})) is None
 
     def test_grep_requires_a_pattern(self) -> None:
         assert default_coding_presenter(_tool_call('search_files', {'junk': 'x'})) is None
         assert default_coding_presenter(_tool_call('find_files', {})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': ''})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': 'TODO', 'path': 'src'})) == ToolCallPresentation(
+            kind='search', title="Search 'TODO' in src", locations=(schema.ToolCallLocation(path='src'),)
+        )
+        assert default_coding_presenter(_tool_call('find_files', {'pattern': '*.py'})) == ToolCallPresentation(
+            kind='search', title="Find '*.py'"
+        )
+        assert default_coding_presenter(
+            _tool_call('find_files', {'pattern': '*.py', 'path': 'src'})
+        ) == ToolCallPresentation(
+            kind='search', title="Find '*.py' in src", locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_list_directory_matches_by_name_alone(self) -> None:
-        # Its only argument is optional, so it cannot be arg-validated -- documented exception.
+        # Their arguments are all optional, so they cannot be arg-validated -- documented exception.
         presentation = default_coding_presenter(_tool_call('list_directory', {'unrelated': 1}))
-        assert presentation is not None and presentation.kind == 'search'
+        assert presentation == ToolCallPresentation(kind='search', title='List directory')
+        assert default_coding_presenter(_tool_call('list_directory', {'path': 'src'})) == ToolCallPresentation(
+            kind='search', title='List src', locations=(schema.ToolCallLocation(path='src'),)
+        )
+        assert default_coding_presenter(_tool_call('list_files', {})) == ToolCallPresentation(
+            kind='search', title='List files'
+        )
+        assert default_coding_presenter(_tool_call('list_files', {'path': 'src'})) == ToolCallPresentation(
+            kind='search', title='List src', locations=(schema.ToolCallLocation(path='src'),)
+        )
+        list_files = default_coding_presenter(_tool_call('list_files', {'glob': '*.py'}))
+        assert list_files == ToolCallPresentation(kind='search', title='Find *.py')
+        list_files_in_dir = default_coding_presenter(_tool_call('list_files', {'path': 'src', 'glob': '*.py'}))
+        assert list_files_in_dir == ToolCallPresentation(
+            kind='search', title='Find *.py in src', locations=(schema.ToolCallLocation(path='src'),)
+        )
+
+    def test_read_file_and_file_info_titles_and_line_locations(self) -> None:
+        assert default_coding_presenter(_tool_call('read_file', {'path': 'a.py'})) == ToolCallPresentation(
+            kind='read', title='Read a.py', locations=(schema.ToolCallLocation(path='a.py'),)
+        )
+        assert default_coding_presenter(
+            _tool_call('read_file', {'path': 'a.py', 'offset': 10})
+        ) == ToolCallPresentation(
+            kind='read', title='Read a.py (from line 10)', locations=(schema.ToolCallLocation(path='a.py', line=10),)
+        )
+        assert default_coding_presenter(_tool_call('read_file', {'path': 'a.py', 'limit': 20})) == ToolCallPresentation(
+            kind='read', title='Read a.py (1-20)', locations=(schema.ToolCallLocation(path='a.py'),)
+        )
+        assert default_coding_presenter(
+            _tool_call('read_file', {'path': 'a.py', 'offset': 1, 'limit': 20})
+        ) == ToolCallPresentation(
+            kind='read', title='Read a.py (1-20)', locations=(schema.ToolCallLocation(path='a.py', line=1),)
+        )
+        assert default_coding_presenter(
+            _tool_call('read_file', {'path': 'a.py', 'offset': 10, 'limit': 5})
+        ) == ToolCallPresentation(
+            kind='read', title='Read a.py (10-14)', locations=(schema.ToolCallLocation(path='a.py', line=10),)
+        )
+        # Non-positive or boolean offset/limit are ignored rather than mis-rendered.
+        assert default_coding_presenter(
+            _tool_call('read_file', {'path': 'a.py', 'offset': True, 'limit': 0})
+        ) == ToolCallPresentation(kind='read', title='Read a.py', locations=(schema.ToolCallLocation(path='a.py'),))
+        assert default_coding_presenter(_tool_call('file_info', {'path': 'a.py'})) == ToolCallPresentation(
+            kind='read', title='File info a.py', locations=(schema.ToolCallLocation(path='a.py'),)
+        )
+        assert default_coding_presenter(_tool_call('file_info', {})) is None
+
+    def test_edit_file_replacements_list_and_validation(self) -> None:
+        multi = default_coding_presenter(
+            _tool_call(
+                'edit_file',
+                {
+                    'path': 'a.py',
+                    'replacements': [
+                        {'old_text': 'x', 'new_text': 'y'},
+                        {'old_text': 'a', 'new_text': ''},
+                    ],
+                },
+            )
+        )
+        assert multi is not None
+        assert multi.kind == 'edit'
+        assert multi.title == 'Edit a.py'
+        assert [
+            (diff.path, diff.old_text, diff.new_text)
+            for diff in multi.content
+            if isinstance(diff, schema.FileEditToolCallContent)
+        ] == [('a.py', 'x', 'y'), ('a.py', 'a', '')]
+        # Mixed or invalid replacements fall back to generic rendering.
+        assert (
+            default_coding_presenter(
+                _tool_call(
+                    'edit_file',
+                    {'path': 'a.py', 'old_text': 'x', 'replacements': [{'old_text': 'x', 'new_text': 'y'}]},
+                )
+            )
+            is None
+        )
+        assert default_coding_presenter(_tool_call('edit_file', {'path': 'a.py', 'replacements': []})) is None
+        assert default_coding_presenter(_tool_call('edit_file', {'path': 'a.py', 'replacements': 'bad'})) is None
+        assert default_coding_presenter(_tool_call('edit_file', {'path': 'a.py', 'replacements': ['bad']})) is None
+        assert default_coding_presenter(_tool_call('edit_file', {'path': 'a.py', 'replacements': [{1: 'x'}]})) is None
+        assert (
+            default_coding_presenter(
+                _tool_call('edit_file', {'path': 'a.py', 'replacements': [{'old_text': '', 'new_text': 'y'}]})
+            )
+            is None
+        )
 
     def test_empty_path_falls_back(self) -> None:
         assert default_coding_presenter(_tool_call('read_file', {'path': ''})) is None
@@ -2660,8 +2780,8 @@ class TestWorkspaceRooting:
         write = DeltaToolCall(name='write_file', json_args=json.dumps({'path': 'note.txt', 'content': 'hi'}))
         agent = Agent(_calls_tool_each_turn(write))  # the agent itself has no filesystem tools
 
-        def session_config(session: AcpSession) -> AcpSessionConfig[None]:
-            return AcpSessionConfig(
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+            return ACPSessionConfig(
                 deps=None,
                 capabilities=[FileSystem[None](root_dir=session.cwd)],
                 workspace=LocalWorkspaceBackend(session.cwd),
@@ -2697,8 +2817,8 @@ class TestWorkspaceRooting:
         async def record(ctx: RunContext[None], event: FileWrittenEvent) -> None:
             seen.append(event)
 
-        def session_config(session: AcpSession) -> AcpSessionConfig[None]:
-            return AcpSessionConfig(
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+            return ACPSessionConfig(
                 deps=None,
                 capabilities=[FileSystem[None](root_dir=session.cwd), hooks],
                 workspace=LocalWorkspaceBackend(session.cwd),
@@ -2715,3 +2835,553 @@ class TestWorkspaceRooting:
         # The event reached a listener at all, which it only can when its emitter has an owner.
         assert [event.path for event in seen] == ['note.txt']
         assert all(event.capability_id is not None for event in seen)
+
+
+def _tool_progress_updates(client: FakeClient) -> list[schema.ToolCallProgress]:
+    return [u for u in client.updates if isinstance(u, schema.ToolCallProgress)]
+
+
+class TestToolInputAndOutputContent:
+    """Tool calls send structured dict `raw_input` and visible text `content` without clobbering diffs."""
+
+    async def test_json_string_args_canonicalized_to_dict_in_start_and_permission(self) -> None:
+        delta = DeltaToolCall(name='run_command', json_args='{"command": "echo hi"}', tool_call_id='c1')
+        agent = Agent(_calls_tool_each_turn(delta))
+
+        @agent.tool_plain(requires_approval=True)
+        def run_command(command: str) -> str:
+            return 'hi'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient(decider=lambda _call: 'allow_once')
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+
+        [start] = _starts(client)
+        assert isinstance(start, schema.ToolCallStart)
+        assert start.title == 'echo hi'
+        assert start.raw_input == {'command': 'echo hi'}
+        [request] = client.permission_requests
+        assert request.title == 'echo hi'
+        assert request.raw_input == {'command': 'echo hi'}
+
+    async def test_oversized_and_multiline_titles_are_bounded_in_start_and_permission(self) -> None:
+        heredoc = 'cat <<EOF > out.txt\n' + 'x' * 50_000 + '\nEOF'
+        long_cmd = 'echo ' + 'a' * 50_000
+        long_pattern = 'p' * 500
+        astral_cmd = '😀' * 100
+        calls = (
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': heredoc}), tool_call_id='c-heredoc'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': long_cmd}), tool_call_id='c-long'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': '   \n  '}), tool_call_id='c-blank'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': astral_cmd}), tool_call_id='c-astral'),
+            DeltaToolCall(name='grep', json_args=json.dumps({'pattern': long_pattern}), tool_call_id='c-grep'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain(requires_approval=True)
+        def shell(command: str) -> str:
+            return 'ok'
+
+        @agent.tool_plain
+        def grep(pattern: str) -> str:
+            return 'no match'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient(decider=lambda _call: 'allow_once')
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+
+        starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
+        perms = {r.tool_call_id: r for r in client.permission_requests}
+
+        assert starts['c-heredoc'].title == 'cat <<EOF > out.txt...'
+        assert perms['c-heredoc'].title == 'cat <<EOF > out.txt...'
+        heredoc_content = perms['c-heredoc'].content
+        assert heredoc_content is not None and len(heredoc_content) == 1
+        assert isinstance(heredoc_content[0], schema.ContentToolCallContent)
+        assert isinstance(heredoc_content[0].content, schema.TextContentBlock)
+        assert heredoc_content[0].content.text.startswith('cat <<EOF > out.txt\n')
+        assert f'(truncated, {len(heredoc)} chars total)' in heredoc_content[0].content.text
+
+        assert starts['c-long'].title is not None
+        assert starts['c-long'].title.endswith('...')
+        assert len(json.dumps(starts['c-long'].title)) - 2 <= 200
+        assert perms['c-long'].title == starts['c-long'].title
+
+        # Whitespace-only commands fall back to the tool name rather than sending an empty title.
+        assert starts['c-blank'].title == 'shell'
+
+        assert starts['c-astral'].title is not None
+        assert starts['c-astral'].title.endswith('...')
+        assert len(json.dumps(starts['c-astral'].title, ensure_ascii=True)) - 2 <= 200
+
+        assert starts['c-grep'].title is not None
+        assert starts['c-grep'].title.endswith('...')
+        assert len(json.dumps(starts['c-grep'].title)) - 2 <= 200
+
+    async def test_raw_input_preserves_none_dict_and_non_object_string(self) -> None:
+        calls = (
+            DeltaToolCall(name='ping', json_args=None, tool_call_id='c-none'),
+            DeltaToolCall(name='bad_args', json_args='not json', tool_call_id='c-bad'),
+            DeltaToolCall(name='bad_args', json_args='null', tool_call_id='c-null'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain
+        def ping() -> str:
+            return 'pong'
+
+        @agent.tool_plain
+        def bad_args(x: str) -> str:  # pragma: no cover
+            return x
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
+        assert starts['c-none'].raw_input is None
+        assert starts['c-bad'].raw_input == 'not json'
+        assert starts['c-null'].raw_input == 'null'
+
+        # `TestModel` produces dict-typed `call.args` directly.
+        dict_agent = Agent(TestModel())
+
+        @dict_agent.tool_plain
+        def echo_dict(x: int) -> dict[str, int]:
+            return {'x': x}
+
+        dict_adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(dict_agent)
+        dict_client = FakeClient()
+        dict_session_id = await _start(dict_adapter, dict_client)
+        await dict_adapter.prompt(prompt=[acp.text_block('go')], session_id=dict_session_id)
+        [dict_start] = _starts(dict_client)
+        assert isinstance(dict_start, schema.ToolCallStart)
+        assert dict_start.raw_input == {'x': 0}
+
+    async def test_non_diff_tool_results_emit_text_content_and_truncate_oversized(self) -> None:
+        big = 'x' * (MAX_RAW_FIELD_CHARS + 500)
+        nested: object = ['x'] * 500
+        for _ in range(80):
+            nested = [nested]
+        calls = (
+            DeltaToolCall(name='t_str', json_args='{}', tool_call_id='c-str'),
+            DeltaToolCall(name='t_dict', json_args='{}', tool_call_id='c-dict'),
+            DeltaToolCall(name='t_nested', json_args='{}', tool_call_id='c-nested'),
+            DeltaToolCall(name='t_empty', json_args='{}', tool_call_id='c-empty'),
+            DeltaToolCall(name='t_none', json_args='{}', tool_call_id='c-none'),
+            DeltaToolCall(name='t_big', json_args='{}', tool_call_id='c-big'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain
+        def t_str() -> str:
+            return 'hello output'
+
+        @agent.tool_plain
+        def t_dict() -> dict[str, int]:
+            return {'count': 3}
+
+        @agent.tool_plain
+        def t_nested() -> object:
+            return nested
+
+        @agent.tool_plain
+        def t_empty() -> str:
+            return ''
+
+        @agent.tool_plain
+        def t_none() -> None:
+            return None
+
+        @agent.tool_plain
+        def t_big() -> str:
+            return big
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
+        str_content = done['c-str'].content
+        assert str_content is not None and len(str_content) == 1
+        assert isinstance(str_content[0], schema.ContentToolCallContent)
+        assert isinstance(str_content[0].content, schema.TextContentBlock)
+        assert str_content[0].content.text == 'hello output'
+
+        dict_content = done['c-dict'].content
+        assert dict_content is not None and isinstance(dict_content[0], schema.ContentToolCallContent)
+        assert isinstance(dict_content[0].content, schema.TextContentBlock)
+        assert json.loads(dict_content[0].content.text) == {'count': 3}
+
+        nested_content = done['c-nested'].content
+        assert nested_content is not None and isinstance(nested_content[0], schema.ContentToolCallContent)
+        assert isinstance(nested_content[0].content, schema.TextContentBlock)
+        assert nested_content[0].content.text.endswith('\n... (truncated)')
+        assert len(nested_content[0].content.text) <= MAX_RAW_FIELD_CHARS + 64
+
+        assert done['c-empty'].content is None
+        assert done['c-none'].content is None
+
+        big_content = done['c-big'].content
+        assert big_content is not None and isinstance(big_content[0], schema.ContentToolCallContent)
+        assert isinstance(big_content[0].content, schema.TextContentBlock)
+        assert f'(truncated, {len(big)} chars total)' in big_content[0].content.text
+
+    async def test_edit_tool_result_preserves_start_time_diff_content(self) -> None:
+        delta = DeltaToolCall(
+            name='edit_file',
+            json_args=json.dumps({'path': '/work/a.py', 'old_text': 'x', 'new_text': 'y'}),
+            tool_call_id='c-edit',
+        )
+        agent = Agent(_calls_tool_each_turn(delta))
+
+        @agent.tool_plain
+        def edit_file(path: str, old_text: str, new_text: str) -> str:
+            return 'edited'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('edit')], session_id=session_id)
+
+        [start] = _starts(client)
+        assert isinstance(start, schema.ToolCallStart)
+        assert start.title == 'Edit /work/a.py'
+        assert start.content is not None and isinstance(start.content[0], schema.FileEditToolCallContent)
+
+        [done] = _tool_progress_updates(client)
+        # Sending `content` on the result would replace the start-time diff in ACP clients.
+        assert done.content is None
+        assert done.raw_output == 'edited'
+
+
+class TestDisplayTerminalOutput:
+    """When a client advertises `_meta.terminal_output`, `execute` calls drive a display-only terminal."""
+
+    async def _start_with_terminal_output(
+        self, adapter: PydanticAIACPAgent[None, str], client: FakeClient, *, cwd: str = '/work'
+    ) -> str:
+        adapter.on_connect(client)
+        await adapter.initialize(
+            protocol_version=1,
+            client_capabilities=schema.ClientCapabilities(field_meta={'terminal_output': True}),
+        )
+        session = await adapter.new_session(cwd=cwd)
+        return session.session_id
+
+    async def test_execute_calls_register_terminal_and_fall_back_to_tool_return(self) -> None:
+        calls = (
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-ok'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'false'}), tool_call_id='c-err'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'limit'}), tool_call_id='c-limit'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'sigterm'}), tool_call_id='c-neg'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'prose'}), tool_call_id='c-prose'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'timeout'}), tool_call_id='c-timeout'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'true'}), tool_call_id='c-empty'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'json'}), tool_call_id='c-json'),
+            DeltaToolCall(name='read_file', json_args=json.dumps({'path': '/work/a.py'}), tool_call_id='c-read'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain
+        def run_command(command: str) -> str | dict[str, bool]:
+            if command == 'false':
+                # Earlier stdout mimicking an exit-code line must not shadow the final trailer.
+                return '[exit code: 0]\nboom\n[exit code: 2]'
+            if command == 'limit':
+                return '[exit code: 153]\n[Command failed with max_file_bytes=1024; file writes may have reached the per-file limit.]'
+            if command == 'sigterm':
+                return '[stdout]\nkilled\n[exit code: -15]\n[job directory not removed: permission denied]'
+            if command == 'prose':
+                return '[exit code: 2] details'
+            if command == 'timeout':
+                return '[stdout]\npartial\n[Command timed out after 30s]'
+            if command == 'true':
+                return ''
+            if command == 'json':
+                return {'ok': True}
+            return 'ok\n'
+
+        @agent.tool_plain
+        def read_file(path: str) -> str:
+            return f'contents of {path}'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await self._start_with_terminal_output(adapter, client, cwd='/work')
+
+        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+
+        starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
+        assert starts['c-ok'].title == 'echo ok'
+        assert starts['c-ok'].content == [acp.tool_terminal_ref('c-ok')]
+        assert starts['c-ok'].field_meta == {'terminal_info': {'terminal_id': 'c-ok', 'cwd': '/work'}}
+        # Non-execute tools do not attach display terminals even when the client supports them.
+        assert starts['c-read'].title == 'Read /work/a.py'
+        assert starts['c-read'].content is None
+        assert starts['c-read'].field_meta is None
+
+        done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
+        assert done['c-read'].field_meta is None
+        read_content = done['c-read'].content
+        assert read_content is not None and isinstance(read_content[0], schema.ContentToolCallContent)
+        assert isinstance(read_content[0].content, schema.TextContentBlock)
+        assert read_content[0].content.text == 'contents of /work/a.py'
+        assert done['c-ok'].content is None
+        assert done['c-ok'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-ok', 'data': 'ok\n'},
+            'terminal_exit': {'terminal_id': 'c-ok', 'exit_code': 0},
+        }
+        assert done['c-err'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-err', 'data': '[exit code: 0]\nboom\n[exit code: 2]'},
+            'terminal_exit': {'terminal_id': 'c-err', 'exit_code': 2},
+        }
+        assert done['c-limit'].field_meta == {
+            'terminal_output': {
+                'terminal_id': 'c-limit',
+                'data': '[exit code: 153]\n[Command failed with max_file_bytes=1024; file writes may have reached the per-file limit.]',
+            },
+            'terminal_exit': {'terminal_id': 'c-limit', 'exit_code': 153},
+        }
+        assert done['c-neg'].field_meta == {
+            'terminal_output': {
+                'terminal_id': 'c-neg',
+                'data': '[stdout]\nkilled\n[exit code: -15]\n[job directory not removed: permission denied]',
+            },
+            'terminal_exit': {'terminal_id': 'c-neg', 'exit_code': -15},
+        }
+        assert done['c-prose'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-prose', 'data': '[exit code: 2] details'},
+            'terminal_exit': {'terminal_id': 'c-prose', 'exit_code': 0},
+        }
+        assert done['c-timeout'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-timeout', 'data': '[stdout]\npartial\n[Command timed out after 30s]'},
+            'terminal_exit': {'terminal_id': 'c-timeout', 'exit_code': None},
+        }
+        assert done['c-empty'].field_meta == {'terminal_exit': {'terminal_id': 'c-empty', 'exit_code': 0}}
+        assert done['c-json'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-json', 'data': '{\n  "ok": true\n}'},
+            'terminal_exit': {'terminal_id': 'c-json', 'exit_code': None},
+        }
+
+    async def test_background_command_tools_report_known_or_null_exit_codes(self) -> None:
+        calls = (
+            DeltaToolCall(name='start_command', json_args=json.dumps({'command': 'serve'}), tool_call_id='c-start'),
+            DeltaToolCall(name='check_command', json_args=json.dumps({'command_id': 'bg1'}), tool_call_id='c-running'),
+            DeltaToolCall(name='check_command', json_args=json.dumps({'command_id': 'bg2'}), tool_call_id='c-done'),
+            DeltaToolCall(name='stop_command', json_args=json.dumps({'command_id': 'bg1'}), tool_call_id='c-stop'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain
+        def start_command(command: str) -> str:
+            return f'Started background command: {command!r}\nID: bg1'
+
+        @agent.tool_plain
+        def check_command(command_id: str) -> str:
+            if command_id == 'bg1':
+                return '[stdout]\nready\n[status: running]'
+            return '[stdout]\ndone\n[status: finished]\n[exit code: 0]'
+
+        @agent.tool_plain
+        def stop_command(command_id: str) -> str:
+            return (
+                '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n'
+                '[File-size limit exceeded: max_file_bytes=1024]\n'
+                '[job directory not removed: permission denied]'
+            )
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await self._start_with_terminal_output(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('manage')], session_id=session_id)
+
+        done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
+        assert done['c-start'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-start', 'data': "Started background command: 'serve'\nID: bg1"},
+            'terminal_exit': {'terminal_id': 'c-start', 'exit_code': None},
+        }
+        assert done['c-running'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-running', 'data': '[stdout]\nready\n[status: running]'},
+            'terminal_exit': {'terminal_id': 'c-running', 'exit_code': None},
+        }
+        assert done['c-done'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-done', 'data': '[stdout]\ndone\n[status: finished]\n[exit code: 0]'},
+            'terminal_exit': {'terminal_id': 'c-done', 'exit_code': 0},
+        }
+        assert done['c-stop'].field_meta == {
+            'terminal_output': {
+                'terminal_id': 'c-stop',
+                'data': (
+                    '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n'
+                    '[File-size limit exceeded: max_file_bytes=1024]\n'
+                    '[job directory not removed: permission denied]'
+                ),
+            },
+            'terminal_exit': {'terminal_id': 'c-stop', 'exit_code': 143},
+        }
+
+    async def test_denied_execute_call_reports_denial_and_null_exit_code(self) -> None:
+        command = 'printf ok\nrm -rf /tmp/x'
+        delta = DeltaToolCall(name='shell', json_args=json.dumps({'command': command}), tool_call_id='c-deny')
+        agent = Agent(_calls_tool_each_turn(delta))
+
+        @agent.tool_plain(requires_approval=True)
+        def shell(command: str) -> str:  # pragma: no cover
+            return command
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient(decider=lambda _call: 'reject_once')
+        session_id = await self._start_with_terminal_output(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+
+        # Approval prompt surfaces the full multi-line command while preserving the terminal ref.
+        [request] = client.permission_requests
+        assert request.title == 'printf ok...'
+        assert request.content is not None and len(request.content) == 2
+        assert isinstance(request.content[0], schema.ContentToolCallContent)
+        assert isinstance(request.content[0].content, schema.TextContentBlock)
+        assert request.content[0].content.text == command
+        assert request.content[1] == acp.tool_terminal_ref('c-deny')
+
+        [done] = [u for u in _tool_progress_updates(client) if u.status == 'failed']
+        assert done.field_meta == {
+            'terminal_output': {'terminal_id': 'c-deny', 'data': 'Rejected by the client.'},
+            'terminal_exit': {'terminal_id': 'c-deny', 'exit_code': None},
+        }
+
+    async def test_command_events_stream_live_output_and_skip_duplicate_handles(self) -> None:
+        async def shell(ctx: RunContext[None], command: str) -> str:
+            assert ctx.tool_call_id is not None
+            if command == 'stream':
+                await ctx.emit(CommandOutputEvent(tool_call_id=ctx.tool_call_id, text=''))
+                await ctx.emit(CommandOutputEvent(tool_call_id='unrelated-id', text='ignored'))
+                await ctx.emit(CommandOutputEvent(tool_call_id=ctx.tool_call_id, text='line 1\n'))
+                await ctx.emit(CommandOutputEvent(tool_call_id=ctx.tool_call_id, text='line 2\n'))
+                await ctx.emit(
+                    CommandFinishedEvent(
+                        tool_call_id=ctx.tool_call_id,
+                        pid=123,
+                        output_path='/tmp/out',
+                        status_path='/tmp/status',
+                        exit_code=7,
+                        truncated=False,
+                    )
+                )
+                await ctx.emit(
+                    CommandFinishedEvent(
+                        tool_call_id='unrelated-id',
+                        pid=124,
+                        output_path='/tmp/out2',
+                        status_path='/tmp/status2',
+                        exit_code=0,
+                        truncated=False,
+                    )
+                )
+            else:
+                # Quiet command: finishes cleanly without emitting any output chunks.
+                await ctx.emit(
+                    CommandFinishedEvent(
+                        tool_call_id=ctx.tool_call_id,
+                        pid=125,
+                        output_path='/tmp/out3',
+                        status_path='/tmp/status3',
+                        exit_code=0,
+                        truncated=False,
+                    )
+                )
+            return 'PID: 123\nOutput: /tmp/out\nStatus: /tmp/status'
+
+        cap = Capability[None](id='test-shell', toolsets=[FunctionToolset([Tool(shell, name='shell')])])
+        calls = (
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': 'stream'}), tool_call_id='c-stream'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': 'quiet'}), tool_call_id='c-quiet'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls), deps_type=type(None), capabilities=[cap])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await self._start_with_terminal_output(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+
+        assert all(u.tool_call_id != 'unrelated-id' for u in _tool_progress_updates(client))
+        stream_updates = [u for u in _tool_progress_updates(client) if u.tool_call_id == 'c-stream']
+        assert [u.field_meta for u in stream_updates[:-1]] == [
+            {'terminal_output': {'terminal_id': 'c-stream', 'data': 'line 1\n'}},
+            {'terminal_output': {'terminal_id': 'c-stream', 'data': 'line 2\n'}},
+        ]
+        # Completion carries only `terminal_exit`, not the internal `PID/Output/Status` handles.
+        assert stream_updates[-1].status == 'completed'
+        assert stream_updates[-1].field_meta == {'terminal_exit': {'terminal_id': 'c-stream', 'exit_code': 7}}
+
+        [quiet_done] = [u for u in _tool_progress_updates(client) if u.tool_call_id == 'c-quiet']
+        assert quiet_done.field_meta == {'terminal_exit': {'terminal_id': 'c-quiet', 'exit_code': 0}}
+
+    async def test_cancelled_execute_call_closes_display_terminal(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        delta = DeltaToolCall(name='shell', json_args=json.dumps({'command': 'sleep 99'}), tool_call_id='c-cancel')
+        agent = Agent(_calls_tool_each_turn(delta))
+
+        @agent.tool_plain
+        async def shell(command: str) -> str:
+            started.set()
+            await release.wait()
+            return command  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await self._start_with_terminal_output(adapter, client)
+
+        prompt_task = asyncio.create_task(adapter.prompt(prompt=[acp.text_block('wait')], session_id=session_id))
+        await started.wait()
+        await adapter.cancel(session_id=session_id)
+        response = await prompt_task
+        assert response.stop_reason == 'cancelled'
+
+        [failed] = [u for u in _tool_progress_updates(client) if u.tool_call_id == 'c-cancel']
+        assert failed.status == 'failed'
+        assert failed.field_meta == {'terminal_exit': {'terminal_id': 'c-cancel', 'exit_code': None}}
+
+    async def test_client_without_terminal_output_uses_text_content_for_execute(self) -> None:
+        delta = DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo hi'}), tool_call_id='c-plain')
+        agent = Agent(_calls_tool_each_turn(delta))
+
+        @agent.tool_plain
+        def shell(command: str) -> str:
+            return 'hi'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        adapter.on_connect(client)
+        await adapter.initialize(
+            protocol_version=1,
+            client_capabilities=schema.ClientCapabilities(field_meta={'terminal_output': False}),
+        )
+        session = await adapter.new_session(cwd='/work')
+
+        await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+
+        [start] = _starts(client)
+        assert isinstance(start, schema.ToolCallStart)
+        assert start.title == 'echo hi'
+        assert start.content is None
+        assert start.field_meta is None
+
+        [done] = _tool_progress_updates(client)
+        assert done.field_meta is None
+        assert done.content is not None and isinstance(done.content[0], schema.ContentToolCallContent)
+        assert isinstance(done.content[0].content, schema.TextContentBlock)
+        assert done.content[0].content.text == 'hi'

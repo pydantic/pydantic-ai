@@ -3,7 +3,10 @@ from __future__ import annotations as _annotations
 import os
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
@@ -37,7 +40,7 @@ class OVHcloudProvider(_OpenAISDKProvider):
 
     @property
     def base_url(self) -> str:
-        return 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1'
+        return self._base_url
 
     @property
     def client(self) -> AsyncOpenAI:
@@ -69,13 +72,15 @@ class OVHcloudProvider(_OpenAISDKProvider):
         )
 
     @overload
-    def __init__(self) -> None: ...
+    def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, openai_client: AsyncOpenAI | None = None) -> None: ...
@@ -83,10 +88,12 @@ class OVHcloudProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
+        base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('OVHCLOUD_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(
@@ -94,6 +101,8 @@ class OVHcloudProvider(_OpenAISDKProvider):
                 '`OVHcloudProvider(api_key=...)` to use OVHcloud AI Endpoints provider.'
             )
 
+        assert openai_client is None or base_url is None, 'Cannot provide both `openai_client` and `base_url`'
+        self._base_url = base_url or 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1'
         if openai_client is not None:
             self._client = openai_client
         else:

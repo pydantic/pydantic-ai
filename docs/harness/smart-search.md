@@ -15,7 +15,29 @@ model you choose: any Pydantic AI model works, and a [decision model](../models/
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-![The model calls smart_search with a plain-English query. SmartSearch lists the files in the workspace with rg --files, chunks them into snippets, shortlists up to 128 snippets with BM25, and sends each one to the judge model you chose. Snippets whose relevance reaches the threshold come back to the model as a SmartSearchResult with file, line range and a short excerpt, plus coverage figures and warnings.](../img/harness/smart-search.svg)
+```mermaid
+flowchart TB
+    accTitle: Smart Search: find code by what it does
+    accDescr: The model sends a smart_search query to the SmartSearch capability, which lists files under the directory with rg --files in the run workspace, LocalWorkspace or a sandbox. It chunks them into snippets, shortlists 128 by default with BM25, and sends the judge model one request per snippet. Snippets at or above the relevance threshold return to the model as a SmartSearchResult.
+    model(["model"])
+    subgraph search["SmartSearch()"]
+        files["List files<br/>under directory"]:::capability
+        chunk["Chunk<br/>files into snippets"]:::capability
+        shortlist["Shortlist with BM25<br/>128 by default"]:::capability
+        judge["Judge<br/>relevance &gt;= threshold"]:::capability
+    end
+    workspace["run workspace<br/>LocalWorkspace<br/>or a sandbox"]:::external
+    judgemodel(["judge model<br/>one request per snippet"])
+    model -->|"smart_search query"| files
+    files <-->|"rg --files"| workspace
+    files --> chunk
+    chunk --> shortlist
+    shortlist --> judge
+    judge <--> judgemodel
+    judge -->|"SmartSearchResult"| model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
 
 ## The problem
 
@@ -29,7 +51,7 @@ only finds what you can already name.
 Pass the judge as `model`, which is required (see [Choosing the judge](#choosing-the-judge)). `SmartSearch` searches the run's
 [workspace](../workspace.md), so attach one next to it:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import SmartSearch
@@ -41,6 +63,7 @@ agent = Agent(
 
 result = agent.run_sync('Where do we retry failed webhook deliveries?')
 print(result.output)
+#> In the webhook delivery worker.
 ```
 
 The workspace must be able to run commands and have [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`)
@@ -194,7 +217,7 @@ capabilities:
       threshold: 0.6
 ```
 
-```python {test="skip"}
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import SmartSearch
 

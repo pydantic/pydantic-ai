@@ -5,13 +5,17 @@ import asyncio
 import copy
 import functools
 import inspect
+import linecache
 import math
+import os
 import re
 import sys
+import tempfile
 import textwrap
 import time
 import uuid
 import warnings
+import weakref
 from builtins import BaseExceptionGroup as BaseExceptionGroup
 from collections.abc import (
     AsyncGenerator,
@@ -22,15 +26,17 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
+    Mapping,
 )
 from concurrent.futures import Executor
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
-from types import GenericAlias
+from pathlib import Path
+from types import FrameType, GenericAlias
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -42,10 +48,11 @@ from typing import (
     get_origin,
     overload,
 )
+from urllib.parse import unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, SecretStr, TypeAdapter
 from pydantic._internal import _decorators, _typing_extra
 from pydantic.json_schema import JsonSchemaValue
 from typing_extensions import ParamSpec, TypeIs, TypeVar, is_typeddict
@@ -59,6 +66,7 @@ from pydantic_graph._utils import (
 from pydantic_graph.exceptions import UnsupportedEventLoopError
 from pydantic_graph.util import get_callable_name
 
+from ._json_schema_keywords import iter_subschemas
 from .exceptions import UserError
 
 AbstractSpan = AbstractSpan
@@ -353,6 +361,21 @@ async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> Non
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@asynccontextmanager
+async def acquire_shielded(lock: anyio.Lock) -> AsyncGenerator[None]:
+    """Hold `lock` for the block, shielding only the acquire from `anyio` cancellation.
+
+    A cancelled scope can't stop an exit before it releases its entry, but it still cuts an `await` in the block
+    that doesn't shield itself.
+    """
+    with anyio.CancelScope(shield=True):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def in_cancelled_anyio_scope() -> bool:
     """Whether the current task is inside a cancelled `anyio` cancel scope that no shield stops."""
     # `anyio` reports a cancelled enclosing scope as a deadline of minus infinity.
@@ -556,8 +579,13 @@ async def _cleanup_temporal_group(
         # interrupting the source's shielded cleanup. The drain discards the pull's outcome, so read it back to
         # keep propagating a source failure.
         await cancel_and_drain(task, msg='Cancelling group_by_temporal pending task')
-        with suppress(asyncio.CancelledError, StopAsyncIteration):
+        # Not `contextlib.suppress`: on Python 3.12+ it splits an exception group, turning a subclass such as
+        # `FallbackExceptionGroup` into a plain `ExceptionGroup`. This `except` never matches a group,
+        # so one propagates whole.
+        try:
             task.result()
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
     aclose = getattr(aiterator, 'aclose', None)
     if aclose is not None:  # pragma: no branch
         await aclose()
@@ -594,12 +622,12 @@ class _TemporalGroupsContext(Generic[T]):
     task: asyncio.Task[T] | None = None
 
 
-async def _ungrouped_items(context: _TemporalGroupsContext[T]) -> AsyncIterator[list[T]]:
+async def _ungrouped_items(context: _TemporalGroupsContext[T]) -> AsyncGenerator[list[T]]:
     async for item in context.aiterator:
         yield [item]
 
 
-async def _debounced_groups(context: _TemporalGroupsContext[T], soft_max_interval: float) -> AsyncIterator[list[T]]:
+async def _debounced_groups(context: _TemporalGroupsContext[T], soft_max_interval: float) -> AsyncGenerator[list[T]]:
     assert soft_max_interval >= 0, 'soft_max_interval must be a positive number'
     buffer: list[T] = []
     group_start_time: float | None = None
@@ -684,7 +712,12 @@ async def group_by_temporal(
     """
     context = _TemporalGroupsContext(aiter(aiterable))
     try:
-        yield _ungrouped_items(context) if soft_max_interval is None else _debounced_groups(context, soft_max_interval)
+        # A consumer that leaves early drops the groups generator still suspended, and a reference cycle can keep it
+        # alive until the garbage collector finalizes it in a detached `aclose()` task, at an arbitrary later point.
+        async with aclosing(
+            _ungrouped_items(context) if soft_max_interval is None else _debounced_groups(context, soft_max_interval)
+        ) as groups:
+            yield groups
     finally:
         await _cleanup_temporal_group(context.task, context.aiterator)
 
@@ -700,8 +733,28 @@ def sync_anext(iterator: Iterator[T]) -> T:
         raise StopAsyncIteration() from e
 
 
+_now_utc_clock: ContextVar[Callable[[], datetime] | None] = ContextVar('pydantic_ai.now_utc_clock', default=None)
+"""A replay-safe clock a durable execution engine installs for `now_utc`, or `None` for the system clock."""
+
+
 def now_utc() -> datetime:
+    if (clock := _now_utc_clock.get()) is not None:
+        return clock()
     return datetime.now(tz=UTC)
+
+
+@contextmanager
+def override_now_utc(clock: Callable[[], datetime]) -> Generator[None]:
+    """Make `now_utc` read `clock` in this context, so a durable engine's replays stamp the same times.
+
+    Durable execution engines whose replay checks what a durable unit is called with install their
+    deterministic clock with this, the way Temporal's workflow sandbox makes `datetime.now` replay-safe.
+    """
+    token = _now_utc_clock.set(clock)
+    try:
+        yield
+    finally:
+        _now_utc_clock.reset(token)
 
 
 def fill_run_metadata(message: _messages.ModelMessage, *, run_id: str | None, conversation_id: str | None) -> None:
@@ -911,6 +964,17 @@ def dataclasses_no_defaults_repr(self: Any) -> str:
     return f'{self.__class__.__qualname__}({", ".join(kv_pairs)})'
 
 
+def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
+    """Unpickle a dataclass, filling `default_factory` fields missing from `state`, as in a pickle from before they existed.
+
+    A field with a plain `default` needs nothing: the class attribute stands in for it.
+    """
+    self.__dict__.update(state)
+    for f in fields(self):
+        if f.name not in self.__dict__ and f.default_factory is not MISSING:
+            self.__dict__[f.name] = f.default_factory()
+
+
 def own_annotations(cls: type) -> dict[str, Any]:
     """The annotations written on `cls` itself, without forcing lazy (PEP 649) evaluation.
 
@@ -1103,17 +1167,23 @@ def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:
     return type_hints.get(first_param_name)
 
 
-def get_function_type_hints(func: Any) -> dict[str, Any]:
+def get_function_type_hints(
+    func: Any, *, include_keys: set[str] | None = None, globalns: dict[str, object] | None = None
+) -> dict[str, Any]:
     """Resolve type hints for a function, including forward references.
 
     Wraps `pydantic._internal._typing_extra.get_function_type_hints` so callers
-    don't need to import Pydantic internals directly.
+    don't need to import Pydantic internals directly. With `include_keys`, only
+    those annotations are resolved. With `globalns`, names resolve in that namespace
+    instead of the function's module.
     """
-    return _typing_extra.get_function_type_hints(func)
+    return _typing_extra.get_function_type_hints(func, include_keys=include_keys, globalns=globalns)
 
 
-def _update_mapped_json_schema_refs(s: dict[str, Any], name_mapping: dict[str, str]) -> None:
+def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict[str, str]) -> None:
     """Update $refs in a schema to use the new names from name_mapping."""
+    if isinstance(s, bool):
+        return
     if '$ref' in s:
         ref = s['$ref']
         if ref.startswith('#/$defs/'):  # pragma: no branch
@@ -1121,29 +1191,8 @@ def _update_mapped_json_schema_refs(s: dict[str, Any], name_mapping: dict[str, s
             new_name = name_mapping.get(original_name, original_name)
             s['$ref'] = f'#/$defs/{new_name}'
 
-    for subschema in _mapped_json_subschemas(s):
+    for subschema in iter_subschemas(s):
         _update_mapped_json_schema_refs(subschema, name_mapping)
-
-
-def _mapped_json_subschemas(s: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """The subschemas directly under `s` whose `$ref`s `_update_mapped_json_schema_refs` updates."""
-    # Handle keywords whose values map names to schemas.
-    for keyword in ['properties', 'patternProperties', 'dependentSchemas']:
-        if keyword in s:
-            props: dict[str, dict[str, Any]] = s[keyword]
-            yield from (prop for prop in props.values() if isinstance(prop, dict))
-
-    # Handle single-subschema keywords, including conditionals and array containment.
-    for keyword in ['items', 'additionalProperties', 'propertyNames', 'not', 'contains', 'if', 'then', 'else']:
-        subschema = s.get(keyword)
-        if isinstance(subschema, dict):
-            yield subschema
-
-    # Handle schema arrays, including the legacy tuple form of items.
-    for keyword in ['prefixItems', 'anyOf', 'oneOf', 'allOf', 'items']:
-        keyword_items: dict[str, Any] | list[dict[str, Any] | bool] | None = s.get(keyword)
-        if isinstance(keyword_items, list):
-            yield from (item for item in keyword_items if isinstance(item, dict))
 
 
 def _unique_def_name(name: str, schema: dict[str, Any], all_defs: dict[str, dict[str, Any]]) -> str:
@@ -1232,15 +1281,21 @@ def _rename_shared_defs_with_renamed_refs(
 
 
 _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
 def strip_markdown_fences(text: str) -> str:
     if text.startswith('{'):
         return text
 
-    match = re.search(_MARKDOWN_FENCES_PATTERN, text)
-    if match:
-        return match.group(1)
+    # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
+    # takes quadratic time. Matching at the first opening alone is linear and finds the same: whether a `}` ends the
+    # JSON doesn't depend on the opening, so any `}` that ends a later opening's JSON ends the first one's too.
+    opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+    if opening:
+        match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
+        if match:
+            return match.group(1)
 
     return text
 
@@ -1294,6 +1349,31 @@ def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
+@overload
+def secret_value(value: str | SecretStr) -> str: ...
+
+
+@overload
+def secret_value(value: str | SecretStr | None) -> str | None: ...
+
+
+def secret_value(value: str | SecretStr | None) -> str | None:
+    """The plain value of a secret, such as an API key, that may be wrapped in a `SecretStr`."""
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
+def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    """Whether a value is a mapping whose keys are all strings."""
+    if not isinstance(value, Mapping):
+        return False
+    return all(isinstance(key, str) for key in value)  # pyright: ignore[reportUnknownVariableType]
+
+
+def is_list(obj: Any) -> TypeGuard[list[Any]]:
+    """Check if obj is a list, narrowing the type to `list[Any]`."""
+    return isinstance(obj, list)
+
+
 def is_google_files_api_url(url: str) -> bool:
     """Whether a URL uses the Google Files API prefix recognized by the Google adapters.
 
@@ -1303,10 +1383,72 @@ def is_google_files_api_url(url: str) -> bool:
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
 
 
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be; `is_provider_file_url` matches a URL whose host is longer."""
+
+_PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
+"""Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
+credentials: the Gemini Files API and Cloud Storage."""
+
+
+def is_provider_file_url(url: str) -> bool:
+    """Whether some model may send `url` for its provider to resolve with the application's credentials.
+
+    `sanitize_messages` doesn't know which model will see a client-submitted file URL, so this is the union of the file
+    references every model passes on for its provider to resolve rather than downloading or having fetched publicly.
+    Keep it in step with those models:
+
+    - `GoogleModel` on the Gemini API sends the Files API URLs `is_google_files_api_url` matches as `file_uri`.
+    - `GoogleModel` on Google Cloud, and `GoogleInteractionsModel` on either transport, send every file URL without
+      `force_download` as `file_uri` or `uri`, so Google resolves any reference it owns: a Files API URL in any API
+      version or letter case, a bare `files/<id>` name, and a Cloud Storage object as `gs://` or
+      `https://storage.googleapis.com/`.
+    - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
+
+    So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
+    form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
+        return True
+    # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
+    # rejected before decoding copies it.
+    if len(host) > 12 * _MAX_HOST_LENGTH:
+        return True
+    host = unquote(host)
+    if len(host) > _MAX_HOST_LENGTH:
+        # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
+        return True
+    try:
+        # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
+        # host it resolves to.
+        host = host.encode('idna').decode('ascii')
+    except UnicodeError:
+        return True
+    host = host.rstrip('.').lower()
+    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
+
+
+def host_derived_id(url: str) -> str | None:
+    """An id taken from `url`'s hostname, or `None` when it has none.
+
+    `:` delimits instruction id segments, so an IPv6 literal such as `::1` is spelled `--1`.
+    Shared by `MCPToolset` and the `MCP` capability so both derive the same id from one URL.
+    """
+    host = urlparse(url).hostname
+    return host.replace(':', '-') if host else None
+
+
 def is_text_like_media_type(media_type: str) -> bool:
     """Check if a media type represents text-like content.
 
-    Returns True for `text/*`, JSON, XML, YAML, TOML, and their structured syntax suffixes.
+    Returns True for `text/*`, JSON, XML, YAML and TOML, and the `+json` and `+xml` structured syntax suffixes.
+    `+yaml` types aren't included: see `has_yaml_structured_suffix`.
     """
     # Media types may carry parameters (RFC 2045); classify on the bare type.
     media_type = media_type.split(';', 1)[0].strip()
@@ -1322,8 +1464,30 @@ def is_text_like_media_type(media_type: str) -> bool:
     )
 
 
+def has_yaml_structured_suffix(media_type: str) -> bool:
+    """Check if a media type has the `+yaml` structured syntax suffix (RFC 9512), ignoring its parameters.
+
+    `is_text_like_media_type` doesn't include these types, so only the adapters that call this inline them as text:
+    https://github.com/pydantic/pydantic-ai/issues/13925.
+    """
+    return media_type.split(';', 1)[0].strip().endswith('+yaml')
+
+
+_INLINED_FILE_ATTRIBUTE_ESCAPES = str.maketrans(
+    {'"': '&quot;'} | {line_break: f'&#{ord(line_break)};' for line_break in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'}
+)
+"""A `"` and every character `str.splitlines` breaks a line at, as a character reference."""
+
+
 def format_inlined_text_file(text: str, *, media_type: str, identifier: str) -> str:
-    """Format text file content with delimiters for inlining into a text prompt."""
+    """Format text file content with delimiters for inlining into a text prompt.
+
+    The identifier and media type are written with `_INLINED_FILE_ATTRIBUTE_ESCAPES`, so each stays inside its quotes
+    on its own line. Everything else goes in as written: text in the file or in those values that resembles a framework
+    frame gets a lookalike note from `Model.prepare_messages` instead.
+    """
+    identifier = identifier.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
+    media_type = media_type.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
     return '\n'.join(
         [
             f'-----BEGIN FILE id="{identifier}" type="{media_type}"-----',
@@ -1345,17 +1509,62 @@ def estimate_string_tokens(text: str) -> int:
     return len(_TOKEN_SPLIT_PATTERN.split(text.strip()))
 
 
-def enum_member_docstrings(cls: type[Enum]) -> dict[str, str]:
-    """The docstring under each member of an `Enum`, by member name.
+_captured_class_sources: weakref.WeakKeyDictionary[type, str] = weakref.WeakKeyDictionary()
+"""The source of each class `capture_class_source` found, for `enum_member_docstrings` to fall back on."""
+
+
+def capture_class_source(cls: type, frame: FrameType | None) -> None:
+    """Keep the source of a class whose module has no file, from the text the interpreter registered for it.
+
+    `inspect.getsource` finds a class through its module's `__file__`, which the `__main__` of a notebook or
+    IPython session does not have, so it never reads a class defined in a cell. IPython and ipykernel do register
+    each cell's text in `linecache` under the filename they compile it with, which is how `getsource` works for a
+    function defined there. While the class is being created, one of `frame`'s callers is the frame running the
+    `class` statement, which knows that filename and the line it is on, so the class can be found in the cell
+    then, and told apart from another class of the same name in it.
+
+    A class whose module has a file is left to `getsource`, so importing a module costs nothing.
+    """
+    if getattr(sys.modules.get(cls.__module__), '__file__', None):
+        return
+    # Walk out of the metaclass's machinery (`enum`'s, for an enum) to the frame running the `class` statement.
+    while frame is not None and frame.f_globals.get('__name__') != cls.__module__:
+        frame = frame.f_back
+    if frame is None:
+        return
+    lines = linecache.getlines(frame.f_code.co_filename, frame.f_globals)
+    try:
+        tree = ast.parse(''.join(lines))
+    except (SyntaxError, ValueError):  # Python 3.11 raises `ValueError` for null bytes, later versions `SyntaxError`.
+        return
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
+            start = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+            end = node.end_lineno or node.lineno
+            if start <= frame.f_lineno <= end:
+                _captured_class_sources[cls] = ''.join(lines[node.lineno - 1 : end])
+                return
+
+
+def _class_source(cls: type) -> str | None:
+    """A class's source, from `inspect.getsource` or else what `capture_class_source` kept, or `None` if neither."""
+    try:
+        return inspect.getsource(cls)
+    except (OSError, TypeError):
+        return _captured_class_sources.get(cls)
+
+
+def enum_member_docstrings(cls: type[Enum]) -> dict[str, str] | None:
+    """The docstring under each member of an `Enum`, by member name, or `None` when its source cannot be read.
 
     Pydantic reads a docstring under a model field with `use_attribute_docstrings`, but not one under an enum
-    member; this does the same for enums, so each option can be described where it is declared. Empty when the
-    source is not available, such as for a class defined in the REPL.
+    member; this does the same for enums, so each option can be described where it is declared. The source is
+    read with `inspect.getsource`, or for a class defined in a notebook cell, from what `capture_class_source`
+    kept when the class was created. An enum built by the functional API has no source to read.
     """
-    try:
-        source = inspect.getsource(cls)
-    except (OSError, TypeError):
-        return {}
+    source = _class_source(cls)
+    if source is None:
+        return None
     class_def = ast.parse(textwrap.dedent(source)).body[0]
     if not isinstance(class_def, ast.ClassDef):  # pragma: no cover
         return {}
@@ -1377,3 +1586,39 @@ def enum_member_docstrings(cls: type[Enum]) -> dict[str, str]:
         for name in [target.id for target in targets if isinstance(target, ast.Name) and target.id in cls.__members__]:
             docstrings[name] = inspect.cleandoc(node.value.value)
     return docstrings
+
+
+def user_cache_dir() -> Path:
+    """Where Pydantic AI keeps what it caches for the user: `pydantic-ai` under the platform's user cache directory.
+
+    `LOCALAPPDATA` on Windows, `XDG_CACHE_HOME` or `~/.cache` elsewhere. Shared by every cache, so the
+    places the docs describe as one location can't drift apart. Doesn't create the directory. An empty
+    variable counts as unset, as the XDG spec has it, rather than as the current working directory.
+    """
+    if os.name == 'nt':
+        base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    else:
+        base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    return base / 'pydantic-ai'
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Write `content` to `path` atomically via a same-directory temporary file.
+
+    The temporary file lives in `path.parent` (on the same filesystem, so the rename is atomic)
+    and is unlinked on any failure — including a write failure or interruption — so a crashed
+    write can never leave the destination existing-but-incomplete or leak a temporary file.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False)
+    tmp_path = Path(tmp_file.name)
+    try:
+        # Close the handle before the rename: Windows refuses to replace a file that still has an
+        # open handle, which would break the atomic write there.
+        with tmp_file:
+            tmp_file.write(content)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise

@@ -19,7 +19,24 @@ pip install 'pydantic-ai-harness[logfire]'
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/logfire/)
 
-![The prompt lives in Logfire as the managed variable prompt__support_agent, with labels such as production and staging. At the start of each run, ManagedPrompt resolves it in the wrap_run hook and uses the value as the run's instructions, which the model receives. The resolved label and version are set as baggage, so the agent run span and its children record which prompt produced them, and those traces go back to Logfire.](https://pydantic.dev/docs/ai/img/harness/managed-prompt.svg)
+```mermaid
+flowchart TB
+    accTitle: Managed Prompt: instructions you change in Logfire, not in code
+    accDescr: As an agent run starts, the ManagedPrompt capability resolves the Logfire managed variable prompt__support_agent once in its wrap_run hook. It gives the resolved value to the model as instructions and sets the label and version as baggage on the agent run span and its children. Those spans go to Logfire traces, where each span records the prompt label.
+    variable[("Logfire<br/>managed variable<br/>prompt__support_agent")]:::external
+    subgraph run["Agent run"]
+        prompt["ManagedPrompt()<br/>wrap_run hook"]:::capability
+        spans["agent run span<br/>and its children"]
+    end
+    model(["model"])
+    traces["Logfire traces<br/>each span records<br/>the prompt label"]:::external
+    variable -->|"resolved once,<br/>as the run starts"| prompt
+    prompt -->|"resolved value<br/>as instructions"| model
+    prompt -->|"label and version<br/>as baggage"| spans
+    spans --> traces
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
 
 ## `ManagedPrompt`
 
@@ -159,7 +176,7 @@ Within one conversation (runs that continue from `message_history`), a new value
 that prefix. The block keeps the value the conversation started with, and the new version is
 [appended](https://pydantic.dev/docs/ai/core-concepts/agent/#appending-instruction-changes) to the history as a
 replacement, so the cached conversation behind it stays reusable. That's also why the prompt is
-sent inside a `<context id="capability:managed-prompt-support_agent">` element from the first
+sent inside a `<pyai:context id="capability:managed-prompt-support_agent">` element from the first
 request. Appended changes reach the model as system messages, so keep the prompt, and the `deps`
 fields `render_template=True` fills in, to text you control: see
 [keep untrusted text out of instructions](https://pydantic.dev/docs/ai/core-concepts/agent/#untrusted-instruction-text).
@@ -223,9 +240,14 @@ two of one name, so an agent built that way now needs a distinct `id` on each.
   `logfire.variables.prompt__<name>`; Logfire 4.34 and later also set `logfire.variables.prompt__<name>.version`.
 - Resolution happens once per run. A label flip or rollout change that lands in Logfire
   mid-run is picked up when the next run starts.
-- Telemetry: besides the baggage, Logfire records a `Resolve variable prompt__<name>` span per run with the
-  resolved prompt text, the targeting key, and the targeting attributes. `InstrumentationSettings(include_content=False)`
-  does not apply to this span.
 - Resolution runs synchronously on the event loop. With Logfire's remote variables provider, the first
   resolution in a process waits for the initial fetch of the variables config; set
   `block_before_first_resolve=False` in `logfire.VariablesOptions` to resolve against the code default instead.
+
+## Telemetry
+
+`ManagedPrompt` opens no spans itself. It resolves the managed variable once per run in `wrap_run` and attaches the selected label, and the version on Logfire 4.34 and later, as baggage to every span of the run, so a trace shows which prompt each run used.
+
+Resolving the variable makes Logfire record a `Resolve variable prompt__<name>` span per run with the resolved prompt text, the targeting key, and the targeting attributes. `InstrumentationSettings(include_content=False)` does not apply to this span.
+
+If the resolved prompt is not a valid template, the code default is used and the baggage describes that default. The fallback is reported with a `RuntimeWarning` and logged on the Logfire instance, not recorded in the run's trace.

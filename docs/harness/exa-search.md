@@ -14,7 +14,30 @@ tasks to the Exa Agent API as deferred tool calls.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-![The model calls tools added by ExaSearch. web_search calls Exa search and returns the top five hits with title, URL and excerpts; get_page calls Exa get_contents for one URL, capped at 10,000 characters; the opt-in deep_search calls Exa search with type deep and returns one cited answer. The separate ExaAgent capability adds exa_agent, which creates an Exa Agent run and defers until it completes. Every tool returns a ToolReturn: the text goes to the model and the sources entry of its metadata holds ExaSource records for your app.](../img/harness/exa-search.svg)
+```mermaid
+flowchart TB
+    accTitle: Exa Search: excerpts first, full pages on request
+    accDescr: The model calls the ExaSearch tools and gets their results: web_search gives excerpts per hit, get_page one page in full, and the opt-in deep_search one cited answer. ExaSearch calls the Exa API for search and get_contents. The model also calls exa_agent of the ExaAgent capability, which creates a run in the Exa Agent API and defers until it completes. Both pass metadata['sources'] to your app, and exa_agent also passes the run id.
+    model(["model"])
+    subgraph exa["ExaSearch()"]
+        direction LR
+        search["web_search<br/>excerpts per hit"]:::capability
+        page["get_page<br/>one page in full"]:::capability
+        deep["deep_search, opt-in<br/>one cited answer"]:::capability
+    end
+    exaagent["ExaAgent()<br/>exa_agent"]:::capability
+    api["Exa API<br/>search, get_contents"]:::external
+    runs["Exa Agent API"]:::external
+    app["your app"]
+    model <-->|"tool call, result"| exa
+    model <-->|"tool call, result"| exaagent
+    exa <--> api
+    exaagent <-->|"creates a run,<br/>defers until<br/>it completes"| runs
+    exa -.->|"metadata['sources']"| app
+    exaagent -.->|"metadata['sources'],<br/>run id"| app
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
 
 ## The problem
 
@@ -25,9 +48,9 @@ search API together with a page fetcher, budgeting what each tool returns, and
 prompting the agent to research methodically has to be done for each research
 agent.
 
-`ExaSearch` bundles that plumbing into a single
-[capability](../capabilities/overview.md): the research tools, per-tool
-output budgets, and short research guidance in the system prompt.
+`ExaSearch` is a [capability](../capabilities/overview.md) that adds the
+research tools, caps what each returns, and adds short research guidance to the
+system prompt.
 
 ## Usage
 
@@ -56,8 +79,8 @@ print(result.output)
 
 | Tool | Purpose |
 |---|---|
-| `web_search` | Search the web and return the top `num_results` pages, each with title, URL, and its most relevant excerpts. |
-| `get_page` | Retrieve the full text of one specific URL -- a promising `web_search` hit, or a URL the user provided. |
+| `web_search` | Search the web and return the top `max_results` pages, each with title, URL, and its most relevant excerpts. |
+| `get_page` | Retrieve the full text of one specific URL, such as a promising `web_search` hit or a URL the user provided. |
 | `deep_search` | Run Exa's multi-step deep search and return a synthesized, cited answer. Opt-in via `include_deep_search=True`. |
 | `exa_agent` | Delegate a research task to an asynchronous Exa agent run. Provided by the separate `ExaAgent` capability. |
 
@@ -69,8 +92,9 @@ so surveying several sources stays cheap; the agent reads a chosen page with
 `get_page` returns the first `max_text_chars` characters of the page. A longer
 page ends with `[... page text truncated at N characters]`. At the
 10,000-character API maximum Exa cannot return the extra character that reveals
-truncation, so no marker appears. `web_search` returns at most `num_results`
+truncation, so no marker appears. `web_search` returns at most `max_results`
 results, even if Exa returns more.
+`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 A `web_search` query with no matches returns `No results found for {query!r}.`,
 which the model can relay to the user. An empty page or deep search answer, an
@@ -172,7 +196,7 @@ Every field of `ExaSearch` with its default:
 from pydantic_ai_harness import ExaSearch
 
 ExaSearch(
-    num_results=5,              # results per web_search call (1 to 100)
+    max_results=5,              # results per web_search call (1 to 100)
     max_text_chars=10_000,      # get_page text cap, in characters (1 to 10,000)
     text_summary=False,         # web_search also returns a synthesized text summary
     include_deep_search=False,  # also expose the deep_search tool
@@ -180,7 +204,7 @@ ExaSearch(
     exclude_domains=[],         # never search these domains (not get_page)
     native=False,               # prefer the model's native web search, Exa as fallback
     guidance=None,              # None = default instructions, '' = none, str = custom
-    client=None,                # ExaClient -- None wraps exa_py.AsyncExa from EXA_API_KEY
+    client=None,                # ExaClient; None wraps exa_py.AsyncExa from EXA_API_KEY
 )
 ```
 
@@ -210,8 +234,8 @@ By default (`execution='inline'`) the capability resolves its own deferred
 calls within the agent run by polling the Exa run to completion, so the tool
 behaves like a regular (if slow) tool. With `execution='external'` the calls
 bubble up as `DeferredToolRequests` output for the host application to resolve
-out of band -- including from a different process, since the Exa run ID
-survives in the request metadata under `RUN_ID_METADATA_KEY`. The agent's
+out of band. They can be resolved from a different process, since the Exa run
+ID survives in the request metadata under `RUN_ID_METADATA_KEY`. The agent's
 `output_type` must include `DeferredToolRequests`, otherwise the run raises
 instead of returning the deferred requests:
 
@@ -278,38 +302,40 @@ Every field of `ExaAgent` with its default:
 from pydantic_ai_harness import ExaAgent
 
 ExaAgent(
-    effort=None,            # an exa_py AgentEffort, e.g. 'low' or 'auto' -- None = API default
+    effort=None,            # an exa_py AgentEffort, e.g. 'low' or 'auto'; None = API default
     execution='inline',     # 'inline' polls to completion; 'external' bubbles DeferredToolRequests
     output_schema=None,     # BaseModel class or dict schema for structured output
     system_prompt=None,     # forwarded to the Exa agent run
     poll_interval=1000,     # ms between polls when resolving inline (positive)
     timeout_ms=3_600_000,   # ms to wait for each run when resolving inline (positive)
     guidance=None,          # None = default instructions, '' = none, str = custom
-    runs=None,              # ExaAgentRuns -- None wraps exa_py.AsyncExa from EXA_API_KEY
+    runs=None,              # ExaAgentRuns; None wraps exa_py.AsyncExa from EXA_API_KEY
 )
 ```
 
 An `output_schema` model class is validated against
-the completed run's structured output (mismatches surface as `ModelRetry`),
+the completed run's structured output (a mismatch raises `ModelRetry`),
 while a dict schema is forwarded without client-side validation and is the
 agent-spec form. Terminal failures (`failed`, `cancelled`) are returned to the
 model as a structured message rather than raised, so the agent can decide how
 to proceed. Each result includes the run ID, which the model can pass back as
 `previous_run_id` to ask follow-up questions in the context of a previous run.
 
-Inline execution polls the runs one after another, and `timeout_ms` applies to
-each, so a response that starts several runs can wait up to `timeout_ms` per
-run. A run whose polling times out keeps running on Exa, and the retry prompt
-gives the model its run ID to follow up on. When the agent run is cancelled
-while it polls, or polling fails with an error the model can't fix, the
-capability cancels the Exa runs nothing will read: the ones it hasn't finished
-polling and the ones it was leaving for the model to follow up on. This needs a
-`cancel` method on the `runs` client, as `exa_py`'s has, and holds the agent
-run up to about 5 seconds while Exa accepts the cancellations. Under durable
-execution the runs are left running, since the engine can resume the wait. If
-creating a run fails in a way that Exa may have acted on (a 5xx response, or a
-network failure after the request was sent), the error is raised instead of
-retried, so the model can't start a second run.
+With inline execution:
+
+- Runs are polled sequentially and `timeout_ms` applies to each run, so a turn
+  starting several runs can wait up to `timeout_ms` per run.
+- A timed-out run keeps running on Exa, and the retry prompt gives the model its
+  run ID to follow up on.
+- If the agent run is cancelled while polling, or polling fails with an
+  unrecoverable error, the capability cancels Exa runs nothing will read (runs
+  not finished polling and runs left for the model to follow up on). This needs
+  a `cancel` method on `runs` (provided by `exa_py`) and waits up to about 5
+  seconds for Exa to accept the cancellations. Under durable execution, runs
+  stay active so the engine can resume waiting.
+- If creating a run fails after Exa may have accepted it (a 5xx response or a
+  post-send network error), the error is raised rather than retried so the model
+  cannot start a duplicate run.
 
 ## Multiple instances
 
@@ -371,17 +397,16 @@ in-flight runs then cannot find.
 
 ## Custom client
 
-The default client wraps an `exa_py.AsyncExa` configured from the
-`EXA_API_KEY` environment variable, and offers only the calls the capabilities
-make, not the rest of `AsyncExa`. When the variable is missing, building the
-`Agent` fails with a setup hint; the capability itself constructs without it.
-An `AsyncExa` connection pool belongs to the event loop that opened it, so the
-default client builds a new `AsyncExa` when the agent runs on a new asyncio
-event loop after the previous one has stopped, for example in a second
-`asyncio.run`. Under Trio, which has no asyncio event loop to compare, it keeps
-the one it has. A client you pass is used as is. Pass any object satisfying the
-`ExaClient` protocol (the subset of `AsyncExa` the toolset calls) to configure
-authentication or the base URL explicitly, or to substitute a fake in tests:
+The default client wraps `exa_py.AsyncExa` from `EXA_API_KEY` and exposes only
+the methods the capabilities call. Without `EXA_API_KEY`, the capability still
+constructs, and building the `Agent` fails with a setup hint. Because an
+`AsyncExa` connection pool belongs to its event loop, the default client
+rebuilds `AsyncExa` on a new asyncio loop after the previous one stops (such as
+a second `asyncio.run`); under Trio it keeps the existing client.
+
+Pass any object satisfying `ExaClient` (the subset of `AsyncExa` the toolset
+calls) to set authentication or the base URL explicitly, or to use a fake in
+tests. A passed client is used as is:
 
 ```python
 from exa_py import AsyncExa
@@ -419,7 +444,7 @@ To use the provider's search where there is one and Exa's elsewhere, either:
   from pydantic_ai.capabilities import WebSearch
   from pydantic_ai_harness.exa import ExaSearch
 
-  WebSearch(local=ExaSearch(num_results=10).web_search_tool())
+  WebSearch(local=ExaSearch(max_results=10).web_search_tool())
   ```
 
 Don't combine `WebSearch()` with the default `ExaSearch()` on native-search
@@ -461,7 +486,7 @@ file instead of Python:
 model: {{ anthropic:medium }}
 capabilities:
   - ExaSearch:
-      num_results: 3
+      max_results: 3
       include_deep_search: true
   - ExaAgent:
       effort: low
