@@ -11,7 +11,7 @@ last checked: 2026-12-11 @ 33b2ad6609eb30038200d10bf73c7ff384955d59
 - Prefer a capability over a new `Agent` constructor kwarg when behavior contributes instructions, settings, tools, native tools, wrappers, lifecycle hooks, or event/history processing.
 - Keep capabilities provider-agnostic unless the capability is explicitly modeling a provider-native feature; provider-specific facts belong in providers/profiles or provider-native tool classes.
 - Preserve composition order. If a capability wraps model/tool/output/event behavior, check how it interacts with `CombinedCapability` and adjacent capabilities.
-- Work that depends on which model serves a request (context-window fitting, per-provider translation) belongs in `prepare_model_request`, which runs once per attempt with the serving model; `before_model_request` runs once per step, before a fallback or retry may change the model. In `prepare_model_request`, changes to `request_context` are for that attempt only; changes through `ctx.messages` persist, for state that doesn't depend on the attempt. Compaction belongs in `compact_history`, which runs per attempt after `prepare_model_request`, when compaction was requested.
+- Work that depends on which model serves a request (context-window fitting, per-provider translation) belongs in `prepare_model_request`, which runs once per attempt with the serving model; `before_model_request` runs once per step, before a fallback or retry may change the model. What each may change, and what persists, is under [Hook order](#hook-order-and-what-a-hook-may-change). Compaction belongs in `compact_history`, which runs per attempt after `prepare_model_request`, when compaction was requested.
 - Don't warn when two different capabilities contribute to the same thing, such as model settings. Composition order decides the result, and the user chose the order.
 - Every capability decides what two of it on one agent mean, by declaring a default `id` or not, as [Building Custom Capabilities](../../../docs/capabilities/custom.md) describes, and records it as the `combine` of its `CASES` entry in `tests/capability_cases.py`. [Deciding What Two Of It Mean](../../../src/pydantic_ai_harness/agent_docs/capability-authoring.md#deciding-what-two-of-it-mean) is the decision guide.
 - Don't warn when two capabilities that share an `id` disagree. `combine` resolves the disagreement by its documented rule, or raises `UserError` when no rule fits. The default merge unions collections and otherwise takes the later value; a capability whose fields must agree overrides `combine` and raises, as harness `SubAgents` does.
@@ -65,7 +65,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 - Every `wrap_*` of a stage enters before any of its `before_*` and exits after every `after_*`. A wrapper that returns without calling its handler skips the rest of the stage, `before_*` and `after_*` included, so policy that must always run goes in an outer `wrap_*`. (#7053)
 - `process_history` is for lasting history changes. It runs inside the `before_model_request` chain, at its capability's position. (#15036)
-- Which of `before_model_request` and `prepare_model_request` to use is under [Guidelines](#guidelines). (#9348) Changes to `request_context.messages` are for the request, except that appending to it in `before_model_request` still persists, with a deprecation warning; changes through `ctx.messages` are kept in the history, from either hook. (#7053, #11802)
+- Which of `before_model_request` and `prepare_model_request` to use is under [Guidelines](#guidelines). (#9348) Changes to `request_context` in `prepare_model_request` are for that attempt only. Changes to `request_context.messages` in `before_model_request` are for the request, except that appending to it still persists, with a deprecation warning. Changes through `ctx.messages` are kept in the history, from either hook, so use them for state that doesn't depend on the attempt. (#7053, #11802)
 - The tool gate is `prepare_tools`, not `before_model_request`: a capability can become active within a step, and its tools are prepared again then, while the request hooks have already run. (#8071)
 - `on_model_request_error` recovers only with a `ModelResponse`; anything else it returns is a `UserError` that names the hook. (#16051)
 - A realtime session has no graph nodes, per-request boundary or output stage, so it never calls the hooks in `_REALTIME_UNCALLED_HOOKS`, and warns about a capability that implements one. A new hook is either called there or added to that list and to [the realtime docs](../../../docs/realtime/capabilities.md). (#11094)
@@ -109,7 +109,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Deferred capabilities, and restarting from any point
 
-- **What is loaded is read from the history**, never from memory in the process. A new run from any prefix of the history must offer the same catalog, the same loaded capabilities, the same instructions and the same tools. Anything else a capability has told the model belongs in the history or the conversation's state too. Run-scoped caches may reset.
+- **What is loaded is read from the history**, never from memory in the process. This is the capabilities half of [Restart from any point](../AGENTS.md#message-history-invariant-restart-from-any-point), which owns the rule: a new run from any prefix of the history must offer the same catalog, the same loaded capabilities, the same instructions and the same tools. Anything else a capability has told the model belongs in the history or the conversation's state too. Run-scoped caches may reset.
 - A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
 - A capability-owned tool can be called only once its capability is loaded, and a deferred tool only once it has been revealed. (#7271)
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
@@ -119,11 +119,11 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ## Known failure classes
 
-Bugs cluster in these classes; the ones marked open aren't fixed yet. A PR in the area should say which ones it could touch.
+Bugs cluster in these classes. The issues and PRs cited are examples. A PR in the area should say which ones it could touch.
 
-- **A wrapper or container that isn't transparent**: something reads the outer object and misses what it holds. #17518 (ordering dropped, open), #14427 and #16997 (`id` not adopted again after a rebind), #17049 and #15347 (durable operations run as the wrong capability).
+- **A wrapper or container that isn't transparent**: something reads the outer object and misses what it holds. #17518 (ordering dropped), #14427 and #16997 (`id` not adopted again after a rebind), #16995 (a lowered authority not applied to what a wrapped container holds), #17049 and #15347 (durable operations run as the wrong capability).
 - **A load or reveal lost when history is rewritten**: #11394, #11773 (tool search discoveries), #16752, #17171.
-- **A deferred capability acting before its load**: #16829, #7271, #16731 (open).
+- **A deferred capability acting before its load**: #16829, #7271, #16731, #17199.
 - **A copy that loses state**: a merge, `for_run()` or `dataclasses.replace()` that drops a field with `init=False`, or keeps one derived from the old configuration. #9477, #16888.
 - **A hook result ignored or misread**: #16051, #15402 (history changes of a durable hook lost).
 - **State read from the wrong moment**: a cache keyed on too little, or a record taken before or after the hook that changes it. #8071 (tools cached for the step), #10528 (workspace chosen after `for_run()`), #13211 (a trimmed history recorded as the whole conversation).
