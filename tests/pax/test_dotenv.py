@@ -20,6 +20,7 @@ import pydantic_ai_pax.__main__ as entry_point
 import pydantic_ai_pax.cli.cli as cli
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -27,6 +28,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
     load_project_dotenv,
     loading_after_trust,
+    loads_after_trust,
     pending_variables,
     untrusted_notice,
 )
@@ -286,6 +288,21 @@ async def test_dotenv_loads_after_yes_at_the_trust_prompt(
     finally:
         await shell.close('exit')
     assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
+
+
+def test_the_pax_command_lets_the_trust_question_load_a_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The interactive `pax` command runs its session with loading after trust on, so a Yes there loads the `.env`."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', 'config.db', '-m', 'test'])
+    during: list[bool] = []
+
+    async def chat(*args: object, **kwargs: object) -> None:
+        during.append(loads_after_trust())
+
+    monkeypatch.setattr(app, 'chat', chat)
+    cli.run()
+    assert during == [True]
+    assert not loads_after_trust()
 
 
 async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
