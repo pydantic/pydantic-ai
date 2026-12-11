@@ -143,7 +143,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
     project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
-    Git config files, each as written and resolved.
+    Git config files, including a submodule's, each as written and resolved.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -160,6 +160,13 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
     patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    # A submodule's Git directory, `.git/modules/<name>/`, has its own config and hooks, as does one nested in it
+    # and one a linked worktree keeps for itself, in `.git/worktrees/<name>/modules/<name>/`.
+    patterns += [
+        f'.git/{base}modules/*/{leaf}'
+        for base in ('', 'worktrees/*/')
+        for leaf in ('config', 'config.worktree', 'hooks')
+    ]
     return tuple(dict.fromkeys(patterns))
 
 

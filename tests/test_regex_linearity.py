@@ -69,6 +69,10 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_framing.py::_tag_openers': (
         "an alternation of the escaped built-in tags, and of the user's `register_tag` tags",
     ),
+    'durable_exec/conformance.py::DurableEngineSuite._assert_cell': (
+        "a refused cell's `Support.match`, from the engine's support table, searched in what its run raised",
+        "a broken cell's `Support.match`, from the engine's support table, searched in each break the cell shows",
+    ),
     '_griffe.py::_infer_docstring_style': ('a `_docstring_style_patterns` entry, with each of its replacements',),
     '_special_tokens.py::_JOINER_IN_TEXT': ("an alternation built from the module's token table",),
     '_special_tokens.py::_SPECIAL_TOKEN_START': ("an alternation built from the module's token table",),
