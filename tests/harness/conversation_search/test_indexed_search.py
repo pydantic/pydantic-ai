@@ -173,7 +173,7 @@ User: first\
             (
                 'search_conversation_history',
                 """\
-Search persisted conversation history: earlier turns of this conversation (including messages that context compaction dropped from the live context) and past runs reachable under the configured scope.
+Search persisted conversation history: earlier turns of this conversation (including messages that context compaction dropped from the live context) and past runs and saved conversations reachable under the configured scope.
 
 When the conversation is compacted, older messages are replaced by a summary in the active context, but the persisted step history keeps the originals. Use this tool to find specific details the live context no longer carries.
 

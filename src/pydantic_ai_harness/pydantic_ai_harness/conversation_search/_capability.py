@@ -233,7 +233,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             return None
         runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
         if self.effective_scope == 'all':
-            sources = f'earlier turns and {runs} persisted in the same store'
+            sources = f'earlier turns and {runs} in the same store, whether saved in a `ConversationStore` or recorded by `StepPersistence`'
         else:
             sources = f'earlier turns and {runs} of this conversation'
         corpus = f'{sources}, including what compaction dropped from your context'
