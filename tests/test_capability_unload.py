@@ -1143,8 +1143,9 @@ async def test_an_approved_call_is_refused_when_before_run_revokes_its_capabilit
     executed: list[str] = []
     toolset = FunctionToolset[object]()
 
+    # Only runs if the revocation fails to refuse it, which the test asserts it doesn't.
     @toolset.tool_plain(requires_approval=True)
-    def refund(order_id: str) -> str:
+    def refund(order_id: str) -> str:  # pragma: no cover
         executed.append(order_id)
         return f'{order_id}: refunded'
 
