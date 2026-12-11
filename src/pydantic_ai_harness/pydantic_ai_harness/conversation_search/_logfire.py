@@ -38,6 +38,7 @@ __all__ = ['LogfireHistorySource', 'LogfireQueryClient']
 
 DEFAULT_LOOKBACK = timedelta(days=30)
 DEFAULT_MAX_RUNS = 20
+MIN_SELECTING_TERM_LENGTH = 3
 
 
 class LogfireQueryClient(Protocol):
@@ -142,20 +143,21 @@ class LogfireHistorySource:
     from pydantic_ai_harness.conversation_search import ConversationSearch, LogfireHistorySource
 
     client = AsyncLogfireQueryClient(read_token=...)
-    search = ConversationSearch(LogfireHistorySource(client, service_name='support-agent'))
+    search = ConversationSearch(LogfireHistorySource(client, service_name='support-agent'), scope='all')
     ```
 
     Scope is fixed by the application, never by the model: every query is restricted to `service_name`, and to
-    `agent_name` and `conversation_ids` when given. `ConversationSearch`'s default `scope='conversation'` narrows
-    each search further to the calling run's conversation.
+    `agent_name` and `conversation_ids` when given. To recall earlier conversations ("what did we decide last week"),
+    use `ConversationSearch(..., scope='all')`, with `conversation_ids` as the allowlist when users must not see each
+    other's conversations; `scope='conversation'` only searches the calling run's own conversation.
 
     A Logfire read token can read the whole project, so the token, not this source, is the security boundary: use it
     for your own agents, or one tenant per project. Don't point it at a project that holds other users' or tenants'
     traces, or private work you wouldn't show the model.
 
     Matching runs in Logfire is a substring match on the stored history, so the search covers every message that
-    reached Logfire, with no limit on how many are scanned. A later run of a conversation carries the earlier runs'
-    messages again, so only the latest matching run of each conversation is read.
+    reached Logfire, with no limit on how many are scanned. Conversations holding more of the query's words are read
+    first, one run each, since a later run carries the earlier runs' messages again.
     """
 
     def __init__(
@@ -176,7 +178,7 @@ class LogfireHistorySource:
             agent_name: Only runs of this agent (`gen_ai.agent.name`) are searched, when given.
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
             lookback: How far back to search.
-            max_runs: The most runs read per search, one per conversation, newest first.
+            max_runs: The most runs read per search, one per conversation, those holding the most query words first.
         """
         if not service_name:
             raise UserError('`LogfireHistorySource` needs a `service_name`, so a search never spans every service.')
@@ -221,20 +223,27 @@ class LogfireHistorySource:
         limit: int,
         context_lines: int,
     ) -> list[HistoryMatch]:
-        """Return up to `limit` BM25-ranked matches for `query` from the latest matching run of each conversation."""
+        """Return up to `limit` BM25-ranked matches for `query` from the conversations holding the most of its words."""
         terms = list(dict.fromkeys(tokenize(query)))
         if not terms:
             return []
         text = "lower(attributes->>'pydantic_ai.all_messages')"
-        any_term = ' OR '.join(f'strpos({text}, {_literal(term)}) > 0' for term in terms)
+        # Words under 3 characters ("we", "a") match nearly every run, so they don't select runs, unless nothing else
+        # is left. They still count in the ranking below.
+        selecting = [term for term in terms if len(term) >= MIN_SELECTING_TERM_LENGTH] or terms
+        held = [f'CASE WHEN strpos({text}, {_literal(term)}) > 0 THEN 1 ELSE 0 END' for term in selecting]
+        hits = '(' + ' + '.join(held) + ')'
         conversation = "coalesce(attributes->>'gen_ai.conversation.id', span_id)"
+        # Conversations holding more of the query's words come first, so a common word can't fill `max_runs` with
+        # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
+        # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
         sql = (
             'SELECT span_id, conversation_id, messages FROM ('
             f"SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
-            "attributes->'pydantic_ai.all_messages' AS messages, start_timestamp, "
-            f'row_number() OVER (PARTITION BY {conversation} ORDER BY start_timestamp DESC) AS newest '
-            f'FROM records WHERE {self._where(conversation_id, run_id)} AND ({any_term})'
-            ') AS runs WHERE newest = 1 ORDER BY start_timestamp DESC'
+            f"attributes->'pydantic_ai.all_messages' AS messages, start_timestamp, {hits} AS hits, "
+            f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
+            f'FROM records WHERE {self._where(conversation_id, run_id)} AND {hits} > 0'
+            ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
         )
         rows = await self._query(sql, self._max_runs)
         runs = [

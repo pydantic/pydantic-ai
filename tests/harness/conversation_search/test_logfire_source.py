@@ -7,6 +7,7 @@ how the returned run spans are turned into ranked matches.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -49,6 +50,40 @@ class FakeClient:
         assert min_timestamp.tzinfo is not None
         self.calls.append((sql, limit))
         return {'columns': [], 'rows': self.rows}
+
+
+_TERM = re.compile(r"strpos\(lower\(attributes->>'pydantic_ai.all_messages'\), '([^']*)'\) > 0")
+
+
+def _selecting_terms(sql: str) -> list[str]:
+    return list(dict.fromkeys(_TERM.findall(sql)))
+
+
+class LogfireLikeClient(FakeClient):
+    """Applies a search's selection the way Logfire would: the query's words, best run per conversation, the limit."""
+
+    def __init__(self, conversations: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.conversations = conversations
+
+    async def query_json_rows(
+        self,
+        sql: str,
+        *,
+        min_timestamp: datetime,
+        max_timestamp: datetime | None = None,
+        limit: int | None = None,
+    ) -> Mapping[str, Any]:
+        await super().query_json_rows(sql, min_timestamp=min_timestamp, limit=limit)
+        terms = _selecting_terms(sql)
+        scored = [(sum(term in c['text'].lower() for term in terms), c) for c in self.conversations]
+        ranked = sorted((item for item in scored if item[0]), key=lambda item: (item[0], item[1]['ts']), reverse=True)
+        return {
+            'rows': [
+                {'span_id': c['span_id'], 'conversation_id': c['conversation_id'], 'messages': [_user(c['text'])]}
+                for _, c in ranked[:limit]
+            ]
+        }
 
 
 def _user(text: str) -> dict[str, Any]:
@@ -152,7 +187,31 @@ class TestLogfireHistorySource:
         assert "span_id = 'span-9'" in search_sql
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'courier') > 0" in search_sql
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'weight') > 0" in search_sql
-        assert 'WHERE newest = 1' in search_sql
+        assert 'WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC' in search_sql
+
+    async def test_short_words_do_not_select_runs(self) -> None:
+        client = FakeClient()
+        source = LogfireHistorySource(client, service_name='svc')
+        await source.search('what did we do on retry', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert _selecting_terms(client.calls[0][0]) == ['what', 'did', 'retry']
+        await source.search('we do', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert _selecting_terms(client.calls[1][0]) == ['we', 'do']
+
+    async def test_rare_words_beat_recent_common_ones(self) -> None:
+        """An older conversation holding the rare words is read even when newer ones fill `max_runs` on a common word."""
+        conversations = [
+            {'conversation_id': f'c{i}', 'span_id': f's{i}', 'ts': 100 + i, 'text': f'about the plan {i}'}
+            for i in range(25)
+        ]
+        conversations.append(
+            {'conversation_id': 'old', 'span_id': 'old', 'ts': 1, 'text': 'about the retry policy: back off'}
+        )
+        client = LogfireLikeClient(conversations)
+        source = LogfireHistorySource(client, service_name='svc', max_runs=20)
+        matches = await source.search(
+            'what did we decide about the retry policy', conversation_id=None, run_id=None, limit=1, context_lines=0
+        )
+        assert [m.conversation_id for m in matches] == ['old']
 
     async def test_an_empty_allowlist_searches_nothing(self) -> None:
         client = FakeClient()
