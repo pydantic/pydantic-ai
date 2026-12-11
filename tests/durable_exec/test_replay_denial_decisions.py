@@ -9,9 +9,9 @@ whose `is_replaying` the test controls, the way `test_replay_telemetry.py` does.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import pytest
+from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Instrumentation
@@ -31,7 +31,7 @@ with try_import() as otel_sdk_installed:
 
 
 def _denial_agent(
-    exporter: InMemorySpanExporter, executed: list[bool], *, on_resume: Callable[[], None] | None = None
+    exporter: InMemorySpanExporter, *, on_resume: Callable[[], None] | None = None
 ) -> Agent[None, str | DeferredToolRequests]:
     """An instrumented agent whose only tool requires approval, denied on resume.
 
@@ -55,14 +55,13 @@ def _denial_agent(
     )
 
     @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append(True)
-        return x * 42
+    def my_tool(x: int) -> int:  # pragma: no cover
+        raise AssertionError('a denied call never runs')
 
     return agent
 
 
-def _decision_events(exporter: InMemorySpanExporter) -> list[dict[str, Any]]:
+def _decision_events(exporter: InMemorySpanExporter) -> list[dict[str, AttributeValue]]:
     """The attributes of every approval decision event on the exported spans."""
     return [
         dict(event.attributes or {})
@@ -104,15 +103,13 @@ async def test_denial_not_recorded_while_replaying() -> None:
     exported afterwards, carrying no decision event.
     """
     exporter = InMemorySpanExporter()
-    executed: list[bool] = []
     replaying = {'now': True}
-    agent = _denial_agent(exporter, executed, on_resume=lambda: replaying.update(now=False))
+    agent = _denial_agent(exporter, on_resume=lambda: replaying.update(now=False))
 
     with replay_scope(is_replaying=lambda: replaying['now']):
         output = await _denied_resume(exporter, agent)
 
     assert output == 'Done!'
-    assert executed == []
     assert _run_span_count(exporter) == 1
     assert _decision_events(exporter) == []
 
@@ -121,14 +118,12 @@ async def test_denial_not_recorded_while_replaying() -> None:
 async def test_denial_recorded_when_not_replaying() -> None:
     """The live twin: inside a scope that reports it is not replaying, the denial is recorded once."""
     exporter = InMemorySpanExporter()
-    executed: list[bool] = []
-    agent = _denial_agent(exporter, executed)
+    agent = _denial_agent(exporter)
 
     with replay_scope(is_replaying=lambda: False):
         output = await _denied_resume(exporter, agent)
 
     assert output == 'Done!'
-    assert executed == []
     assert _decision_events(exporter) == [
         {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': False}
     ]
@@ -138,14 +133,12 @@ async def test_denial_recorded_when_not_replaying() -> None:
 async def test_denial_recorded_when_engine_cannot_report_replaying() -> None:
     """A scope whose engine reports per-unit results cannot say it is replaying: the denial is recorded."""
     exporter = InMemorySpanExporter()
-    executed: list[bool] = []
-    agent = _denial_agent(exporter, executed)
+    agent = _denial_agent(exporter)
 
     with replay_scope():
         output = await _denied_resume(exporter, agent)
 
     assert output == 'Done!'
-    assert executed == []
     assert _decision_events(exporter) == [
         {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': False}
     ]
