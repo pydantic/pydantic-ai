@@ -87,10 +87,18 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.realtime.lifecycle import AnswersRevised, InputLost
 from pydantic_ai.settings import ToolOrOutput
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
-from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
+from ..conftest import (
+    IsDatetime,
+    IsSameStr,
+    IsStr,
+    caller_client_api_version,
+    google_genai_merges_user_agent_spellings,
+    legacy_retry_prompt_part,
+    try_import,
+)
 from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
 
@@ -833,12 +841,14 @@ async def test_connect_serializes_shared_client_header_mutations(monkeypatch: py
 
 
 async def test_connect_sends_one_user_agent_for_a_user_built_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    # google-genai adds its own label under a lowercase `user-agent`, so a client the user builds with
+    # Before 3.4, google-genai adds its own label under a lowercase `user-agent`, so a client the user builds with
     # `User-Agent` holds both keys, and `websockets` rejects the pair at the Live handshake.
     client = Client(api_key='test-key', http_options=genai_types.HttpOptions(headers={'User-Agent': 'my-app'}))
     headers = client._api_client._http_options.headers  # pyright: ignore[reportPrivateUsage]
     assert headers is not None
-    assert [key for key in headers if key.lower() == 'user-agent'] == ['User-Agent', 'user-agent']
+    assert [key for key in headers if key.lower() == 'user-agent'] == (
+        ['user-agent'] if google_genai_merges_user_agent_spellings() else ['User-Agent', 'user-agent']
+    )
     original_headers = headers.copy()
     handshake_headers: list[dict[str, str]] = []
 
@@ -931,6 +941,28 @@ async def test_non_gateway_handshake_has_no_bearer_auth(monkeypatch: pytest.Monk
             pass  # pragma: no cover
 
     assert 'Authorization' not in captured['headers']
+
+
+@pytest.mark.parametrize(('http_options_api_version', 'api_version'), [(None, None), ('v1alpha', 'v1alpha')])
+async def test_caller_built_client_live_api_version(
+    monkeypatch: pytest.MonkeyPatch, http_options_api_version: str | None, api_version: str | None
+) -> None:
+    # A client the caller built without a version dials Live on `v1beta`, as the provider's own does, and one
+    # with a version keeps it. See `caller_client_api_version`.
+    client = Client(api_key='k', http_options=genai_types.HttpOptions(api_version=http_options_api_version))
+    model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr('google.genai.live.ws_connect', _capture_ws_connect(captured))
+    with pytest.raises(_StopDial):
+        async with _connect(model, 'hi'):
+            pass  # pragma: no cover
+
+    version = api_version or caller_client_api_version()
+    assert captured['uri'] == (
+        f'wss://generativelanguage.googleapis.com//ws/google.ai.generativelanguage.{version}'
+        '.GenerativeService.BidiGenerateContent'
+    )
 
 
 # --- provider resolution & capabilities --------------------------------------
@@ -4496,6 +4528,7 @@ async def test_proactive_audio_uses_a_caller_client_already_on_v1alpha(monkeypat
 
 async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """A client the caller built can't be rebuilt on `v1alpha`, so the session is refused before dialing."""
+    monkeypatch.delenv('GOOGLE_GENAI_API_VERSION', raising=False)
     client = Client(api_key='k')
     model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
     captured = _proactive_capture(monkeypatch)
@@ -4504,7 +4537,9 @@ async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch
             pass  # pragma: no cover
 
     message = str(exc_info.value)
-    assert 'needs a client on the `v1alpha` API version, but this one is on `v1beta`' in message
+    # The SDK's own default: `v1beta` on google-genai 2, `v1` on 3, which the provider leaves as the caller built it.
+    api_version = client._api_client._http_options.api_version  # pyright: ignore[reportPrivateUsage]
+    assert f'needs a client on the `v1alpha` API version, but this one is on `{api_version}`' in message
     assert "types.HttpOptions(api_version='v1alpha')" in message
     assert captured == {}
 
@@ -5492,3 +5527,158 @@ async def test_only_inputs_sent_after_the_user_spoke_are_released() -> None:
     assert [event for event in frame if isinstance(event, AnswersRevised)] == [
         AnswersRevised(response_id='pydantic_ai_response_1', released=(4,))
     ]
+
+
+def _declared_behaviors(
+    model_name: str, tools: list[ToolDefinition], settings: GoogleRealtimeModelSettings | None
+) -> dict[str, str | None]:
+    model = GoogleRealtimeModel(model_name, provider=GoogleProvider(client=_fake_client(_RecordingSession())))
+    config = model._config('', tools, model_settings=settings)  # pyright: ignore[reportPrivateUsage]
+    assert config.tools is not None
+    genai_tool = config.tools[0]
+    assert isinstance(genai_tool, genai_types.Tool) and genai_tool.function_declarations
+    return {
+        declaration.name or '': declaration.behavior.value if declaration.behavior else None
+        for declaration in genai_tool.function_declarations
+    }
+
+
+_INSTANT_TOOL = ToolDefinition(name='get_time', parameters_json_schema={'type': 'object'})
+_SLOW_TOOL = ToolDefinition(
+    name='search_flights', parameters_json_schema={'type': 'object'}, annotations=ToolAnnotations(long_running=True)
+)
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'settings', 'expected'),
+    [
+        # An `'optional'` model declares a `long_running` tool `NON_BLOCKING` while the setting is unset...
+        ('gemini-2.5-flash-native-audio-latest', None, {'get_time': None, 'search_flights': 'NON_BLOCKING'}),
+        (
+            'gemini-2.5-flash-native-audio-latest',
+            {'async_tool_calls': None},
+            {'get_time': None, 'search_flights': 'NON_BLOCKING'},
+        ),
+        # ...where `gemini-3.8-live`, whose unset default is non-blocking, still declares the others `BLOCKING`.
+        (_OPTIONAL_MODEL, None, {'get_time': 'BLOCKING', 'search_flights': 'NON_BLOCKING'}),
+        # `True` makes every call non-blocking, as before.
+        (_OPTIONAL_MODEL, {'async_tool_calls': True}, {'get_time': 'NON_BLOCKING', 'search_flights': 'NON_BLOCKING'}),
+        # An explicit `False` asks for blocking calls, which the tool's `long_running` doesn't override.
+        (_OPTIONAL_MODEL, {'async_tool_calls': False}, {'get_time': 'BLOCKING', 'search_flights': 'BLOCKING'}),
+        (
+            'gemini-2.5-flash-native-audio-latest',
+            {'async_tool_calls': False},
+            {'get_time': None, 'search_flights': None},
+        ),
+        # A `'never'` model would wait for the result anyway, so its declarations don't change.
+        (_NEVER_MODEL, None, {'get_time': None, 'search_flights': None}),
+        # An `'always'` model has no blocking mode: every call is non-blocking already.
+        (_ALWAYS_MODEL, None, {'get_time': 'NON_BLOCKING', 'search_flights': 'NON_BLOCKING'}),
+    ],
+)
+def test_long_running_tool_is_declared_non_blocking(
+    model_name: str, settings: GoogleRealtimeModelSettings | None, expected: dict[str, str | None]
+) -> None:
+    assert _declared_behaviors(model_name, [_INSTANT_TOOL, _SLOW_TOOL], settings) == expected
+
+
+@pytest.mark.parametrize('model_name', [_NEVER_MODEL, _OPTIONAL_MODEL, _ALWAYS_MODEL])
+@pytest.mark.parametrize('async_tool_calls', [None, True, False])
+def test_tools_not_long_running_are_declared_as_before(model_name: str, async_tool_calls: bool | None) -> None:
+    """An unset `long_running` (or an explicit `False`) declares a tool exactly as a tool without annotations."""
+    settings = GoogleRealtimeModelSettings(async_tool_calls=async_tool_calls)
+    unannotated = _declared_behaviors(model_name, [_INSTANT_TOOL], settings)['get_time']
+    for annotations in (ToolAnnotations(), ToolAnnotations(long_running=False), ToolAnnotations(read_only=True)):
+        tool = ToolDefinition(name='get_time', parameters_json_schema={'type': 'object'}, annotations=annotations)
+        assert _declared_behaviors(model_name, [tool], settings) == {'get_time': unannotated}
+
+
+@pytest.mark.parametrize(
+    ('settings', 'non_blocking'),
+    [
+        (None, frozenset({'search_flights'})),
+        ({'async_tool_calls': True}, frozenset[str]()),
+        ({'async_tool_calls': False}, frozenset[str]()),
+        # A `long_running` tool the tool choice doesn't advertise was never declared `NON_BLOCKING`.
+        ({'tool_choice': ToolOrOutput(function_tools=['get_time'])}, frozenset[str]()),
+    ],
+)
+async def test_long_running_tools_reach_the_connection(
+    settings: GoogleRealtimeModelSettings | None, non_blocking: frozenset[str]
+) -> None:
+    model = GoogleRealtimeModel(_OPTIONAL_MODEL, provider=GoogleProvider(client=_fake_client(_RecordingSession())))
+    async with model.connect(
+        messages=[],
+        model_settings=settings,
+        model_request_parameters=ModelRequestParameters(function_tools=[_INSTANT_TOOL, _SLOW_TOOL]),
+    ) as conn:
+        assert conn._non_blocking_tools == non_blocking  # pyright: ignore[reportPrivateUsage]
+        assert conn._tools_answered_alone == non_blocking  # pyright: ignore[reportPrivateUsage]
+        assert conn._answers_tool_calls_per_response is not (settings == {'async_tool_calls': True})  # pyright: ignore[reportPrivateUsage]
+
+
+def _long_running_connection(session: _RecordingSession | None = None) -> GoogleRealtimeConnection:
+    """A blocking session's connection on a model that takes scheduling, with `search_flights` declared `NON_BLOCKING`."""
+    return GoogleRealtimeConnection(
+        cast('AsyncSession', session or _RecordingSession()),
+        profile=GoogleRealtimeModelProfile(google_supports_async_tool_call_scheduling=True),
+        non_blocking_tools=frozenset({'search_flights'}),
+    )
+
+
+async def test_long_running_tool_result_cuts_in() -> None:
+    """Only the `long_running` tool's result is scheduled `INTERRUPT`, as every result is in an async session."""
+    session = _RecordingSession()
+    conn = _long_running_connection(session)
+    conn._map_message(  # pyright: ignore[reportPrivateUsage]
+        genai_types.LiveServerMessage(
+            tool_call=genai_types.LiveServerToolCall(
+                function_calls=[
+                    genai_types.FunctionCall(id='c1', name='search_flights', args={}),
+                    genai_types.FunctionCall(id='c2', name='get_time', args={}),
+                ]
+            )
+        )
+    )
+
+    await conn.send(ToolResult(tool_call_id='c1', output='3 flights'))
+    await conn.send(ToolResult(tool_call_id='c2', output='noon'))
+
+    assert [response.scheduling for response in session.tool_responses] == [
+        genai_types.FunctionResponseScheduling.INTERRUPT,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    ('names', 'talks_through'),
+    [
+        # The model keeps talking past a frame of `long_running` calls only...
+        (['search_flights'], True),
+        # ...and waits on a frame with a blocking call in it, as on a blocking frame.
+        (['search_flights', 'get_time'], False),
+        (['get_time'], False),
+    ],
+)
+def test_frame_of_long_running_calls_is_talked_through(names: list[str], talks_through: bool) -> None:
+    conn = _long_running_connection()
+    events = conn._map_message(  # pyright: ignore[reportPrivateUsage]
+        genai_types.LiveServerMessage(
+            tool_call=genai_types.LiveServerToolCall(
+                function_calls=[
+                    genai_types.FunctionCall(id=f'c{i}', name=name, args={}) for i, name in enumerate(names)
+                ]
+            )
+        )
+    )
+    calls = [
+        ToolCall(
+            tool_call_id=f'c{i}',
+            tool_name=name,
+            args='{}',
+            response_usage_follows=not talks_through,
+            response_continues=talks_through,
+        )
+        for i, name in enumerate(names)
+    ]
+    assert events == (calls if talks_through else [*calls, SessionUsage(usage=RequestUsage())])

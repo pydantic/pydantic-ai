@@ -9,6 +9,7 @@ import re
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
@@ -19,6 +20,7 @@ from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
+    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
     from pydantic_ai_pax.config import Settings, UpdateChannel
     from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -39,6 +41,31 @@ _LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 _RELAUNCH_ONLY = 'PAX_RELAUNCH_ONLY'
 _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` or `--agent -x` launch may load, one per line, with those enabled since."""
+_RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
+"""The directory Pax was launched in, kept when `/update` restarts it in another one."""
+
+_CURLY_SINGLE_QUOTES = frozenset('\u2018\u2019\u201a\u201b')
+"""PowerShell's curly single quotes, the other `single-quote-character` productions of its language specification."""
+_MISREAD_IN_SINGLE_QUOTES = frozenset("'\\!") | _CURLY_SINGLE_QUOTES
+"""Characters that still mean something to bash, zsh, POSIX sh, fish, tcsh or PowerShell inside single quotes.
+
+An apostrophe ends the string, fish reads a backslash before one as an escape, tcsh runs history substitution on
+`!`, and PowerShell closes the string at a curly single quote. Every other character is literal there.
+"""
+_MISREAD_IN_DOUBLE_QUOTES = frozenset('"%$`!\u201c\u201d\u201e')
+"""Characters that still mean something to cmd or PowerShell inside double quotes.
+
+The last three are PowerShell's curly double quotes, the other `double-quote-character` productions of its
+language specification beside the ASCII one: each closes a string an ASCII `"` opened.
+"""
+_BARE_ARGUMENT = re.compile(r'(?!-(?!-))[\w./:\\-]+', re.ASCII)
+"""Arguments no target shell treats specially: ASCII letters, digits and `_ . / : \\ -`, not starting with a single `-`.
+
+`shlex.join`'s wider set does not hold: zsh expands a leading `=`, and PowerShell splats `@`, makes an array from `,`
+and splits a word such as `-a.b` at its dot.
+"""
+
+
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
 _LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
@@ -120,9 +147,9 @@ def run(*, splash: Splash | None = None) -> None:
         '--agent',
         metavar='MODULE:ATTR|FILE',
         help=(
-            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with a YAML '
-            'or JSON agent spec file such as agent.yml; '
-            'loads no plugins unless -x names them (with --web, also web), '
+            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, with the '
+            'agent and deps a zero-argument function returns as (agent, deps), or with a YAML or JSON agent spec '
+            'file such as agent.yml; loads no plugins unless -x names them (with --web, also web), '
             "and keeps the agent's model unless -m is given"
         ),
     )
@@ -236,14 +263,29 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
     return only | {name for name in (handed_over or '').splitlines() if name}
 
 
+def _agent_folder(args: argparse.Namespace) -> Path | None:
+    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--resume` moves Pax."""
+    return None if args.agent is None else Path.cwd().resolve()
+
+
+def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, object] | None, object, str | None]':
+    """The `--agent` agent, its deps and its spec file's model name."""
+    if args.agent is None:
+        return None, None, None
+    from pydantic_ai_pax.cli.agent_import import import_agent
+
+    imported = import_agent(args.agent)
+    return imported.agent, imported.deps, imported.spec_model
+
+
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
-            from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
-            from pydantic_ai_pax.cli.agent_import import import_agent
+            from pydantic_ai_pax.app import chat, create_stock_agent as create_agent
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
+            from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
@@ -257,7 +299,8 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     served = _web_handoff(_pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB))
     moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     handed_only = _pop_env(_RELAUNCH_ONLY, _LEGACY_RELAUNCH_ONLY)
-    worktree = launched = None
+    worktree = launched = launch_folder = None
+    resumable: list[tuple[str, Path]] = []
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
@@ -271,7 +314,10 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
-        agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
+        agent_folder = _agent_folder(args)
+        # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
+        launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
+        agent, deps, spec_model = _import_agent(args)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
@@ -300,10 +346,12 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         resume=args.resume,
                         resume_from=args.resume_from,
                         agent=agent,
+                        deps=deps,
                         session_id=args.session_id,
                         fork_session=args.fork_session,
                         only_plugins=only_plugins,
                         launch_plugins=args.plugin,
+                        agent_folder=agent_folder,
                     )
                 )
             )
@@ -319,6 +367,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     project=project,
                     console=Console(force_terminal=False, highlight=False),
                     agent=agent,
+                    deps=deps,
                     resume=args.resume,
                     resume_from=args.resume_from,
                     session_id=args.session_id,
@@ -328,6 +377,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     restart=served,
                     only_plugins=only_plugins,
                     launch_plugins=args.plugin,
+                    agent_folder=agent_folder,
                 )
             )
             return
@@ -335,10 +385,9 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         with relay_stderr():
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
-            asyncio.run(
-                chat(
-                    create_agent() if agent is None else agent,
-                    deps=None,
+            try:
+                launch = partial(
+                    chat,
                     usage_limits=UsageLimits(request_limit=settings.request_limit),
                     settings=settings,
                     store=store,
@@ -354,17 +403,89 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     settings_for=settings_for,
                     only_plugins=only_plugins,
                     launch_plugins=args.plugin,
+                    agent_folder=agent_folder,
+                    on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
                 )
-            )
-            offer_worktree_cleanup(worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store)
+                # Two calls, so each agent is typed with the deps it gets: the stock agent takes none.
+                asyncio.run(launch(create_agent(), deps=None) if agent is None else launch(agent, deps=deps))
+                offer_worktree_cleanup(
+                    worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store
+                )
+            finally:
+                # Last, once cleanup settled whether the session's folder is still there.
+                _print_resume_commands(resumable, launch_folder=launch_folder, database=store.path, agent=args.agent)
     except Relaunch as relaunch:
-        _relaunch(args, relaunch, launched=launched)
+        _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
         parser.error(str(exc))
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
+
+
+def _print_resume_commands(
+    sessions: 'Sequence[tuple[str, Path]]', *, launch_folder: str | None, database: Path, agent: str | None
+) -> None:
+    """Print the command that resumes each of `sessions`, an ID and the directory it worked in, for this platform."""
+    from pydantic_ai_pax.cli.agent_import import imported_from
+    from pydantic_ai_pax.cli.install import resume_argv
+
+    local_agent = agent is not None and launch_folder is not None and imported_from(agent, Path(launch_folder))
+    for session_id, folder in sessions:
+        removed = not folder.is_dir()
+        # An agent module found in the launch folder imports differently from another folder.
+        if local_agent and not removed and str(folder) != launch_folder:
+            continue
+        # `--resume ID` refuses a session from a folder that is gone; the browser can continue it elsewhere.
+        argv = resume_argv(None if removed else session_id, database=database)
+        if agent is not None:
+            argv += ['--agent', agent]
+        heading = _resume_heading(session_id, folder, removed=removed, launch_folder=launch_folder)
+        if (command := _shell_command(argv)) is None or heading is None:
+            continue
+        print(f'{heading}\n{command}')
+
+
+def _resume_heading(session_id: str, folder: Path, *, removed: bool, launch_folder: str | None) -> str | None:
+    """The line printed above the resume command; `None` when the ID or folder it names cannot be quoted.
+
+    Pasted together with the command, the line runs too, so bash, zsh, POSIX sh, fish, tcsh, PowerShell and cmd
+    must read the ID and folder in it as literal text: `_shell_command` quotes each as it does an argument.
+    """
+    if not removed and str(folder) == launch_folder:
+        return 'Resume this session with:'
+    if (shown := _shell_command([str(folder)])) is None:
+        return None
+    if not removed:
+        return f'Resume this session from {shown} with:'
+    if (named := _shell_command([session_id])) is None:
+        return None
+    return f'The folder of session {named}, {shown}, was removed. Select the session in the browser:'
+
+
+def _shell_command(argv: 'Sequence[str]') -> str | None:
+    """`argv` as a line to paste into this platform's shell; `None` when no quoting carries an argument intact.
+
+    Off Windows the line goes to bash, zsh, POSIX sh, fish, tcsh or PowerShell 7.3 or later, on Windows to cmd or
+    PowerShell. An argument that is not bare is wrapped in single quotes, or double quotes on Windows. PowerShell drops
+    `--%` however it is quoted, and on Windows a closing `"` after a backslash is read as a literal quote ("Parsing C
+    command-line arguments" in Microsoft's documentation).
+    """
+    windows = sys.platform == 'win32'
+    refused = _MISREAD_IN_DOUBLE_QUOTES if windows else _MISREAD_IN_SINGLE_QUOTES
+    if any(
+        not argument.isprintable()
+        or argument == '--%'
+        or argument.endswith('\\')
+        or any(character in refused for character in argument)
+        for argument in argv
+    ):
+        return None
+    quote = '"' if windows else "'"
+    return ' '.join(
+        argument if _BARE_ARGUMENT.fullmatch(argument) else f'{quote}{argument}{quote}' for argument in argv
+    )
 
 
 @contextmanager
@@ -454,7 +575,9 @@ def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     return config_command(store, args.arguments)
 
 
-def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None') -> None:
+def _relaunch(
+    args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None', launch_folder: str | None
+) -> None:
     """Replace this process with the new build; the working directory, a worktree included, carries over."""
     from pydantic_ai_pax.cli.self_update import moved_notice
 
@@ -469,6 +592,8 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
         relaunch_only=args.agent is not None and relaunch.only_plugins is not None,
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
+    if launch_folder not in (None, str(Path.cwd().resolve())):
+        os.environ[_RELAUNCH_LAUNCH_FOLDER] = launch_folder
     if relaunch.web is not None:
         # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
         os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
@@ -973,6 +1098,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error(
             '--worktree cannot be combined with --resume or --continue; resume from an existing worktree directory'
         )
+    if args.worktree is not None and args.agent is not None:
+        # The agent's `LocalWorkspace('.')` stays where Pax was launched, out of the worktree.
+        parser.error('--worktree cannot be combined with --agent; start Pax inside the worktree instead')
     _validate_web_args(args, parser)
     _validate_prompt_args(args, parser)
 

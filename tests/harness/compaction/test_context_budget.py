@@ -1,25 +1,28 @@
-"""Tests for window-relative triggers, usage reporting, and out-of-run compaction."""
+"""Tests for context-window resolution, token estimates, usage reporting, window-relative targets, and `compact_now`."""
 
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from typing import Any
-from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from typing import Any, NoReturn
 
 import pytest
 from dirty_equals import IsStr
-from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
+from inline_snapshot import snapshot
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from typing_extensions import TypeVar
 
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, Hooks
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionRequest, CompactionResult, Hooks
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
     CompactionPart,
+    CompactionReason,
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
@@ -30,28 +33,24 @@ from pydantic_ai.messages import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
-    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentedModel
+from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
-    ClampOversizedMessages,
-    ClearToolResults,
     ContextUsage,
     ContextUsageMeasuredEvent,
-    DeduplicateFileReads,
+    RelevanceCompaction,
     ReportContextUsage,
     SlidingWindowCompaction,
     SummarizingCompaction,
-    SupportsFocus,
     TieredCompaction,
     WarnNearLimits,
     compact_now,
@@ -61,6 +60,8 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.compaction._shared import resolve_token_trigger
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
+
+from ._compact import CompactPastMessages, compacted
 
 try:
     from logfire.testing import CaptureLogfire
@@ -82,67 +83,33 @@ class _FakeModel:
     context_window: int | None = None
 
 
-class _FakeRealtimeModel(AbstractModel):
-    """A realtime model: an `AbstractModel` that is deliberately not a request-response `Model`.
-
-    A realtime model has no context-window/token semantics, so the token triggers must skip it
-    (see `resolve_token_trigger`). Only `system`/`model_name` are needed to satisfy the ABC.
-    """
-
-    @property
-    def model_name(self) -> str:
-        return 'gpt-4o-realtime-preview'
-
-    @property
-    def system(self) -> str:
-        return 'openai'
-
-
-def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> Any:
-    """Minimal `RunContext`-like object for driving hooks."""
+def _ctx(model: Any = None) -> Any:
+    """Minimal `RunContext`-like object for driving a monitor's `before_model_request` hook."""
 
     @dataclasses.dataclass
     class _FakeCtx:
-        # A distinct run per _ctx() call: the reclaim correction is keyed by (run_id, run_step).
-        run_id: str = dataclasses.field(default_factory=lambda: str(uuid4()))
-        run_step: int = 1
+        model: Model | _FakeModel | None = None
         usage: RunUsage = dataclasses.field(default_factory=RunUsage)
-        messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
-        usage_limits: UsageLimits | None = None
-        model: Model = dataclasses.field(default_factory=TestModel)
-        model_settings: ModelSettings | None = None
-        deps: None = None
-        conversation_id: str | None = None
-        tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
 
         async def emit(self, event: Any) -> Any:
-            # Like the real `RunContext.emit` with no listeners: the event is recorded and
-            # returned unmutated, so an immediate-dispatch emitter can read its own decision.
+            # Like the real `RunContext.emit` with no listeners: the event is recorded and returned unmutated.
             self.emitted.append(event)
             return event
 
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
 
-    return (
-        _FakeCtx(model=model, messages=list(messages or ()))
-        if model is not None
-        else _FakeCtx(messages=list(messages or ()))
-    )
+    return _FakeCtx(model=model)
 
 
-def _request_context(
-    messages: list[ModelMessage],
-    model: _FakeModel | None = None,
-    model_request_parameters: ModelRequestParameters | None = None,
-) -> ModelRequestContext:
+def _request_context(messages: list[ModelMessage], model: _FakeModel | None = None) -> ModelRequestContext:
     return ModelRequestContext(
         model=model if model is not None else _FakeModel(),  # type: ignore[arg-type]
         messages=messages,
         model_settings=None,
-        model_request_parameters=model_request_parameters or ModelRequestParameters(),
+        model_request_parameters=ModelRequestParameters(),
     )
 
 
@@ -152,42 +119,6 @@ def _history(turns: int, filler: str = 'x' * 400) -> list[ModelMessage]:
         messages.append(ModelRequest(parts=[UserPromptPart(content=f'{index} {filler}')]))
         messages.append(ModelResponse(parts=[TextPart(content=f'reply {index} {filler}')]))
     return messages
-
-
-_CLEARED = '[tool result cleared]'
-_SUPERSEDED = '[superseded file read]'
-
-
-def _tool_history(
-    calls: int, tool_name: str = 'search', path: str | None = None, filler: str = 'x' * 400
-) -> list[ModelMessage]:
-    """A history of completed tool calls, which is what the clearing strategies act on."""
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='go')])]
-    for index in range(calls):
-        args = {'path': path} if path is not None else {'q': f'{index}'}
-        messages.append(
-            ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args=args, tool_call_id=f'call-{index}')])
-        )
-        messages.append(
-            ModelRequest(
-                parts=[
-                    ToolReturnPart(
-                        tool_name=tool_name, content=f'result {index} {filler}', tool_call_id=f'call-{index}'
-                    )
-                ]
-            )
-        )
-    return messages
-
-
-def _tool_return_contents(messages: list[ModelMessage]) -> list[str]:
-    return [
-        str(part.content)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
 
 
 def _message_text(message: ModelMessage) -> str:
@@ -208,6 +139,9 @@ def _patch_snapshot(monkeypatch: pytest.MonkeyPatch, lookup: Callable[[str], int
     class _Snapshot:
         def find_provider_model(self, *, model_ref: str, **_: Any) -> tuple[object, _Info]:
             return object(), _Info(lookup(model_ref))
+
+        def calc(self, *_: object, **__: object) -> NoReturn:
+            raise LookupError('the stand-in registry prices nothing')
 
     monkeypatch.setattr('genai_prices.data_snapshot.get_snapshot', lambda: _Snapshot())
 
@@ -285,170 +219,14 @@ class TestResolveContextWindow:
 
 
 # ---------------------------------------------------------------------------
-# Trigger validation
+# Usage reporting in a run
 # ---------------------------------------------------------------------------
 
 
-class TestTriggerValidation:
-    """The shared validator, exercised through the constructors that call it."""
+class TestReportContextUsageInARun:
+    """The monitor on a real agent run, against real models and the real registry.
 
-    def test_rejects_both(self):
-        with pytest.raises(ValueError, match='Set at most one of max_tokens or max_fraction'):
-            SlidingWindowCompaction(max_tokens=1_000, max_fraction=0.5)
-
-    def test_rejects_non_positive_tokens(self):
-        with pytest.raises(ValueError, match='max_tokens must be positive'):
-            SlidingWindowCompaction(max_tokens=0)
-
-    def test_rejects_fraction_above_one(self):
-        with pytest.raises(ValueError, match='max_fraction must be greater than 0 and at most 1'):
-            SlidingWindowCompaction(max_fraction=1.5)
-
-    def test_rejects_zero_fraction(self):
-        with pytest.raises(ValueError, match='max_fraction must be greater than 0 and at most 1'):
-            SlidingWindowCompaction(max_fraction=0.0)
-
-    def test_accepts_neither(self):
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_messages=10)
-        assert (capability.max_tokens, capability.max_fraction) == (None, None)
-
-    def test_reports_the_caller_field_names(self):
-        with pytest.raises(ValueError, match='Set at most one of target_tokens or target_fraction'):
-            TieredCompaction(tiers=[SlidingWindowCompaction(max_tokens=1)], target_tokens=1, target_fraction=0.5)
-
-    def test_rejects_a_non_positive_fallback(self):
-        with pytest.raises(ValueError, match='fallback_context_window must be positive'):
-            SlidingWindowCompaction(max_fraction=0.5, fallback_context_window=0)
-
-
-# ---------------------------------------------------------------------------
-# Strategies driven by a fraction
-# ---------------------------------------------------------------------------
-
-
-class TestFractionTriggers:
-    async def test_sliding_window_trims_when_over_the_fraction(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
-        request_context = _request_context(_history(6))
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12
-
-    async def test_sliding_window_leaves_a_small_history_alone(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.9, keep_messages=2)
-        request_context = _request_context(_history(6))
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) == 12
-
-    async def test_the_same_fraction_scales_with_the_window(self, monkeypatch: pytest.MonkeyPatch):
-        """One configuration, two models: the trigger follows the window."""
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.5, keep_messages=2)
-
-        _fixed_window(monkeypatch, 100)
-        small = _request_context(_history(6))
-        small = await capability.before_model_request(_ctx(messages=small.messages), small)
-
-        _fixed_window(monkeypatch, 10_000_000)
-        large = _request_context(_history(6))
-        large = await capability.before_model_request(_ctx(messages=large.messages), large)
-
-        assert len(small.messages) < len(large.messages)
-
-    async def test_clear_tool_results_accepts_a_fraction(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000_000)
-        capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.9)
-        request_context = _request_context(_history(2))
-
-        assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-            is request_context
-        )
-
-    async def test_clear_tool_results_clears_when_over_the_fraction(self, monkeypatch: pytest.MonkeyPatch):
-        """Asserting the negative alone cannot tell a working trigger from one that never fires."""
-        _fixed_window(monkeypatch, 1_000)
-        capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.1, keep_pairs=1)
-        request_context = _request_context(_tool_history(4))
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert _tool_return_contents(request_context.messages).count(_CLEARED) == 3
-
-    async def test_deduplicate_file_reads_gates_on_a_fraction(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000_000)
-        capability: DeduplicateFileReads[None] = DeduplicateFileReads(file_key=lambda call: None, max_fraction=0.9)
-        request_context = _request_context(_history(2))
-
-        assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-            is request_context
-        )
-
-    async def test_deduplicate_file_reads_drops_stale_reads_over_the_fraction(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _fixed_window(monkeypatch, 1_000)
-        capability: DeduplicateFileReads[None] = DeduplicateFileReads(
-            file_key=lambda call: str(call.args.get('path')) if isinstance(call.args, dict) else None,
-            max_fraction=0.1,
-        )
-        request_context = _request_context(_tool_history(3, tool_name='read_file', path='a.py'))
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        contents = _tool_return_contents(request_context.messages)
-        assert contents.count(_SUPERSEDED) == 2, 'only the newest read of a.py should survive'
-
-    def test_summarizing_compaction_accepts_a_fraction_alone(self):
-        capability: SummarizingCompaction[None] = SummarizingCompaction(max_fraction=0.9)
-        assert capability.max_fraction == 0.9
-
-    async def test_summarizing_compaction_summarizes_when_over_the_fraction(self, monkeypatch: pytest.MonkeyPatch):
-        """The headline example of the PR, and the one whose trigger nothing exercised."""
-        _fixed_window(monkeypatch, 1_000)
-        capability: SummarizingCompaction[None] = SummarizingCompaction(
-            model='test:m', max_fraction=0.1, keep_messages=2, incremental=False
-        )
-        request_context = _request_context(_history(6))
-
-        # Stand in for the summarizing sub-agent, as the sibling compaction tests do.
-        summary = AsyncMock()
-        summary.output = 'a summary'
-        with patch('pydantic_ai.Agent') as agent_class:
-            agent_class.return_value.run = AsyncMock(return_value=summary)
-            request_context = await capability.before_model_request(
-                _ctx(messages=request_context.messages), request_context
-            )
-
-        assert len(request_context.messages) < 12
-        assert any('a summary' in _message_text(message) for message in request_context.messages)
-
-    def test_a_fraction_alone_satisfies_the_trigger_requirement(self):
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.9)
-        assert capability.max_tokens is None
-
-    def test_rejects_both_triggers(self):
-        with pytest.raises(ValueError, match='Set at most one of max_tokens or max_fraction'):
-            SlidingWindowCompaction(max_tokens=1_000, max_fraction=0.9)
-
-
-class TestThroughAnAgentRun:
-    """The fraction path driven end to end, against real models and the real registry.
-
-    The hook-level tests above pin the window, so none of them would notice a model whose id
+    The hook-level tests below pin the window, so none of them would notice a model whose id
     the registry answers differently than expected. These run the id core actually emits.
     """
 
@@ -457,57 +235,6 @@ class TestThroughAnAgentRun:
         # These run a real `agent.run`; trio hits a TestModel event-loop quirk in core
         # unrelated to compaction.
         return 'asyncio'
-
-    @pytest.mark.parametrize('stream', [False, True])
-    async def test_reused_run_id_does_not_reuse_compaction_reclaim(self, stream: bool):
-        seen: list[ContextUsage] = []
-        agent = Agent(
-            TestModel(),
-            capabilities=[
-                SlidingWindowCompaction(max_messages=3, keep_messages=2, preserve_first_user_message=False),
-                ReportContextUsage(on_usage=seen.append, context_window=20_000),
-            ],
-        )
-        history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content='x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='old reply')]),
-            ModelRequest(parts=[UserPromptPart(content='recent prompt')]),
-            ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=10_000)),
-        ]
-
-        for messages, run_id in [(history, 'reused'), (history[-2:], 'reused'), (history[-2:], 'fresh')]:
-            if stream:
-                async with agent.run_stream('go', message_history=messages, run_id=run_id) as result:
-                    await result.get_output()
-            else:
-                await agent.run('go', message_history=messages, run_id=run_id)
-
-        assert seen[0].used_tokens < seen[2].used_tokens
-        assert seen[1] == seen[2]
-
-    async def test_a_fraction_compacts_a_real_run(self):
-        history = _history(6)
-        agent = Agent(
-            TestModel(),
-            capabilities=[SlidingWindowCompaction(max_fraction=0.1, fallback_context_window=1_000, keep_messages=2)],
-        )
-
-        result = await agent.run('go', message_history=history)
-
-        assert len(result.all_messages()) < len(history)
-
-    async def test_a_generous_fraction_leaves_a_real_run_alone(self):
-        history = _history(6)
-        agent = Agent(
-            TestModel(),
-            capabilities=[
-                SlidingWindowCompaction(max_fraction=0.9, fallback_context_window=10_000_000, keep_messages=2)
-            ],
-        )
-
-        result = await agent.run('go', message_history=history)
-
-        assert len(result.all_messages()) == len(history) + 2
 
     async def test_test_model_resolves_to_the_fallback(self):
         """`test:test` is not in the registry, so `max_fraction` is inert without a fallback."""
@@ -519,9 +246,14 @@ class TestThroughAnAgentRun:
         assert (seen[0].window_tokens, seen[0].resolved) == (DEFAULT_CONTEXT_WINDOW, False)
 
     async def test_a_model_profile_window_resolves(self):
+        """With a model that can't stream: measuring doesn't make the run stream its requests."""
         seen: list[ContextUsage] = []
+
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
         agent = Agent(
-            FunctionModel(lambda _, __: ModelResponse(parts=[TextPart('ok')]), profile={'context_window': 32_000}),
+            FunctionModel(respond, profile={'context_window': 32_000}),
             capabilities=[ReportContextUsage(on_usage=seen.append)],
         )
 
@@ -541,11 +273,46 @@ class TestThroughAnAgentRun:
 
         assert (seen[0].window_tokens, seen[0].resolved) == (32_000, False)
 
+    async def test_by_default_a_compaction_is_not_measured_again(self):
+        """Without `measure_after_compaction` there's no event listener, so a model that can't stream still works."""
+        seen: list[ContextUsage] = []
+
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append, context_window=20_000)
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
+        )
+
+        await agent.run('go', message_history=_history(6))
+
+        assert not monitor.has_on_event
+        assert [reading.used_tokens for reading in seen] == snapshot([1215])
+
+    async def test_a_compaction_is_followed_by_a_reading_of_the_compacted_history(self):
+        seen: list[ContextUsage] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage(
+            on_usage=seen.append, context_window=20_000, measure_after_compaction=True
+        )
+        agent = Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
+        )
+
+        await agent.run('go', message_history=_history(6))
+
+        assert monitor.has_on_event
+        assert [reading.used_tokens for reading in seen] == snapshot([1215, 215])
+
 
 class TestRequestModelIsTheOneResolved:
     """A capability may replace `ModelRequestContext.model`, and that is where the request goes.
 
-    Each test gives the run's model and the request's model different windows, so a strategy
+    Each test gives the run's model and the request's model different windows, so a monitor
     that consults the run's model reaches the opposite conclusion from the correct one.
     """
 
@@ -554,114 +321,6 @@ class TestRequestModelIsTheOneResolved:
 
     def _windows(self, monkeypatch: pytest.MonkeyPatch, *, run: int, request: int) -> None:
         _window_per_model(monkeypatch, {'run-model': run, 'request-model': request})
-
-    async def test_sliding_window_trims_on_the_request_model(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=10_000_000, request=1_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        request_context = await capability.before_model_request(
-            _ctx(self.RUN, messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12, "the run model's window would not have triggered"
-
-    async def test_sliding_window_stays_quiet_on_the_request_model(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=1_000, request=10_000_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        request_context = await capability.before_model_request(
-            _ctx(self.RUN, messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) == 12, "the run model's window would have triggered"
-
-    async def test_summarizing_compaction(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=1_000, request=10_000_000)
-        capability: SummarizingCompaction[None] = SummarizingCompaction(max_fraction=0.1)
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        assert (
-            await capability.before_model_request(_ctx(self.RUN, messages=request_context.messages), request_context)
-            is request_context
-        )
-
-    async def test_clear_tool_results(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=1_000, request=10_000_000)
-        capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.1)
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        assert (
-            await capability.before_model_request(_ctx(self.RUN, messages=request_context.messages), request_context)
-            is request_context
-        )
-
-    async def test_deduplicate_file_reads(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=1_000, request=10_000_000)
-        capability: DeduplicateFileReads[None] = DeduplicateFileReads(file_key=lambda call: None, max_fraction=0.1)
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        assert (
-            await capability.before_model_request(_ctx(self.RUN, messages=request_context.messages), request_context)
-            is request_context
-        )
-
-    async def test_tiered_compaction(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=10_000_000, request=1_000)
-        capability: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_fraction=0.1,
-        )
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        request_context = await capability.before_model_request(
-            _ctx(self.RUN, messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12
-
-    async def test_a_nested_tiered_strategy_resolves_the_same_model(self, monkeypatch: pytest.MonkeyPatch):
-        """A tier reached through `compact` gets the request's context, not the run's.
-
-        The outer target is absolute, so only the nested strategy's `target_fraction` decides
-        whether the inner tier runs. Resolving it against the run's model leaves the history
-        alone.
-        """
-        self._windows(monkeypatch, run=10_000_000, request=1_000)
-        capability: TieredCompaction[None] = TieredCompaction(
-            tiers=[
-                TieredCompaction(
-                    tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-                    target_fraction=0.1,
-                )
-            ],
-            target_tokens=1,
-        )
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        request_context = await capability.before_model_request(
-            _ctx(self.RUN, messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12
-
-    async def test_a_summarizing_tier_calls_the_request_model(self, monkeypatch: pytest.MonkeyPatch):
-        """The same rule for the model a summarizing tier inherits when it has none of its own."""
-        self._windows(monkeypatch, run=10_000_000, request=1_000)
-        seen: list[Model] = []
-
-        class _Recording:
-            async def compact(self, messages: list[ModelMessage], ctx: Any) -> list[ModelMessage]:
-                seen.append(ctx.model)
-                return messages[:1]
-
-        capability: TieredCompaction[None] = TieredCompaction(tiers=[_Recording()], target_fraction=0.1)
-
-        request_context = _request_context(_history(6), self.REQUEST)
-        await capability.before_model_request(_ctx(self.RUN, messages=request_context.messages), request_context)
-
-        assert seen == [self.REQUEST]
 
     async def test_limit_warner(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=10_000_000, request=1_000)
@@ -684,118 +343,64 @@ class TestRequestModelIsTheOneResolved:
         assert seen[0].window_tokens == 1_000
 
 
-_FallbackFactory = Callable[[int], object]
+_WindowFactory = Callable[[int | None, int], object]
+"""Builds a capability from its `context_window` and `fallback_context_window`."""
 
-_FALLBACK_FACTORIES: list[tuple[str, _FallbackFactory]] = [
-    ('SlidingWindowCompaction', lambda w: SlidingWindowCompaction(max_fraction=0.9, fallback_context_window=w)),
-    ('SummarizingCompaction', lambda w: SummarizingCompaction(max_fraction=0.9, fallback_context_window=w)),
-    ('ClearToolResults', lambda w: ClearToolResults(max_fraction=0.9, fallback_context_window=w)),
-    (
-        'DeduplicateFileReads',
-        lambda w: DeduplicateFileReads(file_key=lambda call: None, max_fraction=0.9, fallback_context_window=w),
-    ),
+_WINDOW_SIZED: list[tuple[str, _WindowFactory]] = [
     (
         'TieredCompaction',
-        lambda w: TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1)], target_fraction=0.9, fallback_context_window=w
-        ),
-    ),
-    ('WarnNearLimits', lambda w: WarnNearLimits(max_context_fraction=0.9, fallback_context_window=w)),
-]
-"""Every capability that resolves a fraction, so the guard below cannot miss a new one."""
-
-_OVERRIDE_FACTORIES: list[tuple[str, _FallbackFactory]] = [
-    ('SlidingWindowCompaction', lambda w: SlidingWindowCompaction(max_fraction=0.9, context_window=w)),
-    ('SummarizingCompaction', lambda w: SummarizingCompaction(max_fraction=0.9, context_window=w)),
-    ('ClearToolResults', lambda w: ClearToolResults(max_fraction=0.9, context_window=w)),
-    (
-        'DeduplicateFileReads',
-        lambda w: DeduplicateFileReads(file_key=lambda call: None, max_fraction=0.9, context_window=w),
-    ),
-    (
-        'TieredCompaction',
-        lambda w: TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1)], target_fraction=0.9, context_window=w
-        ),
-    ),
-    ('WarnNearLimits', lambda w: WarnNearLimits(max_context_fraction=0.9, context_window=w)),
-]
-"""The same registry for the override, so a capability cannot grow a fraction without one."""
-
-
-class TestStrategyFallbackWindow:
-    """A window the registry cannot resolve is the caller's to supply, not just the monitor's."""
-
-    async def test_sliding_window_uses_the_configured_fallback(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, None)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_fraction=0.9, keep_messages=2, fallback_context_window=10_000_000
-        )
-        request_context = _request_context(_history(6))
-
-        await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-
-        assert len(request_context.messages) == 12, 'the 200K default would have triggered'
-
-    async def test_tiered_compaction_uses_the_configured_fallback(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, None)
-        capability: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
+        lambda window, fallback: TieredCompaction[None](
+            tiers=[SlidingWindowCompaction()],
             target_fraction=0.9,
-            fallback_context_window=10_000_000,
-        )
-        request_context = _request_context(_history(6))
+            context_window=window,
+            fallback_context_window=fallback,
+        ),
+    ),
+    (
+        'RelevanceCompaction',
+        lambda window, fallback: RelevanceCompaction[None](
+            TestModel(), target_fraction=0.9, context_window=window, fallback_context_window=fallback
+        ),
+    ),
+    (
+        'WarnNearLimits',
+        lambda window, fallback: WarnNearLimits[None](
+            max_context_fraction=0.9, context_window=window, fallback_context_window=fallback
+        ),
+    ),
+    (
+        'ReportContextUsage',
+        lambda window, fallback: ReportContextUsage[None](context_window=window, fallback_context_window=fallback),
+    ),
+]
+"""Every capability that sizes against a window, so the guard below cannot miss a new one."""
 
-        assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-            is request_context
-        )
+
+class TestWindowSettings:
+    """A window the registry cannot resolve, or resolves wrongly, is the caller's to supply."""
 
     async def test_limit_warner_uses_the_configured_fallback(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, None)
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.9, fallback_context_window=10_000_000)
         request_context = _request_context([*_history(6), ModelRequest(parts=[UserPromptPart('next')])])
 
-        ctx = _ctx(messages=request_context.messages)
-        request_context = await capability.before_model_request(ctx, request_context)
+        ctx = _ctx()
+        await capability.before_model_request(ctx, request_context)
 
         assert ctx.enqueued == [], 'the 200K default would have warned'
 
-    @pytest.mark.parametrize(('name', 'factory'), _FALLBACK_FACTORIES, ids=[n for n, _ in _FALLBACK_FACTORIES])
-    def test_every_strategy_rejects_a_non_positive_fallback(self, name: str, factory: _FallbackFactory):
-        factory(1)
-        with pytest.raises(ValueError, match='fallback_context_window must be positive'):
-            factory(0)
-
-
-class TestTriggerBoundary:
-    """`exceeds` is strict, and the docstrings now say so."""
-
-    async def test_a_history_exactly_at_the_trigger_does_not_compact(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        messages = _history(3)
-        exact = estimate_token_count(messages)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_fraction=1.0, keep_messages=2, context_window=exact
-        )
-        request_context = _request_context(messages)
-
-        assert await capability.before_model_request(_ctx(), request_context) is request_context
-        assert len(request_context.messages) == 6
-
-    async def test_one_token_over_the_trigger_compacts(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        messages = _history(3)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_fraction=1.0, keep_messages=2, context_window=estimate_token_count(messages) - 1
-        )
-        request_context = _request_context(messages)
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 6
+    @pytest.mark.parametrize(
+        ('window', 'fallback', 'field'),
+        [(0, DEFAULT_CONTEXT_WINDOW, 'context_window'), (None, 0, 'fallback_context_window')],
+        ids=['context_window', 'fallback_context_window'],
+    )
+    @pytest.mark.parametrize(('name', 'factory'), _WINDOW_SIZED, ids=[n for n, _ in _WINDOW_SIZED])
+    def test_every_capability_rejects_a_non_positive_window(
+        self, name: str, factory: _WindowFactory, window: int | None, fallback: int, field: str
+    ):
+        factory(1, 1)
+        with pytest.raises(ValueError, match=rf'^{field} must be positive'):
+            factory(window, fallback)
 
 
 def test_an_instruction_change_before_a_summary_in_its_request_is_not_estimated():
@@ -840,30 +445,6 @@ def test_tool_availability_delta_adds_nothing_to_the_estimate():
 
 
 class TestProgressiveToolSchemas:
-    async def test_first_request_after_a_tool_reveal_counts_the_new_schema(self):
-        tool = ToolDefinition(
-            name='read_workspace',
-            description='x' * 1_000,
-            parameters_json_schema={'type': 'object', 'properties': {'path': {'type': 'string'}}},
-            defer_loading=True,
-        )
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content='start')]),
-            ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=100, output_tokens=10)),
-            ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['read_workspace'])]),
-        ]
-        parameters = ModelRequestParameters(function_tools=[tool])
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_tokens=200, keep_messages=1, preserve_first_user_message=False
-        )
-        request_context = _request_context(messages, model_request_parameters=parameters)
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) == 1
-
     def test_a_tool_reveal_without_usage_counts_the_new_schema(self):
         tool = ToolDefinition(
             name='read_workspace',
@@ -917,96 +498,52 @@ class TestProgressiveToolSchemas:
         assert after_load >= 1_000 // 4
 
 
-class TestStrategyWindowOverride:
-    """A window the registry resolves *wrongly* is the caller's to correct.
-
-    `fallback_context_window` cannot: it is consulted only when resolution fails, and a
-    beta-gated maximum or a self-hosted endpoint resolves to a confident wrong number.
-    """
-
-    async def test_the_override_beats_a_resolved_window(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_fraction=0.1, keep_messages=2, context_window=1_000
-        )
-        request_context = _request_context(_history(6))
-
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12, 'the resolved 1M window would not have triggered'
-
-    async def test_the_override_beats_the_fallback_too(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, None)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_fraction=0.1, keep_messages=2, context_window=10_000_000, fallback_context_window=1_000
-        )
-        request_context = _request_context(_history(6))
-
-        await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-
-        assert len(request_context.messages) == 12, 'the fallback would have triggered'
-
-    async def test_the_override_is_ignored_without_a_fraction(self, monkeypatch: pytest.MonkeyPatch):
-        """`context_window` only scales a fraction; an absolute `max_tokens` is the trigger as given."""
-        _fixed_window(monkeypatch, 1_000_000)
-        messages = _history(3)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_tokens=estimate_token_count(messages) + 1, keep_messages=2, context_window=10
-        )
-        request_context = _request_context(messages)
-
-        assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-            is request_context
-        )
-        assert len(request_context.messages) == 6, 'a trigger scaled by context_window=10 would have compacted'
-
-    @pytest.mark.parametrize(('name', 'factory'), _OVERRIDE_FACTORIES, ids=[n for n, _ in _OVERRIDE_FACTORIES])
-    def test_every_strategy_takes_the_override_and_rejects_a_non_positive_one(
-        self, name: str, factory: _FallbackFactory
-    ):
-        factory(1)
-        with pytest.raises(ValueError, match='context_window must be positive'):
-            factory(0)
-
-
 class TestTieredTargetFraction:
+    """`target_fraction` sizes how far `TieredCompaction` escalates, against the request model's window."""
+
     async def test_escalates_against_a_resolved_target(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 1_000)
-        capability: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_fraction=0.1,
-        )
-        request_context = _request_context(_history(6))
+        tiered = TieredCompaction(tiers=[SlidingWindowCompaction(keep_messages=2)], target_fraction=0.1)
+        history = _history(6)
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12
+        assert len(await compacted(tiered, history, reason='threshold')) < len(history)
 
     async def test_leaves_a_history_under_target_alone(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 1_000_000)
-        capability: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_fraction=0.9,
-        )
-        request_context = _request_context(_history(2))
+        tiered = TieredCompaction(tiers=[SlidingWindowCompaction(keep_messages=2)], target_fraction=0.9)
+        history = _history(2)
 
-        assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
-            is request_context
+        assert await compacted(tiered, history, reason='threshold') == history
+
+    async def test_the_window_override_beats_a_resolved_window(self, monkeypatch: pytest.MonkeyPatch):
+        _fixed_window(monkeypatch, 1_000_000)
+        tiered = TieredCompaction(
+            tiers=[SlidingWindowCompaction(keep_messages=2)], target_fraction=0.1, context_window=1_000
         )
+        history = _history(6)
+
+        compacted_history = await compacted(tiered, history, reason='threshold')
+
+        assert len(compacted_history) < len(history), 'the resolved 1M window would have left it alone'
+
+    async def test_the_fallback_sizes_an_unresolved_window(self, monkeypatch: pytest.MonkeyPatch):
+        _fixed_window(monkeypatch, None)
+        tiered = TieredCompaction(
+            tiers=[SlidingWindowCompaction(keep_messages=2)], target_fraction=0.1, fallback_context_window=1_000
+        )
+        history = _history(6)
+
+        compacted_history = await compacted(tiered, history, reason='threshold')
+
+        assert len(compacted_history) < len(history), 'the 200K default would have left it alone'
 
     def test_requires_one_target(self):
         with pytest.raises(ValueError, match='One of target_tokens or target_fraction must be set'):
-            TieredCompaction(tiers=[SlidingWindowCompaction(max_tokens=1)])
+            TieredCompaction(tiers=[SlidingWindowCompaction()])
 
     def test_rejects_both_targets(self):
         with pytest.raises(ValueError, match='Set at most one of target_tokens or target_fraction'):
-            TieredCompaction(tiers=[SlidingWindowCompaction(max_tokens=1)], target_tokens=100, target_fraction=0.5)
+            TieredCompaction(tiers=[SlidingWindowCompaction()], target_tokens=100, target_fraction=0.5)
 
 
 class TestLimitWarnerFraction:
@@ -1015,7 +552,7 @@ class TestLimitWarnerFraction:
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
         request_context = _request_context([*_history(6), ModelRequest(parts=[UserPromptPart('next')])])
 
-        ctx = _ctx(messages=request_context.messages)
+        ctx = _ctx()
         await capability.before_model_request(ctx, request_context)
 
         assert 'Context window:' in ctx.enqueued[-1].content
@@ -1025,7 +562,7 @@ class TestLimitWarnerFraction:
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.9)
         request_context = _request_context([*_history(2), ModelRequest(parts=[UserPromptPart('next')])])
 
-        ctx = _ctx(messages=request_context.messages)
+        ctx = _ctx()
         await capability.before_model_request(ctx, request_context)
 
         assert ctx.enqueued == []
@@ -1048,7 +585,7 @@ class TestLimitWarnerFraction:
 
 
 # ---------------------------------------------------------------------------
-# Usage reporting
+# Usage reporting on a single request
 # ---------------------------------------------------------------------------
 
 
@@ -1092,139 +629,9 @@ class TestReportContextUsage:
         messages = _history(3)
         request_context = _request_context(messages)
 
-        await monitor.before_model_request(_ctx(messages=request_context.messages), request_context)
+        await monitor.before_model_request(_ctx(), request_context)
 
         assert request_context.messages == messages
-
-    async def test_after_a_compactor_reports_the_rewritten_anchored_history(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        seen: list[ContextUsage] = []
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content='x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=10_000, output_tokens=0)),
-            ModelRequest(parts=[UserPromptPart(content='continue')]),
-        ]
-        request_context = _request_context(messages)
-        compactor: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_messages=2, keep_messages=2, preserve_first_user_message=False
-        )
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
-        second_monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
-        before = estimate_token_count(messages)
-        ctx = _ctx(messages=messages)
-
-        request_context = await compactor.before_model_request(ctx, request_context)
-        await monitor.before_model_request(ctx, request_context)
-        await second_monitor.before_model_request(ctx, request_context)
-
-        expected = estimate_context_tokens(messages) - (before - estimate_token_count(request_context.messages))
-        assert [usage.used_tokens for usage in seen] == [expected, expected]
-
-    async def test_accumulates_reclaim_from_multiple_compactors(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        seen: list[ContextUsage] = []
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content='x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='old reply ' + 'x' * 4_000)]),
-            ModelRequest(parts=[UserPromptPart(content='before anchor ' + 'x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=10_000, output_tokens=0)),
-            ModelRequest(parts=[UserPromptPart(content='after anchor ' + 'x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='new reply ' + 'x' * 4_000)]),
-            ModelRequest(parts=[UserPromptPart(content='continue')]),
-        ]
-        request_context = _request_context(messages)
-        first_compactor: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_messages=6, keep_messages=6, preserve_first_user_message=False
-        )
-        second_compactor: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_messages=4, keep_messages=4, preserve_first_user_message=False
-        )
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
-        before = estimate_token_count(messages)
-        ctx = _ctx(messages=messages)
-
-        request_context = await first_compactor.before_model_request(ctx, request_context)
-        request_context = await second_compactor.before_model_request(ctx, request_context)
-        await monitor.before_model_request(ctx, request_context)
-
-        expected = estimate_context_tokens(messages) - (before - estimate_token_count(request_context.messages))
-        assert [usage.used_tokens for usage in seen] == [expected]
-
-    async def test_a_clamp_between_compactor_and_reporter_keeps_the_reclaim(self, monkeypatch: pytest.MonkeyPatch):
-        """A strategy that replaces the context without recording must carry the correction."""
-        _fixed_window(monkeypatch, 1_000)
-        seen: list[ContextUsage] = []
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content='x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=10_000, output_tokens=0)),
-            ModelRequest(parts=[UserPromptPart(content='continue')]),
-        ]
-        request_context = _request_context(messages)
-        compactor: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_messages=2, keep_messages=2, preserve_first_user_message=False
-        )
-        clamp: ClampOversizedMessages[None] = ClampOversizedMessages(max_part_chars=100_000)
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
-        before = estimate_token_count(messages)
-        ctx = _ctx(messages=messages)
-
-        request_context = await compactor.before_model_request(ctx, request_context)
-        request_context = await clamp.before_model_request(ctx, request_context)
-        await monitor.before_model_request(ctx, request_context)
-
-        expected = estimate_context_tokens(messages) - (before - estimate_token_count(request_context.messages))
-        assert [usage.used_tokens for usage in seen] == [expected]
-
-    async def test_ignores_reclaim_from_a_different_request_context(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        compacted_context = _request_context(
-            [
-                ModelRequest(parts=[UserPromptPart(content='x' * 4_000)]),
-                ModelResponse(
-                    parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=10_000, output_tokens=0)
-                ),
-                ModelRequest(parts=[UserPromptPart(content='continue')]),
-            ]
-        )
-        compactor: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_messages=2, keep_messages=2, preserve_first_user_message=False
-        )
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
-        unrelated_context = _request_context(
-            [
-                ModelRequest(parts=[UserPromptPart(content='different request')]),
-                ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=500, output_tokens=0)),
-                ModelRequest(parts=[UserPromptPart(content='continue')]),
-            ]
-        )
-
-        compacted_context = await compactor.before_model_request(
-            _ctx(messages=compacted_context.messages), compacted_context
-        )
-        await monitor.before_model_request(_ctx(), unrelated_context)
-
-        assert [usage.used_tokens for usage in seen] == [estimate_context_tokens(unrelated_context.messages)]
-
-    async def test_after_a_compactor_reports_the_rewritten_unanchored_history(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        seen: list[ContextUsage] = []
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content='x' * 4_000)]),
-            ModelResponse(parts=[TextPart(content='done')]),
-            ModelRequest(parts=[UserPromptPart(content='continue')]),
-        ]
-        request_context = _request_context(messages)
-        compactor: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-            max_messages=2, keep_messages=2, preserve_first_user_message=False
-        )
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
-        ctx = _ctx(messages=messages)
-
-        request_context = await compactor.before_model_request(ctx, request_context)
-        await monitor.before_model_request(ctx, request_context)
-
-        assert seen[0].used_tokens == estimate_context_tokens(request_context.messages)
 
     async def test_an_async_callback_is_awaited(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 1_000)
@@ -1280,106 +687,96 @@ class TestReportContextUsage:
 
         assert [reading.window_tokens for reading in seen] == [1_000, 2_000]
 
-    def test_rejects_a_non_positive_window(self):
-        with pytest.raises(ValueError, match='context_window must be positive'):
-            ReportContextUsage(on_usage=lambda _: None, context_window=0)
-
-    def test_rejects_a_non_positive_fallback(self):
-        with pytest.raises(ValueError, match='fallback_context_window must be positive'):
-            ReportContextUsage(on_usage=lambda _: None, fallback_context_window=0)
-
 
 # ---------------------------------------------------------------------------
 # Out-of-run compaction
 # ---------------------------------------------------------------------------
 
 
-class _RecordingStrategy:
-    """Captures what it was handed, so the throwaway context can be inspected."""
+_RecordingDepsT = TypeVar('_RecordingDepsT', default=None)
 
-    def __init__(self) -> None:
-        self.seen_model: Any = None
-        self.seen_deps: Any = None
-        self.seen_usage: RunUsage | None = None
 
-    async def compact(self, messages: list[ModelMessage], ctx: Any) -> list[ModelMessage]:
-        self.seen_model = ctx.model
-        self.seen_deps = ctx.deps
-        self.seen_usage = ctx.usage
-        return messages[:1]
+@dataclasses.dataclass
+class _Recording(AbstractCapability[_RecordingDepsT]):
+    """A handler keeping the last two messages after a note, recording the context and request it was handed."""
+
+    contexts: list[RunContext[_RecordingDepsT]] = dataclasses.field(default_factory=list[RunContext[_RecordingDepsT]])
+    requests: list[CompactionRequest] = dataclasses.field(default_factory=list[CompactionRequest])
+
+    async def compact_history(
+        self, ctx: RunContext[_RecordingDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        self.contexts.append(ctx)
+        self.requests.append(request)
+        part = CompactionPart(content='Earlier messages were left out.')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='recording', kept_from=1
+        )
+
+
+def _summarizer(prompts: list[str] | None = None, summary: str = 'the summary') -> FunctionModel:
+    recorded = [] if prompts is None else prompts
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        recorded.append(_message_text(messages[-1]))
+        return ModelResponse(parts=[TextPart(content=summary)])
+
+    return FunctionModel(summarize)
 
 
 class TestCompactNow:
-    async def test_runs_without_an_agent_run(self):
-        strategy = _RecordingStrategy()
-        messages = _history(3)
+    """`compact_now` compacts with one strategy on a throwaway agent, as a `/compact` command does."""
 
-        result = await compact_now(strategy, messages, model=TestModel())
+    async def test_runs_a_manual_compaction_without_an_agent_run(self):
+        strategy = _Recording()
 
-        assert len(result) == 1
-        assert isinstance(strategy.seen_model, TestModel)
+        result = await compact_now(strategy, _history(3), model=TestModel())
+
+        assert len(result) == 2
+        [request] = strategy.requests
+        assert request.reason == 'manual'
+        assert isinstance(request.conversation_request.model, TestModel)
 
     async def test_resolves_a_model_name(self):
-        strategy = _RecordingStrategy()
+        strategy = _Recording()
 
         await compact_now(strategy, _history(1), model='test')
 
-        assert strategy.seen_model is not None
+        assert isinstance(strategy.requests[0].conversation_request.model, TestModel)
 
-    async def test_passes_deps_and_usage_through(self):
-        strategy = _RecordingStrategy()
-        usage = RunUsage(requests=3)
+    async def test_passes_deps_and_focus_through(self):
+        strategy = _Recording[str]()
 
-        await compact_now(strategy, _history(1), model=TestModel(), deps='my-deps', usage=usage)
+        await compact_now(strategy, _history(1), model=TestModel(), deps='my-deps', focus='the auth refactor')
 
-        assert strategy.seen_deps == 'my-deps'
-        assert strategy.seen_usage is usage
+        assert strategy.contexts[0].deps == 'my-deps'
+        assert strategy.requests[0].focus == 'the auth refactor'
 
-    async def test_focus_is_ignored_by_a_strategy_that_cannot_honour_it(self):
-        strategy = _RecordingStrategy()
+    async def test_returns_the_history_itself_when_the_strategy_declines(self):
+        history = _history(2)
 
-        result = await compact_now(strategy, _history(2), model=TestModel(), focus='auth')
-
-        assert len(result) == 1
-
-    async def test_focus_steers_a_summarizing_strategy(self):
-        seen: list[str] = []
-
-        class _Focusable(_RecordingStrategy):
-            def with_focus(self, focus: str) -> _Focusable:
-                seen.append(focus)
-                return self
-
-        await compact_now(_Focusable(), _history(1), model=TestModel(), focus='the auth refactor')
-
-        assert seen == ['the auth refactor']
-
-
-class TestCompactNowSummarizes:
-    """`compact_now` driving a strategy that really calls a model."""
-
-    @pytest.fixture
-    def anyio_backend(self) -> str:
-        # These run a real `agent.run`; trio hits a TestModel event-loop quirk in core
-        # unrelated to compaction.
-        return 'asyncio'
+        assert await compact_now(SlidingWindowCompaction(keep_messages=40), history, model=TestModel()) is history
 
     async def test_a_summary_call_lands_on_the_supplied_usage(self):
         """The documented reason `usage` exists: an out-of-run summary stays on someone's counter."""
         usage = RunUsage()
-        strategy: SummarizingCompaction[None] = SummarizingCompaction(max_messages=1, keep_messages=2)
 
-        await compact_now(strategy, _history(4), model=TestModel(), usage=usage)
+        await compact_now(SummarizingCompaction(keep_messages=2), _history(4), model=TestModel(), usage=usage)
 
         assert usage.requests == 1
         assert usage.total_tokens > 0
 
     async def test_the_history_is_replaced_by_a_summary(self):
-        strategy: SummarizingCompaction[None] = SummarizingCompaction(max_messages=1, keep_messages=2)
-
-        result = await compact_now(strategy, _history(4), model=TestModel())
+        result = await compact_now(SummarizingCompaction(keep_messages=2), _history(4), model=_summarizer())
 
         assert len(result) < 8
+        first = result[0]
+        assert isinstance(first, ModelRequest)
+        assert first.parts == [
+            CompactionPart(
+                content='the summary', metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()}
+            )
+        ]
 
     async def test_files_the_summary_run_under_the_given_conversation(self):
         summary_conversations: set[str | None] = set()
@@ -1388,289 +785,172 @@ class TestCompactNowSummarizes:
             summary_conversations.update(m.conversation_id for m in messages)
             return ModelResponse(parts=[TextPart(content='the summary')])
 
-        strategy: SummarizingCompaction[None] = SummarizingCompaction(
-            max_messages=4, keep_messages=1, preserve_first_user_message=False
+        await compact_now(
+            SummarizingCompaction(keep_messages=1),
+            _history(5),
+            model=FunctionModel(summarize),
+            conversation_id='conversation-1',
         )
 
-        await compact_now(strategy, _history(5), model=FunctionModel(summarize), conversation_id='conversation-1')
-
         assert summary_conversations == {'conversation-1'}
+
+    async def test_focus_reaches_the_summarizing_tier_of_a_tiered_strategy(self):
+        prompts: list[str] = []
+        tiered = TieredCompaction(
+            tiers=[
+                SlidingWindowCompaction(keep_messages=6),
+                SummarizingCompaction(_summarizer(prompts), keep_messages=2),
+            ],
+            target_tokens=1,
+        )
+
+        await compact_now(tiered, _history(6), model=TestModel(), focus='the auth flow')
+
+        [prompt] = prompts
+        assert 'Give particular weight to: the auth flow' in prompt
+
+    async def test_records_the_span_on_the_given_tracer(self):
+        """As Pax's `/compact` does: the `compact_messages` span goes to `tracer`, without the agent instrumented."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        strategy = SlidingWindowCompaction(keep_messages=2)
+
+        result = await compact_now(strategy, _history(4), model=TestModel(), tracer=provider.get_tracer('test'))
+
+        [span] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
+        assert span.attributes is not None
+        assert span.attributes['compaction.strategy'] == 'sliding_window'
+        assert span.attributes['compaction.reason'] == 'manual'
+        assert span.attributes['compaction.handler'] == 'sliding_window'
+        assert len(result) < 8
+
+    async def test_a_tokenizer_is_ignored_in_favor_of_the_strategys(self):
+        with pytest.warns(
+            HarnessDeprecationWarning, match=r'`compact_now\(tokenizer=\.\.\.\)` is deprecated and ignored'
+        ):
+            result = await compact_now(
+                SlidingWindowCompaction(keep_messages=2), _history(4), model=TestModel(), tokenizer=len
+            )
+        assert len(result) < 8
+
+
+class TestManualCompactionSemantics:
+    """`compact_now` asks for a compaction by hand: the strategy runs, and its summary failures surface."""
+
+    async def test_a_strategy_runs_whatever_the_size(self):
+        history = _history(3, filler='x' * 40)
+
+        result = await compact_now(SlidingWindowCompaction(keep_messages=2), history, model=TestModel())
+
+        assert len(result) < len(history), 'no threshold is consulted on a manual compaction'
+
+    async def test_a_summary_failure_raises(self):
+        def no_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('lookup', {})])
+
+        with pytest.raises(UnexpectedModelBehavior):
+            await compact_now(
+                SummarizingCompaction(FunctionModel(no_text), keep_messages=2), _history(4), model=TestModel()
+            )
+
+    @pytest.mark.parametrize(('reason', 'applied'), [('manual', True), ('threshold', False)])
+    async def test_a_summary_that_is_not_smaller_is_only_applied_by_hand(self, reason: CompactionReason, applied: bool):
+        history = _history(3, filler='x' * 40)
+        strategy = SummarizingCompaction(_summarizer(summary='word ' * 2_000), keep_messages=2)
+
+        result = await compacted(strategy, history, reason=reason)
+
+        assert (result != history) is applied
+        if applied:
+            assert estimate_token_count(result) > estimate_token_count(history)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 class TestCompactNowSpan:
     """An out-of-run compaction emits the same span the in-run path does."""
 
-    @pytest.fixture
-    def anyio_backend(self) -> str:
-        return 'asyncio'
-
     def _spans(self, capfire: CaptureLogfire) -> list[dict[str, Any]]:
         return [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
 
+    @pytest.mark.usefixtures('instrument_all_agents')
     async def test_emits_the_compaction_span(self, capfire: CaptureLogfire):
+        await compact_now(SlidingWindowCompaction(keep_messages=2), _history(4), model=TestModel())
 
-        strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)
+        [span] = self._spans(capfire)
+        attributes = span['attributes']
+        assert {
+            key: value
+            for key, value in attributes.items()
+            if key.startswith('compaction.') or key == 'gen_ai.conversation.compacted'
+        } == snapshot(
+            {
+                'gen_ai.conversation.compacted': True,
+                'compaction.strategy': 'sliding_window',
+                'compaction.handler': 'sliding_window',
+                'compaction.reason': 'manual',
+                'compaction.messages_before': 9,
+                'compaction.messages_after': 5,
+                'compaction.tokens_before': 810,
+                'compaction.tokens_after': 314,
+            }
+        )
 
-        await compact_now(strategy, _history(4), model=TestModel(), tracer=get_tracer('test'))
-
-        spans = self._spans(capfire)
-        assert len(spans) == 1
-        attrs = spans[0]['attributes']
-        assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'SlidingWindowCompaction'
-        assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
-
-    async def test_the_span_is_measured_with_the_tokenizer_it_was_given(self, capfire: CaptureLogfire):
-        """Without it the manual path reports the heuristic where the in-run path reported a real count."""
-
-        strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_the_span_is_measured_with_the_strategy_tokenizer(self, capfire: CaptureLogfire):
         messages = _history(4)
         characters = sum(len(_message_text(message)) for message in messages)
 
-        await compact_now(strategy, messages, model=TestModel(), tracer=get_tracer('test'), tokenizer=len)
+        await compact_now(SlidingWindowCompaction(keep_messages=2, tokenizer=len), messages, model=TestModel())
 
         attributes = self._spans(capfire)[0]['attributes']
         assert attributes['compaction.tokens_before'] == characters, 'the 4-characters heuristic was used instead'
 
-    async def test_no_span_when_the_history_is_unchanged(self, capfire: CaptureLogfire):
+    @pytest.mark.parametrize('instrument', [True, 'settings'], ids=['default', 'settings'])
+    async def test_records_only_the_statistics_span_not_the_history(
+        self, capfire: CaptureLogfire, instrument: bool | str
+    ):
+        """The agent `compact_now` compacts on isn't instrumented, so no run span exports the history it was given."""
+        history = _history(4)
 
-        tiered: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_tokens=1_000_000,
-        )
+        Agent.instrument_all(True if instrument is True else InstrumentationSettings())
+        try:
+            await compact_now(SlidingWindowCompaction(keep_messages=2), history, model=TestModel())
+        finally:
+            Agent.instrument_all(False)
 
-        await compact_now(tiered, _history(3, filler='x' * 40), model=TestModel(), tracer=get_tracer('test'))
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert [span['name'] for span in spans] == ['compact_messages']
+        assert _message_text(history[0]) not in str(spans)
 
-        assert self._spans(capfire) == []
-
-    async def test_the_span_names_the_focused_strategy(self, capfire: CaptureLogfire):
-
-        tiered: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_tokens=1,
-        )
-
-        await compact_now(tiered, _history(6), model=TestModel(), focus='auth', tracer=get_tracer('test'))
-
-        assert self._spans(capfire)[0]['attributes']['compaction.strategy'] == 'TieredCompaction'
-
-    async def test_a_default_tracer_records_nothing(self, capfire: CaptureLogfire):
-        strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)
-
-        await compact_now(strategy, _history(4), model=TestModel())
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_no_span_when_the_strategy_declines(self, capfire: CaptureLogfire):
+        await compact_now(SlidingWindowCompaction(keep_messages=40), _history(3), model=TestModel())
 
         assert self._spans(capfire) == []
 
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_the_span_names_the_outer_strategy(self, capfire: CaptureLogfire):
+        tiered = TieredCompaction(tiers=[SlidingWindowCompaction(keep_messages=2)], target_tokens=1)
 
-class TestWithFocus:
-    def test_appends_the_focus_to_the_prompt(self):
-        capability: SummarizingCompaction[None] = SummarizingCompaction(max_fraction=0.9)
-        focused = capability.with_focus('the auth refactor')
-        assert 'the auth refactor' in focused.summary_prompt
+        await compact_now(tiered, _history(6), model=TestModel(), focus='auth')
 
-    def test_leaves_the_original_untouched(self):
-        capability: SummarizingCompaction[None] = SummarizingCompaction(max_fraction=0.9)
-        original = capability.summary_prompt
-        capability.with_focus('anything')
-        assert capability.summary_prompt == original
+        [span] = self._spans(capfire)
+        assert (span['attributes']['compaction.strategy'], span['attributes']['compaction.handler']) == (
+            'tiered',
+            'tiered',
+        )
 
-    def test_braces_survive_prompt_formatting(self):
-        capability: SummarizingCompaction[None] = SummarizingCompaction(max_fraction=0.9)
-        focused = capability.with_focus('the {config} dict')
-        assert 'the {config} dict' in focused.summary_prompt.format(messages='...')
+    async def test_an_uninstrumented_agent_records_nothing(self, capfire: CaptureLogfire):
+        await compact_now(SlidingWindowCompaction(keep_messages=2), _history(4), model=TestModel())
+
+        assert self._spans(capfire) == []
 
 
 class TestNewExports:
     def test_capability_exposed_at_top_level(self):
 
         assert pydantic_ai_harness.ReportContextUsage is compaction.ReportContextUsage
-
-
-class TestPositionalCompatibility:
-    """Only a strategy's subject is positional; the old positional calls still work, with a warning, until 1.0.
-
-    Every other field is keyword-only, so adding a field can't shift an existing positional argument.
-    """
-
-    def test_sliding_window(self):
-        with pytest.warns(
-            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `SlidingWindowCompaction`'
-        ):
-            strategy = SlidingWindowCompaction(None, 1_000, 40)  # pyright: ignore[reportCallIssue]
-        assert strategy == SlidingWindowCompaction(max_tokens=1_000, keep_messages=40)
-
-    def test_summarizing_compaction(self):
-        with pytest.warns(
-            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `SummarizingCompaction`'
-        ):
-            strategy = SummarizingCompaction('openai:gpt-4o', None, 1_000, 15, None, '{messages}', len)  # pyright: ignore[reportCallIssue]
-        assert strategy.keep_messages == 15
-        assert strategy.tokenizer is len
-
-    def test_clear_tool_results(self):
-        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `ClearToolResults`'):
-            strategy = ClearToolResults(None, 1_000, 5)  # pyright: ignore[reportCallIssue]
-        assert strategy == ClearToolResults(max_tokens=1_000, keep_pairs=5)
-
-    def test_deduplicate_file_reads(self):
-        def file_key(call: ToolCallPart) -> str | None:
-            raise NotImplementedError
-
-        with pytest.warns(
-            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `DeduplicateFileReads`'
-        ):
-            strategy = DeduplicateFileReads(file_key, '[superseded]', None, 1_000)  # pyright: ignore[reportCallIssue]
-        assert strategy.max_tokens == 1_000
-
-    def test_tiered_compaction(self):
-        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `TieredCompaction`'):
-            strategy = TieredCompaction([SlidingWindowCompaction(max_tokens=1)], 100, len)  # pyright: ignore[reportCallIssue]
-        assert strategy.tokenizer is len
-
-    def test_limit_warner(self):
-        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `WarnNearLimits`'):
-            warner = WarnNearLimits(10, 1_000, 2_000)  # pyright: ignore[reportCallIssue]
-        assert warner == WarnNearLimits(max_iterations=10, max_context_tokens=1_000, max_total_tokens=2_000)
-
-    def test_only_the_subject_is_positional(self):
-        positional = {
-            cls.__name__: [f.name for f in dataclasses.fields(cls) if f.init and not f.kw_only]
-            for cls in (
-                SlidingWindowCompaction,
-                SummarizingCompaction,
-                ClearToolResults,
-                DeduplicateFileReads,
-                TieredCompaction,
-                WarnNearLimits,
-            )
-        }
-        assert positional == {
-            'SlidingWindowCompaction': [],
-            'SummarizingCompaction': ['model'],
-            'ClearToolResults': [],
-            'DeduplicateFileReads': [],
-            'TieredCompaction': ['tiers'],
-            'WarnNearLimits': [],
-        }
-
-    def test_the_new_fields_stay_keyword_only(self):
-
-        cases = [
-            (SlidingWindowCompaction, 'max_fraction'),
-            (SummarizingCompaction, 'max_fraction'),
-            (SummarizingCompaction, 'instructions'),
-            (ClearToolResults, 'max_fraction'),
-            (DeduplicateFileReads, 'max_fraction'),
-            (TieredCompaction, 'target_fraction'),
-            (WarnNearLimits, 'max_context_fraction'),
-            (SlidingWindowCompaction, 'fallback_context_window'),
-            (SummarizingCompaction, 'fallback_context_window'),
-            (ClearToolResults, 'fallback_context_window'),
-            (DeduplicateFileReads, 'fallback_context_window'),
-            (TieredCompaction, 'fallback_context_window'),
-            (WarnNearLimits, 'fallback_context_window'),
-        ]
-        for cls, name in cases:
-            field = next(f for f in dataclasses.fields(cls) if f.name == name)
-            assert field.kw_only, f'{cls.__name__}.{name} must stay keyword-only'
-
-
-class TestFocusPropagation:
-    """A composing strategy has to pass the focus down to the tier that writes the summary."""
-
-    def _tiered(self) -> TieredCompaction[None]:
-        return TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2), SummarizingCompaction(max_messages=1)],
-            target_tokens=100,
-        )
-
-    def test_tiered_is_focusable(self):
-        assert isinstance(self._tiered(), SupportsFocus)
-
-    def test_focus_reaches_the_summarizing_tier(self):
-        focused = self._tiered().with_focus('the auth flow')
-        summarizer = focused.tiers[1]
-        assert isinstance(summarizer, SummarizingCompaction)
-        assert 'the auth flow' in summarizer.summary_prompt
-
-    def test_tiers_that_cannot_be_focused_pass_through(self):
-        tiered = self._tiered()
-        assert tiered.with_focus('anything').tiers[0] is tiered.tiers[0]
-
-    def test_the_original_is_left_alone(self):
-        tiered = self._tiered()
-        tiered.with_focus('the auth flow')
-        summarizer = tiered.tiers[1]
-        assert isinstance(summarizer, SummarizingCompaction)
-        assert 'the auth flow' not in summarizer.summary_prompt
-
-    def test_nesting_propagates_all_the_way_down(self):
-        outer = TieredCompaction(tiers=[self._tiered()], target_tokens=100)
-        focused = outer.with_focus('nested topic')
-        inner = focused.tiers[0]
-        assert isinstance(inner, TieredCompaction)
-        summarizer = inner.tiers[1]
-        assert isinstance(summarizer, SummarizingCompaction)
-        assert 'nested topic' in summarizer.summary_prompt
-
-    async def test_compact_now_focuses_through_a_tiered_strategy(self):
-        seen: list[str] = []
-
-        class _Tier:
-            def with_focus(self, focus: str) -> _Tier:
-                seen.append(focus)
-                return self
-
-            async def compact(self, messages: list[ModelMessage], ctx: Any) -> list[ModelMessage]:
-                return messages[:1]
-
-        tiered = TieredCompaction(tiers=[_Tier()], target_tokens=1)
-        await compact_now(tiered, _history(4), model=TestModel(), focus='the auth flow')
-
-        assert seen == ['the auth flow']
-
-
-class TestManualCompactionSemantics:
-    """`compact_now` adds no trigger; a strategy's own stop condition still applies."""
-
-    def _short_history(self) -> list[ModelMessage]:
-        return _history(3, filler='x' * 40)
-
-    async def test_an_unconditional_strategy_runs_whatever_the_size(self):
-        history = self._short_history()
-        strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1_000_000, keep_messages=2)
-
-        result = await compact_now(strategy, history, model=TestModel())
-
-        assert len(result) < len(history), 'no trigger of its own means it runs regardless'
-
-    async def test_a_tiered_strategy_honours_its_own_target(self):
-        """Already under target is not a missed compaction: there is nothing left to reclaim."""
-        history = self._short_history()
-        tiered: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_tokens=1_000_000,
-        )
-
-        result = await compact_now(tiered, history, model=TestModel())
-
-        assert result == history
-
-    async def test_a_tiered_strategy_over_target_still_escalates(self):
-        tiered: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_tokens=1,
-        )
-
-        result = await compact_now(tiered, _history(6), model=TestModel())
-
-        assert len(result) < 12
-
-
-# ---------------------------------------------------------------------------
-# Realtime models (#585)
-# ---------------------------------------------------------------------------
 
 
 class TestInstructionDeltaCounting:
@@ -1737,56 +1017,6 @@ class TestSpeechPartCounting:
         assert estimate_token_count(silent) == 0
 
 
-class TestRealtimeModelSkipsTokenTriggers:
-    """A realtime session never compacts (its history can't change mid-run), so this is a
-    type-level guard: `resolve_token_trigger` returns `None` for a realtime model however it is
-    configured."""
-
-    def test_a_realtime_model_resolves_to_no_trigger(self):
-        model = _FakeRealtimeModel()
-        # A genuine `AbstractModel` identity, not a mock: it is skipped for being a non-`Model`.
-        assert model.model_id == 'openai:gpt-4o-realtime-preview'
-        assert resolve_token_trigger(None, 0.5, model) is None  # fraction
-        assert resolve_token_trigger(1_000, None, model) is None  # absolute budget
-
-    def test_a_request_response_model_still_resolves(self):
-        assert resolve_token_trigger(1_000, None, TestModel()) == 1_000
-
-    async def test_sliding_window_leaves_a_realtime_request_untouched(self, monkeypatch: pytest.MonkeyPatch):
-        """A fraction that trims a normal run does not fire when the request model is realtime."""
-        _fixed_window(monkeypatch, 1_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
-        request_context = ModelRequestContext(
-            model=_FakeRealtimeModel(),  # type: ignore[arg-type]
-            messages=_history(6),
-            model_settings=None,
-            model_request_parameters=ModelRequestParameters(),
-        )
-
-        await capability.before_model_request(_ctx(), request_context)
-
-        assert len(request_context.messages) == 12, 'no token trigger means nothing is trimmed'
-
-    async def test_tiered_compaction_does_not_compact_a_realtime_run(self):
-        tiered: TieredCompaction[None] = TieredCompaction(
-            tiers=[SlidingWindowCompaction(max_tokens=1, keep_messages=2)],
-            target_fraction=0.1,
-        )
-        history = _history(6)
-
-        result = await compact_now(tiered, history, model=_FakeRealtimeModel())  # type: ignore[arg-type]
-
-        assert result == history, 'no token target means the tiers never escalate'
-
-    async def test_summarizing_compaction_requires_a_model_for_a_realtime_run(self):
-        """With no summarizer `model=` configured, a realtime run cannot summarize -- say so."""
-        capability: SummarizingCompaction[None] = SummarizingCompaction(max_messages=1)
-        ctx = _ctx(model=_FakeRealtimeModel())
-
-        with pytest.raises(UserError, match='needs a request-response model'):
-            await capability._summarize(_history(2), ctx)  # pyright: ignore[reportPrivateUsage]
-
-
 def _textless_model() -> FunctionModel:
     """A model that answers only structured output, like a decision model such as TypeSafe's Jev."""
 
@@ -1817,7 +1047,7 @@ class TestSummarizerMustWriteText:
         agent = Agent(
             model,
             output_type=bool,
-            capabilities=[SummarizingCompaction(max_messages=3, keep_messages=1)],
+            capabilities=[CompactPastMessages(3), SummarizingCompaction(keep_messages=1)],
         )
 
         with pytest.raises(UserError, match=r'cannot produce text\. Set `model=` on SummarizingCompaction'):
@@ -1828,12 +1058,8 @@ class TestSummarizerMustWriteText:
             _textless_model(),
             output_type=bool,
             capabilities=[
-                SummarizingCompaction(
-                    model=TestModel(custom_output_text='Summary.'),
-                    max_messages=3,
-                    keep_messages=1,
-                    preserve_first_user_message=False,
-                )
+                CompactPastMessages(3),
+                SummarizingCompaction(model=TestModel(custom_output_text='Summary.'), keep_messages=1),
             ],
         )
 
@@ -1849,4 +1075,57 @@ class TestSummarizerMustWriteText:
         ]
 
 
+class _FakeRealtimeModel(AbstractModel):
+    """A realtime model: an `AbstractModel` that is deliberately not a request-response `Model`."""
+
+    @property
+    def model_name(self) -> str:
+        return 'gpt-4o-realtime-preview'
+
+    @property
+    def system(self) -> str:
+        return 'openai'
+
+
+class TestRealtimeModel:
+    """A realtime session never compacts (its history can't change mid-run), so these are type-level guards."""
+
+    def test_a_realtime_model_resolves_to_no_trigger(self):
+        model = _FakeRealtimeModel()
+        assert model.model_id == 'openai:gpt-4o-realtime-preview'
+        assert resolve_token_trigger(None, 0.5, model) is None
+        assert resolve_token_trigger(1_000, None, model) is None
+
+    def test_a_request_response_model_still_resolves(self):
+        assert resolve_token_trigger(1_000, None, TestModel()) == 1_000
+        assert resolve_token_trigger(None, None, TestModel()) is None
+
+
 pytestmark = [pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')]
+
+
+class _RealtimeModel(AbstractModel):
+    """A realtime model: an `AbstractModel` that isn't a request-response `Model`."""
+
+    # Required by the ABC, never read here.
+    @property
+    def model_name(self) -> str:  # pragma: no cover
+        return 'gpt-realtime'
+
+    # Required by the ABC, never read here.
+    @property
+    def system(self) -> str:  # pragma: no cover
+        return 'openai'
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        pytest.param(SummarizingCompaction[None](keep_messages=1), id='summarizing'),
+        pytest.param(RelevanceCompaction[None](TestModel(), keep_tokens=1), id='relevance'),
+    ],
+)
+async def test_compact_now_refuses_a_realtime_model(strategy: AbstractCapability[None]) -> None:
+    """A realtime session never compacts, so there's no request to compact a history for."""
+    with pytest.raises(UserError, match='is a realtime model: a realtime session never compacts'):
+        await compact_now(strategy, _history(3), model=_RealtimeModel())  # type: ignore[arg-type]

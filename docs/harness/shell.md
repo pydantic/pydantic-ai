@@ -47,23 +47,19 @@ and stop by ID.
 
 ## Usage
 
-Pass `Shell` to an `Agent` via the `capabilities` parameter, together with a
-workspace for the commands to run in:
+Pass `Shell` to an `Agent` via the `capabilities` parameter, with the directory
+the commands run in:
 
 ```python
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Shell
 
 Path('./workspace').mkdir(exist_ok=True)
 agent = Agent(
     '{{ anthropic:large }}',
-    capabilities=[
-        LocalWorkspace('./workspace'),
-        Shell(allowed_commands=['ls', 'cat', 'rg']),
-    ],
+    capabilities=[Shell(working_dir='./workspace', allowed_commands=['ls', 'cat', 'rg'])],
 )
 
 result = agent.run_sync('List the Python files and summarize the largest one.')
@@ -77,9 +73,14 @@ print(result.output)
 Commands run in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/):
 on your machine with `LocalWorkspace`, or in a sandbox. A run without a
 workspace fails at its start. Commands start in the workspace's working
-directory; to run them in a subdirectory, set it on the workspace:
-`LocalWorkspace('./repo')`. A read-only workspace can't run
-commands, so `Shell` offers no tools for that run.
+directory. To run them in a subdirectory, pass `Shell(working_dir='./repo')`:
+shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on Windows)
+next to `Shell()`. Use the workspace capability instead to set its `env`,
+`read_only` or `authority`, or to use a sandbox: a run that has another
+workspace as well fails at its start rather than picking one. A read-only
+workspace can't run commands, so `Shell` offers no tools for that run.
+
+[Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
 
 ## Tools
 
@@ -381,6 +382,13 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
+`ShellToolset.shell` returns a [`ToolReturn[str]`][pydantic_ai.messages.ToolReturn] whose `metadata` is
+`{'exit_code': ...}`: the command's exit code, as `CommandFinishedEvent` reports it, or `None` while it is still
+running. It is kept on the saved [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] and not
+sent to the model, so a UI can show a reloaded command's outcome without parsing its text. Hooks (`after_tool_execute`,
+`wrap_tool_execute`) and result guards see the `ToolReturn[str]`; read the text from `.return_value`. For text result
+guards, wrap a text detector with [`for_tool_result_text`](guardrails.md#tool-calls) so `metadata` survives redaction.
+
 ## Working directory
 
 By default each command runs in the workspace's working directory and `cd` has
@@ -430,7 +438,7 @@ workspace.
 Every field of `Shell` with its default:
 
 ```python {names="defined"}
-from pydantic_ai_harness.shell import RUN_SCOPED_TOOL_NAMES, Shell
+from pydantic_ai_harness import RUN_SCOPED_TOOL_NAMES, Shell
 
 Shell(
     allowed_commands=[],           # allowlist (mutually exclusive with denied)
@@ -480,6 +488,12 @@ workspace capability in Python).
 ## Durable execution
 
 `Shell` works under Temporal, DBOS, and Prefect, including background jobs and `persist_cwd`, and runs its `shell` tool under [Azure Durable Task](azure-durable-task.md) and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, so a new worker continues in the same directory. A retried `start_command` or `shell` call reattaches to its job instead of starting a second process. If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call with an error rather than asking the model to call the tool again (Temporal retries the activity under its retry policy); once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`. On Temporal a command runs within its activity's timeout, 300 seconds for `run_command` and `shell`; see [command timeouts](../durable_execution/temporal.md#harness-command-timeouts) to raise it. A foreground `shell` call returns the command's handles before that timeout, and when Temporal gives up on an attempt that timed out or whose worker shut down and its retry policy has an attempt left, the command keeps running and the retry reattaches to it. Cancelling the run stops the command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
+
+## Telemetry
+
+`Shell` emits no spans of its own. Each of its tool calls (`shell`, `run_command`, `start_command`, `check_command`, `stop_command`) is recorded in core's tool spans, and a command's duration, output limits, and failures are in its result. A command the policy denies reaches the model as a retry. A background command outlives the call that started it, and its progress after the call ends is not traced.
+
+Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). The events carry command text and command output.
 
 ## Further reading
 

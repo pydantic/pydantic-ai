@@ -9,6 +9,7 @@ from typing import Any, Generic, Protocol, TypeVar, cast, runtime_checkable
 
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
 
+from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
@@ -224,6 +225,9 @@ class _Request:
     messages: list[ModelMessage]
     model_settings: dict[str, Any] | None
     model_request_parameters: ModelRequestParameters
+    telemetry_mcp_url_ids: set[str] | None = None
+    telemetry_mcp_url_toolset_ids: set[str] | None = None
+    telemetry_mcp_url_tool_names: set[str] | None = None
     context: ContextSnapshot
     streaming: bool = False
     instructions: str | None = None
@@ -233,31 +237,46 @@ class _Request:
 _REQUEST = TypeAdapter(_Request)
 
 
+def _restore_telemetry(parameters: ModelRequestParameters, wire: _Request) -> None:
+    """Restore the MCP URL provenance the provider request payload omits; telemetry reads it worker-side."""
+    parameters._telemetry_mcp_url_ids = wire.telemetry_mcp_url_ids or set()  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_mcp_url_toolset_ids = wire.telemetry_mcp_url_toolset_ids or set()  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_mcp_url_tool_names = wire.telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+
+
 def request_transport(restore: RestoreContext) -> _Transport[ModelRequestParams, _Request]:
-    return _Transport(
-        _REQUEST,
-        lambda params: _Request(
+    def dump(params: ModelRequestParams) -> _Request:
+        parameters = params.model_request_parameters
+        return _Request(
             model_id=params.model_id,
             messages=params.messages,
             model_settings=dict(params.model_settings) if params.model_settings is not None else None,
-            model_request_parameters=params.model_request_parameters,
+            model_request_parameters=parameters,
+            telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
+            telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
             context=ContextSnapshot.capture(params.run_context),
             attempt=params.attempt,
-        ),
-        lambda wire: ModelRequestParams(
+        )
+
+    def load(wire: _Request) -> ModelRequestParams:
+        _restore_telemetry(wire.model_request_parameters, wire)
+        return ModelRequestParams(
             wire.model_id,
             messages=wire.messages,
             model_settings=cast(ModelSettings | None, wire.model_settings),
             model_request_parameters=wire.model_request_parameters,
             run_context=restore(wire.context),
             attempt=wire.attempt,
-        ),
-    )
+        )
+
+    return _Transport(_REQUEST, dump, load)
 
 
 def compact_transport(restore: RestoreContext) -> _Transport[ModelCompactMessagesParams, _Request]:
     def load(wire: _Request) -> ModelCompactMessagesParams:
         # The base's compact handler installs the resolved worker-side model before using this context.
+        _restore_telemetry(wire.model_request_parameters, wire)
         request = ModelRequestContext(
             model=_CompactionModelPlaceholder(),
             messages=wire.messages,
@@ -270,9 +289,9 @@ def compact_transport(restore: RestoreContext) -> _Transport[ModelCompactMessage
             wire.model_id, request_context=request, instructions=wire.instructions, run_context=restore(wire.context)
         )
 
-    return _Transport(
-        _REQUEST,
-        lambda params: _Request(
+    def dump(params: ModelCompactMessagesParams) -> _Request:
+        parameters = params.request_context.model_request_parameters
+        return _Request(
             model_id=params.model_id,
             messages=params.request_context.messages,
             model_settings=(
@@ -280,11 +299,18 @@ def compact_transport(restore: RestoreContext) -> _Transport[ModelCompactMessage
                 if params.request_context.model_settings is not None
                 else None
             ),
-            model_request_parameters=params.request_context.model_request_parameters,
+            model_request_parameters=parameters,
+            telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
+            telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
             streaming=params.request_context.streaming,
             instructions=params.instructions,
             context=ContextSnapshot.capture(params.run_context),
-        ),
+        )
+
+    return _Transport(
+        _REQUEST,
+        dump,
         load,
     )
 

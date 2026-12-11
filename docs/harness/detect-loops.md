@@ -28,7 +28,7 @@ flowchart LR
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 
@@ -123,7 +123,7 @@ Output can repeat on purpose, so the defaults trade how early a loop is caught f
 
 `LoopJudge` asks a model whether a part is looping. Use a small, fast model for it, not a large reasoning model: the stream waits for each answer, and the question doesn't need reasoning.
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 from pydantic_ai_harness.detect_loops import LoopJudge
@@ -184,7 +184,7 @@ Your last 3 calls to `read_file` used the same arguments and returned the same r
 
 The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: messages is a run's message history" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart
 
 nudges = [part for message in messages for part in message.parts if isinstance(part, LoopNudgePart)]
@@ -235,7 +235,7 @@ except LoopDetectedError as error:
 
 Pass a sync or async function to decide yourself. It's called with the run context and a `DetectedLoop`: raise from it to stop the run, or call `ctx.enqueue(...)` to steer the model your own way. For a loop within a response, the response keeps streaming when the handler returns; raise `ModelRetry` from it to stop the stream and make the request again, rejecting the response as a nudge does.
 
-```python
+```python {run_agent="agent"}
 import logging
 
 from pydantic_ai import Agent, RunContext
