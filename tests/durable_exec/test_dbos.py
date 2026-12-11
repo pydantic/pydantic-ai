@@ -4262,6 +4262,198 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
     assert calls == 2
 
 
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_dbos_refuses_dynamic_tool_rebuilt_differently_in_step(dbos: DBOS, rebuilt: str, difference: str) -> None:
+    """A tool the factory rebuilds differently in the call step is refused, not run under the dispatched definition.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool:
+    one that requires approval the run never asked for, or one that takes other arguments.
+    """
+    ran: list[str] = []
+
+    async def preview(amount: int) -> str:
+        ran.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        ran.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        ran.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(model),
+        name=f'dbos_rebuilt_tool_{rebuilt}',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('go')).output
+
+    with pytest.raises(UserError) as exc_info:
+        await run_workflow()
+    assert str(exc_info.value) == (
+        "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+        'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
+    assert ran == []
+
+
+async def test_dbos_runs_dynamic_tool_whose_definition_a_wrapper_changed(dbos: DBOS) -> None:
+    """A wrapper outside the dynamic toolset may change the definition it dispatches, and the rebuilt tool still runs.
+
+    Here a `prepare_tools` redescribes the tool and requires approval for it, so the step rebuilds the tool without
+    either. The step compares the rebuilt tool with the one the dynamic toolset returned at discovery, which a
+    wrapper never changes, so the approved call runs.
+    """
+    ran: list[int] = []
+
+    async def refund(amount: int) -> str:
+        ran.append(amount)
+        return f'refunded {amount}'
+
+    async def require_approval(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(tool_def, kind='unapproved', description='Needs approval.') for tool_def in tool_defs]
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        return FunctionToolset([refund])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5}, tool_call_id='refund_call')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='dbos_wrapper_changed_dynamic_tool',
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset').prepared(require_approval)],
+        capabilities=[DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str | DeferredToolRequests:
+        first = await agent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        second = await agent.run(
+            message_history=first.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'refund_call': True}),
+        )
+        return second.output
+
+    assert await run_workflow() == 'done'
+    assert ran == [5]
+
+
+class _BuildsToolFromDefinition(FunctionToolset[None]):
+    """Builds the tool to call from the dispatched definition, as `MCPToolset` does, instead of listing its tools."""
+
+    async def get_tool_for_tool_def(self, tool_def: ToolDefinition, ctx: RunContext[None]) -> ToolsetTool[None]:
+        return replace((await self.get_tools(ctx))[tool_def.name], tool_def=tool_def)
+
+
+@pytest.mark.parametrize(
+    ('change', 'wrapper'),
+    [
+        pytest.param('describe_property', 'capability', id='describe_property-capability'),
+        pytest.param('describe_property', 'toolset', id='describe_property-toolset'),
+        pytest.param('drop_optional_property', 'capability', id='drop_optional_property-capability'),
+        pytest.param('drop_optional_property', 'toolset', id='drop_optional_property-toolset'),
+        pytest.param('remove_approval', 'capability', id='remove_approval-capability'),
+        pytest.param('remove_approval', 'toolset', id='remove_approval-toolset'),
+        pytest.param('describe_property', 'builds_from_definition', id='describe_property-builds_from_definition'),
+    ],
+)
+async def test_dbos_runs_dynamic_tool_whose_schema_or_kind_a_prepare_tools_changed(
+    dbos: DBOS, change: str, wrapper: str
+) -> None:
+    """A `prepare_tools` outside the dynamic toolset may change a tool's schema or kind, and the call still runs.
+
+    It runs as it does without durability: the step compares the tool it rebuilds with the one the dynamic toolset
+    returned at discovery, not with the definition the `prepare_tools` changed. A toolset that builds the tool from
+    the dispatched definition itself, like `MCPToolset`, rebuilds nothing to compare.
+    """
+    ran: list[dict[str, int | str]] = []
+
+    async def refund(amount: int, reason: str = 'unspecified') -> str:
+        ran.append({'amount': amount, 'reason': reason})
+        return f'refunded {amount}'
+
+    async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        prepared: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            properties = dict(tool_def.parameters_json_schema['properties'])
+            if change == 'describe_property':
+                properties['amount'] = {**properties['amount'], 'description': 'The amount in cents.'}
+            elif change == 'drop_optional_property':
+                del properties['reason']
+            schema = {**tool_def.parameters_json_schema, 'properties': properties}
+            kind = 'function' if change == 'remove_approval' else tool_def.kind
+            prepared.append(replace(tool_def, parameters_json_schema=schema, kind=kind))
+        return prepared
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    tool = Tool(refund, requires_approval=change == 'remove_approval')
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if wrapper == 'builds_from_definition':
+            return _BuildsToolFromDefinition([tool])
+        return FunctionToolset([tool])
+
+    dynamic = DynamicToolset(refund_toolset, id='refund_toolset')
+    agent = Agent(
+        FunctionModel(model),
+        name=f'dbos_prepared_dynamic_tool_{change}_{wrapper}',
+        deps_type=type(None),
+        toolsets=[dynamic.prepared(prepare) if wrapper == 'toolset' else dynamic],
+        capabilities=[
+            *([] if wrapper == 'toolset' else [PrepareTools(prepare)]),
+            DBOSDurability(),
+        ],
+    )
+
+    @DBOS.workflow(name=f'dbos_prepared_dynamic_tool_{change}_{wrapper}')
+    async def run_workflow() -> str:
+        return (await agent.run('go')).output
+
+    assert await run_workflow() == 'done'
+    assert ran == [{'amount': 5, 'reason': 'unspecified'}]
+
+
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
     """The `DBOSAgent` wrapper's MCP step path guards enqueue: a `process_tool_call=` hook receives the run context.

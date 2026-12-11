@@ -534,6 +534,8 @@ async def test_run_context_serialization_is_exhaustive() -> None:
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
+        '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
+        '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
     }
     carried: set[str] = set()
     runtime = RenderWorkflows[None](Workflows())

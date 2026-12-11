@@ -152,6 +152,10 @@ with a rate-limit error before anything generates. Complex prompts can take up t
 
 `OpenAIProvider` lists JPEG, PNG, GIF and WebP as the images OpenAI models read. OpenAI's API rejects others, such as HEIC, AVIF, BMP and TIFF. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). The list applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads more formats, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_image_media_types=frozenset({...}))` to the model.
 
+## Document input {#document-input}
+
+Over Chat Completions, OpenAI takes PDF as its only document file and answers Word, Excel and PowerPoint files with an error, so `OpenAIChatModel` with `OpenAIProvider` reads PDFs and text documents, which it inlines into the prompt as text. [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] reads Word and Excel files too. A document of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). This applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads Office files, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_document_media_types=frozenset({...}))` to the model.
+
 ## Structured output schemas
 
 For ordinary, non-fine-tuned models used with [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] or

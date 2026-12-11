@@ -25,6 +25,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
@@ -75,6 +76,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, ToolCall, drain_events
@@ -387,6 +389,15 @@ def with_echo(build: Callable[[], AbstractCapability[None]]) -> Fixture:
     return lambda _: [build(), Toolset(echo_toolset())]
 
 
+def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    return requests.build_results(approve_all=True)
+
+
+def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
+    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
+    return [HandleDeferredToolCalls(_approve_all), Toolset(FunctionToolset([echo], id='echo', requires_approval=True))]
+
+
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
     return messages
 
@@ -696,6 +707,7 @@ CASES: dict[str, CapabilityCase] = {
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
+        calls=Calls(ECHO, _approve_echo, durable_steps=ECHO_STEPS),
     ),
     'RequestInput': CapabilityCase(
         Anonymous('deprecated alias of `HandleDeferredToolCalls`, chained the same way'),
@@ -948,8 +960,6 @@ DECLARES_CALLS = Contract(
         ),
         **dict.fromkeys(
             (
-                'AskUser',
-                'ComputerUse',
                 'Peers',
                 'Permissions',
                 'Pixeltable',
@@ -1052,6 +1062,13 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
             'refused',
             "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model",
             raises=r'`BrowserUse` does not support durable execution with',
+        ),
+    },
+    'SubAgents': {
+        'dbos': Support(
+            'broken',
+            "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
+            issue=16919,
         ),
     },
     'Timers': {

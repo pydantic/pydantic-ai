@@ -715,7 +715,7 @@ subdirectory you start Pax in. Each command gets a JSON object on stdin:
 | `cwd` | all | the session's folder |
 | `tool_name`, `args` | `before_tool`, `after_tool` | the tool and its validated arguments |
 | `result` | `after_tool` | the tool's result as text, cut to 4,000 characters |
-| `prompt` | `turn_start`, `turn_end` | the prompt |
+| `prompt` | `turn_start`, `turn_end` | the prompt as submitted (for `turn_end`, the same text `turn_start` saw, override words included) |
 | `outcome` | `turn_end` | `completed`, `failed`, or `cancelled` |
 
 Exit code `0` means go on. A `before_tool` command that exits with `2` stops the
@@ -1698,16 +1698,29 @@ focus is free text, not shell arguments:
 `/compact don't lose the "auth" decisions` preserves the apostrophe and quotes in
 the summariser's prompt. Only `ModelAPIError`, `FallbackExceptionGroup`, and
 `UsageLimitExceeded` cause summarisation to fall back to truncation; other exceptions
-propagate. With the experimental `background_compaction` on, the chain also gets harness's
-`background_start`: it writes the summary in the background ahead of the threshold and swaps it in
+propagate. With `strategy` `reset`, the chain is harness `ResetCompaction` alone: `run.decision_model` adds no
+`RelevanceCompaction` ahead of it, and `/compact` runs it too. The plugin also binds harness `WorkLog`, the same
+instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore` (`builtin_plugins/work_logs.py`):
+each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the settings database (in memory on a
+host that saves no conversations, such as `pax acp`), and a delegated task's, an ID `host.tasks` lists or
+`on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
+`on_conversation_deleted` deletes with that conversation's log, keeping in memory what a task this session still
+runs logs after that. With another strategy, a capability function binds that `WorkLog` for each run whose history
+holds a `ResetNoticePart`, since an earlier reset's notice still names its tools. A fork's log starts with the entries its source logged up to the last one
+whose run the fork kept, copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or
+at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
+the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
+conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
+build without it keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also
+gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
 `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
 can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
-those provides it. `/plugins disable compaction` turns automatic compaction, `/compact`, and its context
-warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
+and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
@@ -1799,7 +1812,9 @@ in custom answers, except on Windows, where it steers; it never confirms a choic
 
 `/input` also sets Mac/PC/neutral labels and composer bindings, without detecting
 the remote keyboard. Mac hints say Return, Option, and Cmd for the effective
-bindings, independently of the server OS. `/input test` explicitly captures decoded keys without
+bindings, independently of the server OS. Transcript navigation, task controls, and
+generic dialogs use those labels too. Neutral navigation hints include compact Mac
+alternatives such as Fn+↓ for Page Down. `/input test` explicitly captures decoded keys without
 sending, steering, interrupting, or recording draft/paste contents. Ctrl+G closes
 it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
