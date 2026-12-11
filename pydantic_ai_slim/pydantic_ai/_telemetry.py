@@ -346,7 +346,8 @@ class RunInstrumentation:
             if capability is None:
                 raise UserError(
                     '`RunContext.instrumentation` is for capabilities: call it from a capability hook or a tool a '
-                    'capability contributes. Application code should use `logfire.span` or its own tracer.'
+                    'capability contributes. Application code should use `logfire.span` or its own tracer. To call a '
+                    "capability's hook directly, as in a unit test, pass it `ctx.attributed_to(capability)`."
                 )
         capability = _recording_capability(capability)
         _check_keys(capability, attributes, content)

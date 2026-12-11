@@ -402,7 +402,7 @@ async def test_application_code_gets_a_user_error(instrumented: Instrumented):
 def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
 
-    with pytest.raises(UserError, match=r'`RunContext.instrumentation` is for capabilities'):
+    with pytest.raises(UserError, match=r'is for capabilities: .* pass it `ctx\.attributed_to\(capability\)`'):
         ctx.instrumentation.record_decision('example decided')
 
 
