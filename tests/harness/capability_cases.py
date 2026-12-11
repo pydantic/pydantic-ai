@@ -707,8 +707,8 @@ _SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(conversation_id=lambda: 'c2', can_wa
 
 
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    # The last watcher wins: the merged surface delivers the second watcher's conversation.
-    assert merged._conversation_id() == _SHELL_JOB_WATCHER_SECOND._conversation_id()
+    # The last watcher wins: the merged surface is the second watcher's reports.
+    assert merged.watcher is _SHELL_JOB_WATCHER_SECOND
 
 
 CASES: dict[str, CapabilityCase] = {
