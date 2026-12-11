@@ -883,6 +883,26 @@ def test_claude_code_import_keeps_a_message_queued_last(tmp_path: Path) -> None:
     assert last.parts[0].content == 'Also this'
 
 
+def test_claude_code_import_skips_a_queued_command_with_no_text(tmp_path: Path) -> None:
+    """A background task's or a peer's queued command with nothing to show the model adds nothing to the history."""
+    start = [
+        claude_entry('u1', None, 'user', 'Start'),
+        claude_entry('a1', 'u1', 'assistant', [{'type': 'text', 'text': 'Working'}], model='claude-opus-5'),
+    ]
+    empty = [
+        claude_attachment('q1', 'a1', {'type': 'queued_command', 'commandMode': 'task-notification', 'prompt': ''}),
+        claude_attachment(
+            'q2',
+            'q1',
+            {'type': 'queued_command', 'commandMode': 'prompt', 'prompt': '', 'origin': {'kind': 'peer'}},
+        ),
+    ]
+    plain = claude_code_sessions.messages(write_jsonl(tmp_path / 'plain.jsonl', start))
+    queued = claude_code_sessions.messages(write_jsonl(tmp_path / 'queued.jsonl', [*start, *empty]))
+    # The queued commands add no request, and so no part, beside what the session without them imports.
+    assert [type(p).__name__ for m in queued for p in m.parts] == [type(p).__name__ for m in plain for p in m.parts]
+
+
 def test_tail_records_skip_the_cut_line(tmp_path: Path) -> None:
     path = write_jsonl(tmp_path / 'lines.jsonl', [{'n': 'x' * 20}, {'n': 1}, 'not json', '[1]'])
     assert tail_records(path, size=25) == [{'n': 1}]
@@ -1237,6 +1257,32 @@ def test_codex_compaction_kept_message_splits_typed_text_from_context(tmp_path: 
         ('CodexContextPart', '<environment_context>cwd</environment_context>'),
         ('UserPromptPart', 'fix the parser'),
     ]
+
+
+def test_codex_compaction_kept_message_skips_a_block_with_no_text(tmp_path: Path) -> None:
+    """A kept block that is neither an image with a URL nor text adds nothing to the history."""
+
+    def item(payload: dict[str, object]) -> dict[str, object]:
+        return {'type': 'response_item', 'payload': payload}
+
+    def block(text: str) -> dict[str, object]:
+        return {'type': 'input_text', 'text': text}
+
+    kept = {
+        'type': 'message',
+        'role': 'user',
+        'content': [block(''), {'type': 'input_image'}, block('fix the parser')],
+    }
+    summary = 'Another language model started to solve this problem. Summary'
+    lines = [
+        item({'type': 'message', 'role': 'user', 'content': [block('fix the parser')]}),
+        item({'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'on it'}]}),
+        {'type': 'compacted', 'payload': {'replacement_history': [kept, {**kept, 'content': [block(summary)]}]}},
+    ]
+    path = write_jsonl(tmp_path / 'blank.jsonl', lines)
+    requests = [part for m in codex_sessions.messages(path) if isinstance(m, ModelRequest) for part in m.parts]
+    retained = [p for p in requests if (imported_kind(p) or '').startswith('compaction_retained')]
+    assert [(type(p).__name__, context(p)[1]) for p in retained] == [('UserPromptPart', 'fix the parser')]
 
 
 def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
