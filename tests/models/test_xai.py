@@ -2333,7 +2333,13 @@ class DocumentUrlUploadCase:
                 b'\x00\x01\x02binary',
                 'https://93.184.215.14/file.bin',
                 'report',
-                'file-report',
+                'file-report.bin',
+            ),
+            id='unknown-application-media-type-uses-bin',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'text/x-pydantic-unknown', b'text', 'https://93.184.215.14/file', 'report', 'file-report'
             ),
             id='unknown-media-type-no-extension',
         ),
@@ -2346,6 +2352,12 @@ class DocumentUrlUploadCase:
                 'file-report.txt',
             ),
             id='extensionless-url-uses-downloaded-type-without-parameters',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'application/pdf', b'%PDF-1.4 test', 'https://93.184.215.14/report', 'report.PDF', 'file-report.PDF'
+            ),
+            id='identifier-already-has-the-extension',
         ),
     ],
 )

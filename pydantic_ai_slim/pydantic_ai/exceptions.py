@@ -959,6 +959,7 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
 
 
 ModelFeature: TypeAlias = Literal[
+    'function_tools',
     'tool_output',
     'native_output',
     'text_output',
@@ -973,6 +974,7 @@ ModelFeature: TypeAlias = Literal[
 """A feature a request can ask of a model, which the model may not support; see
 [`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
 
+- `'function_tools'`: [function tools](../tools.md).
 - `'tool_output'`: [Tool Output](../output.md#tool-output).
 - `'native_output'`: [Native Output](../output.md#native-output), which needs JSON schema output.
 - `'text_output'`: plain text output.

@@ -3,11 +3,13 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import stat as stat_module
+import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -22,7 +24,9 @@ from .protocol import (
     CommandResult,
     FileEntry,
     SupportsCommands,
+    SupportsCopy,
     SupportsFilesystem,
+    SupportsMove,
     SupportsRealpath,
     WorkspaceBackend,
     WorkspaceCommand,
@@ -137,7 +141,9 @@ class _FileLock:
     users: int = 0
 
 
-class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath):
+class HostWorkspaceBackend(
+    WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath, SupportsMove, SupportsCopy
+):
     """What `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` share: subprocesses and files on this machine.
 
     Subclasses start a command and stop its process tree the platform's way.
@@ -199,23 +205,28 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         return target
 
     @asynccontextmanager
-    async def _file_lock(self, path: str) -> AsyncGenerator[None]:
-        """Serialize this backend's reads and writes of one file.
+    async def _file_lock(self, *paths: str) -> AsyncGenerator[None]:
+        """Serialize this backend's reads and writes of the files at `paths`.
 
         A write truncates in place from a worker thread, so parallel tool calls on the same file
         would otherwise interleave into mixed content or read a partial file. Keyed by the real
         path so aliases share a lock; an entry lives only while someone holds or waits on it.
+        Several files are locked in order of their keys, so two calls on the same files can't deadlock.
         """
-        key = await run_in_executor(os.path.realpath, path)
-        entry = self._file_locks.setdefault(key, _FileLock())
-        entry.users += 1
+        keys = sorted({await run_in_executor(os.path.realpath, path) for path in paths})
+        entries = [self._file_locks.setdefault(key, _FileLock()) for key in keys]
+        for entry in entries:
+            entry.users += 1
         try:
-            async with entry.lock:
+            async with AsyncExitStack() as stack:
+                for entry in entries:
+                    await stack.enter_async_context(entry.lock)
                 yield
         finally:
-            entry.users -= 1
-            if not entry.users:
-                del self._file_locks[key]
+            for key, entry in zip(keys, entries):
+                entry.users -= 1
+                if not entry.users:
+                    del self._file_locks[key]
 
     # File operations run in a thread: filesystem calls block, and must not stall the event loop.
 
@@ -248,11 +259,7 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         def write() -> None:
             target = self._path(path)
             self._ensure_alive()
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-            except FileExistsError as error:
-                # Only the parent itself existing as a file gets here; deeper ones raise `NotADirectoryError`.
-                raise NotADirectoryError(path) from error
+            self._make_parents(target, path)
             with suppress(FileNotFoundError):
                 # Opening a FIFO or device for writing would block or write somewhere unexpected.
                 mode = target.stat().st_mode
@@ -262,6 +269,14 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
 
         async with self._file_lock(path):
             await run_in_executor(write)
+
+    @staticmethod
+    def _make_parents(target: Path, path: str) -> None:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except FileExistsError as error:
+            # Only the parent itself existing as a file gets here; deeper ones raise `NotADirectoryError`.
+            raise NotADirectoryError(path) from error
 
     async def stat(self, path: str) -> FileEntry:
         def stat() -> FileEntry:
@@ -321,6 +336,48 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
                 target.unlink()  # files and symlinks (even to directories) unlink
 
         await run_in_executor(remove)
+
+    async def move(self, src: str, dst: str) -> None:
+        """Move with `os.replace`, which is atomic within one filesystem, or else copy, keeping who can read it, and remove.
+
+        A move across filesystems whose group can't be kept raises `PermissionError` and leaves `src` in place.
+        """
+
+        def move() -> None:
+            source, destination = self._path(src), self._path(dst)
+            self._ensure_alive()
+            self._make_parents(destination, dst)
+            try:
+                os.replace(source, destination)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                # Across filesystems, copy beside `dst` and replace it, as `copy` does, so a symlink at `dst` is
+                # replaced rather than written through; only then is `src` removed.
+                _replace_with_copy(source, destination, keep_access=True)
+                if source.is_dir() and not source.is_symlink():
+                    shutil.rmtree(source)
+                else:
+                    source.unlink()
+
+        async with self._file_lock(src, dst):
+            await run_in_executor(move)
+
+    async def copy(self, src: str, dst: str) -> None:
+        """Copy beside `dst`, then `os.replace` the copy into place.
+
+        `dst` changes at once and symlinks are copied as symlinks. Only data, mode and timestamps are copied: no
+        extended attributes, and, as with `cp`, no setuid and setgid bits.
+        """
+
+        def copy() -> None:
+            source, destination = self._path(src), self._path(dst)
+            self._ensure_alive()
+            self._make_parents(destination, dst)
+            _replace_with_copy(source, destination)
+
+        async with self._file_lock(src, dst):
+            await run_in_executor(copy)
 
     async def exists(self, path: str) -> bool:
         def check() -> bool:
@@ -525,3 +582,102 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         with suppress(TimeoutError):
             await _shielded(self._close(process), anyio.current_time() + _REAP_GRACE)
         return denial, None
+
+
+def _refuse_non_regular_files(source: Path) -> None:
+    """Refuse a device, FIFO or socket at or inside `source`, as `read_bytes` does: reading one may never end."""
+    if source.is_symlink():
+        return
+    if source.is_dir():
+        entries = [Path(root, name) for root, _, files in os.walk(source) for name in files]
+    else:
+        entries = [source]
+    for entry in entries:
+        mode = entry.lstat().st_mode
+        if not (stat_module.S_ISREG(mode) or stat_module.S_ISLNK(mode)):
+            raise OSError(f'not a regular file: {str(entry)!r}')
+
+
+_ACCESS_ACL = 'system.posix_acl_access'
+"""The extended attribute Linux keeps a file's POSIX access ACL in."""
+
+
+def _copy_entry(source: Path, copy: Path) -> None:
+    """Copy `source` to `copy` with only its data, mode and timestamps, and a symlink as a symlink.
+
+    No extended attributes are copied, so neither Linux file capabilities nor ACLs, and, as with `cp` without
+    `-p`, setuid and setgid are cleared, and a file's sticky bit: the copy belongs to this process, so a setuid
+    program copied would run as it.
+    """
+    if source.is_symlink():
+        # Windows makes a file symlink unless told otherwise, and the target may not exist from `copy`.
+        copy.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
+        return
+    status = source.stat()
+    special = stat_module.S_ISUID | stat_module.S_ISGID
+    if source.is_dir():
+        copy.mkdir()
+        for entry in source.iterdir():
+            _copy_entry(entry, copy / entry.name)
+    else:
+        special |= stat_module.S_ISVTX
+        shutil.copyfile(source, copy)
+    # After the entries, so a read-only directory can still be filled and its times are the source's.
+    os.chmod(copy, stat_module.S_IMODE(status.st_mode) & ~special)
+    os.utime(copy, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+
+def _keep_access(source: Path, copy: Path) -> None:
+    """Give each entry at or inside `copy` the group and POSIX access ACL of its counterpart in `source`.
+
+    A moved file keeps who can read it. The copy gets this process's group, or a setgid directory's, so a `0640`
+    file would be readable by that group, and, on Linux, an access ACL made from its directory's default ACL,
+    which may let others read it. A group this process can't set raises `PermissionError`.
+    """
+    pairs = [(source, copy)]
+    if copy.is_dir() and not copy.is_symlink():
+        copied_entries = [Path(root, name) for root, dirs, files in os.walk(copy) for name in (*dirs, *files)]
+        pairs += [(source / entry.relative_to(copy), entry) for entry in copied_entries]
+    for original, copied in pairs:
+        group = original.lstat().st_gid
+        if copied.lstat().st_gid != group:
+            os.chown(copied, -1, group, follow_symlinks=False)
+        if hasattr(os, 'getxattr') and not copied.is_symlink():
+            _keep_access_acl(original, copied)
+
+
+def _keep_access_acl(source: Path, copy: Path) -> None:
+    """Give `copy` the POSIX access ACL of `source`, or none when `source` has none."""
+    try:
+        acl = os.getxattr(source, _ACCESS_ACL)
+    except OSError as error:
+        if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+        try:
+            os.removexattr(copy, _ACCESS_ACL)
+        except OSError as removal_error:
+            if removal_error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
+    else:
+        os.setxattr(copy, _ACCESS_ACL, acl)
+
+
+def _replace_with_copy(source: Path, destination: Path, *, keep_access: bool = False) -> None:
+    """Copy `source` beside `destination`, then `os.replace` it into place, so `destination` changes at once.
+
+    The copy is made in a fresh `0700` directory, so no one else can open it before its mode is copied from
+    `source`, less setuid and setgid, and with `keep_access`, as for a move, its group and access ACL. A symlink is
+    copied as a symlink, at the top and inside a tree, and a symlink at `destination` is replaced rather than
+    written through.
+    """
+    _refuse_non_regular_files(source)
+    staging = Path(tempfile.mkdtemp(prefix='.pydantic-ai-', suffix='.tmp', dir=destination.parent))
+    try:
+        # A fixed name, never `destination`'s: on Windows, joining a name such as `C:report.txt` leaves `staging`.
+        temporary = staging / 'payload'
+        _copy_entry(source, temporary)
+        if keep_access:
+            _keep_access(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)

@@ -63,7 +63,6 @@ __all__ = (
     'estimate_message_tokens',
     'estimate_text_tokens',
     'estimate_token_count',
-    'has_context_usage_anchor',
     'has_reported_usage',
     'tool_return_text',
     'user_prompt_texts',
@@ -463,11 +462,6 @@ def has_reported_usage(messages: Sequence[ModelMessage]) -> bool:
         isinstance(message, ModelResponse) and (message.usage.input_tokens or message.usage.output_tokens)
         for message in messages
     )
-
-
-def has_context_usage_anchor(messages: Sequence[ModelMessage]) -> bool:
-    """Return whether `estimate_context_tokens` uses provider-reported usage for *messages*."""
-    return _latest_usage_anchor(messages) is not None
 
 
 def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelResponse] | None:

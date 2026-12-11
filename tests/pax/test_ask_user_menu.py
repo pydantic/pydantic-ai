@@ -11,7 +11,7 @@ import anyio
 import pytest
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.style import Style
 from rich.text import Text
 from termflow.ansi import make_clipboard_copy
@@ -39,11 +39,13 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
     render_answer,
 )
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, INLINE_OFF, LEAVE, MODES_OFF, PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
+from pydantic_ai_pax.ui.prompt.terminal import NOWHERE
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -347,7 +349,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert '1 renderer' in loaded.summary()
+    assert '1 renderer' in plugin_summary(loaded)
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )
@@ -874,3 +876,43 @@ async def test_wheel_and_page_keys_scroll_the_transcript_while_answering(questio
     assert '\x1b]52;c;' in terminal.getvalue(), 'the drag copied the transcript'
     assert 'How should we do it?' not in terminal.lines()
     assert 'line 50' in terminal.lines()
+
+
+async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unseen_picker() -> None:
+    """When a hidden session's composer returns `None`, the picker parks instead of reading unseen keys.
+
+    This is not a VCR or shell test: no model request runs, and the `NOWHERE` guard only triggers when a
+    stub or non-waiting composer returns `None` without binding a terminal.
+    """
+
+    async def no_composer(
+        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+    ) -> AskUserResponse | None:
+        return None
+
+    screen = ScreenLog()
+    answerer = TerminalAnswerer(full_screen=screen, console=Console(file=NOWHERE), composer=no_composer)
+    answers: list[AskUserResponse] = []
+
+    async def ask() -> None:
+        answers.append(await answerer(AskUserRequest(questions=(APPROACH,))))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        assert screen.events == [] and answers == []
+        group.cancel_scope.cancel()
+
+
+async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
+    """Calling `answer_questions` directly without `console=` keeps working for plugin callers.
+
+    This is not a VCR test: it exercises the public `TerminalAnswerer.answer_questions` signature directly.
+    """
+    output = io.StringIO()
+    answerer = TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=output))
+    response = await answerer.answer_questions(
+        request=AskUserRequest(questions=(APPROACH,)), key_source=iter(['2']).__next__
+    )
+    assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
+    assert 'How should we do it?' in output.getvalue()
