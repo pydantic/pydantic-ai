@@ -46,12 +46,19 @@ excluded because it emits tool events in completion order, which can differ on r
 _default_run_counts: WeakKeyDictionary[AsyncTaskContext, Counter[str]] = WeakKeyDictionary()
 """Agent runs that drew a default `run_id`, per agent name, in each attempt of a task."""
 
-_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Task[bool] | bool]] = WeakKeyDictionary()
+
+class _RecordingFailed:
+    """Stands in for a replay patch answer whose recording failed in this attempt."""
+
+
+_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Task[bool] | bool | _RecordingFailed]] = (
+    WeakKeyDictionary()
+)
 """Each replay patch's answer, per patch ID, in each attempt of a task, shared by the agent runs in it.
 
 While it's being recorded, the recording task stands in for it, so a run that asks meanwhile waits for it rather than
 recording a second marker. The task keeps the context it runs in, and with it the attempt's task context, alive, so
-it's replaced by its answer once done, or dropped if it failed, so a later ask records again.
+once done it's replaced by its answer, or by a `_RecordingFailed`.
 """
 
 
@@ -88,10 +95,13 @@ async def _record_patch_answer(task: AsyncTaskContext, patch_id: str) -> bool:
 
 
 def _settle_patch_answer(
-    answers: dict[str, asyncio.Task[bool] | bool], patch_id: str, recording: asyncio.Task[bool]
+    answers: dict[str, asyncio.Task[bool] | bool | _RecordingFailed], patch_id: str, recording: asyncio.Task[bool]
 ) -> None:
+    # A failed recording may have taken the marker's occurrence already, so recording again in this attempt would
+    # record it as `#2`, which a later attempt finds ahead of its own marker. The attempt fails instead, and the task's
+    # next attempt records it in the marker's place.
     if recording.cancelled() or recording.exception() is not None:
-        del answers[patch_id]
+        answers[patch_id] = _RecordingFailed()
     else:
         answers[patch_id] = recording.result()
 
@@ -196,6 +206,11 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         answer = answers.get(patch_id)
         if isinstance(answer, bool):
             return answer
+        if isinstance(answer, _RecordingFailed):
+            raise RuntimeError(
+                f'Recording the answer for replay patch {patch_id!r} failed earlier in this attempt of the task, '
+                'so it can only be asked again when the task is retried.'
+            )
         if answer is None:
             answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(task, patch_id))
             answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))

@@ -1649,46 +1649,57 @@ async def test_replay_patch_counts_a_step_named_like_an_occurrence_as_reached(ab
 
 async def test_replay_patch_keeps_a_step_named_like_a_first_occurrence_pending(absurd: AsyncAbsurd) -> None:
     """Absurd never names a step `name#1`, so a recorded `lookup#1` is only reached by a step of that exact name."""
+    answers: list[bool] = []
     async with running_task_context(absurd, 'patched') as ctx:
         await ctx.step('lookup#1', _answer_one)
         await ctx.step('lookup', _answer_one)
     async with reenter_running_task(absurd, ctx.task_id) as retry:
         await retry.step('lookup', _answer_one)
-        assert not await AbsurdDurability()._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+        assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+
+    assert answers == [False]
 
 
 async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncAbsurd) -> None:
     """Runs that ask at once in an attempt wait for one recorded answer, rather than recording a marker each."""
-    durability = AbsurdDurability()
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
     async with running_task_context(absurd, 'patched') as ctx:
-        answers = await asyncio.gather(
-            durability._patched('tests:replay_patch'),  # pyright: ignore[reportPrivateUsage]
-            durability._patched('tests:replay_patch'),  # pyright: ignore[reportPrivateUsage]
-        )
+        await asyncio.gather(agent.run('go'), agent.run('go'))
 
     assert answers == [True, True]
-    assert list(await checkpoints(absurd, ctx.task_id)) == ['pydantic_ai:patch:tests:replay_patch']
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert [name for name in stored if name.startswith('pydantic_ai:patch:')] == [
+        'pydantic_ai:patch:tests:replay_patch'
+    ]
 
 
 async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
     """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
 
     async def ask_in_an_attempt() -> weakref.ref[AsyncTaskContext]:
         async with running_task_context(absurd, 'patched') as ctx:
-            assert await AbsurdDurability()._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+            await agent.run('go')
             return weakref.ref(ctx)
 
     attempt = await ask_in_an_attempt()
     await asyncio.sleep(0)
     gc.collect()
+    assert answers == [True]
     assert attempt() is None
 
 
-async def test_replay_patch_records_again_after_a_failed_recording(
+async def test_replay_patch_recording_that_failed_fails_the_attempt(
     absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A recording that failed isn't kept as the answer: the next ask in the attempt records it."""
-    durability = AbsurdDurability()
+    """A failed recording isn't recorded again in the attempt, where it could take a second marker's place.
+
+    Later asks in the attempt fail too, and the task's next attempt records the answer under the marker's own name.
+    """
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
     async with running_task_context(absurd, 'patched') as ctx:
         step = ctx.step
 
@@ -1697,8 +1708,14 @@ async def test_replay_patch_records_again_after_a_failed_recording(
 
         monkeypatch.setattr(ctx, 'step', unavailable)
         with pytest.raises(ConnectionError, match='database unavailable'):
-            await durability._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+            await agent.run('go')
         monkeypatch.setattr(ctx, 'step', step)
-        assert await durability._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(RuntimeError, match="replay patch 'tests:replay_patch' failed earlier in this attempt"):
+            await agent.run('go')
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
 
-    assert list(await checkpoints(absurd, ctx.task_id)) == ['pydantic_ai:patch:tests:replay_patch']
+    assert answers == [True]
+    assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
+        'pydantic_ai:patch:tests:replay_patch'
+    ]
