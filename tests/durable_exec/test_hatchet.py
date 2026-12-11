@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 import signal
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
@@ -44,6 +45,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai.capabilities import (
+    Capability,
     DynamicCapability,
     Instrumentation,
     LocalWorkspace,
@@ -2104,6 +2106,26 @@ def test_context_rebuilt_in_a_task_has_no_capability_keys(app: App):
     with pytest.raises(UserError, match="is not available on 'HatchetRunContext' inside a Hatchet task"):
         rebuilt.capabilities
     assert stable_capability_ids(rebuilt) == {}
+
+
+async def test_tool_capability_without_an_id_serializes_its_stable_key():
+    """The capability a tool call's payload names gets the same stable key as the capability sets do.
+
+    A capability with no `id` is keyed with a random suffix every run, which a replayed child task's input would not
+    match. A unit test: it checks the payload, which every task run would only show by its replay passing.
+    """
+    payloads: list[dict[str, Any]] = []
+    owner = Capability[None]()
+
+    @owner.tool
+    def owned(ctx: RunContext[None]) -> str:
+        payloads.append(HatchetRunContext.serialize_run_context(ctx))
+        return 'ok'
+
+    await Agent(TestModel(), deps_type=type(None), capabilities=[owner]).run('hello')
+    [payload] = payloads
+    assert re.fullmatch(r'<[a-z0-9_]+:0>', payload['_tool_capability_id'])
+    assert payload['_tool_capability_id'] in payload['active_capability_ids']
 
 
 def _bound_durability(app: App, agent_name: str) -> HatchetDurability[Any]:

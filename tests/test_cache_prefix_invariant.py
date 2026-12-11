@@ -373,7 +373,9 @@ def test_responses_continuation_reconstructs_stored_input(tmp_path: Path, stream
     assert [violation.level for violation in violations] == (['system', 'system'] if rewrite_prefix else [])
 
 
-@pytest.mark.parametrize('model, expected_levels', [('gpt-6.1-sol', ['system']), ('gpt-6.2-sol', [])])
+@pytest.mark.parametrize(
+    'model, expected_levels', [('gpt-6.1-sol', ['system']), ('gpt-6.2-sol', []), ('gpt-6.3-astra', [])]
+)
 def test_responses_instructions_outside_prefix_from_gpt_6_2(
     tmp_path: Path, model: str, expected_levels: list[str]
 ) -> None:

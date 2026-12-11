@@ -10770,6 +10770,19 @@ async def test_from_request_forwards_include_usage() -> None:
     assert adapter.include_usage
 
 
+async def test_from_request_forwards_keepalive_interval() -> None:
+    """`from_request()` sets `keepalive_interval` on the adapter; no model request is made, so there is nothing to record."""
+    body = create_input(UserMessage(id='m1', content='hi')).model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    headers = [(b'content-type', b'application/json')]
+    request = Request(scope={'type': 'http', 'method': 'POST', 'headers': headers}, receive=receive)
+    adapter = await AGUIAdapter.from_request(request, agent=Agent(model=TestModel()), keepalive_interval=None)
+    assert adapter.keepalive_interval is None
+
+
 def _three_response_agent() -> Agent:
     """An agent whose run makes three model calls: two tool calls, then text.
 

@@ -1262,10 +1262,57 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
 
+    def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+        """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
+
+        Use it to call a capability's hook directly, as in a unit test: on the copy,
+        [`instrumentation`][pydantic_ai.tools.RunContext.instrumentation] records the hook's spans for the capability,
+        stamped with its `telemetry_namespace` and its `id` if it has one, instead of raising a `UserError`. During a
+        run, what the copy [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to the capability's
+        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], and its
+        [`emit`][pydantic_ai.tools.RunContext.emit] stamps the capability's id on events that don't already carry one.
+        An event's `capability_id` records provenance, not proof: any capability can set it on an event it emits, so
+        don't authorize on it. A context built outside a run has no event stream or message queue, so `emit` and
+        `enqueue` still raise.
+
+        Only a context application code holds can be attributed: a context a capability's hook or tool received already
+        belongs to that capability. A durable unit's context whose payload doesn't say which capability its tool belongs
+        to, such as one from an older worker or a custom serializer, or one for a unit that isn't a tool call, is refused
+        too.
+
+        Args:
+            capability: The capability to attribute this context to. It doesn't have to be registered with the run.
+
+        Returns:
+            A new context; this one is unchanged.
+
+        Raises:
+            UserError: If this context belongs to a capability, or is a durable unit's that doesn't say whether it does.
+        """
+        # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
+        # find, which still makes the tool the capability's, not the application's. Named by its id or class, never
+        # its repr, which could quote the capability's configuration.
+        own = self._own_capability()
+        owner = (own.id or type(own).__name__) if own is not None else self._dispatched_tool_capability_id()
+        if owner is not None:
+            raise UserError(
+                f'This context already belongs to capability {owner!r}, and a capability cannot act as another one. '
+                'Use the context as it is: it already records and enqueues for its own capability. To call a hook '
+                'directly, as in a unit test, attribute a `RunContext` you built yourself.'
+            )
+        if self._tool_owner_unresolved():
+            raise UserError(
+                "This durable unit's context can't tell whether its tool belongs to a capability, so it can't be "
+                'attributed to one. To call a hook directly, as in a unit test, attribute a `RunContext` you built '
+                'yourself.'
+            )
+        return self._attributed_to(capability)
+
     def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
         """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
 
-        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory.
+        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory. The
+        framework attributes top-down, so unlike `attributed_to` it may re-attribute a context a capability owns.
         """
         if type(self) is RunContext:
             ctx = copy(self)
@@ -1279,18 +1326,35 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability = self._capability
         if capability is not None:
             return next((run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id)
+        tool_capability_id = self._dispatched_tool_capability_id()
+        # A tool whose capability a refresh took out of the run while it ran still names that capability.
+        if tool_capability_id in self.capabilities or self._dispatched_capability is not None:
+            return tool_capability_id
+        return None
+
+    def _tool_owner_unresolved(self) -> bool:
+        """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""
+        return False
+
+    def _own_capability(self) -> AbstractCapability[RunContextAgentDepsT] | None:
+        """The capability this context was attributed to, or `None`.
+
+        Read so that a durable unit's context, which carries one only for a capability's own operation, doesn't raise.
+        """
+        return self.__dict__.get('_capability')
+
+    def _dispatched_tool_capability_id(self) -> str | None:
+        """The capability id stamped on the tool this context is for, whether or not the run has that capability."""
         if (
-            (tool_name := self._dispatched_tool_name or self.tool_name) is not None
-            and self.tool_manager is not None
+            # The tool manager first: a durable unit's context has none, and may not carry the tool's name either.
+            self.tool_manager is not None
             and self.tool_manager.tools is not None
+            and (tool_name := self._dispatched_tool_name or self.tool_name) is not None
+            and (tool := self.tool_manager.tools.get(tool_name)) is not None
         ):
-            if (tool := self.tool_manager.tools.get(tool_name)) is not None:
-                # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
-                # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
-                tool_capability_id = tool.tool_def.capability_id
-                if tool_capability_id in self.capabilities or self._dispatched_capability is not None:
-                    return tool_capability_id
-                return None
+            # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
+            # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
+            return tool.tool_def.capability_id
         return None
 
     def enqueue(
