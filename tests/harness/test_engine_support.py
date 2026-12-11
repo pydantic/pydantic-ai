@@ -353,7 +353,6 @@ def test_test_only_cases_only_shrink() -> None:
     assert sorted(set(built_in) - set(HarnessDurableEngineSuite.cases)) == snapshot(
         [
             'Advisor',
-            'AskUser',
             'BrowserUse',
             'ComputerUse',
             'DayAI',
@@ -362,7 +361,6 @@ def test_test_only_cases_only_shrink() -> None:
             'FirecrawlSearch',
             'GitHub',
             'Grain',
-            'HandleDeferredToolCalls',
             'KeenableSearch',
             'Linear',
             'LocalStack',
@@ -373,9 +371,7 @@ def test_test_only_cases_only_shrink() -> None:
             'Pylon',
             'Slack',
             'SmartSearch',
-            'SpendLimits',
             'StackOne',
-            'SubAgents',
             'YouResearch',
             'YouSearch',
         ]

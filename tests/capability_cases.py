@@ -29,12 +29,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
-from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
 
-from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -79,10 +77,9 @@ from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
-from .append_only import Fixture, ToolCall, drain_events
+from .append_only import Fixture, drain_events
 from .conftest import try_import
 from .manifests import Exempt
 
@@ -369,24 +366,6 @@ def _no_op_tool() -> str:
 ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only Temporal's activity
 for it."""
-
-
-def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
-    return requests.build_results(approve_all=True)
-
-
-_APPROVED_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed once approved'}),)
-"""A call to the `echo` tool `_approve_echo` adds, which needs approval."""
-
-
-def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
-    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
-
-    def echo(text: str) -> str:
-        """Return `text`."""
-        return text
-
-    return [HandleDeferredToolCalls(_approve_all), Toolset(FunctionToolset([echo], id='echo', requires_approval=True))]
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -694,7 +673,7 @@ CASES: dict[str, CapabilityCase] = {
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
-        calls=conformance.Calls(_APPROVED_ECHO, build=_approve_echo),
+        calls=CALLS['HandleDeferredToolCalls'],
         durable_steps=ECHO_STEPS,
     ),
     'RequestInput': CapabilityCase(

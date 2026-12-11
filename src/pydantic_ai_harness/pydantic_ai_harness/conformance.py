@@ -17,12 +17,13 @@ import io
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import ClassVar, ParamSpec, TypeVar
 
 import pytest
 
-from pydantic_ai import BinaryContent, RunContext, Tool, UserError
+from pydantic_ai import Agent, BinaryContent, RunContext, Tool, UserError
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -42,8 +43,9 @@ from pydantic_ai.durable_exec.conformance import (
     _NESTED as _SUITE_COUNTS,  # pyright: ignore[reportPrivateUsage]
     DurableEngineSuite,
 )
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolSelector
@@ -51,6 +53,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 # A capability whose module needs an extra is imported in its builder instead, so this module imports without the
 # extra, and a suite skips only that capability's case.
+from .ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
 from .compaction import CompactOnRequest, DeduplicateFileReads, PruneToolResults, SummarizingCompaction
@@ -67,7 +70,9 @@ from .pydantic_ai_docs import PydanticAIDocs
 from .repo_context import RepoContext
 from .report_tool_errors import ReportToolErrors
 from .shell import Shell
+from .spend_limits import Budget, SpendLimits
 from .step_persistence import InMemoryStepStore, StepPersistence
+from .sub_agents import SubAgent, SubAgents
 from .timers import Timers
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
@@ -313,6 +318,43 @@ def _background_echo(_: Path) -> list[AbstractCapability[None]]:
     ]
 
 
+async def _pick_first(request: AskUserRequest) -> AskUserResponse:
+    """An answerer that picks each question's first option, counted once per call, which may hold several questions."""
+    _SUITE_COUNTS['ask_user.answer'] += 1
+    return AskUserResponse(
+        answers=tuple(AskUserAnswer(header=q.header, selected=(q.options[0].label,)) for q in request.questions)
+    )
+
+
+_QUESTION = {
+    'header': 'Format',
+    'question': 'Which format should the report use?',
+    'options': [{'label': 'Markdown'}, {'label': 'PDF'}],
+}
+"""A question for `AskUser`'s `ask_user_question` tool."""
+
+
+def _flat_price(response: ModelResponse) -> Decimal:
+    """A price for the scripted model, which `genai-prices` doesn't know: an unpriced response would warn."""
+    return Decimal('0.01')
+
+
+def _spend_limits(_: Path) -> list[AbstractCapability[None]]:
+    """`SpendLimits` with a daily counter and its `get_spend` tool, so the tool reads a budget the run accrues to."""
+    return [SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, expose_tools=True)]
+
+
+def _summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """The sub-agent's model: it answers with a summary, counted as a request recovery must not make again."""
+    _SUITE_COUNTS['sub_agents.helper'] += 1
+    return ModelResponse(parts=[TextPart('summary')])
+
+
+def _sub_agents(_: Path) -> list[AbstractCapability[None]]:
+    """`SubAgents` with one sub-agent, `helper`, whose model counts its requests."""
+    return [SubAgents[None](agents=[SubAgent(Agent(FunctionModel(_summarize), name='helper'))])]
+
+
 def _prompt_injection_defender() -> AbstractCapability[None]:
     from .prompt_injection_defender import PromptInjectionDefender  # `[prompt-injection-defender]`
 
@@ -362,6 +404,9 @@ _FILE_EDITS = (
 
 
 CALLS: Mapping[str, Calls] = {
+    'AskUser': Calls(
+        (('ask_user_question', {'questions': [_QUESTION]}),), build=lambda _: [AskUser(answerer=_pick_first)]
+    ),
     'BackgroundTools': Calls(_BACKGROUND_ECHO, build=_background_echo, follow_ups=1),
     'CapabilityCreation': Calls(
         (
@@ -462,7 +507,11 @@ CALLS: Mapping[str, Calls] = {
     'ReportToolErrors': Calls(_ECHO, build=_with_echo(ReportToolErrors)),
     'Shell': Calls((('run_command', {'command': 'echo hi'}),), build=_workspace(Shell)),
     'Skills': Calls((('list_skills', {}), ('load_skill', {'name': 'weather'})), build=_lowered_skills),
+    'SpendLimits': Calls((('get_spend', {}),), build=_spend_limits),
     'StepPersistence': Calls(_ECHO, build=_with_echo(StepPersistence)),
+    'SubAgents': Calls(
+        (('delegate_task', {'agent_name': 'helper', 'task': 'Summarize the notes.'}),), build=_sub_agents
+    ),
     'Timers': Calls((('list_timers', {}),), build=lambda _: [Timers()]),
     'ToolBridge': Calls(
         # The model finds `echo` behind the bridge, reads its schema, and calls it.
