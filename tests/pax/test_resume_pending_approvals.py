@@ -1317,10 +1317,7 @@ async def test_locked_gate_delete_blocks_executing_approved_call(
         workspace, tmp_path / 'lock_before', tmp_path / 'lock_after', _removing_agent(ran)
     )
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)
-
-    resumed, _ = _shell(workspace, tmp_path / 'lock_after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    resumed, _ = _shell(workspace, tmp_path / 'lock_after', _removing_agent(ran))
     await resumed.sessions.resume(conversation_id)
     assert resumed.session.pending_deferred is not None
     store = resumed.session.pending_deferred_store
@@ -1339,7 +1336,11 @@ async def test_locked_gate_delete_blocks_executing_approved_call(
     with pytest.raises(sqlite3.OperationalError, match='database is locked'):
         await resumed.session.prompt(None)
     assert ran == []
-    await real_delete(conversation_id)
+    # The gate's strict delete was blocked; the post-turn lenient clear retried and deleted the row,
+    # so the checkpoint flag is cleared and no call ever executed.
+    assert attempts == 2
+    assert await store.get(conversation_id) is None
+    assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     await resumed.close('exit')
 
 
@@ -1619,26 +1620,21 @@ async def test_first_run_settled_call_checkpoint_gone_before_crash(tmp_path: Pat
     await shell.close('exit')
     assert ran == ([COMMAND] if approved else [])
 
-    asked_after: list[PermissionRequest] = []
-
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked_after.append(held)
-        return PermissionDecision(approved=True)
-
-    resumed, output = _shell(workspace, crash_dir, _removing_agent(ran), plugins=(approval_handler(approve),))
+    resumed, output = _shell(workspace, crash_dir, _removing_agent(ran))
     ran.clear()
     resumed.send_input(f'/resume {conversation_id}')
     resumed.send_input('/exit')
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
 
-    assert asked_after == []
     assert ran == []
     assert 'Pending approval will be re-asked.' not in output.getvalue()
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
-async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(tmp_path: Path) -> None:
+async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """A settled (`cancelled`) row is not restored on resume, but flags the checkpoint so the next clear deletes it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1650,11 +1646,39 @@ async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(tmp_
     store = probe.session.pending_deferred_store
     assert store is not None
     assert await store.settle(conversation_id) is True
+    assert await store.get(conversation_id) is not None
+    # Resume flags the settled row for the next clear rather than loading it as pending.
     await probe.sessions.resume(conversation_id)
     assert probe.session.pending_deferred is None
     assert probe.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     row = await store.get(conversation_id)
     assert row is not None and row.cancelled
+    # A commit-path clear deletes the flagged row instead of leaving it forever, but a locked
+    # delete only logs and keeps the flag/row for a later retry; a non-lock error propagates.
+    real_delete = store.delete
+
+    async def locked_delete(target: str) -> None:
+        err = sqlite3.OperationalError('database is locked')
+        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise err
+
+    async def disk_delete(target: str) -> None:
+        err = sqlite3.OperationalError('disk I/O error')
+        err.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise err
+
+    monkeypatch.setattr(store, 'delete', locked_delete)
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+        await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
+    assert 'Could not delete the answered pending pause yet' in caplog.text
+    assert probe.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    assert await store.get(conversation_id) is not None
+    monkeypatch.setattr(store, 'delete', disk_delete)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
+        await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
+    monkeypatch.setattr(store, 'delete', real_delete)
+    await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
+    assert await store.get(conversation_id) is None
     await probe.close('exit')
 
 
