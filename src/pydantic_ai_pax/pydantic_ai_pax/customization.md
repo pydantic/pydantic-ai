@@ -731,7 +731,7 @@ changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
 not). Code mode starts off until /set run.code_mode true. -p and --resume work
-as usual; --worktree, config and plugins reject --agent. Use a launcher for plugins.
+as usual; --worktree, config and plugins reject --agent. Use a launcher.
 Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
@@ -768,13 +768,12 @@ followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
-`/effort` shows the active model's configured reasoning effort and supported values.
+`/effort` shows the active model's reasoning effort and supported values.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
-removes the native override. Custom parameters stay unchanged: remove any
-that override effort with `/model settings` first. Models without an effort
-control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
-model's next request. `$PROVIDER:MODEL[+EFFORT]` or a bare `+EFFORT` applies to that turn
-only ([Models and accounts](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-accounts)).
+removes it. Custom parameters stay unchanged: remove any
+that override effort with `/model settings` first. Models without one say so. Both `/effort` and `/fast` run mid-turn and apply to the model's
+next request. `$PROVIDER:MODEL[+EFFORT]` or a bare `+EFFORT` applies to that turn
+only (see Models and accounts).
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
