@@ -263,19 +263,7 @@ async def run_persistent_command(
         status, exit_code = await job.read_status()
         await output.finish(exit_code=exit_code)
 
-        # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
-        # result, and the PID and paths are what the model must not lose.
-        result = ''
-        if mode == 'foreground':
-            result = await _output_tail(job, secrets)
-            if result and not result.endswith('\n'):
-                result += '\n'
-        result += (
-            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
-            f'Output: {job.output_path}\nStatus: {job.status_path}'
-        )
-        if status is not None:
-            result += f'\n{status}'
+        result = await _command_result(job, mode=mode, secrets=secrets, status=status)
         # Settled from the read above rather than from a poll of its own, so a call makes the same workspace calls
         # whether or not it settles: a durable engine records each one. It also sees a job that exited during the
         # wait's last sleep.
@@ -314,6 +302,26 @@ async def run_persistent_command(
             )
         )
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
+
+
+async def _command_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes], status: str | None) -> str:
+    """The tool result for one call: the output tail in foreground, then the handles last.
+
+    `ShellToolset.call_tool` keeps the tail of an over-long result, and the PID and paths are what
+    the model must not lose.
+    """
+    result = ''
+    if mode == 'foreground':
+        result = await _output_tail(job, secrets)
+        if result and not result.endswith('\n'):
+            result += '\n'
+    result += (
+        f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+        f'Output: {job.output_path}\nStatus: {job.status_path}'
+    )
+    if status is not None:
+        result += f'\n{status}'
+    return result
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:

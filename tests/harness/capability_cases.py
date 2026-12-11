@@ -666,10 +666,7 @@ def _check_shell_job_reports(merged: ShellJobReports) -> None:
 
 
 def _check_delegation_reports(merged: DelegationReports) -> None:
-    conversation = merged.conversation_id
-    expected = 'c2'
-    if conversation != expected:
-        raise AssertionError(f'{conversation!r} != {expected!r}')
+    assert (merged.conversation_id, merged.owner.directory) == ('c2', Path('b'))
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -1149,7 +1146,9 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_delegation_reports,
         ),
-        build=lambda tmp_path: DelegationReports(owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+        build=lambda tmp_path: DelegationReports(
+            owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
+        ),
     ),
     'ShellJobReports': CapabilityCase(
         Combines(

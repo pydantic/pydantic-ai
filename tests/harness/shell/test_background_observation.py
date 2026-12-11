@@ -1021,6 +1021,7 @@ class TestShellJobWatcherAndReports:
             # second poll is parked on the gate (a duplicate watch would have polled in parallel).
             assert polls == 2
             assert delays == [0.01]
+
             # Backoff doubles to the cap.
             async def always_running() -> tuple[bool, int | None]:
                 return True, None
@@ -1037,7 +1038,7 @@ class TestShellJobWatcherAndReports:
                 return None
 
             wakes_before = wakes
-            with watcher.receiving(
+            with watcher._receiving(
                 conversation_id='conv-a',
                 deliver=deliver_closed,
                 dequeue=lambda eid: False,
@@ -1045,18 +1046,18 @@ class TestShellJobWatcherAndReports:
                 gate.set()
                 while not watcher.waiting('conv-a'):
                     await anyio.lowlevel.checkpoint()
-                watcher.drain_when_idle('conv-a')
+                watcher._drain_when_idle('conv-a')
             assert wakes == wakes_before + 1
 
-            # `drain_when_idle` with no receiver is a no-op.
-            watcher.drain_when_idle('conv-a')
+            # `_drain_when_idle` with no receiver is a no-op.
+            watcher._drain_when_idle('conv-a')
 
             # Draining pending items when the queue is closed preserves all items without looping.
             watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done))
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             wakes_before_closed_drain = wakes
-            with watcher.receiving(
+            with watcher._receiving(
                 conversation_id='conv-a',
                 deliver=deliver_closed,
                 dequeue=lambda eid: False,
@@ -1072,7 +1073,7 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_collected('a' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
             watcher.on_job_collected('missing', conversation_id='conv-a')
-            watcher.acknowledge('unrelated-enqueue-id')
+            watcher._acknowledge('unrelated-enqueue-id')
             watcher.clear()
 
     async def test_wake_if_waiting_closed_queue_and_empty_event_handle(self) -> None:
@@ -1174,7 +1175,7 @@ class TestShellJobWatcherAndReports:
                 seq += 1
                 return f'eq-{seq}'
 
-            with watcher.receiving(
+            with watcher._receiving(
                 conversation_id='conv-a',
                 deliver=deliver_ok,
                 dequeue=lambda eid: dequeued.append(eid) is None,
@@ -1184,10 +1185,10 @@ class TestShellJobWatcherAndReports:
             assert watcher.waiting('conv-a')
             assert wakes == wakes_before + 1
 
-            # Failure or cancellation during `receiving` re-pends without waking.
+            # Failure or cancellation during `_receiving` re-pends without waking.
             wakes_before_fail = wakes
             with pytest.raises(RuntimeError, match='boom'):
-                with watcher.receiving(
+                with watcher._receiving(
                     conversation_id='conv-a',
                     deliver=deliver_ok,
                     dequeue=lambda eid: True,
@@ -1197,7 +1198,7 @@ class TestShellJobWatcherAndReports:
             assert wakes == wakes_before_fail
 
             with anyio.CancelScope() as scope:
-                with watcher.receiving(
+                with watcher._receiving(
                     conversation_id='conv-a',
                     deliver=deliver_ok,
                     dequeue=lambda eid: True,
@@ -1220,12 +1221,12 @@ class TestShellJobWatcherAndReports:
             assert watcher.waiting('conv-a')
 
             cleared_dequeued: list[str] = []
-            with watcher.receiving(
+            with watcher._receiving(
                 conversation_id='conv-a',
                 deliver=deliver_ok,
                 dequeue=lambda eid: cleared_dequeued.append(eid) is None,
             ):
-                with watcher.receiving(
+                with watcher._receiving(
                     conversation_id='conv-a',
                     deliver=deliver_ok,
                     dequeue=lambda eid: True,
@@ -1250,11 +1251,15 @@ class TestShellJobWatcherAndReports:
 
             # Collection is explicit: `on_job_collected` drops the watch immediately, and
             # `start_command` jobs are collected the same way (no text-based settling).
+            watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done))
             watcher.on_job_started(
-                _fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done)
-            )
-            watcher.on_job_started(
-                _fake_job(job_id='b' * 32, conversation_id='conv-a', tool_name='start_command', tool_call_id='start_call', status=status_done)
+                _fake_job(
+                    job_id='b' * 32,
+                    conversation_id='conv-a',
+                    tool_name='start_command',
+                    tool_call_id='start_call',
+                    status=status_done,
+                )
             )
             await anyio.lowlevel.checkpoint()
             watcher.on_job_collected('a' * 32, conversation_id='conv-a')
@@ -1267,7 +1272,7 @@ class TestShellJobWatcherAndReports:
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
             in_flight_dequeued: list[str] = []
-            with watcher.receiving(
+            with watcher._receiving(
                 conversation_id='conv-a',
                 deliver=lambda completion, priority: 'eq-in-flight',
                 dequeue=lambda eid: in_flight_dequeued.append(eid) is None,

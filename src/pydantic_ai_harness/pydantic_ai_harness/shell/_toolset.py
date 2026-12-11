@@ -627,7 +627,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             A message containing the unique command ID for later check/stop calls.
         """
         self._check_command(command)
-        events = _emit_ctx(ctx)
         job = await Job.launch(
             ctx.workspace,
             command,
@@ -641,30 +640,30 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         )
         job_name = ctx.workspace.paths.basename(job.directory)
         track_job(ctx, job_name, command)
-        if events is not None:
-            await events.emit(
-                CommandBackgroundedEvent(
-                    tool_call_id=ctx.tool_call_id,
+        await _emit_best_effort(
+            ctx,
+            CommandBackgroundedEvent(
+                tool_call_id=ctx.tool_call_id,
+                job_id=job_name,
+                command=command,
+                pid=job.pid,
+                launch_tool='start_command',
+                output_path=job.output_path,
+                status_path=job.status_path,
+                job=make_background_shell_job(
                     job_id=job_name,
                     command=command,
                     pid=job.pid,
                     launch_tool='start_command',
+                    tool_call_id=ctx.tool_call_id,
+                    conversation_id=ctx.conversation_id,
                     output_path=job.output_path,
                     status_path=job.status_path,
-                    job=make_background_shell_job(
-                        job_id=job_name,
-                        command=command,
-                        pid=job.pid,
-                        launch_tool='start_command',
-                        tool_call_id=ctx.tool_call_id,
-                        conversation_id=ctx.conversation_id,
-                        output_path=job.output_path,
-                        status_path=job.status_path,
-                        status=job.status,
-                        is_alive=job.is_alive,
-                    ),
-                )
-            )
+                    status=job.status,
+                    is_alive=job.is_alive,
+                ),
+            ),
+        )
         return f'Started background command: {command!r}\nID: {job_name}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
@@ -700,8 +699,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ]
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
-        if not running and (events := _emit_ctx(ctx)) is not None:
-            await events.emit(CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
+        if not running:
+            await _emit_best_effort(ctx, CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
 
     @recoverable
@@ -741,28 +740,26 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
-        if (events := _emit_ctx(ctx)) is not None:
-            await events.emit(CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
+        await _emit_best_effort(ctx, CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
 
 
-def _emit_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT] | None:
-    """`ctx` when shell lifecycle events can reach the run's event stream, or `None` outside a run.
+async def _emit_best_effort(
+    ctx: RunContext[AgentDepsT], event: CommandBackgroundedEvent | CommandCollectedEvent
+) -> None:
+    """Emit a shell lifecycle event when it can reach the run's event stream.
 
-    Best-effort: a bare `ShellToolset` (no capability stamp) skips silently rather than raising,
-    so the run-scoped tools work without `capabilities=[Shell()]`.
+    Best-effort: a bare `ShellToolset`, a durable unit whose events can't reach the stream now, or a
+    hand-built `RunContext` with no stream skips silently instead of failing the tool call. Core's
+    `emit` raises `UserError` when there's no stream to emit into, so catch that rather than probing
+    core's private buffer.
     """
     try:
         gated = event_ctx(ctx, 'Shell')
+        if gated is not None:
+            await gated.emit(event)
     except UserError:
-        return None
-    if gated is None:
-        return None
-    # A direct tool call on a bare `RunContext` (tests) passes the gate above but has no stream
-    # to emit into; treat that like outside-a-run rather than failing the tool call.
-    if gated._event_stream_buffer is None:  # pyright: ignore[reportPrivateUsage]
-        return None
-    return gated
+        return
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

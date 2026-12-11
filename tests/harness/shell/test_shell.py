@@ -11,10 +11,11 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 from unittest.mock import patch
@@ -26,7 +27,7 @@ import sniffio
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -35,8 +36,9 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
+    ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionDef, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
@@ -56,13 +58,35 @@ from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import CodeMode
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, Shell
+from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, CommandBackgroundedEvent, CommandCollectedEvent, Shell
 from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool
+
+
+def _streamed(respond: FunctionDef) -> FunctionModel:
+    """Wrap `respond` with a `stream_function` so streamed runs receive capability events."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        result = respond(messages, info)
+        response = await result if isawaitable(result) else result
+        for index, part in enumerate(response.parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {
+                    index: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=part.args_as_json_str(),
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+
+    return FunctionModel(respond, stream_function=stream)
 
 
 def _env_toolset(
@@ -158,6 +182,15 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
 def _parse_command_id(result: str) -> str:
     assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
     return result.split('ID: ')[1].strip()
+
+
+def _tool_return_text(messages: list[ModelMessage], tool_name: str) -> str:
+    for message in reversed(messages):
+        if isinstance(message, ModelRequest):
+            for part in reversed(message.parts):
+                if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and isinstance(part.content, str):
+                    return _parse_command_id(part.content) if tool_name == 'start_command' else part.content
+    raise AssertionError(f'no {tool_name} return in messages')
 
 
 async def _check_until(ts: ShellToolset[None], working_dir: Path, command_id: str, expected: str) -> str:
@@ -1388,15 +1421,55 @@ class TestBackgroundCommands:
         assert len(command_id) == 32
         await ts.stop_command(_ctx(shell_dir), command_id)
 
-    async def test_bare_toolset_lifecycle_emits_best_effort(self, shell_dir: Path) -> None:
-        """A bare `ShellToolset` runs `start_command`/`check_command`/`stop_command` without `UserError`."""
+    async def test_bare_toolset_lifecycle_is_best_effort_without_events(self, shell_dir: Path) -> None:
+        """A bare `ShellToolset` in `toolsets=` runs the lifecycle tools but emits no lifecycle events.
+
+        Unlike the direct-call neighbours, this drives a real `Agent` run: core refuses capability
+        events from unstamped tools, and the tools skip best-effort instead of raising `UserError`.
+        """
+        events: list[CommandBackgroundedEvent | CommandCollectedEvent] = []
+
+        class _Recorder(AbstractCapability[None]):
+            @on_event(CommandBackgroundedEvent)
+            async def backgrounded(self, ctx: RunContext[None], event: CommandBackgroundedEvent) -> None:
+                events.append(event)
+
+            @on_event(CommandCollectedEvent)
+            async def collected(self, ctx: RunContext[None], event: CommandCollectedEvent) -> None:
+                events.append(event)
+
         ts = _shell_toolset(shell_dir)
-        started = await _call_shell_tool(ts, shell_dir, 'start_command', command='sleep 100')
-        command_id = _parse_command_id(started)
-        checked = await ts.check_command(_ctx(shell_dir), command_id)
-        assert '[status: running]' in checked
-        stopped = await ts.stop_command(_ctx(shell_dir), command_id)
-        assert 'idle' not in stopped.lower() or 'status' in stopped.lower()
+        steps = 0
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal steps
+            steps += 1
+            if steps == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('start_command', {'command': 'sleep 100'}, tool_call_id='start_1')]
+                )
+            if steps == 2:
+                command_id = _tool_return_text(messages, 'start_command')
+                return ModelResponse(
+                    parts=[ToolCallPart('check_command', {'command_id': command_id}, tool_call_id='check_1')]
+                )
+            if steps == 3:
+                command_id = _tool_return_text(messages, 'start_command')
+                return ModelResponse(
+                    parts=[ToolCallPart('stop_command', {'command_id': command_id}, tool_call_id='stop_1')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(
+            _streamed(respond),
+            deps_type=type(None),
+            toolsets=[ts],
+            capabilities=[LocalWorkspace(shell_dir), _Recorder()],
+        ).run('run background lifecycle', message_history=[])
+        assert result.output == 'done'
+        assert events == []
+        stopped = _tool_return_text(result.all_messages(), 'stop_command')
+        assert stopped.splitlines()[-2:] == ['[stopped]', '[exit code: 143]']
 
     async def test_check_unknown_id(self, toolset: ShellToolset[None], tmp_path: Path) -> None:
         result = await toolset.check_command(_ctx(tmp_path), 'nonexistent_id')
