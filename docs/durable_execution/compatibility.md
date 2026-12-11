@@ -9,7 +9,8 @@ what the run observed, such as the events a tool emits. Pydantic AI checks this 
 [`DurableEngineSuite`][pydantic_ai.durable_exec.conformance.DurableEngineSuite]: it runs each capability's tool calls,
 and each scenario below, under the engine, recovers the run, and checks what the engine recorded and what the
 recovered run did. The tables below are generated from what each engine declares, and the suite checks every cell
-of each engine that runs it on each change.
+of each engine that runs it on each change. A third-party engine can run the same suite: see
+[Checking an engine](backends.md#checking-an-engine).
 
 - **Supported**: recovering a run repeats no model request or tool call whose result the engine recorded, records
   the same units, and observes the same events and messages. A call that crashed before its result was recorded
