@@ -1240,8 +1240,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Raises:
             UserError: If this context already belongs to a capability.
         """
-        # A hook's context names its capability; a capability's tool's context resolves it through the tool.
-        if (owner := self._capability) is not None or (owner := self._calling_capability_id()) is not None:
+        # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
+        # find, which still makes the tool the capability's, not the application's.
+        if (owner := self._capability) is not None or (owner := self._dispatched_tool_capability_id()) is not None:
             raise UserError(
                 f'This context already belongs to capability {owner!r}, and a capability cannot act as another one. '
                 'Use the context as it is: it already records and enqueues for its own capability. To call a hook '
@@ -1267,16 +1268,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability = self._capability
         if capability is not None:
             return next((run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id)
+        tool_capability_id = self._dispatched_tool_capability_id()
+        return tool_capability_id if tool_capability_id in self.capabilities else None
+
+    def _dispatched_tool_capability_id(self) -> str | None:
+        """The capability id stamped on the tool this context is for, whether or not the run has that capability."""
         if (
             (tool_name := self._dispatched_tool_name or self.tool_name) is not None
             and self.tool_manager is not None
             and self.tool_manager.tools is not None
+            and (tool := self.tool_manager.tools.get(tool_name)) is not None
         ):
-            if (tool := self.tool_manager.tools.get(tool_name)) is not None:
-                # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
-                # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
-                tool_capability_id = tool.tool_def.capability_id
-                return tool_capability_id if tool_capability_id in self.capabilities else None
+            # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
+            # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
+            return tool.tool_def.capability_id
         return None
 
     def enqueue(

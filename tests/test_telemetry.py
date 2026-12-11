@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pytest
@@ -43,6 +43,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
@@ -436,6 +437,32 @@ async def test_a_capability_cannot_attribute_its_context_to_another(from_tool: b
     agent = Agent(model, capabilities=[trusted, Plugin().with_authority('none')])
     with pytest.raises(UserError, match='already belongs to capability'):
         await agent.run('hi')
+
+
+@pytest.mark.parametrize(('stamp', 'allowed'), [(None, True), ('gone', False)], ids=['application-tool', 'unresolved'])
+async def test_attributed_to_refuses_a_tool_stamped_for_a_capability_the_run_cant_find(
+    stamp: str | None, allowed: bool
+):
+    """A capability's tool stays the capability's when the run can't find it, e.g. after a refresh dropped it.
+
+    A unit test: a run only dispatches tools whose capability it has, so the missing one is set up by hand.
+    """
+    toolset = FunctionToolset[object]()
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'ok'  # pragma: no cover
+
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), tool_name='lookup')
+    tools = await toolset.get_tools(ctx)
+    tools['lookup'] = replace(tools['lookup'], tool_def=replace(tools['lookup'].tool_def, capability_id=stamp))
+    ctx.tool_manager = ToolManager(toolset=toolset, ctx=ctx, tools=tools)
+
+    if allowed:
+        assert ctx.attributed_to(TraceBeforeRun())._capability is not None  # pyright: ignore[reportPrivateUsage]
+    else:
+        with pytest.raises(UserError, match="already belongs to capability 'gone'"):
+            ctx.attributed_to(TraceBeforeRun())
 
 
 async def test_a_hook_called_directly_records_on_a_context_attributed_to_its_capability():
