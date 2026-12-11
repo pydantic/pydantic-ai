@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -477,6 +478,8 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     cancelled_resume, _ = _shell(workspace, db_dir, _removing_agent(ran), plugins=())
     await cancelled_resume.sessions.resume(conversation_id)
     assert cancelled_resume.session.pending_deferred is None
+    # A settled row is flagged for deletion on the next turn-path clear instead of being restored.
+    assert cancelled_resume.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     store = cancelled_resume.session.pending_deferred_store
     assert store is not None
     settled = await store.get(conversation_id)
@@ -509,6 +512,77 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]  # only the second prompt runs the tool; the first reports the interruption
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
+
+
+async def test_late_clear_retries_delete_and_settle_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A lock on the late (post-turn) checkpoint clear defers deletion to the next turn instead of failing it.
+
+    The gate's pre-execution delete is strict, but the answered-pause cleanup that runs after the turn
+    (`_delete_pending_checkpoint`) and the settle retry for a lock-lost cancel both degrade: the row is
+    retried on the next turn rather than erroring the completed turn.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'late_before', tmp_path / 'late_after', _removing_agent(ran)
+    )
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, tmp_path / 'late_after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    await resumed.sessions.resume(conversation_id)
+    assert resumed.session.pending_deferred is not None
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    real_settle = store.settle
+    settle_attempts = 0
+
+    async def locked_settle(target: str) -> bool:
+        nonlocal settle_attempts
+        settle_attempts += 1
+        if settle_attempts == 1:
+            return False
+        return await real_settle(target)
+
+    monkeypatch.setattr(store, 'settle', locked_settle)
+
+    # A `None` settle (store locked before the row loaded) also keeps the flag set.
+    async def none_settle(target: str) -> bool | None:
+        return None
+
+    monkeypatch.setattr(store, 'settle', none_settle)
+    await resumed.session._settle_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
+    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(store, 'settle', locked_settle)
+    # The cancel-settle loses to the lock once: `_settle_pending_checkpoint` keeps the flag set.
+    await resumed.session._settle_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
+    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    # First late clear: `settle` now succeeds, but the delete hits the lock and only logs; the flag stays.
+    real_delete = store.delete
+
+    async def locked_delete(target: str) -> None:
+        err = sqlite3.OperationalError('database is locked')
+        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise err
+
+    monkeypatch.setattr(store, 'delete', locked_delete)
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+        await resumed.session._delete_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
+    assert 'Could not delete the answered pending pause yet' in caplog.text
+    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    # Retry with the lock gone: the row is deleted and the flag clears.
+    monkeypatch.setattr(store, 'delete', real_delete)
+    # A second settle attempt now goes through to the real store (the lock is gone).
+    await resumed.session._settle_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
+    await resumed.session._delete_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
+    assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    assert await store.get(conversation_id) is None
+    assert ran == []
+    await resumed.close('exit')
 
 
 async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None:
@@ -669,7 +743,9 @@ async def test_cancelled_turn_start_dismisses_pending_without_looping(tmp_path: 
     assert resumed.session.pending_deferred is None
 
 
-async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_pending_deferred_store_and_notice_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Store-level edges no shell path reaches: a locked SQLite handle (`delete` must fail loud, `save`/`settle`
     degrade), a missing or table-less `sessions.db`, and a lone surrogate that only `_dump_json`'s escaped-ASCII
     fallback survives all need a directly constructed `PendingDeferredStore`."""
@@ -742,7 +818,9 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
         # Deletes fail loud on locks (a surviving row could re-run an answered call); saves and settles degrade.
         with pytest.raises(sqlite3.OperationalError, match='database is locked'):
             await store.delete('x')
-        assert await store.settle('x') is False
+        with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
+            assert await store.settle('x') is False
+        assert 'Skipped settling cancelled pending deferred requests' in caplog.text
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_other)
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
@@ -1292,6 +1370,34 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     around = _GateAroundGroup[object](gate=gate, wrapped=_Group())
     assert await around.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args={}, handler=handler) == 'ok'
     assert order == ['delete', 'group-before', 'handler', 'group-after']
+
+
+async def test_shell_helper_without_step_store_still_attaches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_shell` on a shell with no step store just skips the StepPersistence attach (helper branch coverage)."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    real_create_shell = create_shell
+
+    def storeless_create_shell(*args: object, **kwargs: object) -> SessionRuntime[None, str]:
+        shell = real_create_shell(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        shell.session.step_store = None
+        return shell
+
+    monkeypatch.setattr('tests.pax.test_resume_pending_approvals.create_shell', storeless_create_shell)
+    shell, _ = _shell(workspace, tmp_path / 'nostore', _removing_agent(ran))
+    assert shell.session.summary.id
+    # Drive one prompt so the conversation row (and its owner) exists in `sessions.db`.
+    shell.send_input('hello')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    await shell.close('exit')
+    # Snapshotting the closed shell's db clears the owner; a second pass over the cleared db
+    # exercises the `owner_pid is None` arm of the helper.
+    (tmp_path / 'nostore2').mkdir()
+    (tmp_path / 'nostore3').mkdir()
+    _snapshot_database(tmp_path / 'nostore' / 'sessions.db', tmp_path / 'nostore2' / 'sessions.db')
+    _snapshot_database(tmp_path / 'nostore2' / 'sessions.db', tmp_path / 'nostore3' / 'sessions.db')
 
 
 async def test_pending_question_row_previews_zero_approvals_one_question(
