@@ -223,8 +223,9 @@ class AreaLane:
 
 
 # One entry per lane. A lane adds the status `area: <id>`; it becomes enforced when a maintainer makes that status a
-# required check. Adding or removing a lane also means changing the hardcoded `['area: durable-exec']` list in the
-# pending step of `.github/workflows/pr-review-gates.yml`.
+# required check. Adding or removing a lane also means changing the hardcoded `contexts` list in the
+# pending step of the `area-statuses` job in `.github/workflows/pr-review-gates.yml`; its cleanup step reads that list
+# from the step's output.
 AREA_LANES: tuple[AreaLane, ...] = (AreaLane(id='durable-exec'),)
 
 

@@ -400,13 +400,16 @@ jobs:
               core.notice('Observed PR head is no longer open/current; no statuses written.');
               return;
             }
-            for (const gate of ['area: durable-exec']) {
+            const contexts = ['area: durable-exec'];
+            for (const gate of contexts) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: pull.head.sha, context: gate,
                 state: 'pending', description: 'Reading the classification of this head.',
                 target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
               });
             }
+            core.setOutput('head', pull.head.sha);
+            core.setOutput('contexts', JSON.stringify(contexts));
             core.setOutput('active', 'true');
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
@@ -437,3 +440,30 @@ jobs:
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           DURABLE_EXEC_CLASSIFICATION: ${{ needs.durable-exec-classify.outputs.durable-exec }}
         run: python3 .github/scripts/review_gates.py areas
+      # A run that dies after marking the statuses pending would leave them pending for good, blocking every merge.
+      - name: Mark the area statuses this run left pending as error
+        if: failure() && steps.pending.outputs.active == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ steps.pending.outputs.head }}
+          CONTEXTS: ${{ steps.pending.outputs.contexts }}
+        with:
+          github-token: ${{ steps.status-token.outputs.token }}
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const contexts = JSON.parse(process.env.CONTEXTS);
+            const newest = new Map();
+            for await (const page of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef,
+                                                              {...context.repo, ref: process.env.HEAD_SHA, per_page: 100})) {
+              for (const status of page.data) {
+                if (contexts.includes(status.context) && !newest.has(status.context)) newest.set(status.context, status);
+              }
+            }
+            for (const [name, status] of newest) {
+              if (status.state !== 'pending' || status.target_url !== url) continue;
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: process.env.HEAD_SHA, context: name,
+                state: 'error', description: 'The area gate run failed before its verdict; re-run PR Review Gates.',
+                target_url: url
+              });
+            }

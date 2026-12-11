@@ -305,6 +305,8 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
                 download.continue_on_error,
             )
         else:
+            # The last step is the cleanup after a failed run, covered by its own test.
+            *rest, _cleanup = rest
             assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in rest)
             evaluate = rest[-1]
         assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
@@ -374,7 +376,8 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     assert areas.condition == (
         "${{ !cancelled() && needs.review-target.result == 'success' && needs.review-target.outputs.group == '' }}"
     )
-    publish = areas.steps[-1]
+    # The last step is the cleanup after a failed run; the publisher comes just before it.
+    publish = areas.steps[-2]
     assert publish.run == 'python3 .github/scripts/review_gates.py areas'
     assert publish.env['DURABLE_EXEC_CLASSIFICATION'] == '${{ needs.durable-exec-classify.outputs.durable-exec }}'
     # The token-holding jobs run no classifier, so they do not even check it out.
@@ -391,6 +394,33 @@ def test_the_durable_exec_classification_job_has_no_environment_no_secret_and_on
     for step in classify.steps:
         assert 'secrets.' not in step.model_dump_json() and 'status-token' not in step.model_dump_json()
         assert 'GATE_STATUS_TOKEN' not in step.model_dump()['env']
+
+
+def test_the_area_publisher_marks_the_statuses_it_left_pending_as_error_when_the_job_fails():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    steps = workflow.jobs['area-statuses'].steps
+    pending = next(step for step in steps if step.id == 'pending')
+    cleanup = steps[-1]
+    assert "core.setOutput('head', pull.head.sha);" in pending.settings['script']
+    assert "core.setOutput('contexts', JSON.stringify(contexts));" in pending.settings['script']
+    assert cleanup.condition == "failure() && steps.pending.outputs.active == 'true'"
+    assert cleanup.uses == pending.uses
+    assert (
+        cleanup.settings['github-token']
+        == pending.settings['github-token']
+        == '${{ steps.status-token.outputs.token }}'
+    )
+    assert cleanup.env == {
+        'HEAD_SHA': '${{ steps.pending.outputs.head }}',
+        'CONTEXTS': '${{ steps.pending.outputs.contexts }}',
+    }
+    script = cleanup.settings['script']
+    assert '${{' not in script
+    assert "state: 'error'" in script
+    assert "status.state !== 'pending' || status.target_url !== url" in script
+    # The contexts come from the pending step's output, not from a second list.
+    assert 'JSON.parse(process.env.CONTEXTS)' in script
+    assert 'area:' not in script
 
 
 def test_the_review_gates_environment_has_one_user():
