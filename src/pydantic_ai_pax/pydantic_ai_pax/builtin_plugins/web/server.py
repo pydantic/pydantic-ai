@@ -50,6 +50,8 @@ class WebServer:
             )
             # Here rather than in the task, where a broken configuration would fail after `/web` reported success.
             config.load()
+            # Before the task starts: a bound socket that does not listen refuses connections until uvicorn does.
+            sock.listen(config.backlog)
         except BaseException:
             sock.close()
             raise
