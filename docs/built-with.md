@@ -34,6 +34,9 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [Nemesis](https://github.com/SpecterOps/Nemesis) by **SpecterOps**: an offensive data enrichment pipeline. Its agents service runs Pydantic AI agents for tasks such as credential analysis and summarization, plus a chatbot that uses tools over MCP.
 - [Gramps Web API](https://github.com/gramps-project/gramps-web-api): the backend of Gramps Web, a genealogy application. Its chat assistant is a Pydantic AI agent with tools for querying the family tree.
 - [Phoenix](https://github.com/Arize-ai/phoenix) by **Arize**: an AI observability and evaluation platform. Its in-app assistant is a Pydantic AI agent with custom capabilities, MCP tools and the Vercel AI UI types.
+- [Meetily](https://github.com/Zackriya-Solutions/meetily) by **Zackriya Solutions**: a privacy-first meeting note taker for Windows, macOS and Linux. Its transcript processor is a Pydantic AI agent, reaching Anthropic, Groq and OpenAI models through one interface.
+- [AI Vocabulary Builder](https://github.com/piglei/ai-vocabulary-builder): a tool that builds a personal vocabulary book out of what you read. Its word extraction and story services run on Pydantic AI across Anthropic, Google and OpenAI models.
+- [Nexus Media](https://github.com/linyuan0213/nexus-media): a media library manager. Its assistant is a Pydantic AI agent, passing media as binary content and bounding a run with usage limits.
 
 ## Coding agents and developer tools
 
@@ -59,6 +62,12 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [Prediction Market Agent](https://github.com/gnosis/prediction-market-agent) by **Gnosis**: agents that bet on prediction markets such as Omen. Many of its agents are built on Pydantic AI.
 - [TimeCopilot](https://github.com/TimeCopilot/timecopilot): a forecasting agent that combines LLMs with time series foundation models. Its forecasting and query agents run on Pydantic AI.
 - [RPent](https://github.com/RLinf/RPent) by **RLinf**: agentic infrastructure for the physical world. Its planner runs on Pydantic AI, with Harness compaction.
+- [SenseNova-RoboRSI](https://github.com/OpenSenseNova/SenseNova-RoboRSI) by **SenseNova**: a framework for robot spatial intelligence. Its LLM client layer runs on Pydantic AI models and accounts for their usage.
+- [Zetta Embodiment](https://github.com/air-embodied-brain/Zetta-Embodiment) by the **Embodied Brain team at AIR, Tsinghua**: an embodied agent stack. Its planner resolves models and providers through Pydantic AI.
+- [CTF Agent](https://github.com/verialabs/ctf-agent) by **Veria Labs**: an autonomous capture-the-flag solver that races several models in parallel. Its solver is a Pydantic AI agent whose tools are a function toolset.
+- [OSINT Toolkit](https://github.com/dev-lu/osint_toolkit): a platform of tools for security analysts. Its LLM service runs on Pydantic AI.
+- [GPT Vuln-analyzer](https://github.com/morpheuslord/GPT_Vuln-analyzer): turns scanner output into vulnerability analysis. Its provider layer runs on Pydantic AI across OpenAI and Anthropic.
+- [TraceSurface](https://github.com/pis10/TraceSurface): finds the APIs hidden in frontend code and checks them for unauthorized access. Its inference layer runs on Pydantic AI, using native and prompted structured output.
 
 ## Data and infrastructure integrations
 
@@ -67,6 +76,7 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [Astronomer Cosmos](https://github.com/astronomer/astronomer-cosmos) by **Astronomer**: a library for running dbt projects as Airflow DAGs. Its optional AI diagnosis of failed dbt tasks is a Pydantic AI agent, run through Airflow's `common.ai` provider.
 - [Vizro](https://github.com/mckinsey/vizro) by **McKinsey**: a low-code toolkit for data visualization apps. Its experimental dashboard chat agent, in `vizro-experimental`, runs on Pydantic AI.
 - [PowerContext](https://github.com/oceanbase/powercontext) by **OceanBase**: a context and memory server for agents. Its built-in inference runs on Pydantic AI models and embedders, and it ships a capability that gives Pydantic AI agents its memory.
+- [OpenHEXA](https://github.com/BLSQ/openhexa-app) by **Bluesquare**: a data integration platform used in public health work. The naming and SQL-generation agents of its assistant run on Pydantic AI.
 
 ## Libraries and frameworks
 
@@ -79,6 +89,7 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [Pydantic Deep Agents](https://github.com/vstorm-co/pydantic-deepagents) by **[Vstorm](https://vstorm.co/)**: a framework and terminal assistant for deep agents, built on Pydantic AI and the Harness.
 - [haiku.rag](https://github.com/ggozad/haiku.rag): an agentic RAG library and MCP server for local document search. Its agents and capabilities run on Pydantic AI, and it is evaluated with Pydantic Evals. See [Third-Party Capabilities](capabilities/third-party.md#retrieval-rag) for what its capabilities do.
 - [Full-Stack AI Agent Template](https://github.com/vstorm-co/full-stack-ai-agent-template) by **[Vstorm](https://vstorm.co/)**: a FastAPI and Next.js project generator whose generated backends can use Pydantic AI agents.
+- [Patchwork](https://github.com/patched-codes/patchwork) by **Patched**: a framework for automating enterprise development workflows. Its multi-turn agentic strategy runs on Pydantic AI.
 
 ## Research and evals
 
@@ -87,6 +98,7 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [dbt LLM Semantic Layer Benchmark](https://github.com/dbt-labs/dbt-llm-sl-bench) by **dbt Labs**: a benchmark of LLM query generation against the dbt Semantic Layer. It runs the models through Pydantic AI agents, with the dbt MCP server as a toolset.
 - [Consult](https://github.com/i-dot-ai/consult) by **i.AI**, the UK government's AI incubator: an application for analysing public consultation responses. Its evaluation framework uses Pydantic Evals as its runner.
 - [Open Food Facts AI](https://github.com/openfoodfacts/openfoodfacts-ai) by **Open Food Facts**: its AI projects. Its `llm-evals` framework evaluates models with Pydantic AI and Pydantic Evals.
+- [Defra RAG evaluation runtime](https://github.com/DEFRA/ai-uc-rag-evaluation-runtime) by the **UK Department for Environment, Food and Rural Affairs**: a service that evaluates retrieval-augmented answers. Its judge is a Pydantic Evals `LLMJudge` scoring a dataset of cases on Bedrock models.
 
 ## Case studies
 
