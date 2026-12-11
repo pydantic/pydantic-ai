@@ -4881,6 +4881,36 @@ def _approval_batch_test_agent(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_approval_decision_not_recorded_for_a_call_early_skips(capfire: CaptureLogfire):
+    """A call `end_strategy='early'` skips because an output succeeded gets no decision event.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('final_result', {'response': 1}, tool_call_id='output'),
+                ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1'),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[int, DeferredToolRequests],
+        end_strategy='early',
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:  # pragma: no cover
+        raise AssertionError('a skipped call never runs')
+
+    assert agent.run_sync('Hello').output == 1
+    assert [event.name for span in capfire.exporter.exported_spans for event in span.events] == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_deferred_tool_denial_recorded_when_sibling_tool_raises(capfire: CaptureLogfire):
     """A denied call's decision is recorded even when another call in the batch raises.
 

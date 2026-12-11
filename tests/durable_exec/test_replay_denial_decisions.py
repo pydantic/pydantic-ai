@@ -101,6 +101,8 @@ async def test_denial_not_recorded_while_replaying() -> None:
     The replaying report ends before the run does — the catch-up shape, where the run
     catches up with work it has not done yet — so the run's span still ends and is
     exported afterwards, carrying no decision event.
+
+    Not a VCR test: what it varies is the replay state the engine reports, which no recording holds.
     """
     exporter = InMemorySpanExporter()
     replaying = {'now': True}
@@ -116,7 +118,10 @@ async def test_denial_not_recorded_while_replaying() -> None:
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 async def test_denial_recorded_when_not_replaying() -> None:
-    """The live twin: inside a scope that reports it is not replaying, the denial is recorded once."""
+    """The live twin: inside a scope that reports it is not replaying, the denial is recorded once.
+
+    Not a VCR test: what it varies is the replay state the engine reports, which no recording holds.
+    """
     exporter = InMemorySpanExporter()
     agent = _denial_agent(exporter)
 
@@ -131,7 +136,10 @@ async def test_denial_recorded_when_not_replaying() -> None:
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 async def test_denial_recorded_when_engine_cannot_report_replaying() -> None:
-    """A scope whose engine reports per-unit results cannot say it is replaying: the denial is recorded."""
+    """A scope whose engine reports per-unit results cannot say it is replaying: the denial is recorded.
+
+    Not a VCR test: what it varies is the replay state the engine reports, which no recording holds.
+    """
     exporter = InMemorySpanExporter()
     agent = _denial_agent(exporter)
 
