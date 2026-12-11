@@ -595,3 +595,49 @@ async def test_a_plugin_ends_once_the_last_hold_is_released(tmp_path: Path) -> N
         assert Holding.ended == [], 'one hold is still open'
     assert Holding.ended == ['session end']
     await shell.close('exit')
+
+
+async def test_a_painted_drag_across_two_answers_reaches_the_plugin_for_each(tmp_path: Path) -> None:
+    Selections.hosts.clear()
+    Selections.heard.clear()
+    Selections.selected, Selections.expected = anyio.Event(), 2
+    terminal = SurfaceTerminal(width=80, height=12)
+    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
+    surface.full_screen = True
+    console = Console(file=surface, force_terminal=True, width=80)
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=console,
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    first, second = TextPart('Alpha beta gamma beta.'), TextPart('Delta beta epsilon.')
+    shell.session.replace_messages([ModelResponse(parts=[first]), ModelResponse(parts=[second])])
+    for part in (first, second):
+        block = surface.markdown(render=markdown_rows, width=80)
+        block.write(markdown_rows(source=part.content, width=80))
+        block.extend(part.content)
+        block.part = part
+    surface.paint(('> ',))
+
+    lines = terminal.lines()
+    top = next(index for index, line in enumerate(lines) if 'Alpha' in line)
+    bottom = next(index for index, line in enumerate(lines) if 'Delta' in line)
+    start = lines[top].index('gamma') + 1
+    end = lines[bottom].index('beta') + 2
+    surface.transcript_key('mouse', press(start, top + 1))
+    surface.transcript_key('mouse', drag(end, bottom + 1))
+    assert surface.transcript_key('mouse', release(end, bottom + 1))
+    shell.select(surface.selected_spans)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Selections.selected.wait()
+    Selections.expected = 1
+    assert [event.text for event in Selections.heard] == ['gamma beta', 'Delta beta']
+    await shell.loader.close('exit')
