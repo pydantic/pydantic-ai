@@ -198,8 +198,9 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     assert calls is not None
     breaks = [] if recovered == first_run else [f'recovery made a request again: {first_run} became {recovered}']
     breaks += journal_breaks(
-        # A patch marker is what a workflow recorded before the patch skips, not a name it replays by.
-        [step for step in steps if not step.startswith('DBOS.patch-')],
+        # Every workflow with a workspace probes for concurrent units when its run starts, whatever its calls, so the
+        # cases don't each pin that marker.
+        [step for step in steps if step != 'DBOS.patch-pydantic_ai:concurrent_units'],
         prefix=f'{_AGENTS[name].name}__',
         model_request='model.request',
         calls=len(calls.made),
