@@ -86,7 +86,7 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
 
 - The scheme has to be `http` or `https`, and a redirect is resolved per
   [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986.html#section-5) and checked again on every hop.
-- `blocked_domains` still applies, to the percent-decoded hostname the URL named. So does `allowed_domains` for downloads and `WebFetch`. A launched browser applies `allowed_domains` to the request kinds in its `allowlist_reach` and to WebSockets, so under the default a page's passive subresources (images, stylesheets, scripts, fonts, media) and sub-frame documents can reach other hosts through the proxy.
+- `blocked_domains` still applies, to the percent-decoded hostname the URL named. So does `allowed_domains` for downloads and `WebFetch`, where both lists are exact match, ignoring case, a trailing dot and IDNA spelling: `example.com` does not cover `www.example.com`. A launched browser also matches subdomains unless its `EgressPolicy` sets `include_subdomains=False`, and applies `allowed_domains` to the request kinds in its `allowlist_reach` and to WebSockets, so under the default a page's passive subresources (images, stylesheets, scripts, fonts, media) and sub-frame documents can reach other hosts through the proxy.
 - Literal cloud-metadata IP addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, and IPv6 transition forms) remain blocked client-side.
 - Credentials are still stripped from a redirect that crosses origins, and HTTP clients refuse plain `http://`
   destinations when custom non-`Proxy-Authorization` `EgressProxy.headers` are set so proxy headers never reach an
