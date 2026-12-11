@@ -1711,6 +1711,9 @@ class TestStreamingHooks:
         A stream cut off by an error records its response as `'interrupted'` without running the hooks. A run
         resumed with no new prompt keeps that response for its history and billing, closes out its tool call, and
         sends a request after it, so the call never runs unchecked.
+
+        A unit test rather than a VCR test: resuming from history is framework-internal, so there is no provider
+        request to record, and a `FunctionModel` stream that raises stands in for the cut-off response.
         """
         tools_run: list[str] = []
 
@@ -1767,6 +1770,9 @@ class TestStreamingHooks:
 
         With no prompt, no instructions and no tool call to close out, the request after the unchecked text is empty,
         so the model sees the conversation end on that text.
+
+        A unit test rather than a VCR test: resuming from history is framework-internal, so there is no provider
+        request to record, and a `FunctionModel` stream that raises stands in for the cut-off response.
         """
         requests_seen: list[list[ModelMessage]] = []
 
