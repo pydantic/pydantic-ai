@@ -279,6 +279,9 @@ class TestAnnotations:
             (Annotation(id='q1', quote=PLAN, reaction='eyes', reply='why?'), 'exactly one'),
             (Annotation(id='q1', quote=PLAN, reaction='👍'), 'snake_case'),
             (Annotation(id='q1', quote=PLAN, reply=' '), 'empty reply'),
+            (Annotation(id='q 1', quote=PLAN, reaction='eyes'), 'must be 1 to 256'),
+            (Annotation(id='', quote=PLAN, reaction='eyes'), 'must be 1 to 256'),
+            (Annotation(id='q' * 257, quote=PLAN, reaction='eyes'), 'must be 1 to 256'),
         ],
     )
     def test_refuses_an_incomplete_annotation(self, annotation: Annotation, message: str) -> None:

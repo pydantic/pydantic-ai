@@ -19,6 +19,7 @@ from pydantic_ai_harness.annotations._part import QuotePart, QuoteTarget
 
 # A note names a frame's attributes only when they are plain words, so an emoji would hide the annotation's id.
 _REACTION_NAME = re.compile(r'[a-z0-9_]+')
+_ID = re.compile(r'[A-Za-z0-9_./:-]{1,256}')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -26,7 +27,7 @@ class Annotation:
     """A user's reaction or reply to a span of an assistant message, before the model has seen it."""
 
     id: str
-    """A short id, unique in the conversation, such as `q1`."""
+    """A short id, unique in the conversation, such as `q1`: 1 to 256 letters, digits or `_./:-`."""
 
     quote: str
     """The selected span, verbatim from the assistant's text."""
@@ -80,6 +81,8 @@ def build_annotation_parts(
 def _quote_part(annotation: Annotation, texts: list[str], *, mid_turn: bool) -> QuotePart:
     """The part quoting `annotation`'s span, once the annotation is complete and the span is in `texts`."""
     reaction, reply = annotation.reaction, annotation.reply
+    if not _ID.fullmatch(annotation.id):
+        raise UserError(f'Annotation id {annotation.id!r} must be 1 to 256 letters, digits or `_./:-`.')
     if (reaction is None) == (reply is None):
         raise UserError(f'Annotation {annotation.id!r} needs exactly one of `reaction` and `reply`.')
     if reaction is not None and not _REACTION_NAME.fullmatch(reaction):
