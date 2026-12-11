@@ -26,16 +26,17 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
+    SessionEnd,
     SessionStart,
     Transcript,
     TranscriptBlock,
     TranscriptSelection,
-    transcript_block,
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.transcript_blocks import transcript_block
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
@@ -44,6 +45,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_prompt_surface import drag, press, release
+from tests.pax.test_terminal_focus import Desk, settle
 
 
 class Selections(Plugin):
@@ -118,6 +120,19 @@ def test_link_syntax_inside_code_hides_nothing(source: str) -> None:
 
 def test_source_span_tells_repeats_apart() -> None:
     assert source_span('go on, then go on', selected='go on', preceding='go on, then') == (12, 17)
+
+
+def test_a_block_is_hashable_and_equal_for_the_same_part_of_the_same_response() -> None:
+    response, other = ModelResponse(parts=[TextPart('same')]), ModelResponse(parts=[TextPart('same')])
+    block = TranscriptBlock(response=response, part_index=0)
+    assert block == TranscriptBlock(response=response, part_index=0)
+    assert block != TranscriptBlock(response=other, part_index=0), 'an equal response is another answer'
+    assert block != TranscriptBlock(response=response, part_index=1)
+    assert block != 'not a block'
+    marks = {block: 'liked'}
+    assert marks[TranscriptBlock(response=response, part_index=0)] == 'liked'
+    selection = TranscriptSelection(block=block, start=0, end=4)
+    assert {selection: 1}[TranscriptSelection(block=block, start=0, end=4)] == 1
 
 
 def test_transcript_block_prefers_the_part_itself() -> None:
@@ -375,6 +390,13 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
         assert asked == (['asked'] if plugins else [])
 
 
+class Neighbour(Plugin):
+    ended: ClassVar[anyio.Event]
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self.ended.set()
+
+
 class Stubborn(Plugin):
     started: ClassVar[anyio.Event]
     release: ClassVar[anyio.Event]
@@ -396,6 +418,7 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Stubborn.started, Stubborn.release, Stubborn.finished = anyio.Event(), anyio.Event(), anyio.Event()
+    Neighbour.ended = anyio.Event()
     monkeypatch.setattr(session_runtime.SessionRuntime, '_SELECTION_DRAIN_SECONDS', 0.05)
     answer = TextPart('words')
     shell = create_shell(
@@ -406,7 +429,10 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='stubborn', factory=f'{__name__}:Stubborn')],
+        builtin_plugins=[
+            PluginSettings(id='stubborn', factory=f'{__name__}:Stubborn'),
+            PluginSettings(id='neighbour', factory=f'{__name__}:Neighbour'),
+        ],
         project=ProjectSettings(),
         headless=True,
     )
@@ -416,6 +442,8 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Stubborn.started.wait()
         await shell.close('exit')
+    assert Neighbour.ended.is_set(), 'the other plugin ended while the stubborn handler still ran'
+    assert not Stubborn.finished.is_set()
     Stubborn.release.set()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Stubborn.finished.wait()
@@ -499,3 +527,153 @@ async def test_a_selection_over_several_answers_reaches_the_plugin_in_order(tmp_
     Selections.expected = 1
     assert [event.text for event in Selections.heard] == ['one', 'two']
     await shell.loader.close('exit')
+
+
+class Holding(Plugin):
+    started: ClassVar[anyio.Event]
+    release: ClassVar[anyio.Event]
+    finished: ClassVar[anyio.Event]
+    ended: ClassVar[list[str]] = []
+
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.started.set()
+        await self.release.wait()
+        self.ended.append('handler done')
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self.ended.append('session end')
+        self.finished.set()
+
+
+async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_path: Path) -> None:
+    Holding.started, Holding.release, Holding.finished = anyio.Event(), anyio.Event(), anyio.Event()
+    Holding.ended.clear()
+    answer = TextPart('words')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='holding', factory=f'{__name__}:Holding')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    shell.select(lambda: [(answer, 0, 3)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Holding.started.wait()
+        await shell.loader.unload('holding')
+        assert Holding.ended == [], 'the plugin does not end while its handler runs'
+        Holding.release.set()
+        await Holding.finished.wait()
+    assert Holding.ended == ['handler done', 'session end']
+    await shell.close('exit')
+
+
+async def test_a_plugin_ends_once_the_last_hold_is_released(tmp_path: Path) -> None:
+    Holding.finished = anyio.Event()
+    Holding.ended.clear()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='holding', factory=f'{__name__}:Holding')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    async with shell.loader.hold():
+        async with shell.loader.hold():
+            await shell.loader.unload('holding')
+        assert Holding.ended == [], 'one hold is still open'
+    assert Holding.ended == ['session end']
+    await shell.close('exit')
+
+
+async def test_a_painted_drag_across_two_answers_reaches_the_plugin_for_each(tmp_path: Path) -> None:
+    Selections.hosts.clear()
+    Selections.heard.clear()
+    Selections.selected, Selections.expected = anyio.Event(), 2
+    terminal = SurfaceTerminal(width=80, height=12)
+    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
+    surface.full_screen = True
+    console = Console(file=surface, force_terminal=True, width=80)
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=console,
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    first, second = TextPart('Alpha beta gamma beta.'), TextPart('Delta beta epsilon.')
+    shell.session.replace_messages([ModelResponse(parts=[first]), ModelResponse(parts=[second])])
+    for part in (first, second):
+        block = surface.markdown(render=markdown_rows, width=80)
+        block.write(markdown_rows(source=part.content, width=80))
+        block.extend(part.content)
+        block.part = part
+    surface.paint(('> ',))
+
+    lines = terminal.lines()
+    top = next(index for index, line in enumerate(lines) if 'Alpha' in line)
+    bottom = next(index for index, line in enumerate(lines) if 'Delta' in line)
+    start = lines[top].index('gamma') + 1
+    end = lines[bottom].index('beta') + 2
+    surface.transcript_key('mouse', press(start, top + 1))
+    surface.transcript_key('mouse', drag(end, bottom + 1))
+    assert surface.transcript_key('mouse', release(end, bottom + 1))
+    shell.select(surface.selected_spans)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Selections.selected.wait()
+    Selections.expected = 1
+    assert [event.text for event in Selections.heard] == ['gamma beta', 'Delta beta']
+    await shell.loader.close('exit')
+
+
+async def test_a_drag_in_a_real_terminal_reaches_the_plugin(tmp_path: Path) -> None:
+    """From the terminal's own editor, through the `Terminal` wiring and the session, to the plugin's handler."""
+    Selections.hosts.clear()
+    Selections.heard.clear()
+    Selections.selected, Selections.expected = anyio.Event(), 1
+    desk = Desk(tmp_path, builtin=(PluginSettings(id='selections', factory=f'{__name__}:Selections'),))
+
+    async def body() -> None:
+        await settle(lambda: desk.terminal.editor is not None and bool(Selections.hosts))
+        editor = desk.terminal.editor
+        assert editor is not None
+        surface = editor.output
+        surface.full_screen = True
+        answer = TextPart('Run the migration behind a flag.')
+        desk.home.session.replace_messages([ModelResponse(parts=[answer])])
+        block = surface.markdown(render=markdown_rows, width=100)
+        block.write(markdown_rows(source=answer.content, width=100))
+        block.extend(answer.content)
+        block.part = answer
+        editor.paint()
+        lines = desk.screen.lines()
+        row = next(index for index, line in enumerate(lines) if 'migration' in line)
+        start, end = lines[row].index('migration') + 1, lines[row].index('behind') + 3
+        editor.feed('mouse', press(start, row + 1))
+        editor.feed('mouse', drag(end, row + 1))
+        editor.feed('mouse', release(end, row + 1))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await Selections.selected.wait()
+        desk.home.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+    [selection] = Selections.heard
+    assert (selection.text, selection.block.part_index) == ('migration behind', 0)

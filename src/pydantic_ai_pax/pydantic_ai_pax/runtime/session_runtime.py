@@ -37,7 +37,7 @@ from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
@@ -97,7 +97,6 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
     bare_screen,
-    transcript_block,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
@@ -148,6 +147,7 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
+from pydantic_ai_pax.runtime.transcript_blocks import transcript_block
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     folder_pax_picked,
@@ -186,6 +186,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
@@ -1817,7 +1818,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._mid_turn_commands.send_nowait(text)
         return True
 
-    def select(self, spans: Callable[[], Sequence[tuple[TextPart, int, int]]]) -> None:
+    def select(self, spans: Callable[[], Sequence[SelectedSpan]]) -> None:
         """Tell plugins which assistant text the user selected; see `Plugin.on_transcript_selection`.
 
         `spans` is only called when a plugin handles the selection.
@@ -1839,8 +1840,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task.add_done_callback(self._selections.discard)
 
     async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
-        for event in events:
-            await self.loader.fire(event)
+        async with self.loader.hold(handler=True):
+            for event in events:
+                await self.loader.fire(event)
 
     def transcript_blocks(self) -> Sequence[TranscriptBlock]:
         """The finished assistant text parts this session's live transcript shows, oldest first; none without one."""

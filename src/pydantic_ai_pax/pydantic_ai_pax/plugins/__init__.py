@@ -959,9 +959,14 @@ class PluginLoadFailed:
     error: BaseException
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True, eq=False)
 class TranscriptBlock:
-    """One assistant text part the transcript shows."""
+    """One assistant text part the transcript shows.
+
+    Two blocks are equal when they name the same part of the same response object, not an equal one,
+    so a block can key a plugin's per-answer state. A copy of the history, as persistence or compaction
+    makes, names other response objects.
+    """
 
     response: ModelResponse
     """The response in the conversation that holds the part."""
@@ -974,6 +979,16 @@ class TranscriptBlock:
         part = self.response.parts[self.part_index]
         assert isinstance(part, TextPart)
         return part
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, TranscriptBlock)
+            and self.response is other.response
+            and self.part_index == other.part_index
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self.response), self.part_index))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -990,20 +1005,6 @@ class TranscriptSelection:
     def text(self) -> str:
         """The selected Markdown source."""
         return self.block.part.content[self.start : self.end]
-
-
-def transcript_block(part: TextPart, messages: Sequence[ModelMessage]) -> TranscriptBlock | None:
-    """The latest block of `messages` holding `part`, or `None` when none does."""
-    parts = [
-        (response, index, other)
-        for response in reversed(messages)
-        if isinstance(response, ModelResponse)
-        for index, other in enumerate(response.parts)
-    ]
-    # The very part first: two responses can hold equal text.
-    found = [(response, index) for response, index, other in parts if other is part]
-    found = found or [(response, index) for response, index, other in parts if other == part]
-    return TranscriptBlock(response=found[0][0], part_index=found[0][1]) if found else None
 
 
 @dataclass(kw_only=True)

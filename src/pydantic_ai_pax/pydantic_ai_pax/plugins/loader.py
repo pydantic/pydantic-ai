@@ -292,7 +292,11 @@ class SessionPlugins(Generic[DepsT]):
         # joins other sessions, and so is a different file found under the name.
         self._session_only: tuple[str, Path | None] | None = None
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
-        self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
+        self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] = []
+        self._holds = 0
+        self._handlers = 0
+        self._closing = False
+        self._turning = False
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
@@ -880,8 +884,8 @@ class SessionPlugins(Generic[DepsT]):
             await self.end(name, loaded, reason=reason)
 
     def retire(self, name: str, loaded: LoadedPlugin[DepsT], *, reason: SessionEndReason) -> bool:
-        """Hold back the end of an unloaded plugin until the running turn is over; `False` between turns."""
-        if self._retired is None:
+        """Hold back the end of an unloaded plugin until the running turn and handlers are over; `False` otherwise."""
+        if not self._held():
             return False
         self._retired.append((name, loaded, reason))
         return True
@@ -899,24 +903,46 @@ class SessionPlugins(Generic[DepsT]):
     @property
     def in_turn(self) -> bool:
         """Whether a turn is running, so plugin changes reach the agent only on the next prompt."""
-        return self._retired is not None
+        return self._turning
+
+    def _held(self) -> bool:
+        """Whether a turn, or a handler `close` has not given up on, still holds back the end of unloaded plugins."""
+        return bool(self._holds or (self._handlers and not self._closing))
 
     @asynccontextmanager
-    async def turn(self) -> AsyncGenerator[None]:
-        """Hold back `session_end` for plugins unloaded while a turn runs, then end them in order.
+    async def hold(self, *, handler: bool = False) -> AsyncGenerator[None]:
+        """Hold back `session_end` for plugins unloaded meanwhile, then end them in order.
 
-        Capabilities are bound once per agent run, so a plugin unloaded mid-turn may still have
-        tools, hooks, or transports in use. Its teardown runs once the run is over, even if it was
-        cancelled. Everything else the plugin declared is gone at once.
+        A running agent run still uses the capabilities it bound, and a running handler (`handler=True`) still
+        uses its plugin, so a plugin unloaded meanwhile ends once the last holder is done, even if it was
+        cancelled. Everything else the plugin declared is gone at once. `close` stops waiting for handlers.
         """
-        self._retired = []
+        if handler:
+            self._handlers += 1
+        else:
+            self._holds += 1
         try:
             yield
         finally:
-            retired, self._retired = self._retired, None
-            with CancelScope(shield=True):
-                for name, loaded, reason in retired:
-                    await self.end(name, loaded, reason=reason)
+            if handler:
+                self._handlers -= 1
+            else:
+                self._holds -= 1
+            if not self._held():
+                retired, self._retired = self._retired, []
+                with CancelScope(shield=True):
+                    for name, loaded, reason in retired:
+                        await self.end(name, loaded, reason=reason)
+
+    @asynccontextmanager
+    async def turn(self) -> AsyncGenerator[None]:
+        """Hold back `session_end` for plugins unloaded while a turn runs; see `hold`."""
+        self._turning = True
+        try:
+            async with self.hold():
+                yield
+        finally:
+            self._turning = False
 
     def _drop(self, entry: PluginEntry[DepsT]) -> None:
         if entry.loaded is not None:
@@ -954,8 +980,10 @@ class SessionPlugins(Generic[DepsT]):
     async def close(self, reason: SessionEndReason) -> None:
         """Unload every plugin, last loaded first, as the session ends; process-scoped ones only leave it.
 
-        Once no live session remains, the process-scoped plugins end too.
+        Once no live session remains, the process-scoped plugins end too. A running turn still holds
+        their end back, but a handler that outlived the wait for it does not keep every other plugin from ending.
         """
+        self._closing = True
         for name in reversed(list(self._loaded)):
             if self._is_shared(name):
                 self.detach(name, self._loaded[name])
