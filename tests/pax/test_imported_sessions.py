@@ -23,6 +23,7 @@ from rich.console import Console
 from termflow.ansi.utils import ANSI_ESCAPE_RE
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
+from typing_extensions import TypeIs
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
@@ -342,13 +343,15 @@ def parts(messages: Sequence[ModelMessage]) -> list[tuple[str, list[str]]]:
     return [(type(m).__name__, [type(p).__name__ for p in m.parts]) for m in messages]
 
 
+def _is_import_request_part(part: ModelRequestPart | ModelResponsePart) -> TypeIs[ModelRequestPart]:
+    """Whether `part` is a request part an import can add: imported context is always one of these."""
+    return isinstance(part, ImportNotePart | ImportedPart | UserPromptPart)
+
+
 def context(part: ModelRequestPart | ModelResponsePart) -> tuple[str, str]:
     """The kind and text of imported context, whether a part from `imported_parts` or the metadata form."""
-    # Every imported context is one of these, which narrows out the response parts.
-    assert isinstance(part, ImportNotePart | ImportedPart | UserPromptPart)
-    request_part: ModelRequestPart = part
-    assert is_imported_context(request_part)
-    kind = imported_kind(request_part)
+    assert _is_import_request_part(part) and is_imported_context(part)
+    kind = imported_kind(part)
     assert kind is not None
     if isinstance(part, CapabilityPart):
         content = part.model_content()
