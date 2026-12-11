@@ -467,9 +467,21 @@ def test_theme_slots_match_the_terminal() -> None:
     assert constants['DIFF_TINT'] == terminal_theme._DIFF_TINT  # pyright: ignore[reportPrivateUsage]
 
 
-def test_a_failed_turn(make_web: 'MakeWeb') -> None:
+@pytest.mark.parametrize(
+    ('raised', 'shown'),
+    [
+        ('model unavailable', 'model unavailable'),
+        (
+            "Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'",
+            "Client failed to connect: Illegal header value '[redacted]'",
+        ),
+    ],
+)
+def test_a_failed_turn(make_web: 'MakeWeb', raised: str, shown: str) -> None:
+    """The error reaches the page, with a header value the transport rejected and echoed redacted."""
+
     async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('model unavailable')
+        raise RuntimeError(raised)
         yield  # pragma: no cover
 
     web_ = make_web(Agent(FunctionModel(stream_function=fail), deps_type=type(None)))
@@ -480,7 +492,7 @@ def test_a_failed_turn(make_web: 'MakeWeb') -> None:
         running = web_.run()
         web_.post('/api/input', {'text': 'try'})
         end = receive_until(socket, TurnEnded)[1]
-        assert (end.outcome, end.error, end.usage) == ('failed', 'model unavailable', None)
+        assert (end.outcome, end.error, end.usage) == ('failed', shown, None)
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 

@@ -1,6 +1,5 @@
 """Steering the running turn from the browser, and the queue of input waiting for it, kept in step with the prompt."""
 
-from collections.abc import AsyncIterator
 from io import StringIO
 from pathlib import Path
 
@@ -10,8 +9,6 @@ from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import ModelMessage, ModelResponse
-from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
@@ -30,7 +27,6 @@ from pydantic_ai_pax.plugins import PluginHost, QueuedInput
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.image_codec import decode_images
 from pydantic_ai_pax.runtime.session_runtime import Inbox, SessionRuntime, create_shell
-from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_compaction import make_plugin
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_web import HEADER, TOKEN, WIRE, MakeWeb, encoded, make_web, png, receive_until
@@ -477,24 +473,3 @@ async def test_the_former_inbox_still_reads_input_in_order() -> None:
         await anyio.wait_all_tasks_blocked()  # `read` is now waiting on an empty inbox
         inbox.put('later')
     assert received == ['later']
-
-
-def test_a_failed_turn_shows_a_rejected_header_value_redacted(make_web: MakeWeb) -> None:
-    """A turn that fails with a transport's header rejection reaches the browser without the echoed value."""
-
-    def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        raise RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
-
-    async def reject_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
-        yield ''
-
-    web_ = make_web(Agent(FunctionModel(reject, stream_function=reject_stream), deps_type=type(None)))
-    with web_.client.websocket_connect(f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers=ORIGIN) as socket:
-        socket.receive_text()
-        running = web_.run()
-        web_.post('/api/input', {'text': 'go'})
-        _, ended = receive_until(socket, TurnEnded)
-        assert ended.error == "Client failed to connect: Illegal header value '[redacted]'"
-        web_.post('/api/input', {'text': '/exit'})
-        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
