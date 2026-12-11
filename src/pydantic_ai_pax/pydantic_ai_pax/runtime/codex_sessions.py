@@ -56,7 +56,7 @@ from pydantic_ai_pax.runtime.imported_history import (
     timestamp,
     title_text,
 )
-from pydantic_ai_pax.runtime.imported_parts import CODEX, CodexContextPart, codex_part
+from pydantic_ai_pax.runtime.imported_parts import CODEX, CodexContextPart, codex_part, import_note
 
 PROVIDER = 'openai-codex'
 """Codex's model provider, signed in with a ChatGPT subscription, which can read what Codex's models encrypted."""
@@ -460,7 +460,7 @@ def _compacted(history: HistoryBuilder, payload: JsonObject, *, at: datetime, mo
     ]
     # Without an encrypted summary, Codex compacted the history itself, its summary a readable message.
     note = _COMPACTED if sealed else _COMPACTED_LOCALLY
-    history.request(codex_part(note, kind='compaction', role='', at=at), at=at)
+    history.request(import_note(note, moment='compaction', at=at), at=at)
     for item in sealed:
         # A boundary for the provider that can read it, which sends nothing before it; others skip it.
         part = CompactionPart(

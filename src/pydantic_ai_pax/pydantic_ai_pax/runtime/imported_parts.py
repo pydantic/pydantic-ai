@@ -329,11 +329,11 @@ def codex_part(content: str, files: Sequence[UserContent] = (), *, kind: str, ro
 
 @dataclass(kw_only=True)
 class ImportNotePart(InstructionCapabilityPart, namespace='pax', name='import_note'):
-    """Pax's note at the start or the end of an imported conversation, on the change of harness."""
+    """Pax's note on the change of harness at the start or the end of an imported conversation, or on a compaction in it."""
 
-    moment: Literal['start', 'end']
+    moment: Literal['start', 'end', 'compaction']
 
 
-def import_note(content: str, *, moment: Literal['start', 'end'], at: datetime) -> ImportNotePart:
+def import_note(content: str, *, moment: Literal['start', 'end', 'compaction'], at: datetime) -> ImportNotePart:
     """`content` as Pax's own words, from the application: the session ID in it is not text anyone else wrote."""
     return ImportNotePart(content=OperatorText(content), source=OperatorSource(), moment=moment, timestamp=at)

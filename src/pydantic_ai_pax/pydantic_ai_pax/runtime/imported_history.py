@@ -253,10 +253,11 @@ def is_imported_context(part: ModelRequestPart) -> bool:
 def imported_kind(part: ModelRequestPart) -> str | None:
     """What the import's context is, such as an attachment type, or `None` for any other part.
 
-    `import_start` and `import_end` are Pax's notes on the change of harness.
+    `import_start` and `import_end` are Pax's notes on the change of harness, and `compaction` its note on
+    where the other harness compacted the history.
     """
     if isinstance(part, ImportNotePart):
-        return f'import_{part.moment}'
+        return part.moment if part.moment == 'compaction' else f'import_{part.moment}'
     if isinstance(part, ImportedPart):
         # The harness's own name for it where it gave one, else what its class stands for, such as `command`.
         return part.type or part.kind.rpartition('.')[2]

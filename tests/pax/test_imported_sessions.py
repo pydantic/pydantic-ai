@@ -1103,7 +1103,7 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         ('ModelResponse', ['TextPart']),
         ('ModelRequest', ['CompactionPart', 'UserPromptPart']),
         ('ModelResponse', ['TextPart']),
-        ('ModelRequest', ['CodexContextPart']),
+        ('ModelRequest', ['ImportNotePart']),
         ('ModelResponse', ['CompactionPart']),
         # A prompt the user typed that compaction kept stays theirs; Codex's own context stays data.
         (
@@ -1112,7 +1112,7 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         ),
         ('ModelResponse', ['TextPart']),
         # The summary comes ahead of the messages Codex kept, which every model continues from.
-        ('ModelRequest', ['CodexContextPart', 'CompactionPart', 'CodexContextPart', 'UserPromptPart']),
+        ('ModelRequest', ['ImportNotePart', 'CompactionPart', 'CodexContextPart', 'UserPromptPart']),
         ('ModelResponse', ['ToolCallPart']),
         ('ModelRequest', ['ToolReturnPart', 'ImportNotePart']),
     ]
@@ -2533,8 +2533,9 @@ def test_codex_agent_messages_and_compaction_notes_become_data_parts(tmp_path: P
     _, message, note, _ = flat(codex_sessions.messages(path))
     assert type(message) is CodexAgentNotificationPart and imported_kind(message) == 'agent_message:message'
     assert message.model_content() == 'Message Type: MESSAGE\nPayload:\nHello'
-    assert type(note) is CodexContextPart and imported_kind(note) == 'compaction'
-    assert note.source == ImportedSource('Codex')
+    assert type(note) is ImportNotePart and imported_kind(note) == 'compaction'
+    assert note.source == OperatorSource() and note.moment == 'compaction'
+    assert note.content.startswith('Codex compacted the conversation above at this point')
 
 
 def test_import_notes_are_the_application_s_own_instructions(tmp_path: Path) -> None:
