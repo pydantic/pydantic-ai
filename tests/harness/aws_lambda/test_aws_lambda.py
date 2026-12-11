@@ -7,8 +7,9 @@ import gc
 import re
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
 from typing import Any, assert_type
 
 import pytest
@@ -53,6 +54,8 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelMessage,
     ModelResponse,
+    ModelResponseOrigin,
+    PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturn,
@@ -171,6 +174,26 @@ class TestDurableRun:
             run_durable(lambda: agent.run('go'), context=ctx)
 
         assert [op.status for op in ctx.failed] == ['failed']
+
+    def test_in_flight_is_refused_in_handler_level_code(self) -> None:
+        """Lambda identifies each step by the order it starts in, so no work can run alongside the run."""
+        errors: list[str] = []
+
+        class StartsWork(AbstractCapability[None]):
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                with pytest.raises(UserError) as exc_info:
+                    _ = ctx.in_flight
+                errors.append(str(exc_info.value))
+
+        agent = Agent(TestModel(), name='a', deps_type=type(None), capabilities=[StartsWork(), AWSLambdaDurability()])
+
+        run_durable(lambda: agent.run('go'), context=FakeDurableContext())
+
+        assert errors == snapshot(
+            [
+                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            ]
+        )
 
 
 class TestDurableAgentHandler:
@@ -737,6 +760,14 @@ def act() -> str:
 
 
 class TestBinding:
+    def test_engine_spec_declares_how_handler_code_runs(self) -> None:
+        """Handler code replays against its checkpoints on an ordinary loop.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = AWSLambdaDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+
     def test_binding_does_not_mutate_the_template_capability(self) -> None:
         capability = AWSLambdaDurability()
 
@@ -791,6 +822,45 @@ class TestEventStreamHandler:
         assert 'a__model.request_stream' in ctx.step_names
         assert 'a__event_stream_handler' in ctx.step_names
         assert seen
+
+    def test_retried_model_step_supersedes_the_partial_response(self) -> None:
+        class RetryingContext(FakeDurableContext):
+            def step(
+                self, func: Callable[[Any], Any], name: str | None = None, config: StepConfig | None = None
+            ) -> Any:
+                def run(step_context: object) -> Any:
+                    try:
+                        return func(step_context)
+                    except ConnectionError:
+                        return func(SimpleNamespace(attempt=2))
+
+                return super().step(run, name, config)
+
+        origins: list[ModelResponseOrigin] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if not origins:
+                yield 'Hel'
+                raise ConnectionError('stream interrupted')
+            yield 'Hello'
+
+        async def collect(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in events:
+                if isinstance(event, PartStartEvent):
+                    assert event.origin is not None
+                    origins.append(event.origin)
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            name='retried_stream',
+            deps_type=type(None),
+            capabilities=[AWSLambdaDurability(event_stream_handler=collect)],
+        )
+        assert run_durable(lambda: agent.run('hi'), context=RetryingContext()).output == 'Hello'
+        first, second = origins
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
 
     @staticmethod
     def _fallback_agent(*, fail_after_output: bool, answered: list[str]) -> Agent[object, str]:
@@ -2073,3 +2143,65 @@ class TestDurableSleep:
         assert len(contexts) == 1
         tool_steps = ['a__function_toolset__<agent>.call_tool:act'] if checkpointed else []
         assert contexts[0].step_names == ['a__model.request', *tool_steps, 'a__model.request']
+
+
+class TestExecutionAttempt:
+    """A model step the SDK runs again reports the SDK's attempt as its events' `execution_attempt`.
+
+    The fake context stands in for the SDK, so there is no provider traffic to record: a `FunctionModel` fails its
+    stream on purpose, the one thing that makes the SDK run the step again.
+    """
+
+    @staticmethod
+    def _run(step_attempts: list[int | None], *, retry: bool) -> list[ModelResponseOrigin | None]:
+        calls = 0
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 1 and retry:
+                yield 'Hel'
+                raise RuntimeError('connection lost')
+            yield 'Hello'
+
+        origins: list[ModelResponseOrigin | None] = []
+
+        async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in events:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            name='a',
+            capabilities=[AWSLambdaDurability(event_stream_handler=handler)],
+        )
+
+        class RetryingContext(FakeDurableContext):
+            """Runs a failed model step again as the SDK's retry does, with the next attempt."""
+
+            def step(self, func, name=None, config=None):  # type: ignore[no-untyped-def]
+                self.step_attempt = step_attempts[0]
+                try:
+                    return super().step(func, name=name, config=config)
+                except RuntimeError:
+                    self.step_attempt = step_attempts[1]
+                    return super().step(func, name=name, config=config)
+
+        run_durable(lambda: agent.run('go'), context=RetryingContext())
+        return origins
+
+    def test_retried_step_streams_a_later_execution(self) -> None:
+        first, second = self._run([1, 2], retry=True)
+
+        assert first is not None and second is not None
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    def test_step_context_without_an_attempt_is_the_first_execution(self) -> None:
+        """An SDK whose step context has no `attempt` can't report one."""
+        [origin] = self._run([None, None], retry=False)
+
+        assert origin is not None
+        assert origin.execution_attempt == 1

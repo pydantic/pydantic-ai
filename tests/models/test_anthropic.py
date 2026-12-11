@@ -10,6 +10,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2471,6 +2472,99 @@ async def test_anthropic_keeps_top_p_set_together_with_temperature_where_accepte
     assert get_mock_chat_completion_kwargs(mock_client)[0]['extra_body'] == {'temperature': 0.5, 'top_p': 0.9}
 
 
+@pytest.mark.parametrize(
+    'thinking',
+    [
+        pytest.param({'type': 'enabled', 'budget_tokens': 2048}, id='enabled'),
+        pytest.param({'type': 'adaptive'}, id='adaptive'),
+    ],
+)
+async def test_anthropic_extra_body_thinking_drops_the_sampling_settings_it_rejects(
+    allow_model_requests: None, thinking: dict[str, object]
+):
+    """Thinking turned on through `extra_body` drops the sampling settings Claude rejects with it, as `thinking=True` does.
+
+    The SDK merges `extra_body` into the request body, so its `thinking` turns thinking on all the same.
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run(
+        'What is 2+2?',
+        model_settings=ModelSettings(temperature=0.5, top_p=0.9, top_k=40, extra_body={'thinking': thinking}),
+    )
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert not {'temperature', 'top_p', 'top_k'} & kwargs.keys()
+    assert kwargs['extra_body'] == {'thinking': thinking}
+
+
+async def test_anthropic_extra_body_thinking_disabled_keeps_the_sampling_settings(allow_model_requests: None):
+    """Thinking disabled through `extra_body` wins over `thinking=True` on the wire, so nothing is dropped for it.
+
+    A mock, since the claim is which of two disagreeing thinking settings the drop follows, and the API accepts
+    the request with or without `temperature` here, so a recording can't tell the two apart.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run(
+        'What is 2+2?',
+        model_settings=ModelSettings(thinking=True, temperature=0.5, extra_body={'thinking': {'type': 'disabled'}}),
+    )
+
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['extra_body'] == {
+        'temperature': 0.5,
+        'thinking': {'type': 'disabled'},
+    }
+
+
+async def test_anthropic_thinking_drops_the_extra_body_sampling_settings_it_rejects(allow_model_requests: None):
+    """With thinking, a `temperature` set in `extra_body` is dropped from it, as a top-level one is.
+
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(thinking=True, extra_body={'temperature': 0.5}))
+
+    assert 'temperature' not in get_mock_chat_completion_kwargs(mock_client)[0]['extra_body']
+
+
+@pytest.mark.parametrize(
+    'extra_body',
+    [
+        pytest.param({'top_p': 0.9}, id='dict'),
+        pytest.param(MappingProxyType({'top_p': 0.9}), id='mapping'),
+    ],
+)
+async def test_anthropic_drops_extra_body_top_p_set_together_with_temperature(
+    allow_model_requests: None, extra_body: Mapping[str, object]
+):
+    """Claude Haiku 4.5 takes `temperature` or `top_p`, not both, so `top_p` is dropped from `extra_body` too.
+
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(temperature=0.5, extra_body=extra_body))
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert 'top_p' not in kwargs
+    assert kwargs['extra_body'] == {'temperature': 0.5}
+
+
 async def test_anthropic_betas_setting(allow_model_requests: None):
     """Verify anthropic_betas setting adds betas to the API request."""
     c = completion_message(
@@ -4298,12 +4392,12 @@ async def test_image_url_input_invalid_mime_type(allow_model_requests: None, ant
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl."""
+    """Test that force_download=True calls _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
             'content_type': 'image/png',
@@ -4333,12 +4427,12 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl."""
+    """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4362,12 +4456,12 @@ async def test_image_url_no_force_download() -> None:
 
 
 async def test_document_url_pdf_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (PDF)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (PDF)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'%PDF-1.4 fake pdf data',
             'content_type': 'application/pdf',
@@ -4397,12 +4491,12 @@ async def test_document_url_pdf_force_download() -> None:
 
 
 async def test_document_url_text_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (text/plain)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (text/plain)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'Sample text content',
             'content_type': 'text/plain',
@@ -4536,8 +4630,8 @@ def test_model_connection_error(allow_model_requests: None) -> None:
 async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> None:
     """A connection that breaks off mid-stream surfaces as `ModelAPIError`, not the raw `httpx2` error.
 
-    The SDK wraps transport failures in `APIConnectionError` only until the response starts, and a cassette can't
-    replay a broken-off connection, so a mock transport raises it.
+    `anthropic` >= 2.17.0 wraps a mid-stream transport failure in `APIConnectionError`, earlier versions let it through.
+    A cassette can't replay a broken-off connection, so a mock transport raises it.
     """
     events: list[dict[str, Any]] = [
         {
@@ -4574,8 +4668,10 @@ async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> 
 
     assert type(exc_info.value) is ModelConnectionError
     assert exc_info.value.phase == 'read'
-    assert exc_info.value.message == 'connection reset'
-    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    assert 'connection reset' in exc_info.value.message
+    cause = exc_info.value.__cause__
+    transport_error = cause.__cause__ if isinstance(cause, APIConnectionError) else cause
+    assert isinstance(transport_error, httpx2.ReadError)
 
 
 async def test_count_tokens_connection_error(allow_model_requests: None) -> None:
@@ -4822,7 +4918,7 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
         ),
     ]
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 
@@ -14676,7 +14772,7 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     requests = get_mock_chat_completion_kwargs(mock_client)
     for request in requests:
         assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
+            ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
         )
     # The gated tool is declared from the first turn with its schema withheld, so `tools` is
     # byte-identical across the reveal and the cached prefix survives it.
@@ -15293,6 +15389,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
             ('lookup_refund_policy', True, ''),
         ]
     )
@@ -15374,6 +15475,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 'load_capability',
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+            ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
             ),
             ('lookup_refund_policy', True, ''),
         ]
@@ -17018,18 +17124,32 @@ async def test_anthropic_compaction_round_trip(
     # The compaction block and the turns kept around it, as rendered onto the wire — the actual
     # subject of this test, which `result.output` alone doesn't pin.
     assert message_shape(request_capture.body()) == snapshot(
-        [('assistant', ['compaction', 'text']), ('user', ['text', 'text'])]
+        [('assistant', ['compaction', 'text']), ('user', ['text', 'text', 'text'])]
     )
     assert result.output
 
 
 @pytest.mark.parametrize(
-    ('provider_details', 'expected_encrypted_content'),
-    [({'encrypted_content': 'opaque-blob'}, 'opaque-blob'), (None, None)],
+    ('part', 'expected_encrypted_content'),
+    [
+        pytest.param(
+            CompactionPart(content='Summary.', encrypted_content='opaque-blob', provider_name='anthropic'),
+            'opaque-blob',
+            id='field',
+        ),
+        pytest.param(
+            CompactionPart(
+                content='Summary.', provider_name='anthropic', provider_details={'encrypted_content': 'legacy-blob'}
+            ),
+            'legacy-blob',
+            id='legacy-provider-details',
+        ),
+        pytest.param(CompactionPart(content='Summary.', provider_name='anthropic'), None, id='none'),
+    ],
 )
 async def test_anthropic_compaction_maps_encrypted_content(
     allow_model_requests: None,
-    provider_details: dict[str, Any] | None,
+    part: CompactionPart,
     expected_encrypted_content: str | None,
 ):
     """The API does not emit encrypted compaction content yet, so pin the rendered SDK parameter."""
@@ -17037,10 +17157,7 @@ async def test_anthropic_compaction_maps_encrypted_content(
     mock_client = MockAnthropic.create_mock(response)
     model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client))
     messages: list[ModelMessage] = [
-        ModelResponse(
-            parts=[CompactionPart(content='Summary.', provider_name='anthropic', provider_details=provider_details)],
-            provider_name='anthropic',
-        ),
+        ModelResponse(parts=[part], provider_name='anthropic'),
         ModelRequest.user_text_prompt('Continue'),
     ]
 
@@ -17278,6 +17395,9 @@ async def test_anthropic_compaction_in_response(allow_model_requests: None, encr
     assert len(compaction_parts) == 1
     assert compaction_parts[0].content == 'Summary of prior conversation.'
     assert compaction_parts[0].provider_name == 'anthropic'
+    assert compaction_parts[0].encrypted_content == encrypted_content
+    assert compaction_parts[0].kind == 'summary'
+    # The deprecated copy under the old key, for code that still reads it there.
     expected_provider_details = {'encrypted_content': encrypted_content} if encrypted_content is not None else None
     assert compaction_parts[0].provider_details == expected_provider_details
 
@@ -17356,11 +17476,13 @@ async def test_anthropic_compaction_streaming(allow_model_requests: None):
         [
             CompactionPart(
                 content='Updated summary of conversation.',
+                encrypted_content='opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'opaque-blob'},
             ),
             CompactionPart(
                 content='Second summary.',
+                encrypted_content='start-only-opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'start-only-opaque-blob'},
             ),

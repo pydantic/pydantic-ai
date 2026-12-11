@@ -76,7 +76,7 @@ Or if you're using the slim package, you can install it with the `prefect` optio
 pip/uv-add pydantic-ai-slim[prefect]
 ```
 
-```python {title="prefect_durability.py" test="skip"}
+```python {title="prefect_durability.py" test="skip - starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
@@ -123,7 +123,7 @@ For more information on how to use Prefect in Python applications, see their [Py
 
 Any agent can be wrapped in a [`PrefectAgent`][pydantic_ai.durable_exec.prefect.PrefectAgent] to get a durable agent variant that routes model requests, tool calls, and MCP communication through Prefect tasks:
 
-```python {title="prefect_agent.py" test="skip"}
+```python {title="prefect_agent.py" test="skip - shows the deprecated PrefectAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.prefect import PrefectAgent
 
@@ -232,7 +232,7 @@ Agent tools are automatically wrapped as Prefect tasks, which means they benefit
 
 Because a tool's recorded result can be replayed without re-running it, a tool running as a task can't load an [on-demand capability](../capabilities/on-demand.md) with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability]; see [Loading a capability from code](../capabilities/on-demand.md#loading-from-code-durable) for where to load it instead.
 
-For a [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset], including one contributed by a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability], tool discovery and each tool call run as Prefect tasks, and flow retries replay recorded discovery and tool results. When the factory is built with `per_run_step=False`, the run resolves the toolset once and each task reuses it, entering it the first time a task needs it and leaving it entered for the rest of the run. Building a toolset is not the same as connecting it — an `MCPToolset` opens nothing until it is entered — so connecting happens inside a task, where it is retried like any other task failure. The factory itself, and the `for_run` of the toolset it returns (for an [`MCPToolset`][pydantic_ai.mcp.MCPToolset], its `auth` or `headers` function), run in flow code and re-run whenever that replays, so like the capability factory below they must be deterministic given the run's `deps`: build the toolset in the factory and leave its I/O to the tasks. This is the lifecycle a non-durable run gives the toolset, so a toolset's own caching — such as [`cache_tools`][pydantic_ai.mcp.MCPToolset.cache_tools] on an `MCPToolset` the factory returns — works as it does outside a flow, instead of being discarded between tasks. A `per_run_step=True` factory is re-resolved inside each task, as it asks to be.
+For a [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset], including one contributed by a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability], tool discovery and each tool call run as Prefect tasks, and flow retries replay recorded discovery and tool results. When the factory is built with `per_run_step=False`, the run resolves the toolset once and each task reuses it, entering it the first time a task needs it and leaving it entered for the rest of the run. Building a toolset is not the same as connecting it — an `MCPToolset` opens nothing until it is entered — so connecting happens inside a task, where it is retried like any other task failure. The factory itself, and the `for_run` of the toolset it returns (for an [`MCPToolset`][pydantic_ai.mcp.MCPToolset], its `auth` or `headers` function), run in flow code and re-run whenever that replays, so like the capability factory below they must be deterministic given the run's `deps`: build the toolset in the factory and leave its I/O to the tasks. This is the lifecycle a non-durable run gives the toolset, so a toolset's own caching — such as [`cache_tools`][pydantic_ai.mcp.MCPToolset.cache_tools] on an `MCPToolset` the factory returns — works as it does outside a flow, instead of being discarded between tasks. A `per_run_step=True` factory is re-resolved inside each task, as it asks to be, with the run context of that task. If the tool it returns for a call has a different argument schema or [`kind`][pydantic_ai.tools.ToolDefinition.kind] than the one it listed, such as one that needs approval when the listed one didn't, the call raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of running the tool. What a `prepare_tools` or other wrapper changes in the listed tool doesn't count.
 
 For an [`MCPToolset`][pydantic_ai.mcp.MCPToolset], tool discovery and each tool call run as Prefect
 tasks, and the server is connected inside the first task that needs it rather than in flow code, so a
@@ -246,7 +246,7 @@ A tool with an [`args_validator`](../tools-advanced.md#args-validator) gets a `V
 
 A default [`TaskConfig`][pydantic_ai.durable_exec.prefect.TaskConfig] for all tools can be passed as `tool_task_config` to the [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] constructor. Per-tool config lives on the tool's [`metadata`][pydantic_ai.toolsets.FunctionToolset.tool] field — `PrefectDurability` looks for a `'prefect'` key. You can set the metadata directly on the tool definition, or apply it across a selection of tools via the [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata] capability. See the [capabilities documentation][pydantic_ai.capabilities.SetToolMetadata] for the full selector vocabulary.
 
-```python {title="prefect_per_tool_config.py" test="skip"}
+```python {title="prefect_per_tool_config.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
@@ -304,7 +304,7 @@ A durability `event_stream_handler=` and a separately registered `ProcessEventSt
 
 A per-run handler passed to `Agent.run(event_stream_handler=...)` also runs flow-side against replayed model events.
 
-A tool call's task and a capability's [`durable_operation`][pydantic_ai.capabilities.durable_operation] carry what they emit with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] — including a [capability event](../capabilities/overview.md#capability-events) emitted by a capability's own tool — and enqueue with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] in their recorded result. The flow queues those messages when the task returns. An event is still delivered live while the task runs, and a flow retry or cache hit, which replays the recorded result without re-running the task, emits the recorded events again, before the tool's result event, and queues the messages again. A crash after a live emit but before the task's result is recorded runs the task again, so that event can be delivered twice. Other tasks don't carry them: inside an `event_stream_handler`'s task, a task you open yourself, or a tool task of the deprecated `PrefectAgent`, `ctx.enqueue()` raises a [`UserError`][pydantic_ai.exceptions.UserError], as a replay would drop the message, and an emitted event is delivered when the task actually runs and *not* re-emitted on replay, like a log line. Capability listeners registered with [`@on_event`][pydantic_ai.capabilities.on_event] run in flow code rather than in a task, so they re-run on a flow retry and must be deterministic; keep I/O in a durability `event_stream_handler=`, which runs in its own task.
+A tool call's task and a capability's [`durable_operation`][pydantic_ai.capabilities.durable_operation] carry what they emit with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] — including a [capability event](../capabilities/overview.md#capability-events) emitted by a capability's own tool — and enqueue with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] in their recorded result. The flow queues those messages when the task returns. An event is still delivered live while the task runs, and a flow retry or cache hit, which replays the recorded result without re-running the task, emits the recorded events again, before the tool's result event, and queues the messages again. A crash after a live emit but before the task's result is recorded runs the task again, so that event can be delivered twice. Other tasks don't carry them: inside an `event_stream_handler`'s task, a task you open yourself, or a tool task of the deprecated `PrefectAgent`, `ctx.enqueue()` raises a [`UserError`][pydantic_ai.exceptions.UserError], as a replay would drop the message, and an emitted event is delivered when the task actually runs and *not* re-emitted on replay, like a log line. Capability listeners registered with [`@on_event`][pydantic_ai.capabilities.on_event] run in flow code rather than in a task, so they re-run on a flow retry and must be deterministic; keep I/O in a durability `event_stream_handler=`, which runs in its own task. [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] works in flow code, such as a capability hook, and raises a [`UserError`][pydantic_ai.exceptions.UserError] inside a task. Prefect doesn't record when that work finishes relative to its tasks, so a replay can make the run's wait for `'drain'` work end at a different point: use `'cancel'` work, or run work that must finish first in the tool call itself. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 
 Because the model stream is consumed inside the task, cancelling it from the flow side (e.g. with [`AgentStream.cancel()`][pydantic_ai.result.AgentStream.cancel]) is not available across the durable boundary.
 
@@ -355,7 +355,7 @@ Available `TaskConfig` options:
 
 Example:
 
-```python {title="prefect_durability_task_config.py" test="skip"}
+```python {title="prefect_durability_task_config.py" test="skip - runs a Prefect flow, which starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
@@ -462,6 +462,9 @@ Prefect 3.0 provides built-in caching and transactional semantics. A task whose 
 !!! warning "Binary cache keys changed"
     Task keys now hash `bytes` and `bytearray` values that aren't valid UTF-8, such as an image in the message history, by value. A task whose inputs hold such a value directly, as a dict value, or in a list, tuple or dataclass misses once after upgrading and runs again, as does one whose dependencies, `metadata`, `validation_context` or tool definition hold it in a Pydantic model that Prefect can't hash, for example because it also holds a lock. Ordinary dictionary keys starting with `__pydantic_ai_binary__` are escaped to keep those inputs distinct from the internal binary encoding; tasks with such keys also miss once, even if their values are only text. Let in-flight flows with either kind of affected input finish before upgrading. Other tasks with only text or UTF-8 bytes keep their keys. No manual cache deletion is required.
 
+!!! warning "Model request cache keys after a server-side compaction changed"
+    A model request task whose history holds a [compaction the provider did on its side](../capabilities/compaction.md#provider-native-compaction) is now given only the history from the compaction on, and keys on that. Such a task misses once after upgrading and sends its request again. Let in-flight flows that compact this way finish before upgrading. Other model request tasks keep their keys. No manual cache deletion is required.
+
 !!! warning "`Tool` instance cache keys changed"
     A [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] now applies its `strict`, `include_return_schema`, `sequential=True` and `defer_loading=True` to the [`Tool`][pydantic_ai.tools.Tool] instances it holds, and model request and tool call tasks key on the tool definitions those values are part of. A flow retried across the upgrade re-executes the model requests and tool calls of runs holding such a tool, which can repeat their external effects, and under `defer_loading=True` the retried run hides those tools until tool search reveals them. Let in-flight flows holding such tools finish before upgrading. No manual cache deletion is required.
 
@@ -497,7 +500,7 @@ For more information about Prefect monitoring, see the [Prefect documentation](h
 
 To deploy and schedule a Prefect-durable agent, wrap it in a Prefect flow and use the flow's [`serve()`](https://docs.prefect.io/v3/how-to-guides/deployments/create-deployments#create-a-deployment-with-serve) or [`deploy()`](https://docs.prefect.io/v3/how-to-guides/deployments/deploy-via-python) methods:
 
-```python {title="serve_agent.py" test="skip"}
+```python {title="serve_agent.py" test="skip - serves a Prefect deployment, which runs until stopped"}
 from prefect import flow
 
 from pydantic_ai import Agent

@@ -797,6 +797,20 @@ class TestErrorsAndFilesystem:
         with pytest.raises(WorkspaceError, match=r"^Could not resolve '/x': realpath: boom$"):
             await backend.realpath('/x')
 
+    @pytest.mark.parametrize('terminator', ['\n', '\r\n'])
+    async def test_realpath_keeps_trailing_whitespace_in_a_name(
+        self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch, terminator: str
+    ) -> None:
+        backend = await started()
+        sandbox = fake_daytona.sandboxes[0]
+
+        async def resolved(command: str, cwd: str | None = None, timeout: int | None = None) -> SimpleNamespace:
+            assert command == "realpath -m -- '/workspace/drop '"
+            return SimpleNamespace(result=f'/workspace/drop {terminator}', exit_code=0)
+
+        monkeypatch.setattr(sandbox.process, 'exec', resolved)
+        assert await backend.realpath('/workspace/drop ') == '/workspace/drop '
+
     async def test_a_realpath_request_failure_propagates(
         self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
     ) -> None:

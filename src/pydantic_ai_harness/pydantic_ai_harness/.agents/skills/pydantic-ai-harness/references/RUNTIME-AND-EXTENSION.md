@@ -143,9 +143,10 @@ asyncio.run(main())
 
 Key parameters: `store` (default `InMemoryStepStore()`), `agent_name` (prefix for the derived run id),
 `run_id` (explicit, single-use), `parent_run_id` (auto-filled when a tool of one persisted agent runs
-another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the prompt
-and the model's proposed tool calls before execution, so a first-request failure or a kill mid-tool-cycle
-keeps them).
+another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the initial
+prompt, any later request whose history changed after the preceding `CallToolsNode` save, and the model's
+response before tool execution). Regardless of `capture_frontier`, a snapshot whose state and messages
+match the last save is skipped (neither re-saved nor re-announced via `SnapshotSavedEvent`).
 
 Stores, all in `pydantic_ai_harness.step_persistence`, all async, all accepting
 `max_snapshots_per_run=None` (unbounded by default):
@@ -465,8 +466,10 @@ Gotchas:
   `UserError`.
 - The agent needs a `name` (or `name=`), and every function, MCP, or dynamic toolset needs a unique
   `id`. Both are part of every step name, so renaming either makes in-flight tasks re-run those steps.
-- Tool return values are stored as JSON. `ModelRetry`, `ToolFailed`, `CallDeferred`, and
-  `ApprovalRequired` are not checkpointed, and `DynamicToolset`s are not wrapped, so that work re-runs.
+- Tool return values are stored as JSON. A tool call that ends in `ModelRetry`, `ToolFailed`,
+  `CallDeferred`, or `ApprovalRequired` is checkpointed too, so a replay serves that outcome. Only a
+  call whose `ToolReturn.content` holds items that aren't `UserContent`, and tools from a
+  `DynamicToolset`, are not checkpointed and re-run.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
@@ -604,6 +607,43 @@ code before it runs, add `ToolGuardrail(guard=lambda call: GuardrailResult.appro
 tools=['author_capability'])` with `output_type=[str, DeferredToolRequests]`. `guidance=''` drops the
 built-in system-prompt guidance. `CapabilityCreation` is not spec-serializable.
 
+## DynamicOutput
+
+Requires the `dynamic-output` extra (`uv add "pydantic-ai-harness[dynamic-output]"`). Gives the model
+`author_output_schema(name, json_schema)`, `list_output_schemas()`, and `deactivate_output_schema(name)`.
+Drafts are lint-checked (valid JSON Schema, root `type: 'object'`, no external `$ref`/`$dynamicRef`
+or extension keywords), compiled into a Pydantic v2 `BaseModel`, verified against an AST allowlist,
+saved to `<directory>/<name>.v<version>.py`, indexed in `manifest.json`, and activated immediately in
+the same run when the agent carries `dynamic_output.placeholder_output_type()` (`ToolOutput[BaseModel]`):
+
+```python {test="skip"}
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import DynamicOutput
+
+dynamic_output = DynamicOutput(directory=Path('.output_models'))
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), dynamic_output],
+    output_type=[str, dynamic_output.placeholder_output_type()],
+)
+```
+
+Gotchas: layers on tool output mode only via `dynamic_output.placeholder_output_type()` (`NativeOutput` and
+`PromptedOutput` have no output tools). Only that instance's placeholder slot is hidden while inactive or
+rewritten to the active model's `snake_case` schema; other output types stay untouched, runs are isolated from
+each other so concurrent runs over one directory do not overwrite each other's in-flight output slot, validation
+errors surface as normal output retries, and other capabilities' output hooks still run. Re-authoring under the
+same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up on the next
+load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
+`await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
+each selected `.py` module (and its symlink target) `'operator'` authority (loading via
+`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
+
 ## Harness capabilities in agent specs
 
 Core resolves spec capability names from a closed built-in registry. A harness class loads only when
@@ -630,10 +670,10 @@ agent = Agent.from_spec(spec, custom_capability_types=[Planning, StepPersistence
 `pydantic-ai-slim[spec]` for YAML). Capability entries take the forms `Name`, `{Name: positional_arg}`,
 or `{Name: {kwargs}}`, and each class's `from_spec` builds the instance. Opted out (they hold callables
 or live agents, and raise `ValueError` if listed): `AWSLambdaDurability`, `AbsurdDurability`,
-`PGTaskDurability`, `CapabilityCreation`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
+`PGTaskDurability`, `CapabilityCreation`, `DynamicOutput`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
 `SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. A spec can set `AskUser`'s
 `answerer`, and with it `timeout`, only to `null`, which pauses the run for the host's answer; an
-`AskUser` with an answerer callable is passed in code. `CompactOnRequest`, `DeduplicateFileReads`,
+`AskUser` with an answerer callable is passed in code. `DeduplicateFileReads`,
 `FallbackCompaction` and `TieredCompaction` have spec names too, but each requires strategies or a
 `file_key` callable that JSON cannot express, so the spec schema leaves them out and they are
 Python-only. Pass those instances with the
@@ -700,9 +740,10 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent through this adapter, each session rooted at the folder the client opens and every file write and
-command sent to the client for approval.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax through
+this adapter with each session rooted at the folder the client opens. User plugins load by default
+(`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells go to the
+client for approval, while other plugin tools run without a prompt.
 
 ## GitHub Agentic Workflows
 

@@ -49,7 +49,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles import ModelProfile, ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from tests.cassette_utils import CassetteContext
@@ -83,7 +83,7 @@ with try_import() as groq_available:
     from pydantic_ai.providers.groq import GroqProvider
 
 with try_import() as mistral_available:
-    from mistralai.client.models import AssistantMessage, TextChunk, ToolMessage, UserMessage
+    from mistralai.client.models import TextChunk, ToolMessage, UserMessage
 
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.mistral import MistralProvider
@@ -320,7 +320,7 @@ MODEL_CONFIGS: dict[ProviderName, tuple[str, Any]] = {
     'google_vertex': ('gemini-3-flash-preview', google_available),
     'openai_chat': ('gpt-5-mini', openai_available),
     'openai_responses': ('gpt-5-mini', openai_available),
-    'groq': ('meta-llama/llama-4-maverick-17b-128e-instruct', groq_available),
+    'groq': ('qwen/qwen3.8-27b', groq_available),
     'mistral': ('mistral-medium-latest', mistral_available),
     'xai': ('grok-4-1-fast-non-reasoning', xai_available),
 }
@@ -332,34 +332,36 @@ def create_model(
     bedrock_provider: Any = None,
     xai_provider: Any = None,
     vertex_provider: Any = None,
+    profile: ModelProfileSpec | None = None,
+    model_name: str | None = None,
 ) -> Model:
-    model_name = MODEL_CONFIGS[provider][0]
+    model_name = model_name or MODEL_CONFIGS[provider][0]
     if provider == 'anthropic':
-        return AnthropicModel(model_name, provider=AnthropicProvider(api_key=api_keys['anthropic']))
+        return AnthropicModel(model_name, provider=AnthropicProvider(api_key=api_keys['anthropic']), profile=profile)
     elif provider in ('bedrock_nova', 'bedrock_claude'):
         assert bedrock_provider is not None
-        return BedrockConverseModel(model_name, provider=bedrock_provider)
+        return BedrockConverseModel(model_name, provider=bedrock_provider, profile=profile)
     elif provider in ('google_2_5', 'google_gemini3'):
-        return GoogleModel(model_name, provider=GoogleProvider(api_key=api_keys['google']))
+        return GoogleModel(model_name, provider=GoogleProvider(api_key=api_keys['google']), profile=profile)
     elif provider == 'google_interactions':
-        return GoogleInteractionsModel(model_name, provider=GoogleProvider(api_key=api_keys['google']))
+        return GoogleInteractionsModel(model_name, provider=GoogleProvider(api_key=api_keys['google']), profile=profile)
     elif provider == 'google_vertex_interactions':
         assert vertex_provider is not None
-        return GoogleInteractionsModel(model_name, provider=vertex_provider)
-    elif provider == 'google_vertex':  # pragma: no cover
+        return GoogleInteractionsModel(model_name, provider=vertex_provider, profile=profile)
+    elif provider == 'google_vertex':
         assert vertex_provider is not None
-        return GoogleModel(model_name, provider=vertex_provider)
+        return GoogleModel(model_name, provider=vertex_provider, profile=profile)
     elif provider == 'openai_chat':
-        return OpenAIChatModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']))
+        return OpenAIChatModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']), profile=profile)
     elif provider == 'openai_responses':
-        return OpenAIResponsesModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']))
+        return OpenAIResponsesModel(model_name, provider=OpenAIProvider(api_key=api_keys['openai']), profile=profile)
     elif provider == 'groq':
-        return GroqModel(model_name, provider=GroqProvider(api_key=api_keys['groq']))
+        return GroqModel(model_name, provider=GroqProvider(api_key=api_keys['groq']), profile=profile)
     elif provider == 'mistral':
-        return MistralModel(model_name, provider=MistralProvider(api_key=api_keys['mistral']))
+        return MistralModel(model_name, provider=MistralProvider(api_key=api_keys['mistral']), profile=profile)
     elif provider == 'xai':
         assert xai_provider is not None
-        return XaiModel(model_name, provider=xai_provider)
+        return XaiModel(model_name, provider=xai_provider, profile=profile)
     else:
         assert_never(provider)
 
@@ -973,7 +975,7 @@ async def test_non_pdf_document_url_mistral() -> None:
         ),
     ]
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': file_text, 'data_type': 'text/plain'}
         mapped = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
 
@@ -983,7 +985,6 @@ async def test_non_pdf_document_url_mistral() -> None:
     assert mapped == snapshot(
         [
             ToolMessage(content='See file fb8964.', tool_call_id='call1'),
-            AssistantMessage(content=[TextChunk(text='OK')]),
             UserMessage(
                 content=[
                     TextChunk(text='<pyai:tool_result tool_name="get_file" tool_call_id="call1" file_id="fb8964">'),
@@ -1447,7 +1448,6 @@ TOOL_MEDIA_WIRE_CASES: list[ToolMediaWireCase] = [
                 },
                 {'content': '["Here it is:","See file photo."]', 'role': 'tool', 'tool_call_id': 'photo1'},
                 {'content': '["Here it is:","See file photo."]', 'role': 'tool', 'tool_call_id': 'photo2'},
-                {'role': 'assistant', 'content': [{'text': 'OK', 'type': 'text'}], 'prefix': False},
                 {
                     'content': [
                         {
@@ -1810,15 +1810,13 @@ async def test_google_framed_media_precedes_tool_return_content() -> None:
     )
 
 
-SPILLING_PROVIDERS = [pytest.param(name, id=name) for name in ('openai_chat', 'mistral', 'xai', 'google_2_5')]
+SPILLING_PROVIDERS = [pytest.param(name, id=name) for name in ('openai_chat', 'groq', 'mistral', 'xai', 'google_2_5')]
 """Providers in `SUPPORT_MATRIX` whose tool result channel is text-only, so images are framed.
 
 Bedrock also frames, but only on the model families that reject media in a `toolResult`; those are
-covered by the mapper tests in `tests/models/test_bedrock.py`. Groq is absent because its recorded
-cassettes can no longer be regenerated — `MODEL_CONFIGS['groq']` now returns `model_not_found` and no
-model the test credentials reach takes image input (#7829) — and Hugging Face is absent from
-`ProviderName` entirely (#7651); both are pinned by
-`test_tool_media_is_framed_with_its_originating_call` instead.
+covered by the mapper tests in `tests/models/test_bedrock.py`. Hugging Face is absent from
+`ProviderName` entirely (#7651), so it is pinned by `test_tool_media_is_framed_with_its_originating_call`
+instead.
 """
 
 

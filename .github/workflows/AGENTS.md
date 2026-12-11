@@ -1,17 +1,15 @@
 # Naming
 
 Check names are what humans and agents refer to when they talk about CI, so they are
-descriptive rather than generic. Two reviewers perform the same role — the
-maintainer-voice standards review, driven by the repo's `AGENTS.md` and
-`agent_docs/*.md` — on different engines and different cadences:
+descriptive rather than generic. `douwebot` performs the maintainer-voice standards review,
+driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 
 | Name | Where | Runs when |
 |------|-------|-----------|
-| `CI Review` | `pydantic-ai-pr-review.md` | when a user with write access or higher **approves** the PR's current head, on applying the **`final-review` label**, or on dispatch, once `CI` has passed on that head. Never in the merge queue. Z.AI Coding Plan engine, submits formal `REQUEST_CHANGES` for verified HIGH or CRITICAL findings, `COMMENT` for incomplete coverage without those findings, and `APPROVE` after complete coverage without them. Same-repo PRs only. |
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
@@ -23,90 +21,14 @@ Cancellation keeps ordinary-label cleanup and comments that the review did not f
 
 The `douwebot:review-agent-config` label requests one review only from its first `labeled` event. The workflow checks the sender's current repository permission, the event's immutable head against the live PR head, and that the label is still present before each reviewer starts. API errors, non-`User` senders, reruns, stale heads, and removed labels deny the request. An ordinary `douwebot` event never inherits approval from the label. To retry or approve a new head, a maintainer removes and reapplies the label; do not rerun the old event. The workflow never removes this label automatically because an old run could consume a newer request.
 
-Removing the approval label cancels in-flight work on a best-effort basis; cancellation may not stop a reviewer that has already started. Both review labels share the per-PR concurrency group, so removing the approval label can also cancel an ordinary review, and reapplying it starts another workflow run that uses that shared slot.
+Removing the approval label cancels in-flight work on a best-effort basis; a cancelled Claude Code reviewer stops its session, but cancellation may not stop an OpenCode reviewer that has already started. Both review labels share the per-PR concurrency group, so removing the approval label can also cancel an ordinary review, and reapplying it starts another workflow run that uses that shared slot.
 
 Unrelated label additions and removals use unique concurrency groups so their no-op runs cannot replace queued review requests.
 
-**They are independent.** Neither reads the other's state, and the label suppresses
-nothing: `douwebot` is an on-demand deep pass on top of `CI Review`, requested when a
-PR warrants a second opinion. Do not reintroduce a gate from one onto the other — the
-previous label-as-switch design left a window in which a push got *neither* reviewer.
-
-`eligibility` skips a request made before `CI` has passed on the head. An approval is
-checked again when `CI` passes; a label or dispatch must be repeated. Nothing removes the
-`final-review` label: to retry a skipped request, remove and reapply it. A head that
-already has a `CI Review` is not reviewed again.
-An approval or `final-review` label requests a review only on a pull request into the default
-branch.
-
-`CI Review` starts on `workflow_run`, `pull_request_review`, `pull_request` (the
-`final-review` label) and `workflow_dispatch`. `workflow_run` and `workflow_dispatch`
-carry no `github.event.pull_request`, so its `eligibility` job resolves the PR, its
-current head and its refs, and every later step —
-including the agent's safe outputs — consumes those as explicit values. Anything you add
-that needs to know which PR this is must read them from `needs.eligibility.outputs`,
-never from `github.event`. For the safe outputs specifically that means frontmatter
-`target:` plus `safe-outputs.needs:` — an out-of-scope `needs.*` expression compiles
-without error and evaluates to the empty string, silently discarding the review.
-
-The `CI Review` agent job queues in the engine concurrency group that
-`shared/engine-zai.md` sets (`queue: max`), so one review runs at a time across all PRs.
-`eligibility` and `provider_health` can therefore decide hours before the model starts.
-Provider health is checked again at agent start; see [Z.AI provider health](#zai-provider-health). The pre-agent step
-`Skip a PR that closed or moved on while queued` writes a `noop` to safe outputs when the
-PR has closed or moved to a new head. The engine's gh-aw harness must exit on a pre-written
-`noop` before it starts the model. gh-aw's `claude_harness.cjs` does this
-(`hasNoopInSafeOutputs`). Any other engine harness, including
-`src/pydantic_ai_harness/gh-aw/pydantic.md`, must do the same, or every stale run
-spends a full review. The `noop` does not skip the `detection` job, which still runs
-one threat-detection pass outside the agent slot. The shim withholds `noop` from the
-`CI Review` model, so this step writes the run's only `noop`. Keep `safe-outputs.noop`
-enabled for it.
-
-`CI Review` requires a formal review from this run on the reviewed head.
-Its completion validator rejects placeholder noops and missing-data signals alone.
-After safe outputs, the [host verifier](shared/review-publication.md) checks GitHub for the exact workflow marker, run URL and head.
-A missing publication fails the workflow and marks the current PR head with its failure label.
-A host-verified closed PR or changed head needs no review and cannot alter the newer head's label.
-
-gh-aw drops its default agent group for a workflow with `pull_request*` triggers, so
-`shared/engine-zai.md` sets `engine.concurrency` for every importer: one agent run at a
+`shared/engine-refuseless.md` sets `engine.concurrency` for every importer: one agent run at a
 time per workflow. A workflow cannot override it. gh-aw allows one `engine` across a
 workflow and its imports, and strict mode rejects secrets in a workflow's own
 `engine.env`.
-
-## What confines `CI Review` to same-repo PRs
-
-Two different gates, guarding two different things. Neither is redundant, and the
-distinction is the whole point: **`roles:` gates the actor, `eligibility` gates the
-code.**
-
-**`eligibility` is what rejects forks.** It compares the event's head repository
-(`workflow_run.head_repository` or `pull_request.head.repo`) to `github.repository`, and
-then the resolved PR's `isCrossRepository` — and skips on either. That is the check to look
-at when you want to know whether fork code can reach this workflow.
-
-**`roles:` gates who may trigger it, and is not a fork filter.** It compiles to a
-`check_membership` step validating `github.actor`: the actor of the triggering CI run
-under `workflow_run`, and the reviewer or labeler under an approval or label. It does
-exclude external contributors, who have `read`.
-But a collaborator with write access can open a PR from their own fork, and that PR
-passes `roles:` — so `roles:` alone would leave fork code reaching the checkout. No
-workflow reviews a fork PR.
-
-**gh-aw's own `workflow_run` guard is not a fork filter either.** It is emitted whether
-or not `roles:` is set, and asserts the *triggering run* belongs to this repository —
-true of a fork PR, whose `pull_request` CI run is owned by the base repo. It inspects
-`workflow_run.repository`, not `head_repository`. It bounds which runs may start us,
-nothing more.
-
-All three matter because `workflow_run` puts the workflow in base-repository context
-with full access to repository secrets, and the agent job checks out contributor-authored
-code and runs default-branch scripts over it. Weaken any one of them and that checkout starts
-accepting code the remaining gates do not cover. gh-aw will not backstop you: the
-"Restore agent config folders from base branch" step is `CI Review`'s own. It runs after the
-PR-head checkout on every trigger, including `workflow_run`. Under an approval or
-label, GitHub runs the PR's own workflow file and withholds secrets from a fork PR.
 
 ## A custom job named in `if:` must also appear in the prompt
 
@@ -122,10 +44,9 @@ agent skip with it. A job skipped by `if:` reports as success, so the whole thin
 green while never having run.
 
 That is not hypothetical: the former `pydantic-ai-ui-security-review` shipped this way and its
-agent never fired once, reporting false-green on every PR (#6766). `pydantic-ai-pr-review`
-carries the prompt-body reference and a comment saying why. After changing it, check the
-recompiled lock: `activation.needs` must list the job,
-and the job itself must **not** have `needs: activation`.
+agent never fired once, reporting false-green on every PR (#6766). After changing such a gate,
+check the recompiled lock: `activation.needs` must list the job, and the job itself must
+**not** have `needs: activation`.
 
 # Privileged pull request workflows run only on same-repository branches
 
@@ -233,17 +154,18 @@ To add a package a script needs, add it to `.github/scripts/requirements.in`, re
 
 # `Protect .github` keeps external changes out of this directory
 
-`protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its
-author is trusted. Everything here executes with repository credentials, so an edit from
-outside the org is a supply-chain change rather than an ordinary code review — a
-maintainer carries legitimate ones forward in their own PR (#7024 is the case that
-prompted the guard).
+`protect-github-dir.yml` fails a PR that changes anything under `.github/`, or the root
+`SECURITY.md` or `THREAT_MODEL.md`, unless its author is trusted. Everything under `.github/`
+executes with repository credentials, so an edit from outside the org is a supply-chain change
+rather than an ordinary code review — a maintainer carries legitimate ones forward in their own PR
+(#7024 is the case that prompted the guard). The security policy and threat model get the same rule
+because they define what counts as a vulnerability and how one is reported.
 
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
 publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
 rule and also checks who pushed each change; see
-[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). It blocks only
-once the `main` ruleset lists it as a required status check; until then it is advisory. The guard
+[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). The
+`pydantic-ai-review-gates` app posts it, and the `main` ruleset requires it from that app. The guard
 job, `.github Directory Guard`, reports the author verdict early and posts the explanation, but the
 PR's own copy runs it.
 
@@ -294,19 +216,21 @@ holds for approval, `PR Review Gates` does not wake, and the `Gate:` status stay
 
 `pr-gates.yml` checks that a PR adding an API compatibility waiver has the `compatibility impact` label.
 It runs the PR's copy of `pr_gates.py` with a read-only token. The separate `pr-review-gates.yml`
-workflow runs default-branch `review_gates.py` with permission to publish commit statuses, so it
-never executes contribution code with a write token. The workflows have distinct job names because
-GitHub matches required checks by job name, even across workflows and event types.
+workflow runs default-branch `review_gates.py`, which posts commit statuses as the
+`pydantic-ai-review-gates` app, so it never executes contribution code with a write token. The
+workflows have distinct job names because GitHub matches required checks by job name, even across
+workflows and event types.
 
-`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
-one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
+`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
+`SECURITY.md` or `THREAT_MODEL.md` (`PROTECTED_ROOT_FILES`), or renames one of them away, unless its
+author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
 API; a commit's author and committer name only whoever wrote the commit. A push counts for a file only
 when it changed the file and the head still differs from the file before that push. A merge of the
 base branch that changes only other files, or a push a later push reverts, does not count. A merge
 that combines the base branch's change to a file with the pull request's own change to that file
-does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+does count. Once an account that may not change protected files pushes a change to one, the gate
 fails while the head's copy of that file differs from its content before that push: to keep the
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
@@ -315,8 +239,52 @@ gate fails. It applies at every size.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
 PR Bots labels only a trusted pull request; see
-[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment. Merge groups receive success without reevaluating queue
-members because the review requirements are enforced before admission.
+[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment.
+
+In a merge group, `Gate: .github changes by a maintainer` judges every pull request that the group commit carries,
+with the same rule as at admission, against `main`. The run reads the merge queue's entries over GraphQL and matches
+the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds each group commit on the group commit
+of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
+`baseCommit` to the head of `main`, and judges the pull request of every entry on the way. It also compares the
+protected files of each entry's `baseCommit` and `headCommit`: every protected path that differs must be one the pull
+request's own diff changes. When one is not, update the branch from `main`, so the pull request's own diff shows the
+path and the rule judges it.
+
+For a pull request whose own diff changes a protected path, the run also merges the pull request's current head onto
+the entry's `baseCommit`, with `git merge-tree` and the merge base the compare API reports. Every protected path the
+pull request's own diff changes must have the same mode and blob in the group commit as in that merge. A path that the
+merge base does not have among its protected files, whether the pull request renames, copies or adds it, must instead
+match the pull request's head in mode and blob; when it does not, update the pull request from `main` once the earlier
+change has merged. A pull request with no protected change in its own diff, or one that has already failed, needs no
+merge.
+
+Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
+secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
+merge driver or attributes from fetched content, and passes git no token. It writes, for each carried pull request
+that changes a protected path, the revisions it merged and the merged protected files to a JSON file. The file goes to
+`review-statuses` as an artifact, because it outgrows the 128 KB Linux allows one environment variable. The job's only
+output is the artifact's id, and `review-statuses` downloads that artifact of its own run and no other. The artifact
+service can list a finished upload late, so after a failed download of a successful verification, the job waits 30 s
+and downloads once more; the last download's outcome counts.
+`review-statuses` runs no git on those objects. It decides which carried pull requests need a merge from its own read
+of their files, recomputes the base, head and merge base through the API, and uses the file's entry only when all three
+match. A missing entry, a mismatch, a merge that conflicts or fails, a verification job that failed or was skipped, a
+download that did not succeed, even one that left a file, or a file that is missing, unreadable or invalid fails the
+gate for a pull request that needs a merge, and only for it.
+
+The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
+of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
+read or is closed without merging, when a protected path differs that the pull request's own diff does not change,
+when a path the pull request's own diff changes is not the pull request's head merged onto the entry's base commit
+(or, for a path the merge base lacks, not the head itself), when the merge a pull request needs is missing, mismatched
+or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
+queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
+whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
+longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
+the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
+other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
+admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -345,25 +313,25 @@ with the new commits.
 
 Resolving a thread does not answer it, except that a thread started before 2026-11-27 02:00 UTC needs no reply
 once resolved. `REVIEWER_LOGINS` in `review_gates.py` names the review bots, and receipts tell douwebot,
-`PR Review Checks` and `CI Review` apart on `github-actions[bot]`. On a thread from an unregistered bot, or a
-`github-actions[bot]` thread without one of those receipts, only a reply from a user with write access counts, and the
-`PR Review Gates` run still lists the thread as unregistered. Threads a person starts and
-review-body findings are not checked. `CI Review` findings do not wake the gate yet (#13971), so the status
-reflects them only from the next wake-up.
+`PR Review Checks` and retired gh-aw reviewers (`GH_AW_REVIEWERS`, including `CI Review`) apart on
+`github-actions[bot]`. On a thread from an unregistered bot, or a `github-actions[bot]` thread without one
+of those receipts, only a reply from a user with write access counts, and the `PR Review Gates` run still
+lists the thread as unregistered. Threads a person starts and review-body findings are not checked.
 
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
-review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
+review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. A wake-up waits
+15 seconds before it completes, and a newer event on the PR cancels it, so a burst of reviews and replies wakes the gates once.
+Each evaluation spends the repository's `GITHUB_TOKEN` API budget. Its completion wakes
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
-pull request wake-up to the unique open PR GitHub reports for its exact head SHA and repository. A review or
+pull request wake-up to an open PR GitHub reports for its exact head SHA and repository. A review or
 inline-comment run reports the base repository as its head repository, even for a fork PR, so that
-wake-up binds to the unique open PR at its exact head SHA and branch, from any repository. It ignores
-titles and artifacts, and a stale or ambiguous event cannot write statuses to another head. Fork
+wake-up binds to an open PR at its exact head SHA and branch, from any repository. It ignores
+titles and artifacts, and a stale event cannot write statuses to another head. Fork
 observers may need contributor approval. A completed `PR Review Checks` run on one of `main`'s merge
-groups, whatever its conclusion, reports the merge group's statuses on that run's head SHA. The
-`merge_group` trigger reports them too.
+groups, whatever its conclusion, reports the merge group's statuses on that run's head SHA.
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
@@ -374,6 +342,22 @@ default-branch `PR Review Gates` run to recover from an API failure or delayed o
 branch-selectable dispatch to this privileged workflow. Do not rerun a run whose `Resolve review gate target` job
 was skipped. That run woke on a cancelled run or a skipped `PR Review Checks` run, outside merge groups, and its rerun
 skips again.
+
+The publisher job posts every `Gate:` status with a token from the `pydantic-ai-review-gates` app,
+which holds only the commit statuses permission. Its key, `REVIEW_GATES_APP_PRIVATE_KEY`, and
+`REVIEW_GATES_APP_CLIENT_ID` live in the `review-gates` environment. That environment admits only
+`main`, the branch of the job's `workflow_run` runs, and no other job uses it. The job sets
+`deployment: false`, so its runs create no deployment records; a custom deployment protection rule on
+the environment would fail the job.
+Every read uses `GITHUB_TOKEN`, which holds no statuses permission. A run that cannot create the app
+token therefore writes no status, and the head keeps its earlier `Gate:` statuses until a run
+creates the token.
+
+Commit statuses belong to the head commit, so open PRs at one head share them. When another open PR
+has the same head, every `Gate:` status on that head fails. Close the other PRs, or push a new commit
+to one of them. A PR left alone on the old head keeps its failed statuses until its own
+`PR Review Gates` run for that head is rerun.
+
 Workflows and scripts remain owned in `.github/CODEOWNERS`.
 
 # `PR Review Checks` reviews every same-repository pull request head
@@ -399,7 +383,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   also reviews `THREAT_MODEL.md`, every `AGENTS.md` and `CLAUDE.md`, every file under an
   `agent_docs/`, `.agents/`, `.claude/` or `.opencode/` directory, and a file renamed from one, even
   when another check owns them. These are the instruction layer the review job strips from the
-  head. A change only to the documentation `is_content` lists selects nothing and passes. Files
+  head. A change only to the documentation `is_content` lists selects no security check and passes, but still gets the `area-labeler`. Files
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
 - Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
@@ -456,10 +440,26 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   an `INCOMPLETE` check, or a check without a result fails the status. `medium` findings do not.
   The artifact service can list a finalized upload seconds late, so when every review job
   succeeded and a result is still missing, `publish` waits 30 s and downloads the results once more.
+- The `area-labeler` check runs on every head with a changed file, content-only changes included, and
+  claims the review areas the pull request touches. `review_areas.py` is the one table of the 14 areas, with
+  their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
+  `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
+  report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
+  `area-review:<id>` for each, and adds each area the changed paths, or a renamed file's previous path, put in
+  the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
+  alone, and a label that a `User` with write access removed is not added again, because that removal is a
+  maintainer's decision. Each new label and its evidence line go in the review comment, which the new label
+  alone is enough to post. A labeler run that failed (no result) leaves only the floor labels. An INCOMPLETE
+  run's claims still count, since over-claiming is preferred and a maintainer's removal is the waiver. The
+  labeler never fails the status or the publish: a label API error is logged, and a review that only adds labels
+  is posted on a best-effort basis. Model text is untrusted data, so evidence is length-limited, flattened to
+  one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
+  label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
+  creates the 14 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
-- Drafts are reviewed like any other pull request. A merge group gets success without a review.
+- Drafts are reviewed like any other pull request. A merge group gets success without a `PR Review Checks` review.
 
 To add a check, add a `SpecialistCheck` entry in `pr_review_checks.py` and its prompt
 fragment in `.github/pr-review-checks/prompts/`. The workflow needs no change. A PR runs its own
@@ -492,10 +492,10 @@ the message sets. When the execution file is missing or unreadable, the error sa
 
 # OpenCode falls back from OpenCode Go to the GLM Coding Plan
 
-douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and OpenCode threat detection start every
-OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Console key for the Go workspace. A
-`PR Review Checks` review starts on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces its chain.
+douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
+OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Console key for the Go workspace.
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
 1. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
@@ -518,42 +518,52 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
   on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
   of that type.
+- The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
+  answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
+  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A keyed link's
+  `provider.auth` still fails the run: it means a wrong or missing key.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
 
-`PR Review Checks` hands a review on in two more cases, which no other caller does:
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection (`gh_aw_opencode_detect.py`) also pass
+`restart_errors`:
 
-- An OpenCode Go or Mistral link failed the run with `provider.transport`, `provider.internal`,
+- An OpenCode Go, Mistral or Refuseless link failed the run with `provider.transport`, `provider.internal`,
   `provider.invalid-output` or `provider.quota`, before or after the run took steps. OpenCode 2.2.5 retries a failed
   step up to 10 times when `isRetryable` in
   [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) accepts
   its error; see [`step.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/step.ts)
   and [`model-retry.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/model-retry.ts). So such an
   error in the stream either outlasted those retries or was one OpenCode does not retry, and another provider can still
-  serve the review. A quota spent mid-review, such as Mistral's Vibe budget, is not the next link's quota, so the next
+  serve the run. A quota spent mid-run, such as Mistral's Vibe budget, is not the next link's quota, so the next
   link can still serve.
   The job log says that model failed the run with that type, and names the link that restarts it.
-- A link other than the last served an answer the review rejects. The job log names the reason and the link that
-  restarts the review. The last link's rejected answer fails the review.
-  - Before a link hands such a review on, an answer that fails the schema (`AnswerInvalid`) gets one correction turn.
+
+`PR Review Checks`, `Community Demand`, and `Feature Digest` also validate each link's answer and hand a run on when:
+
+- A link other than the last served an answer the caller rejects. The job log names the reason and the link that
+  restarts the run. The last link's rejected answer fails the run.
+  - Before a link hands such a run on, an answer that fails the schema (`AnswerInvalid`) gets one correction turn,
+    provided step budget remains (`steps - first_steps > 0`).
     `run_with_fallback` continues the run's session with `opencode run --session`, or a Vibe run's with `vibe --resume`,
-    in the same environment and stream. The turn's message names only the rejection reason, and asks for the same review as only the JSON
+    in the same environment and stream. The turn's message names only the rejection reason, and asks for the same answer as only the JSON
     object.
   - The turn runs with what is left of the run's step budget: its config's `steps`, or Vibe's `--max-turns`, is the
     budget minus the steps the run took, because OpenCode 2.2.5 and Vibe 3.2.0 count each new message's steps from 1.
     It also gets only the rest of the time budget.
-  - The answer the turn returns is validated again. A valid one serves the review on that link. A rejected one hands
-    the review on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
-    error as for any failed run. A turn that reaches the time or step budget ends the review `INCOMPLETE`, as a first
-    run does.
+  - The answer the turn returns is validated again. A valid one serves the run on that link. A rejected one hands
+    the run on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
+    error as for any failed run. A turn that reaches the time or step budget ends `PR Review Checks` as `INCOMPLETE`,
+    as a first run does; `Community Demand` and `Feature Digest` fail the job at the time budget (and hand off on a
+    rejected answer at the step budget).
   - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
-    normally, hands the review on without a turn. The job log says the turn started.
+    normally, hands the run on without a turn. The job log says the turn started.
 
-The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
-`PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
-`provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts a run. The chain
-leaves out a link without its key.
+The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
+`douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Go hands a run on only before its
+first step, and a `provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts
+a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a Z.AI HTTP 429 whose message names a plan, quota or balance limit,
 `provider.quota`. Those 429s include the 5-hour, weekly and monthly windows (`1308`, `1310`, `1316` to `1321`), an
@@ -589,7 +599,8 @@ report. A Z.AI run sends Z.AI the same content a Go run sends Go. Start any new 
 `run_with_fallback`.
 
 With `LOGFIRE_TOKEN` set, `run_with_fallback` makes each run export OpenCode's spans and logs to Logfire over OTLP.
-douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and `PR Review Checks` set the token. Each
+douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback, `PR Review Checks`, `Community Demand`,
+`Feature Digest`, and threat detection set the token. Each
 run's resource attributes name the repository, `github.run_id`, `github.run_attempt` and `github.job`, then the
 caller's attributes. They end with the run's plan as `opencode_fallback.plan`, and its place in the chain, counting
 from 1, as `opencode_fallback.attempt`. OpenCode's own spans carry no model or plan attribute, so only
@@ -602,31 +613,35 @@ As each run ends, `run_with_fallback` also exports an `OpenCode run` span for it
 `opencode_fallback.provider`, and the run's model as `opencode_fallback.model`. The model tells apart links on one
 provider that run different models, such as two OpenCode Go links of a configured chain. Each span also counts the
 `step_finish` events in the run's stream and the tokens they report,
-every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` and `opencode_fallback.tokens`, a failed
-or handed-over run's included. A run that did not serve has an error status. A run whose answer `PR Review Checks`
-rejected before it handed the review on adds `opencode_fallback.rejected`. A run that took a correction turn adds
+every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` and `opencode_fallback.tokens`,
+plus per-kind `opencode_fallback.input_tokens`, `output_tokens`, `cache_read_tokens` and `reasoning_tokens`, a failed
+or handed-over run's included. A run that did not serve has an error status. A run whose answer the caller
+rejected before it handed the run on adds `opencode_fallback.rejected`. A run that took a correction turn adds
 `opencode_fallback.correction_turn`. A served run with it served the turn's answer, unless the review span's outcome is
 `INCOMPLETE` because the turn reached the time or step budget. When the run's process failed, the span
 adds the error type, status, provider code, Go usage window and retry-after the job log names, as
 `opencode_fallback.error_type`, `opencode_fallback.error_status`, `opencode_fallback.error_code`,
 `opencode_fallback.limit_name` and `opencode_fallback.retry_after_ms`, and whether the stream holds a `step_finish`, as
 `opencode_fallback.step_finish`. Outside the job log, these spans are the only record of how a run the chain moved past
-failed. A `PR Review Checks` review's run spans are children of its review span; every other chain's runs share a trace
-of their own.
+failed. `PR Review Checks`, `Community Demand` and `Feature Digest` run spans are children of their parent span; every
+other chain's runs share a trace of their own.
 
-Threat detection does not set the token. Its `gh-aw.detector.result` span records each detection's usage and outcome,
-and the provider and plan of its last run, which the detector step writes as its `provider` and `plan` outputs.
+Threat detection's `gh-aw.detector.result` span also records each detection's aggregated usage (across OpenCode and
+Vibe attempts via `gh-aw-opencode-detector-usage.json`, falling back to OpenCode streams) and outcome, plus the
+provider and plan of its last run, which the detector step writes as its `provider` and `plan` outputs.
 
-The Coding Plan runs draw on the same account as the gh-aw agent workflows and Pydanty; see
+The Coding Plan runs draw on the same account as Pydanty; see
 [Shared Z.AI account limits](#shared-zai-account-limits). `PR Review Checks` starts several reviews per pull request
 in parallel, so one Go limit can move all of them onto the Coding Plan at once.
 
 ## `PR_REVIEW_MODEL_CHAIN` replaces the `PR Review Checks` chain
 
-`PR Review Checks` reads the repository Actions variable `PR_REVIEW_MODEL_CHAIN`. When the variable holds a valid
-chain, each review runs that chain instead of the chain above. No other caller reads the variable. When the variable
-is unset, empty or invalid, or names no secret that is set, the review runs the chain above. An invalid value, or one
-that names no secret that is set, adds a job-log warning that never repeats the value.
+`PR Review Checks`, `Community Demand` (`community-demand.yml`), `Feature Digest` (`feature-digest.yml`), and gh-aw
+threat detection (`gh_aw_opencode_detect.py`) read the repository Actions variable `PR_REVIEW_MODEL_CHAIN`. When the
+variable holds a valid chain, each runs that chain instead of the default chain above. douwebot and `Category Classify`
+still use the default chain. When the variable is unset, empty or invalid, or names no secret that is set, the caller
+runs the default chain above. An invalid value, or one that names no secret that is set, adds a job-log warning that
+never repeats the value.
 
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next review uses the new
 value without a pull request. A user with write access can edit it. Never put a key in the variable: the public job
@@ -644,9 +659,12 @@ outside this table makes the whole value invalid:
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
+| `opencode-go`, a second OpenCode Go subscription | `OPENCODE_API_KEY_2` | `OpenCode Go 2` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |
+| `mistral`, a second Mistral subscription | `MISTRAL_API_KEY_2` | `Mistral Vibe 2` |
+| `refuseless`, Refuseless's OpenAI-compatible API | `REFUSELESS_API_KEY` | `Refuseless` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -666,13 +684,21 @@ the `PR Review Checks` cases included:
 - Without a key, OpenCode 2.2.5 sends Zen the key `public` and runs only Zen's free models. A keyless link to a paid
   Zen model, such as `opencode/gemini-3.1-pro`, fails with `provider.no-route` and fails the review. Zen's free usage
   is limited. Zen reports a spent allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`.
-  Zen hands a run on after `provider.free-limit`, `provider.quota` or `provider.rate-limit` before the run's first
+  Zen hands a run on after `provider.auth`, `provider.free-limit`, `provider.quota` or `provider.rate-limit` before the run's first
   step, and restarts a run only after the review rejects its answer.
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
-- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key the `MISTRAL_API_KEY` secret holds, the
-  Mistral Pro subscription's. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
+- A Refuseless link's run config also declares the provider: its package, endpoint and key variable
+  (`PROVIDER_DECLARATIONS`), so the run does not depend on the catalog OpenCode 2.2.5 fetches while it runs. It hands a
+  run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
+  `provider.rate-limit`, its 429 codes, before the run's first step, and restarts it after a `provider.rate-limit` once
+  it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
+  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
+  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out. A Refuseless run sends Refuseless the same content a Go run
+  sends Go, and Refuseless's [docs](https://docs.refuseless.com) state no data retention or training terms.
+- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
+  entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
   other client, a raw API call or OpenCode included, to its API allowance; see
   [Mistral's billing](https://docs.mistral.ai/admin/billing-usage/subscriptions). A spent API allowance answers 402
@@ -682,8 +708,8 @@ the `PR Review Checks` cases included:
   only when a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the run's
   Vibe config gives `deepseek-v4-1-flash-1017` `thinking = "high"`, which Vibe sends as `reasoning_effort: "high"`.
   - Vibe runs headless with only `read_file`, which reads a file or lists a directory. Vibe 3.2.0 has no grep or glob
-    tool: it searches through `bash`, which the run never gets. The review prompt names each CLI's own tools (`TOOLS`
-    in `.github/scripts/run_pr_review_check.py`). Vibe still lists its other builtins to the model, but
+    tool: it searches through `bash`, which the run never gets. The prompt names each CLI's own tools (`TOOLS`
+    in `.github/scripts/douwebot_opencode_run.py`). Vibe still lists its other builtins to the model, but
     headless Vibe denies every call to them, and every read outside the working directory, because nobody can approve
     one. Never run it with `--auto-approve`, `--trust` or `--add-dir`.
   - `CONFIG` in `.github/scripts/mistral_vibe.py` turns off telemetry, update checks, the remote model catalog,
@@ -722,13 +748,14 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 # A copy of the repository picks the `CI` Linux runner
 
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
-it depends on, including the jobs of `clai2-web.yml`. It also sets the label of the
-`latest-versions-canary.yml` jobs that `ci.yml` runs on tags. Those two reusable workflows read
-it wherever they run, so it also moves the build that `clai2-bleeding.yml` publishes and the
-scheduled canary of `latest-versions-canary-nightly.yml`. A fork or other copy sets it when
-GitHub's standard runners are too small or unavailable for those jobs.
-Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback label,
-`ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the rest.
+it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
+`harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
+that `ci.yml` runs on tags. Those two reusable workflows read it wherever they run, so it also
+moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
+`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
+job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
+`all-extras` uv cache (see below), and `ubuntu-latest` for the rest.
 
 - Set it to one static label. Each job's `runs-on` reads the value as that job's only label.
 - Choose a runner that matches GitHub's Ubuntu 24.04 image. `test-all-extras` starts the
@@ -736,11 +763,24 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
   for the embedded Hatchet engine, and several harness integration jobs start Docker containers.
 - GitHub passes no configuration variables to a run for a pull request from a fork. Those runs
   use the fallback labels.
-- The Linux leg of `test-clai2-clipboard` reads the variable. Its macOS and Windows legs stay on
+- The Linux leg of `test-pax-clipboard` reads the variable. Its macOS and Windows legs stay on
   GitHub's runners.
 
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
 starts none of them.
+
+# A `main` push reuses the merge group's test results
+
+The merge queue runs the whole `ci.yml` matrix on the commit that then lands on `main`. On the `push`, `classify`
+outputs `reuse`, so only the jobs that feed later runs run, and `check` allows the other jobs to skip. `quality` is
+one of them: `pyright_trend.py` reads its Pyright step's timing from `main` runs. A run on `main` is still what saves
+the uv caches and the test-durations baseline, so the whole matrix runs when no merge-group run succeeded on the
+commit, when the push changes a file that keys those caches, on the first push of each six hours, and when a lookup
+fails.
+
+A new job that must run on every `main` push leaves `needs.classify.outputs.reuse` out of its `if:`. Any other test
+job checks it and goes into the `reuse` list of `check`'s `allowed-skips`, which
+`.github/scripts/test_ci_matrix.py` checks.
 
 # Only `main` saves uv caches
 
@@ -755,6 +795,12 @@ the first save fixes the key's contents. `test-all-extras` saves the `all-extras
 Python, about 3 GB each below Python 3.14, and `quality`, `docs-only`, `test-examples` and
 `test-harness-browser-use` restore it.
 
+setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
+job's image: on another one it never finds the key and downloads the whole environment again. For
+`all-extras` that means torch's CUDA wheels, which outlast `test-examples`'s 10-minute limit.
+`test_ci_matrix.py` checks that every job using the `all-extras` key shares `test-all-extras`'s
+`runs-on`, so moving `test-all-extras` to another image moves them all.
+
 # `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
 
 `priority-sla.yml` comments on each open P1 or P2 issue that sat past its window.
@@ -768,21 +814,21 @@ Python, about 3 GB each below Python 3.14, and `quality`, `docs-only`, `test-exa
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency, CI config and durable runtime changes
+# Code owners review dependency and CI config changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns two scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
   rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the durable runtime owners see every ownership change.
-- **The durable runtime and its deep harness integrations**, owned by `@DouweM` and `@adtyavrdhn`
-  only: the runtime under `pydantic_ai_slim/pydantic_ai/durable_exec/`, every harness durable
-  engine (a `BaseDurabilityCapability` subclass), the harness's shared durable helper, and the
-  `SubAgents` code that runs a delegated agent run inside a durable unit. Other capabilities that
-  use `@durable_operation` or check for durable execution stay outside this scope. `CODEOWNERS`
-  lists the exact paths.
+  too, so the lead maintainers see every ownership change.
+
+Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
+of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
+label and that area's owner reviews it. The `area-labeler` check in `PR Review Checks` adds those
+labels from `.github/scripts/review_areas.py`. No area has an owner or a gate there yet, so nothing
+requests these reviews automatically.
 
 GitHub requests a review from the owners of each path a PR changes. That request is not a merge
 gate. The `main` ruleset has no `pull_request` rule, so it does not require code-owner review, and
@@ -799,14 +845,12 @@ Compile with [gh-aw v1.3.1](https://github.com/github/gh-aw/releases/tag/v1.3.1)
 It is the first release that skips `Parse agent logs for step summary` when the engine step was skipped
 ([gh-aw#78623](https://github.com/github/gh-aw/pull/78623)). A step that fails before the engine then stays the
 run's only failed step, instead of sitting behind a protected-capture error.
-The review failure reporter needs v1.2.1 or newer to read trusted pre-agent eligibility outputs
-after detection errors ([gh-aw#74939](https://github.com/github/gh-aw/pull/74939)).
 v1.3.1 grants `id-token: write` to every lock's `activation` and `conclusion` jobs, for gh-aw's admission steps
 ([gh-aw#78818](https://github.com/github/gh-aw/pull/78818)). The grant does not depend on configuration.
 gh-aw emits admission steps only when `aw.json` sets `"admission": true` or a source sets `on.admission`.
 Neither is set here, so no step in these locks mints a token.
-`shared/engine-zai.md` sets `max-ai-credits: -1`; AWF accepts that value only from v0.29.1.
-`shared/engine-zai.md` imports the public Pydantic AI engine at a commit and pins runtime 0.77.0, that commit's
+`shared/engine-refuseless.md` sets `max-ai-credits: -1`; AWF accepts that value only from v0.29.1.
+`shared/engine-refuseless.md` imports the public Pydantic AI engine at a commit and pins runtime 0.79.0, that commit's
 `lock_version`. Keep each workflow's root engine block model-only; the shared import owns identity and credentials.
 The engine definition's `Preinstall Pydantic AI coder agent` step installs the runtime from the `requirements.txt` the
 imported commit names by blob id and sha256, with `pip install --require-hashes --no-deps`, wheels only. It is the agent
@@ -821,31 +865,17 @@ release, so moving the import to a later commit also moves the rest of the closu
 lock's directory.
 The `quality` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
 the lock leaves out a package the policy needs.
-Each workflow reads its model from the `GH_AW_ZAI_MODEL` repository variable.
-Keep `GH_AW_MODEL` on `glm-5.3-flash`, so a lock from before #14254 cannot reach `glm-5.4`.
-On an approval, `CI Review` runs the PR's merge ref, which keeps its old lock while the PR conflicts with `main`.
-A lock from before #14254 reads `GH_AW_MODEL` and has neither GLM-5.4's pricing nor its low effort.
-A later lock that reads `GH_AW_MODEL` runs `glm-5.3-flash` at low effort.
-`build_model` in `pydantic_ai_gh_aw_shim/cli.py` sends Z.AI's low effort, `output_config.effort: "low"`, on every request
-unless `ANTHROPIC_BASE_URL` is unset or names `api.anthropic.com`.
-Z.AI's Anthropic-compatible endpoint maps any enabled `thinking`, a token budget included, to its default `max` effort
-([Z.AI](https://docs.z.ai/devpack/latest-model)).
-`shared/engine-zai.md` sets the overload fallback, `PYDANTIC_AI_OVERLOAD_FALLBACK_MODEL`, to `glm-5.3-flash`.
-When Z.AI refuses a request to the configured model as overloaded, with HTTP 529 `overloaded_error` or code `1305`,
-`workflow_model` in `pydantic_ai_gh_aw_shim/agent.py`
-sends that request to the fallback, on the same client and at the same low effort.
-Z.AI's Anthropic endpoint sends `1305` as HTTP 529 `overloaded_error`, which the SDK retries before the fallback.
-A `1305` sent as HTTP 429, as Z.AI's code table lists it, falls back only after the shim's 429 retries:
-up to `RATE_LIMIT_RETRY_SECS` (10 minutes), less inside the run's time reserve.
-Each later request tries the configured model first.
-Each fallback writes an `is overloaded` line to the job log, and the request's `chat` span names the model that served it.
-Every other error fails the run as before, an overloaded fallback included.
-While `GH_AW_ZAI_MODEL` names the fallback model, runs have no fallback.
-Price the fallback in `shared/engine-zai.md`: `ai-credits-accounting` and `compiled-runner-contract` pin its model and price.
+Each workflow targets Refuseless (`https://api.refuseless.com/v1`, secret `REFUSELESS_API_KEY`) via `OPENAI_BASE_URL`
+and `OPENAI_API_KEY` injected by the AWF api-proxy, with model expression
+`openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}`.
+`workflow_model` in `pydantic_ai_gh_aw_shim/agent.py` and `build_model` in `pydantic_ai_gh_aw_shim/cli.py` resolve
+`openai-chat:deepseek-*` on `OpenAIChatModel` with `DeepSeekProvider(openai_client=...)` (so DeepSeek V4 thinking and
+`reasoning_content` round-tripping apply automatically on the pinned runtime) and other `openai-chat:` models with
+`OpenAICompatibleProvider('openai-compatible', openai_client=...)`.
 `stage-gh-aw-agent.sh` configures the existing request limits in an isolated Pax
-settings store. It also outputs the staged shim's source digest, which `shared/engine-zai.md`
+settings store. It also outputs the staged shim's source digest, which `shared/engine-refuseless.md`
 passes to the engine as `LOGFIRE_SERVICE_VERSION`. Workflow `engine.args` is ignored by this compiler's public-engine path.
-`shared/engine-zai.md` also sets the agent job to GitHub's 360-minute maximum and detection to 20 minutes;
+`shared/engine-refuseless.md` also sets the agent job to GitHub's 360-minute maximum and detection to 20 minutes;
 gh-aw would otherwise cap them at 60 and 10.
 The public engine ignores `tools:` allowlists, and gh-aw rejects `bash: []` or a command list for it.
 `NO_SHELL_WORKFLOWS` in `pydantic_ai_gh_aw_shim/agent.py` withholds the shell by workflow name; mark each
@@ -866,7 +896,7 @@ Its issue cleanup operation closes only issues with that label.
 gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository's `aw.json` does not set it, so the name stays `agentic-workflows`.
 `aw.json` leaves the `activity_report` and `forecast_report` jobs out of `agentics-maintenance.yml`, because both restore caches.
 gh-aw v1.3.1 still lists their operations, `activity_report` and `forecast`. Dispatching either one runs nothing.
-The repository's own automation, such as the provider-health controller, uses `area:agentic-workflows`.
+The repository's own automation uses `area:agentic-workflows`.
 
 ## The agent job's setup steps run before a PR checkout
 
@@ -875,19 +905,15 @@ The agent job runs every setup step before a step that checks out a PR:
 - `shared/checkout.md` and `pydantic-ai-stale-issues-finder.md` set `checkout.pull-request: false`,
   which drops gh-aw's `Checkout PR branch` step. A sweep stays on the branch it started on, even
   when a dispatch's `aw_context` names a PR.
-- `CI Review` starts on the default branch on every event, and runs that branch's
-  `.github/scripts`. Its pre-agent step `Check out the PR head` is its only checkout of the PR.
-  `Restore agent config folders from base branch` follows it and stands in for the gh-aw step of
-  that name, which compiles only with gh-aw's own PR checkout.
 - Put no setup action, package manager, version manager or workspace script after a step that
   checks out a PR. The `agent-setup-checkout` check of the [policy guard](#policy-guard) enforces it.
 
 ## OpenCode threat detection
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
-`shared/engine-zai.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs OpenCode with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan).
-The post-steps check the script out from the default branch and install OpenCode with `setup-douwebot-tools`.
+`shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or the default `opencode-go/deepseek-v4.1-flash` → Z.AI Coding Plan fallback when unset).
+The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
 - The detector sends the prompt gh-aw renders to `GH_AW_PROMPT`. It checks the agent's outputs, never the PR under review.
@@ -924,7 +950,7 @@ The validator's regressions live in `.github/scripts/test_weekly_ce_audit.py`; u
 
 ## Shared Z.AI account limits
 
-Treat Pydanty, these workflows and the [OpenCode fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan)
+Treat Pydanty and the [OpenCode fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan)
 as consumers of one Z.AI account. The GitHub `ZAI_API_KEY` and Pydanty's production credential use that account.
 Correlate overlapping workflow and Pydanty requests when investigating rate-limit failures.
 Include delegates and SDK retries in the request timeline.
@@ -942,196 +968,6 @@ Read account-specific values from the [rate-limit console](https://z.ai/manage-a
 Do not infer an account limit from Pydanty's observed concurrency or the provider's project-count recommendations.
 A healthy usage-quota check does not establish spare request concurrency.
 
-## Z.AI provider health
-
-Every Z.AI-backed workflow must import `shared/provider-health.md` and include
-`needs.provider_health.outputs.ready == 'true'` in its top-level gate. Keep its
-existing eligibility and security conditions. Reference
-`${{ needs.provider_health.outputs.ready }}` in the prompt body so gh-aw hoists
-the custom job before activation; after compilation, verify `activation.needs`
-includes `provider_health` and that `provider_health` does not depend on `activation`.
-If a workflow has a local engine config, forward the same workflow, event, and
-stable task-key values that `shared/engine-zai.md` forwards.
-
-The provider-health job checks out the default branch and runs outside the agent
-container. It writes a decision summary and the `provider-health` artifact for every
-decision. A blocked gate must skip inference without emitting a passing review or other
-fabricated agent result. The non-model provider-health monitor owns incident issue
-creation and recovery. Do not enable gh-aw's generic failure-as-issue reporting or its
-failed-job reporting (`report-failed-jobs`) for these workflows.
-
-Every decision, the gate's and the agent-start recheck's, also exports one
-`Z.AI provider health decision` span over OTLP/HTTP JSON:
-
-- The controller reads the OTLP endpoint, `Authorization` header, service name and resource
-  attributes that `shared/otel-logfire.md` compiles into each lock's workflow-level `env:`.
-  Add no Logfire secret to these jobs or steps.
-- Without the token, as on fork pull request events, it sends nothing. A failed export prints a
-  warning and never changes the decision or the exit code.
-- It sends with redirects disabled, as the Z.AI quota check does.
-- `github.job` is `provider_health` for the gate and `agent` for the recheck. The recheck joins
-  gh-aw's agent-job trace. The gate runs before gh-aw starts that trace, so its span starts its own;
-  join the two by the `github.run_id` resource attribute.
-- The span carries `provider_health.ready` and `.reason`, and repeats them with the artifact's quota
-  fields as `provider_health.primary.ready`, `.reason` and `.quota.*`. These names are kept so
-  existing Logfire queries keep matching.
-- `PR Review Checks` gives the controller to the `telemetry` check as a joint path, so the
-  `general` check still reviews it.
-
-The runner's `Workflow finished` log adds `failure_kind` and `http_status` from the failure the
-record receives, and `zai_error_code` from a model HTTP error's body.
-
-`shared/engine-zai.md` gives the engine `ZAI_API_KEY`. The AWF api-proxy receives it, and
-`awf --exclude-env` keeps it out of the agent container. Keep the recheck's step id
-`agent_start_health`: the steps after it read its outputs.
-
-The agent job waits for its engine concurrency slot after `provider_health` decides,
-sometimes for hours. Incidents and quota exhaustion from that wait must still stop
-inference. `shared/provider-health.md` therefore reruns the same check as the agent job's
-first pre-agent step, before any workspace script runs:
-
-- It fetches the controller from the default branch through the contents API. Do not run a
-  workspace copy: the workspace can hold the branch a run is dispatched on.
-- It forwards the same environment as the `provider_health` job.
-- It replaces the `provider-health` artifact, so the monitor reconciles the decision the run
-  acted on. When that upload fails, the record and the monitor read the gate's decision instead. The monitor never
-  reads a failure of these steps as a setup failure. A recheck
-  that errors opens no incident, like an error in the `provider_health` job.
-- A blocked decision fails the agent job before the engine step. Do not write a `noop`
-  instead: `detection` runs on any agent output and would still spend a detection pass.
-
-A blocked recheck concludes the run as `failure`. For **CI Review**, `flag_failed_review`
-then labels the PR `ci-review-failed`. Keep `ZAI_API_KEY` in the
-`provider_health` job, these host steps, the `record` step of the `provider_health_record` job
-below, and the OpenCode threat detection step. gh-aw allows no secret in the agent job's post-steps. The agent container gets no Z.AI
-credential beyond the engine's own.
-
-The monitor reads a run's terminal result from a record a host job writes, not from the
-agent's own output. After the agent job, including a failed one, `shared/provider-health.md`
-runs the `provider_health_record` job. It checks out the default-branch controller, reads the
-engine's terminal `session.result` from this run's `agent` artifact, and adds `run-result.json`
-to the `provider-health` artifact. gh-aw's parser wrote that `agent-session.jsonl` on the agent
-host from the engine's verified recording. The record keeps the failure kind the runner
-reported. It marks a provider-scope kind confirmed only when the job's own Z.ai check observes
-the same condition: the credential rejected with HTTP 401 or 403, or the plan's quota exhausted.
-That check uses `ZAI_API_KEY`. The record accepts `--health-artifact` without reading it, because older locks pass it.
-gh-aw runs the job only after threat detection passes cleanly, and detection skips the model
-when the agent left no output or patch. A failed record does not fail the run. Without a valid
-record (the run predates the job, detection did not pass, or the record failed), the monitor
-reads the `agent` artifact, which never confirms a provider failure.
-
-The monitor serializes only incident work. Its `triage` job runs for each allowlisted
-completion without a concurrency group and stops before it reads incidents. The `monitor`
-job runs the completions `triage` hands over, plus scheduled and manual recovery, in one
-job-level group with `queue: max`. Both jobs download the same artifacts with identical
-steps; change them together. Keep the group on the job: a workflow-level group queues
-every completion, and GitHub cancels new runs once 100 are pending, which drops
-reconciliations and delays the hourly recovery. A job skipped by `if:` takes no queue
-slot. GitHub does not document this. In CI Review's job-level `gh-aw-claude-CI Review`
-group, the `agent` job of [run 39817346813](https://github.com/pydantic/pydantic-ai/actions/runs/39817346813),
-skipped by its `if:`, resolved at once, while the queued `agent` job of
-[run 39813059269](https://github.com/pydantic/pydantic-ai/actions/runs/39813059269) waited
-71 minutes before it started. Scheduled recovery stays in the group because it can open
-the same provider incident as a completion.
-
-Older compiled workflows that pass `MINIMAX_API_KEY` without a `ZAI_API_KEY`
-environment entry are intentionally blocked without an operational incident.
-They fetch this controller from the default branch, so the skip applies even
-before their branch receives the provider migration. Update the branch from
-`main` to restore agent runs. An empty or missing Z.ai credential in current
-configuration blocks the run; the provider-incident rules below say which runs open an incident for it.
-
-The controller keeps one assigned operational incident for a matching failure
-scope and marks it with both `area:agentic-workflows` and `pydanty:meta`. Leave both labels
-in place: `pydanty:meta` keeps the automatic `@claude` issue/comment workflow from
-starting on controller metadata. Do not create a second issue for the same open
-provider, workflow, or task incident.
-
-A provider incident, marker key `zai`, blocks every Z.AI workflow. An incident with any other provider key, such as
-`minimax` or `zai:backup`, blocks nothing, and no recovery closes it; close it by hand. Open one only on provider-wide
-evidence:
-exhausted or unverifiable quota, rejected credentials, or a 429 whose Z.AI code is a
-documented account or plan limit (runner kind `plan_limit`). A rejected credential or plan
-limit from the agent run needs the host record's confirmation; unconfirmed, it opens a
-workflow or task incident like other typed failures. Keep these outcomes local to their run:
-
-- Any other 429 that outlasts the runner's retry window (runner kind `rate_limit`), such as
-  `1302` request-rate limits and `1305` overload. A healthy quota check cannot show spare
-  concurrency, so such an incident has no recovery signal. An exhausted plan still blocks
-  the next run at its quota check.
-- A 403 `max_cache_misses_exceeded` from AWF's API proxy (runner kind `cache_miss_limit`).
-  `awf` starts the proxy with each run's containers and removes it when the run ends, so
-  its count of consecutive cache misses spans one run's root agent and sub-agents, and the
-  next run starts a fresh count. Z.AI never saw the refused request, so the host record
-  runs no Z.ai check for it.
-- A gate on a `pull_request`, `pull_request_review` or `pull_request_review_comment` event
-  that ran without `ZAI_API_KEY` (diagnostic `missing_api_key`). GitHub withholds secrets
-  from these events on fork and Dependabot pull requests. Gates on other events, and the
-  scheduled check, still open an incident for a missing key.
-
-Before the gate passes or incident reuse creates an issue, re-read a list that returned no
-readable incident. During a GitHub Issues degradation the labeled list returned HTTP 200 with
-no readable incident of any age or scope. Each read writes its pages' HTTP status, issue and
-unreadable counts, request IDs, and the incident numbers it saw to the job log and step summary.
-
-The trusted health check calls `GET https://api.z.ai/api/monitor/usage/quota/limit`
-with the raw key of the account it checks in the `Authorization` header. Recognize
-`TOKENS_LIMIT` and `CREDIT_LIMIT` rows. Both quota windows must be valid:
-unit `3` / number `5` is the 5-hour window, and unit `6` / number `1` is the weekly window.
-`percentage` is the percentage used, so remaining quota is `100 - percentage`; `nextResetTime` is
-epoch milliseconds. An omitted reset or explicit `null` is valid only when `percentage` is `0`;
-a missing or null reset is invalid when quota has been consumed. A missing
-or malformed required window makes health unknown and keeps agent workflows
-gated. No quota-resource repository variable is needed.
-
-Unknown quota results may include one of these fixed diagnostic categories:
-`missing_api_key`, `invalid_request`, `http_error`, `timeout`, `tls_error`, `network_error`,
-`invalid_encoding`, `invalid_json`, `invalid_response`, `invalid_response_code`,
-`unsuccessful_response`, `invalid_limits`, `invalid_limit_row`,
-`invalid_window_unit`, `invalid_window_number`, `duplicate_window`,
-`invalid_percentage`, `invalid_reset_time`, or `missing_windows`. The artifact may
-also include a numeric HTTP status. These values contain no provider response text,
-request headers, URL, credential, or exception message. Version 1 artifacts without
-diagnostic fields remain valid. Diagnostics explain the unknown result; they do not
-change gate or recovery policy. Only `missing_api_key` changes incident creation, and only
-on the pull request events listed above.
-
-For manual provider recovery, run **Agent Provider Health** with `workflow_dispatch`
-and enter the incident's number as `recover_issue`. The controller finds that one
-open, marked incident whose provider key is `zai`.
-It never closes another incident in the same run. A fresh health check must pass before the controller closes the
-named incident. The hourly scheduled run closes Z.ai plan-limit, quota-exhaustion, and unknown-quota incidents after a
-fresh healthy check, once the recorded reset time has passed or, when none was recorded, once the incident is an hour
-old. Keep the hour: closes within minutes of opening were followed by a new
-incident within minutes.
-Credential and configuration incidents need operator attention rather than automatic recovery.
-
-For a workflow-scoped incident, dispatch the affected workflow from the repository's
-default branch and set `recovery_issue` to its incident number. This lets one fresh
-manual run bypass that matching workflow blocker; it does not close the incident.
-
-Task incidents block only the exact task key in their marker. Manual task keys include
-the run ID, so a fresh dispatch has a new identity and can run with healthy quota
-without `recovery_issue`. This input never closes an incident.
-
-For **CI Review**, provide `aw_context` as JSON with `item_type` set to
-`pull_request` and `item_number` set to the PR number. Verify the fresh run executed
-the agent and model.
-
-For workflow incidents, and task incidents the hourly run does not retire, inspect the
-affected host stage and output, link that evidence to the incident, and close it manually.
-A green run that skips the model or affected stage is not proof.
-
-The hourly scheduled run retires a task incident that can no longer block a run.
-That is the case when the pull request is merged or closed, when its head moved off the SHA in
-the key, or when the manual dispatch run in the key has concluded. The run comments the state
-it read once, then closes the incident. A retired incident records no recovery. Do not
-describe a retired task as a same-target recovery. Close a task incident manually when its
-key names neither a pull request head nor a manual dispatch run, such as a scheduled run's key.
-
-The health controller never enables a disabled agent workflow. After a fresh healthy
-provider-health check, an operator may deliberately enable a disabled workflow.
-
 ## Policy guard
 
 `.github/scripts/agentic_workflow_guard.py` statically checks these workflows in CI. Every check encodes a defect that actually reached `main` and burned model budget before anyone noticed (see #6766) — a failure here is a real bug, not a style nit:
@@ -1139,24 +975,24 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | Check | Rejects | Why it matters |
 |---|---|---|
 | `dangling-needs` | any `if:`, `outputs:`, `env:`, `with:` or `run:` referencing `needs.<job>` where `<job>` isn't a dependency of that job (outside `if:`, only inside `${{ }}` — elsewhere the text is literal) | The expression evaluates to empty rather than failing. In `if:` that skips the job or step — and **a job skipped by `if:` reports success**, so the required check stays green while the agent never runs. In `outputs:`/`env:`/`with:`/`run:` nothing skips at all: the step runs with an empty value, so a wrong action call or shell variable goes through looking healthy. This is the mechanical enforcement of ["A custom job named in `if:` must also appear in the prompt"](#a-custom-job-named-in-if-must-also-appear-in-the-prompt) — it reads the recompiled lock, so it catches the missing prompt reference whatever the cause. |
-| `provider-health-*` | a Z.AI source missing the shared gate, generic failure-as-issue or failed-job reporting left enabled, a compiled activation graph that cannot see `provider_health`, an agent job that does not rerun the default-branch check with the gate's environment, the Z.AI key and the step id `agent_start_health`, and stop before its engine step when blocked, a workflow without the host job that records the agent job's terminal result, a monitor that accepts unlisted workflows or itself, or a monitor that queues completions `triage` did not hand over | A missing dependency can spend inference budget during a provider incident or make the recovery monitor loop on its own completions. A queue of every completion overflowed at 100 pending runs, dropped reconciliations, and delayed scheduled recovery ([run 39816847357](https://github.com/pydantic/pydantic-ai/actions/runs/39816847357)). |
 | `provider-engine-config` | a shared threat-detection engine other than `false`, or a workflow-local engine override, whose endpoint or credential differs from the shared primary engine, or an empty shared primary endpoint or credential | Engine overrides drift when the provider endpoint or secret changes, which can send requests to the wrong provider or make them fail authentication. |
 | `assigned-alert-metadata-gate` | the `@claude` issue and comment entry points lack an exclusion for `pydanty:meta` issues | Operational incidents may mention `@claude`; assigning or commenting on the alert must not start an agent on controller metadata. |
 | `at-claude-maintainer-threads` | an `at-claude` job in `at-claude.yml` whose `if:` does not require `write` or `admin` permission from the thread author, or whose `claude-code-action` step does not take `include_comments_by_actor` from `get-pr-info`, or whose `if:` does not skip an empty author list | `at-claude` ran on any same-repo thread a maintainer mentioned `@claude` on, and the action built Claude's context from every comment on it. The action reads an empty `include_comments_by_actor` as every commenter. |
+| `at-claude-setup-checkout` | an `actions/checkout` step in `at-claude.yml` without `ref: ${{ github.event.repository.default_branch }}`, or with `repository` or `github-server-url` | The setup steps then run the default branch's `Makefile` and local action on every event, as [Privileged pull request workflows run only on same-repository branches](#privileged-pull-request-workflows-run-only-on-same-repository-branches) requires. `claude-code-action` checks out the pull request itself, after them. |
 | `safe-output-job-max` | a `safe-outputs.jobs.*` entry with no `max:` | The default is 1; extra items land in an `errors` array nothing reads. Set it explicitly even when 1 is right. |
 | `prompt-path-outside-workspace` | prompt text pointing at `/tmp/gh-aw/...` | Outside the agent's file-tool root — `Read` rejects it and the agent burns turns rediscovering the file. Stage context under `$GITHUB_WORKSPACE`. |
 | `timeout-declared` | a source with no `timeout-minutes:` | An unbounded agent can spend a full run and be killed with nothing to show. |
 | `job-timeout-env-missing` / `job-timeout-env-mismatch` | a source whose `env.PYDANTIC_AI_JOB_TIMEOUT_MINUTES` is absent, or set to something other than its `timeout-minutes` | The shim derives the agent's own wall-clock budget from that variable, because gh-aw's `GH_AW_TIMEOUT_MINUTES` is set only on the failure-handler step and never reaches the agent container. Drift means the agent either stops early and wastes the time it was granted, or overruns and is killed with nothing emitted. Every new workflow trips this until it declares the pair. |
 | `job-timeout-too-short` | `timeout-minutes:` at or below the shim's teardown headroom (2) | The shim reserves that headroom for container teardown and artifact upload, so it falls back to 30 minutes rather than granting a non-positive budget — the agent then runs far past the point Actions kills the job. |
 | `compiler-version-drift` | locks built by different gh-aw versions | Catches a partial `gh aw compile`. |
-| `compiled-runner-contract` | missing public Pax execution, runtime pin, workflow policy, Z.ai credential exclusion, the engine's `ZAI_API_KEY`, a `PAI_MODEL` that does not read `vars.GH_AW_ZAI_MODEL`, or an overload fallback other than the priced `glm-5.3-flash` | The compiled job must install the pinned runtime and preserve the workflow policy and proxy boundary. A new lock must not read `GH_AW_MODEL`, which [stays on the model older locks are priced for](#agentic-workflows-gh-aw). Without an overlay entry, AWF priced `glm-5.3-flash` at `default-ai-credits-pricing`, GLM-5.3's rates ([run 45253041224](https://github.com/pydantic/pydantic-ai/actions/runs/45253041224)). |
+| `compiled-runner-contract` | missing public Pax execution, runtime pin, workflow policy, `OPENAI_API_KEY` exclusion, the engine's `REFUSELESS_API_KEY`, isolation from repository `CODEX_API_KEY`/`OPENAI_API_KEY` secrets, the compile-time `OPENAI_BASE_URL` / `--openai-api-base-path /v1`, or a `PAI_MODEL` that does not read `vars.GH_AW_REFUSELESS_MODEL` with the `deepseek-v4.1-flash-fast` default | The compiled job must install the pinned runtime and preserve the workflow policy, Refuseless proxy routing, and credential exclusion boundary. |
 | `awf-binary-version` | an installer pin differing from the bundled version or generated schema URL | The compiler installs AWF directly. Its binary must match the configuration schema. |
-| `ai-credits-accounting` | an AWF provider overlay with unverified prices or per-million values in per-token fields | GLM accounting uses verified Z.ai API rates. Z.ai published no GLM-5.4 API price as of 2026-11-23, so GLM-5.4 uses GLM-5.3's. GLM-5.3-Flash, the overload fallback, uses its own. Provider overlays use USD per token; default pricing uses USD per million. AWF retains its fixed 10,000-credit cap independently of configurable budgets. |
-| `daily-aic-guardrail` | a lock that compiles gh-aw's daily AI-credits guardrail step, matched by the script it runs (`check_daily_aic_workflow_guardrail.cjs`) | On every activation the guardrail lists the artifacts of each run from the past 24h to total their AI credits: about 700 REST calls per CI Review activation in [run 39522281523](https://github.com/pydantic/pydantic-ai/actions/runs/39522281523). That spend exhausted the repo's `GITHUB_TOKEN` rate limit. AI credits do not measure the Z.AI Coding Plan quota; provider health gates that quota. Disable the guardrail with `max-daily-ai-credits: -1` in each source's own frontmatter. gh-aw removes the guardrail only for that value. A `-1` in an import such as `shared/engine-zai.md` only drops `GH_AW_MAX_DAILY_AI_CREDITS`: the scan step compiles but skips, and the conclusion job's `if: always()` cache restore, write, save and `aic-usage-cache` upload still run whenever the conclusion job runs. |
-| `engine-runtime-lock` | an agent job whose first package install is not the hash-locked runtime install of the engine definition `shared/engine-zai.md` imports, a step before it that the guard cannot tokenize, or a `GH_AW_ENGINE_VERSION`, from that step's own environment or else the job's, other than the step's `lock_version`. A pip, `python -m pip`, `uv pip`, `uv tool` or pipx install counts when `shell_commands` reads it as a command, with flags in any position | Each run installs the packages one lock pins. With another `engine.version`, the definition installs the runtime by name and its dependencies resolve at run time. |
-| `engine-sys-path-order` | a compiled engine wrapper (`AGENT_MODULE`) with a `sys.path.insert(0, ...)` statement, or a lock with no engine wrapper | The wrapper comes from the engine revision `shared/engine-zai.md` imports. #10347 imported one from before #12818, so every lock put the checkout ahead of installed packages on `sys.path` (#12815). |
+| `ai-credits-accounting` | an AWF provider overlay with unverified prices or per-million values in per-token fields | Refuseless DeepSeek V4.1 Flash accounting uses Refuseless's promotional rates verified 2026-12-10 via [models.dev](https://github.com/anomalyco/models.dev/blob/dev/providers/refuseless/models/deepseek-v4.1-flash-fast.toml) (`$0.01` input / `$0.002` cache read / `$0.08` output per 1M tokens). Provider overlays use USD per token; default pricing uses USD per million. AWF retains its fixed 10,000-credit cap independently of configurable budgets. |
+| `daily-aic-guardrail` | a lock that compiles gh-aw's daily AI-credits guardrail step, matched by the script it runs (`check_daily_aic_workflow_guardrail.cjs`) | On every activation the guardrail lists the artifacts of each run from the past 24h to total their AI credits: about 700 REST calls per CI Review activation in [run 39522281523](https://github.com/pydantic/pydantic-ai/actions/runs/39522281523). That spend exhausted the repo's `GITHUB_TOKEN` rate limit. Disable the guardrail with `max-daily-ai-credits: -1` in each source's own frontmatter. gh-aw removes the guardrail only for that value. A `-1` in an import such as `shared/engine-refuseless.md` only drops `GH_AW_MAX_DAILY_AI_CREDITS`: the scan step compiles but skips, and the conclusion job's `if: always()` cache restore, write, save and `aic-usage-cache` upload still run whenever the conclusion job runs. |
+| `engine-runtime-lock` | an agent job whose first package install is not the hash-locked runtime install of the engine definition `shared/engine-refuseless.md` imports, a step before it that the guard cannot tokenize, or a `GH_AW_ENGINE_VERSION`, from that step's own environment or else the job's, other than the step's `lock_version`. A pip, `python -m pip`, `uv pip`, `uv tool` or pipx install counts when `shell_commands` reads it as a command, with flags in any position | Each run installs the packages one lock pins. With another `engine.version`, the definition installs the runtime by name and its dependencies resolve at run time. |
+| `engine-sys-path-order` | a compiled engine wrapper (`AGENT_MODULE`) with a `sys.path.insert(0, ...)` statement, or a lock with no engine wrapper | The wrapper comes from the engine revision `shared/engine-refuseless.md` imports. #10347 imported one from before #12818, so every lock put the checkout ahead of installed packages on `sys.path` (#12815). |
 | `agent-setup-checkout` | an agent job that, after a step that puts PR content in the workspace and before the engine step, runs a setup action, a package manager, a version manager, an install script, a workspace script, or Python other than with `-I` or `-P` followed by `-c`, `-m` or a script under `$RUNNER_TEMP` or `/tmp` | See [The agent job's setup steps run before a PR checkout](#the-agent-jobs-setup-steps-run-before-a-pr-checkout). An `actions/checkout` step puts PR content in the workspace unless its `ref` is the default branch, or is unset or `github.ref`, `github.sha` or `job.workflow_sha` on an event other than `pull_request*` and `merge_group`. |
-| `logfire-import` / `logfire-compiled` / `logfire-network` | a Z.AI source missing `shared/otel-logfire.md`, a lock missing the compiled OTLP settings, or a compiled firewall missing any of the six Logfire ingest hosts | Three Z.AI workflows reached `main` without trace export (#19). The import and compiled settings enable export; the firewall must allow the ingest hosts or it silently blocks traces. |
+| `logfire-import` / `logfire-compiled` / `logfire-network` | a Refuseless workflow source missing `shared/otel-logfire.md`, a lock missing the compiled OTLP settings, or a compiled firewall missing any of the six Logfire ingest hosts | Three agentic workflows reached `main` without trace export (#19). The import and compiled settings enable export; the firewall must allow the ingest hosts or it silently blocks traces. |
 | `lock-not-regenerated` | a changed `*.md` (or `shared/*.md` import) without its recompiled lock | Enforces the rule above. Checks that source and lock changed *together*, not that the lock was actually recompiled — `gh aw compile` is still on you. |
 
 Run it locally before pushing:
@@ -1165,6 +1001,6 @@ Run it locally before pushing:
 uv run python .github/scripts/agentic_workflow_guard.py check --base-ref origin/main
 ```
 
-Pass both the script project and changed file paths to Pyright, e.g. `uv run pyright -p .github/scripts .github/scripts/agent_provider_health.py`. The root Pyright project skips dot directories, even when a file is named explicitly.
+Pass both the script project and changed file paths to Pyright, e.g. `uv run pyright -p .github/scripts .github/scripts/agentic_workflow_guard.py`. The root Pyright project skips dot directories, even when a file is named explicitly.
 
 When adding a check, pair it with a regression test in `test_agentic_workflow_guard.py` built from the configuration that actually broke — the existing cases are reconstructed from the parent commit of the PR that fixed each one.

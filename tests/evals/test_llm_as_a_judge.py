@@ -341,8 +341,8 @@ async def test_judge_g_eval_asks_a_range_wider_than_the_judge_scores_as_a_pick_o
             question = request.questions['score']
             questions.append(question)
             assert isinstance(question, ChoiceQuestion)
-            # The fourth level, which is 4 on a range from 1.
-            choice = list(question.criteria)[3]
+            # The top level, which only a question carrying every level can offer.
+            choice = list(question.criteria)[-1]
             return DecisionResponse(
                 answers={'score': ChoiceAnswer(choice=choice, confidence=1, probabilities={choice: 1.0})},
                 model_name=self.model_name,
@@ -363,8 +363,11 @@ async def test_judge_g_eval_asks_a_range_wider_than_the_judge_scores_as_a_pick_o
         'Clear output.', 'clarity', ['Read it.'], score_range=(1, 15), model=model, allow_reasonless=True
     )
 
-    assert result.score == 4
-    assert [type(question) for question in questions] == [ChoiceQuestion]
+    assert result.score == 15
+    [question] = questions
+    assert isinstance(question, ChoiceQuestion)
+    # Every one of the 15 levels is offered, as positions from 0 that map back onto the range from 1.
+    assert list(question.criteria) == [str(level) for level in range(15)]
 
 
 async def test_judge_g_eval_without_text_support_rejects_an_invalid_score():

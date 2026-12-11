@@ -41,6 +41,8 @@ from ._deferred import (
 )
 from ._json_schema import UseAsRubric, UseEnumMemberDocstrings, require_rubric_scale
 from ._run_context import AgentDepsT, RunContext
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
@@ -57,6 +59,9 @@ __all__ = (
     'ArgsValidatorFunc',
     'DocstringFormat',
     'RunContext',
+    'RunDurability',
+    'RunInstrumentation',
+    'SpanReference',
     'SystemPromptFunc',
     'ToolFuncContext',
     'ToolFuncPlain',
@@ -307,8 +312,9 @@ def _warn_enum_source_unavailable(enum_cls: type[Enum]) -> None:
     _warned_enum_source_unavailable.add(enum_cls)
     warnings.warn(
         f'`{enum_cls.__qualname__}` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its '
-        'members are described to the model by their values alone. Define it with a `class` statement in a module '
-        'or notebook cell, or describe the options with `Choices`.',
+        'members are described to the model by their values alone. Define it with a `class` statement in a notebook '
+        'cell or in a module whose `.py` source is installed (not only its bytecode), or describe the options with '
+        '`Choices`.',
         EnumDocstringsUnavailableWarning,
     )
 
@@ -325,7 +331,8 @@ def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> 
             f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, so its members have to be whole numbers, '
             f'one per level, but its values are {list(levels)!r}.'
         )
-    require_rubric_scale(sorted(levels), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
+    # An alias member repeats its level in the schema's `enum`, so the scale is checked on the distinct levels.
+    require_rubric_scale(sorted(set(levels)), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
     json_schema['minimum'] = min(levels)
     json_schema['maximum'] = max(levels)
 
@@ -550,8 +557,8 @@ class Tool(Generic[ToolAgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -798,10 +805,10 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 
 @dataclass(repr=False, kw_only=True)
 class ToolAnnotations:
-    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`.
+    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`.
 
     They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
-    staleness/checkpointing) can reason about what a tool does to the world without pattern-matching tool
+    staleness/checkpointing) can reason about how a tool behaves without pattern-matching tool
     names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
     means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
     an MCP server are what that server declares, so only act on them for servers you trust.
@@ -836,6 +843,15 @@ class ToolAnnotations:
 
     Consumers such as realtime sessions, durable execution engines, and UIs may act on it when it's set. MCP has
     no equivalent hint, so it's never set on tools loaded from an MCP server.
+    """
+
+    model_facing: bool | None = None
+    """If `True`, the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at).
+
+    The tool then only does its job when the model calls it and sees the result directly, so consumers that run
+    tools on the model's behalf, such as code that calls tools, should leave it to the model. Pydantic AI sets it on
+    the `search_tools` and `load_capability` tools. MCP has no equivalent hint, so it's never set on tools loaded
+    from an MCP server.
     """
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -909,7 +925,7 @@ class ToolDefinition:
     """
 
     annotations: ToolAnnotations | None = None
-    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running).
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing how this tool behaves (read-only, destructive, idempotent, open-world, long-running, model-facing).
 
     They're never sent to the model. They let capabilities reason
     about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`

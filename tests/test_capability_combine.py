@@ -19,6 +19,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, BinaryImage, FunctionToolset, RunContext, Tool
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     MCP,
     Capability,
@@ -59,7 +60,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.prepared import PreparedToolset
 
-from .capability_cases import CASES, CORE_CAPABILITY_PACKAGES, Anonymous, Combines, shipped_capability_types
+from .capability_cases import CASES, CORE_CAPABILITY_PACKAGES, Anonymous, Combines, Narrows, shipped_capability_types
 
 
 @pytest.mark.parametrize('name', sorted(CASES))
@@ -74,7 +75,16 @@ def test_capability_combine_policy_holds(name: str) -> None:
         # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
         return
 
-    assert isinstance(policy, Combines), f'{name}: a core capability is `Anonymous` or `Combines`'
+    assert isinstance(policy, Combines | Narrows), f'{name}: a core capability is `Anonymous`, `Combines` or `Narrows`'
+    if isinstance(policy, Narrows):
+        capability_type = shipped[name]
+        first, second = policy.make(capability_type)
+        assert first.id is not None and first.id == second.id
+        assert capability_type.combine([first, first]) is first
+        with pytest.raises(UserError, match='disagree on'):
+            capability_type.combine([first, second])
+        return
+
     first, second = policy.make()
     assert first.id is not None and first.id == second.id, (
         f'{name} is declared `Combines` but two instances do not share an id'
@@ -1023,6 +1033,36 @@ class _BringsACompanion(AbstractCapability[object]):
             return 'found'  # pragma: no cover
 
         return FunctionToolset([lookup])
+
+
+@dataclass
+class _BringsACompanionForTheAgent(AbstractCapability[object]):
+    """Adds a companion capability once bound to the agent, holding itself next to it in a container."""
+
+    def for_agent(self, agent: AbstractAgent[object, Any]) -> AbstractCapability[object]:
+        return CombinedCapability([ReinjectSystemPrompt(), self])
+
+    def get_toolset(self) -> FunctionToolset[object]:
+        def lookup() -> str:
+            return 'found'  # pragma: no cover
+
+        return FunctionToolset([lookup])
+
+
+async def test_wrapper_readopts_identity_when_the_agent_copy_is_a_container() -> None:
+    """Like a run copy, an agent-bound copy that's a container keeps the `id` on the capability it holds, not the wrapper.
+
+    Until the wrapper re-adopted here, `Agent(...)` raised that the `id` was used by two different types.
+    """
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_BringsACompanionForTheAgent(id='lookup').prefix_tools('p')])
+    await agent.run('hi')
+    assert seen == [['p_lookup']]
 
 
 async def test_wrapper_readopts_identity_when_the_run_copy_is_a_container() -> None:

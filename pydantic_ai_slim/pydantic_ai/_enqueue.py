@@ -7,7 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -435,6 +435,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
         self._closed = False
         self._lock = threading.Lock()
+        self._on_append: list[Callable[[], None]] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
         # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
         # content after those.
@@ -454,6 +455,20 @@ class PendingMessageQueue(list[PendingMessage]):
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
             super().append(pending)
+            listeners = list(self._on_append)
+        for listener in listeners:
+            listener()
+
+    @contextmanager
+    def watch_append(self, callback: Callable[[], None]) -> Generator[None]:
+        """Call `callback` whenever a message is appended while this context is open."""
+        with self._lock:
+            self._on_append.append(callback)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._on_append.remove(callback)
 
     def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
         """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.
@@ -560,6 +575,16 @@ class PendingMessageQueue(list[PendingMessage]):
         if self._spliced_request is not None and self._spliced_request[0] is request:
             return self._spliced_request[1]
         return request
+
+    def release_when_idle(self) -> None:
+        """Deliver the queued `'when_idle'` content with the next request, as the run would otherwise have ended.
+
+        Used when a validated output is refused because content was pending (see `end_strategy`): that content then
+        reaches the model before it gives its output again, whatever its priority. Content keeps its queue order.
+        """
+        with self._lock:
+            for pending in self:
+                pending.priority = 'asap'
 
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]
@@ -707,7 +732,8 @@ class EnqueueGuard(list[PendingMessage]):
     [`UnitSideEffects`][pydantic_ai._enqueue.UnitSideEffects], so the container queues it on
     every replay. In any other unit the message would be silently dropped, so enqueueing raises
     an explanatory `UserError` instead. `RunContext.dequeue` and `RunContext.set_enqueue_priority`
-    raise `change_error`, since the change would be lost on replay.
+    raise `change_error`, since the change would be lost on replay, and `RunContext.in_flight` raises
+    `in_flight_error`.
     """
 
     def __init__(self, unit_noun: str, container_noun: str):
@@ -718,19 +744,28 @@ class EnqueueGuard(list[PendingMessage]):
 
     def append(self, pending: PendingMessage) -> None:
         if (effects := recorded_unit_side_effects()) is None:
-            raise self._error('enqueue', 'the enqueued messages would be dropped', 'Enqueue messages')
+            raise self._error('`ctx.enqueue()`', 'the enqueued messages would be dropped', 'Enqueue messages')
         effects.enqueued.append(pending)
 
     def change_error(self, method: QueueChangeMethod) -> UserError:
         """The error for `ctx.<method>()`, a change to a queued message, inside the durable unit."""
-        return self._error(method, 'the change to the queued message would be lost', 'Change queued messages')
-
-    def _error(self, method: str, consequence: str, advice: str) -> UserError:
-        return UserError(
-            f'`ctx.{method}()` is not supported inside a durable {self._unit_noun}: the durable runtime replays '
-            f"the {self._unit_noun}'s recorded result without re-running your code, so {consequence}. "
-            f'{advice} from {self._container_noun}-level code instead.'
+        return self._error(
+            f'`ctx.{method}()`', 'the change to the queued message would be lost', 'Change queued messages'
         )
+
+    def in_flight_error(self) -> UserError:
+        """The error for `ctx.in_flight` inside the durable unit."""
+        # No advice to move it to workflow-level code: some engines, like AWS Lambda, refuse it there too.
+        return self._error('`ctx.in_flight`', 'work it started or registered would be lost')
+
+    def _error(self, usage: str, consequence: str, advice: str | None = None) -> UserError:
+        message = (
+            f'{usage} is not supported inside a durable {self._unit_noun}: the durable runtime replays '
+            f"the {self._unit_noun}'s recorded result without re-running your code, so {consequence}."
+        )
+        if advice is not None:
+            message += f' {advice} from {self._container_noun}-level code instead.'
+        return UserError(message)
 
 
 def stamped_messages(

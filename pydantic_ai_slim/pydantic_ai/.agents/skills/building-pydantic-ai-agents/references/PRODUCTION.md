@@ -67,6 +67,81 @@ you store a `Conversation` without a `ConversationStore`. See
 [Input and History](./INPUT-AND-HISTORY.md#work-with-message-history) and **A failed run's work
 isn't lost** in `SKILL.md`.
 
+## Use the memory you already have
+
+If the application already stores what the agent needs to remember about an account, customer or other entity, that database is the agent's memory. Don't add a second store for it. Expose it as a typed, entity-scoped read (and write) tool whose entity, and tenant if account IDs are only unique within one, come from `ctx.deps`, filled from the authenticated request, not from a model-supplied argument, so the model can't ask for another entity's records. Return a type with only the fields the model needs, not the application's own model, so a field added to that model later doesn't also reach the provider. For data the model should read before the user's question, load the slice in your code and put it in the prompt, or enqueue it as a `DataCapabilityPart` subclass with `ctx.enqueue(..., placement='before_prompt')` from a capability's `before_model_request` hook (from a tool, the request being prepared has no user prompt, so it falls back to `'append'`; see [Capabilities and Hooks](./CAPABILITIES-AND-HOOKS.md)).
+
+```python {test="skip" lint="skip"}
+from dataclasses import dataclass
+
+from myapp.db import Database, InvoiceSummary  # your own client and summary type
+
+from pydantic_ai import Agent, RunContext
+
+
+@dataclass
+class Deps:
+    tenant_id: str
+    account_id: str
+    db: Database
+
+
+agent = Agent('openai:gpt-5.2', deps_type=Deps)
+
+
+@agent.tool
+async def get_open_invoices(ctx: RunContext[Deps]) -> list[InvoiceSummary]:
+    """List this account's open invoices."""
+    return await ctx.deps.db.open_invoice_summaries(ctx.deps.tenant_id, ctx.deps.account_id)
+```
+
+The Harness `Memory` capability is for the other case: a notebook the model itself writes and searches across runs, whose namespace is likewise resolved by your code (for example from `ctx.deps`), not by the model. See [Memory](https://pydantic.dev/docs/ai/harness/memory/).
+
+When several independent consumers (webhooks, queue workers, users) act on one account, key the `ConversationStore` conversation by the account or entity so they share one history. Then:
+
+- **Share it only between consumers allowed to see all of it.** A privileged worker's tool results, replayed in a customer's run, reach the customer. Otherwise key it by audience as well.
+- **Separate conversations for separate approvals.** The conversation ID also scopes approvals remembered for it (Harness `Permissions` with `remember=True`), so one consumer's approval lets every other consumer of that conversation repeat the call. Consumers that must approve separately need their own conversation ID, or turn remembered approvals off.
+- **Make the ID unique across tenants**, in an encoding two different pairs can't share even when an ID contains the separator (`f'{len(tenant)}:{tenant}:{account_id}'`). `scope=` doesn't make overlapping IDs safe: it turns silent sharing into a permanent `ConversationConflict` for the tenant that saved second.
+- **Authorize before loading.** Take `tenant` and `account_id` from the authenticated request and check that the caller may act on that account: `scope=` only compares the scope you pass with the stored one, it doesn't authorize the caller.
+- **Keep customer data out of traces.** The conversation ID is recorded as `gen_ai.conversation.id`, so if tenant or account IDs are customer data, map them to an opaque ID instead.
+- **Pass `scope=tenant` to both `load` and `save`**, so it also checks that the caller owns the conversation. A `save` without it stores the conversation with no scope, and every later `load(..., scope=tenant)` then returns `None`.
+
+Create the conversation the first time, because `save` rejects a new `Conversation` whose ID already exists:
+
+```python {test="skip" lint="skip"}
+from pydantic_ai import Agent, Conversation, UsageLimits
+from pydantic_ai.conversation_store import ConversationConflict, ConversationStore
+
+agent = Agent('openai:gpt-5.2')
+
+
+async def chat(
+    store: ConversationStore, tenant: str, account_id: str, prompt: str, *, retry_safe: bool = False
+) -> str:
+    conversation_id = f'{len(tenant)}:{tenant}:{account_id}'
+    for _ in range(3):
+        conversation = await store.load(conversation_id, scope=tenant) or Conversation(conversation_id=conversation_id)
+        result = await agent.run(
+            prompt,
+            conversation=conversation,
+            usage_limits=UsageLimits(request_limit=conversation.usage.requests + 10),  # per turn, not per account
+        )
+        try:
+            await store.save(result, scope=tenant)
+        except ConversationConflict:
+            # Another consumer saved first. Running the turn again repeats its tool calls,
+            # so only do it when they're safe to repeat (no emails sent, no cards charged).
+            if not retry_safe:
+                raise
+            continue
+        return result.output
+    raise ConversationConflict(conversation_id)
+```
+
+A run given `conversation=` counts its usage limits from the conversation's usage, and one account-wide conversation grows fastest: with the default `request_limit` of 50, every consumer's turns would fail once the account has made 50 requests. So the example limits each turn instead (see [Limiting each turn of a conversation](https://pydantic.dev/docs/ai/core-concepts/agent/#limiting-each-turn-of-a-conversation)). Every consumer's turns are also replayed to the model on later runs, so trim the history or compact it before it reaches the context window (see [Manage Context Size](./INPUT-AND-HISTORY.md#manage-context-size)). The saved history also keeps whatever the runs read from your database, so data you delete or redact there has to be removed from the stored conversations too, or kept out of them.
+
+Pydantic AI doesn't order runs per account, so if concurrent runs must not both act, serialize them per account yourself (a queue partitioned by account, or a lock) before the run.
+
 ## Human approval that resumes later
 
 [Deferred tools](./TOOLS-ADVANCED.md) end the run, and a later run resumes it. The run does not sit
@@ -88,6 +163,14 @@ OpenTelemetry traces of every run, model request and tool call, in Logfire or an
 this up by default, before shipping rather than after the first incident; `SKILL.md` has the setup
 and the credential handling.
 
+Under DBOS, don't call `logfire.instrument_sqlalchemy()` with no arguments: it instruments every SQLAlchemy
+engine in the process, including the engine DBOS creates for its system database, and that database's queue
+polling and transaction setup then produce most of your spans. Pass the app's own engine instead
+(`logfire.instrument_sqlalchemy(engine=app_engine)`), so the system database engine, which DBOS creates unless
+you give it one with `system_database_engine`, stays uninstrumented.
+
+To use Logfire for local development without a deployment exporting to it, see the **Local development** bullet in `SKILL.md`.
+
 ## Test and evaluate changes
 
 Unit tests with `TestModel` first, then evals on datasets and on live traffic. The second half is
@@ -103,12 +186,96 @@ evals, which is also where to start for [online evaluation](https://pydantic.dev
 scoping above for you, answering 404 for a conversation that scope can't reach. The skill content is
 in [Input and History](./INPUT-AND-HISTORY.md#correlate-runs-with-run_id-and-conversation_id).
 
+Pick the adapter that matches the frontend, not the other way round: `VercelAIAdapter` for AI SDK UI
+(`useChat`), `AGUIAdapter` for AG-UI clients such as CopilotKit. Both serve the same way:
+
+```python
+from starlette.requests import Request
+from starlette.responses import Response
+
+from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+agent = Agent('openai:gpt-5.2')
+store = InMemoryConversationStore()  # a database-backed store in production
+
+
+def authenticated_user_id(request: Request) -> str: ...  # your own authentication
+
+
+async def chat(request: Request) -> Response:  # called from the app's own authenticated route
+    user_id = authenticated_user_id(request)  # the signed-in user's stable ID, never one the client sends
+    return await VercelAIAdapter.dispatch_request(
+        request, agent=agent, sdk_version=6, conversation_store=store, conversation_scope=user_id
+    )
+```
+
+- A store makes `usage_limits`, including the default `request_limit` of 50, cover the whole conversation, and a failed run isn't saved, so a conversation that reaches a limit can't continue: size `usage_limits` for a whole chat. Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+- Keep the history on the server (`conversation_store=`, or `manage_message_history='server'` with your own `message_history`): client-held history, the default, is supported but discouraged. The client can edit or forge it, state that needs trusted history (`__pydantic_ai__` metadata, which `sanitize_messages` drops) is recomputed or lost on the round trip, every request carries the whole conversation, and `ui_visibility` placeholders come back as tool results.
+
+- `VercelAIAdapter` targets AI SDK v5 unless you set `sdk_version`. Set it to the frontend's major version (`6` or `7`): tool approval streaming (`requires_approval=True` tools) needs `6` or later.
+- For approval-gated tools especially, the server-held history means an approval can only answer a tool call the stored history is waiting on. For AG-UI, approvals are interrupts: include `DeferredToolRequests` in the agent's `output_type`. See [UI Event Streams](https://pydantic.dev/docs/ai/integrations/ui/overview/) for both protocols' approval flows.
+- Everything the client sends (messages, and AG-UI's `tools`) is untrusted. Enforce authorization inside the tool function against the authenticated user in `deps`, not against the client's approval. The adapter strips untrusted parts by default; see its [trust model](https://pydantic.dev/docs/ai/integrations/ui/overview/#trust-model-for-client-submitted-messages).
+
 **The adapter endpoint is not an authentication boundary.** Run it inside the application's own authenticated route, because messages submitted by a client are untrusted. Mounting `dispatch_request` on a bare route hands anyone who finds it an agent run.
 
 ## Deploy it
 
 As the user's own Python process: a web app, a worker, a pipeline step or a function. Nothing of
 ours runs anywhere else, which is usually the answer a platform team is looking for.
+
+### Sync job workers (Celery, RQ, Dramatiq)
+
+A task function that is plain `def` still has to start an event loop to run the agent. An HTTP client's connections belong to the loop that opened them, so how you start that loop decides whether clients leak or fail:
+
+- Where every task runs on the same thread (Celery's prefork pool, a single-threaded RQ or Dramatiq worker), call `agent.run_sync()`: repeated calls in one thread share a loop, and so share the client. In a thread pool, a call on a different thread from the last one replaces the client without closing it, so use one of the recipes below.
+- When the task code starts its own loop (`asyncio.run()` or an async task wrapper) and a worker process runs one task at a time (Celery's default prefork pool, RQ's fork-per-job worker), enter the agent inside the loop, so the client closes before its loop does (under prefork, `run_sync()` above is the simpler choice):
+
+```python
+import asyncio
+
+from pydantic_ai import Agent
+
+agent = Agent('openai:gpt-5.2', name='summarize_agent')
+
+
+async def _summarize(text: str) -> str:
+    async with agent:
+        result = await agent.run(f'Summarize: {text}')
+    return result.output
+
+
+def summarize_task(text: str) -> str:  # the Celery/RQ task body
+    return asyncio.run(_summarize(text))
+```
+
+- When tasks run at the same time in one process on separate threads (Celery's `--pool threads`), the `async with agent:` blocks overlap and the agent's one client is shared by loops that run at once. Give each task its own model, enter it with `async with` so it closes the client its provider created, and pass it as `model=` to the run:
+
+```python
+import asyncio
+
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+
+agent = Agent(name='summarize_agent')
+
+
+async def _summarize_concurrently(text: str) -> str:
+    async with OpenAIChatModel('gpt-5.2') as model:
+        result = await agent.run(f'Summarize: {text}', model=model)
+    return result.output
+
+
+def summarize_task_concurrent(text: str) -> str:
+    return asyncio.run(_summarize_concurrently(text))
+```
+
+- Don't run the agent from Celery's `gevent` or `eventlet` pools: every task there is a greenlet on the same OS thread, and asyncio tracks the running loop per OS thread, so a second task's `asyncio.run()` fails while the first one's loop runs. Use the prefork or threads pool for tasks that run agents.
+
+- Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error, and it never closes one either. Let the model create its own client in the task's loop and close it there, as above.
+
+See [Models overview](https://pydantic.dev/docs/ai/models/overview/#http-client-lifecycle) for the client lifecycle.
 
 ## For enterprise questions
 

@@ -29,7 +29,14 @@ from pydantic_ai.capabilities import (
     ToolSearch,
     UseThreadExecutor,
 )
-from pydantic_ai.capabilities.abstract import AbstractCapability, AgentNode, NodeResult, WrapNodeRunHandler
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    AgentNode,
+    NodeResult,
+    WrapNodeRunHandler,
+    WrapToolExecuteHandler,
+    WrapToolValidateHandler,
+)
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -949,6 +956,40 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'from swap model'
         assert after_models[0] is swap_target
+
+    async def test_hooks_registers_process_history_functions_in_order(self):
+        """Constructor kwarg, bare decorator and parameterized decorator, sync and async, run in registration order."""
+        log: list[str] = []
+
+        def first(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('kwarg')
+            return messages
+
+        hooks = Hooks(process_history=first)
+
+        @hooks.on.process_history
+        async def second(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator')
+            return messages
+
+        @hooks.on.process_history(timeout=5)
+        async def third(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator with timeout')
+            return messages[-1:]
+
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('a')]),
+        ]
+        result = await Agent(FunctionModel(simple_model_function), capabilities=[hooks]).run(
+            'hi', message_history=history
+        )
+
+        assert log == ['kwarg', 'decorator', 'decorator with timeout']
+        first_message = result.all_messages()[0]
+        assert isinstance(first_message, ModelRequest)
+        assert [part.content for part in first_message.parts if isinstance(part, UserPromptPart)] == ['hi']
+        assert repr(hooks) == "Hooks({'process_history': 3})"
 
 
 class TestToolValidateHooks:
@@ -5810,3 +5851,143 @@ async def test_retry_failed_tool_node_preserves_original_error(retry_hook: Liter
     assert tool_calls == 1
     assert len(seen_errors) == (1 if retry_hook == 'wrapper' else 2)
     assert all(error is original_error for error in seen_errors)
+
+
+@dataclass
+class EditingCap(AbstractCapability[Any]):
+    """Edit the arguments in place in the hook named by `where`."""
+
+    where: str
+
+    def edit(self, where: str, args: str | dict[str, Any]) -> None:
+        if where == self.where:
+            assert isinstance(args, dict)
+            args['o']['items'].append('edited')
+
+    async def before_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        self.edit('before_tool_validate', args)
+        return args
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: str | dict[str, Any],
+        handler: WrapToolValidateHandler,
+    ) -> dict[str, Any]:
+        self.edit('wrap_tool_validate', args)
+        return await handler(args)
+
+    async def after_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.edit('after_tool_validate', args)
+        return args
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.edit('before_tool_execute', args)
+        return args
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        self.edit('wrap_tool_execute', args)
+        return await handler(args)
+
+
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize(
+    'where',
+    [
+        'before_tool_validate',
+        'wrap_tool_validate',
+        'after_tool_validate',
+        'before_tool_execute',
+        'wrap_tool_execute',
+        'tool',
+    ],
+)
+async def test_tool_stages_work_on_own_copy_of_args(where: str, defer: bool):
+    """Each tool stage works on its own copy of the call arguments, whether or not the call is then deferred.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+
+    def call_args() -> dict[str, Any]:
+        items: list[Any] = [('a', 1)]
+        return {'o': {'items': items}, 'p': items}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', call_args(), tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[EditingCap(where)], output_type=[str, DeferredToolRequests])
+    seen: list[Any] = []
+
+    @agent.tool_plain
+    def my_tool(o: Any, p: Any) -> str:
+        if where == 'tool':
+            o['items'].append('edited')
+        seen.append(list(o['items']))
+        assert p is o['items']
+        if defer:
+            raise ApprovalRequired()
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    # The edit applies to the arguments the tool runs with.
+    assert seen == [[('a', 1), 'edited']]
+    call = next(part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart))
+    assert call.args == call_args()
+    if defer:
+        assert isinstance(result.output, DeferredToolRequests)
+        # An edit made during validation is part of the validated arguments.
+        items = [['a', 1], 'edited'] if where.endswith('validate') else [['a', 1]]
+        assert result.output.validated_args['call-1']['o'] == {'items': items}
+
+
+async def test_tool_stages_copy_containers_inside_tuples():
+    """Not a VCR test: argument copying is in-memory framework behavior."""
+
+    def call_args() -> dict[str, Any]:
+        return {'o': ({'n': []},)}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', call_args())])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def edit(
+        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        assert isinstance(args, dict)
+        args['o'][0]['n'].append('edited')
+        return args
+
+    agent = Agent(FunctionModel(model), capabilities=[Hooks(before_tool_validate=edit)])
+    seen: list[Any] = []
+
+    @agent.tool_plain
+    def my_tool(o: Any) -> str:
+        seen.append(o)
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    assert seen == [({'n': ['edited']},)]
+    call = next(part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart))
+    assert call.args == call_args()

@@ -822,20 +822,19 @@ def _resolve_choices(
     if isinstance(choices, str):
         raise exceptions.UserError('`Choices` takes a sequence or mapping of choices, not a single string.')
 
-    resolved: dict[str | int, Choice[Any]] = (
-        {key: Choice(choice) if isinstance(choice, str) else choice for key, choice in choices.items()}
-        if isinstance(choices, Mapping)
-        else {key: Choice() for key in choices}
-    )
-    if not resolved:
+    # Checked before the keys go into a dict, where `True` would merge into an equal `1` and go unseen.
+    keys: list[str | int] = list(choices)
+    if not keys:
         raise exceptions.UserError('`Choices` requires at least one choice.')
     # `bool` is an `int` in Python, but `True` is not a whole number a model picks or scores.
     if not (
-        all(isinstance(key, str) for key in resolved)
-        or all(isinstance(key, int) and not isinstance(key, bool) for key in resolved)
+        all(isinstance(key, str) for key in keys)
+        or all(isinstance(key, int) and not isinstance(key, bool) for key in keys)
     ):
-        raise exceptions.UserError(f'`Choices` keys are all strings or all whole numbers, but got {list(resolved)!r}.')
-    return resolved
+        raise exceptions.UserError(f'`Choices` keys are all strings or all whole numbers, but got {keys!r}.')
+    if isinstance(choices, Mapping):
+        return {key: Choice(choice) if isinstance(choice, str) else choice for key, choice in choices.items()}
+    return {key: Choice() for key in choices}
 
 
 def _choices_json_schema(

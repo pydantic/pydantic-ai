@@ -4,7 +4,10 @@ import os
 from collections.abc import Sequence
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._family import vendor_family_model_profile
@@ -76,7 +79,7 @@ class StavProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         region: Literal['eu', 'eea'] | str | Sequence[str] | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -88,7 +91,7 @@ class StavProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         region: Literal['eu', 'eea'] | str | Sequence[str] | None = None,
         openai_client: AsyncOpenAI | None = None,
@@ -120,7 +123,7 @@ class StavProvider(_OpenAISDKProvider):
             self._base_url = str(openai_client.base_url)
             return
 
-        api_key = api_key or os.getenv('STAV_API_KEY')
+        api_key = secret_value(api_key) or os.getenv('STAV_API_KEY')
         if not api_key:
             raise UserError(
                 'Set the `STAV_API_KEY` environment variable or pass it via `StavProvider(api_key=...)` '

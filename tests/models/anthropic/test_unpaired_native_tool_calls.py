@@ -14,7 +14,7 @@ arrived and a result whose part didn't render both leave the call unpaired and b
 
 from __future__ import annotations as _annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 from pydantic import JsonValue
@@ -24,6 +24,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSettings,
     NativeToolCallPart,
     NativeToolReturnPart,
     TextPart,
@@ -31,7 +32,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import NativeTool, ToolSearch
+from pydantic_ai.capabilities import NativeTool, ProcessHistory, ToolSearch
 from pydantic_ai.messages import (
     CachePoint,
     ModelResponsePart,
@@ -313,6 +314,120 @@ CASES = [
         ),
     ),
 ]
+
+
+def _thinking(signature: str) -> ThinkingPart:
+    return ThinkingPart(content='Thinking.', signature=signature, provider_name='anthropic')
+
+
+_REDACTED = ThinkingPart(content='', id='redacted_thinking', signature='redacted', provider_name='anthropic')
+_TRIMMED = _search_return('[search results trimmed]')
+
+
+@dataclass
+class ThinkingCase:
+    id: str
+    responses: list[list[ModelResponsePart]]
+    expected: list[list[str]]
+    """The blocks of each assistant message, thinking blocks by their signature."""
+
+    def __str__(self) -> str:
+        return self.id
+
+
+THINKING_CASES = [
+    ThinkingCase(
+        'trimmed-result',
+        [[_thinking('a'), _SEARCH_CALL, _TRIMMED, _thinking('b'), TextPart('Done.')]],
+        snapshot([['thinking:a', 'text']]),
+    ),
+    ThinkingCase(
+        'result-never-arrived',
+        [[_thinking('a'), _SEARCH_CALL, _thinking('b'), TextPart('Done.')]],
+        snapshot([['thinking:a', 'text']]),
+    ),
+    ThinkingCase(
+        'whole-later-run-is-left-out',
+        [[_thinking('a'), _MCP_CALL, _thinking('b'), _REDACTED, _SEARCH_CALL, _thinking('c'), TextPart('Done.')]],
+        snapshot([['thinking:a', 'text']]),
+    ),
+    ThinkingCase(
+        'later-redacted-thinking',
+        [[_thinking('a'), _SEARCH_CALL, _REDACTED, TextPart('Done.')]],
+        snapshot([['thinking:a', 'text']]),
+    ),
+    ThinkingCase(
+        'thinking-apart-from-the-drop-is-kept',
+        [[_thinking('a'), _SEARCH_CALL, _thinking('b'), TextPart('Hm.'), _thinking('c'), TextPart('Done.')]],
+        snapshot([['thinking:a', 'text', 'thinking:c', 'text']]),
+    ),
+    ThinkingCase(
+        'across-two-responses',
+        [[_thinking('a'), _SEARCH_CALL], [_thinking('b'), TextPart('Done.')]],
+        snapshot([['thinking:a'], ['text']]),
+    ),
+    ThinkingCase(
+        'across-a-response-that-is-only-a-dropped-call',
+        [[_thinking('a')], [_SEARCH_CALL], [_thinking('b')]],
+        snapshot([['thinking:a']]),
+    ),
+    # The controls below go out as they did before thinking was ever left out.
+    ThinkingCase(
+        'renderable-result',
+        [[_thinking('a'), _SEARCH_CALL, _search_return(_RENDERABLE_RESULT), _thinking('b'), TextPart('Done.')]],
+        snapshot([['thinking:a', 'server_tool_use', 'web_search_tool_result', 'thinking:b', 'text']]),
+    ),
+    ThinkingCase(
+        'side-by-side-without-a-drop',
+        [[_thinking('a'), _thinking('b'), TextPart('Done.'), _SEARCH_CALL]],
+        snapshot([['thinking:a', 'thinking:b', 'text']]),
+    ),
+    ThinkingCase(
+        # Sent as it is because no drop joins these two, though Anthropic checks consecutive assistant messages
+        # as one turn and can reject this.
+        'two-responses-without-a-drop',
+        [[_thinking('a')], [_thinking('b'), TextPart('Done.')]],
+        snapshot([['thinking:a'], ['thinking:b', 'text']]),
+    ),
+    ThinkingCase(
+        'text-already-between',
+        [[_thinking('a'), TextPart('Searching.'), _SEARCH_CALL, _thinking('b'), TextPart('Done.')]],
+        snapshot([['thinking:a', 'text', 'thinking:b', 'text']]),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', THINKING_CASES, ids=str)
+async def test_dropping_a_call_leaves_out_the_thinking_it_would_join(case: ThinkingCase):
+    """Anthropic rejects signed thinking blocks that a dropped call leaves side by side.
+
+    Asserted on the mapper's own output: cassettes match on method and URI only, so they can't pin the payload.
+    """
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='x'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=_QUESTION)]),
+        *(ModelResponse(parts=parts, provider_name='anthropic') for parts in case.responses),
+        ModelRequest(parts=[UserPromptPart(content=_FOLLOW_UP)]),
+    ]
+
+    _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
+        history, ModelRequestParameters(), AnthropicModelSettings()
+    )
+
+    sent: list[list[str]] = []
+    for message in messages:
+        content = message['content']
+        assert isinstance(content, list)
+        if message['role'] == 'assistant':
+            blocks: list[str] = []
+            for block in content:
+                assert isinstance(block, dict)
+                if block['type'] == 'thinking':
+                    blocks.append(f'thinking:{block["signature"]}')
+                else:
+                    blocks.append(block['type'])
+            sent.append(blocks)
+    assert sent == case.expected
 
 
 @pytest.mark.parametrize('case', CASES, ids=str)
@@ -861,6 +976,64 @@ _LIVE_MCP_CALL = NativeToolCallPart(
     tool_call_id='mcptoolu_01SAss3KEwASziHZoMR6HcZU',
     provider_name='anthropic',
 )
+
+
+def _trim_search_results(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that replaces each web search payload with a note."""
+    return [
+        replace(
+            message,
+            parts=[
+                replace(part, content='[search results trimmed]') if isinstance(part, NativeToolReturnPart) else part
+                for part in message.parts
+            ],
+        )
+        if isinstance(message, ModelResponse)
+        else message
+        for message in messages
+    ]
+
+
+@pytest.mark.vcr
+async def test_trimmed_search_between_thinking_blocks_is_accepted(
+    allow_model_requests: None,
+    anthropic_model: AnthropicModelFactory,
+    request_capture: RequestCapture,
+):
+    """Anthropic answers a thinking turn whose web search results a history processor trimmed."""
+    model: AnthropicModel = anthropic_model('claude-haiku-5-5', capture=True)
+    settings = ModelSettings(thinking=True)
+    search = NativeTool(WebSearchTool())
+    first = await Agent(model, capabilities=[search]).run(
+        'Search the web once for the latest stable CPython version, think about the result, then answer in one line.',
+        model_settings=settings,
+    )
+
+    trimming_agent = Agent(model, capabilities=[search, ProcessHistory(_trim_search_results)])
+    result = await trimming_agent.run(
+        'Now say it in five words, without searching.', message_history=first.all_messages(), model_settings=settings
+    )
+
+    response = first.all_messages()[-1]
+    assert [type(part).__name__ for part in response.parts] == snapshot(
+        [
+            'ThinkingPart',
+            'NativeToolCallPart',
+            'NativeToolCallPart',
+            'NativeToolReturnPart',
+            'NativeToolReturnPart',
+            'NativeToolCallPart',
+            'NativeToolReturnPart',
+            'ThinkingPart',
+            'TextPart',
+            'TextPart',
+            'TextPart',
+        ]
+    )
+    assert message_shape(request_capture.body('/v1/messages', index=-1)) == snapshot(
+        [('user', ['text']), ('assistant', ['thinking', 'text', 'text', 'text']), ('user', ['text'])]
+    )
+    assert result.output
 
 
 @pytest.mark.vcr

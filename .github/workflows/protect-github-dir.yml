@@ -1,11 +1,12 @@
-# description: Fails a pull request when an external contributor changes files under .github/.
+# description: Fails a pull request when an external contributor changes .github/, SECURITY.md or THREAT_MODEL.md.
 name: Protect .github
 
 # Files under `.github/` — workflows, composite actions, and the scripts they run —
 # execute with this repository's credentials, so a change to them from outside the org
 # is a supply-chain boundary, not an ordinary code review. This guard fails the PR when
 # an external contributor touches that directory; a maintainer carries any legitimate
-# change forward in their own PR.
+# change forward in their own PR. `SECURITY.md` and `THREAT_MODEL.md` get the same rule: they
+# define what counts as a vulnerability and how one is reported.
 #
 # Deliberately no `paths:` filter on the trigger. A `pull_request` filtered to
 # `.github/**` would not run at all on the PRs that don't touch it, and a required check
@@ -16,9 +17,10 @@ on:
   # The PR's own copy of this file runs. An author with write access may change `.github/`
   # anyway. A GitHub App cannot push `.github/workflows/` without the `workflows` permission,
   # which `pydanty[bot]` lacks, so its branches cannot change this file. A fork can, so the merge
-  # gate is `PR Review Gates`' `Gate: .github changes by a maintainer` status, which default-branch
-  # code computes with the same author rule, and which also checks who pushed each change. Nothing
-  # here checks out or executes PR code: it reads PR metadata via the API.
+  # gate is the `Gate: .github changes by a maintainer` status, which default-branch `PR Review Gates`
+  # code computes with the same author rule and posts as the `pydantic-ai-review-gates` app. The
+  # status also checks who pushed each change. Nothing here checks out or executes PR code: it reads
+  # PR metadata via the API.
   pull_request:
     # `edited` is in the list because it is the only event fired when a PR's BASE branch
     # changes, and the verdict is a diff against that base: without it a green check
@@ -96,17 +98,17 @@ jobs:
           # `previous_filename` catches a rename *out of* `.github/`, which changes the
           # directory just as much as an edit in place. `jq` gets its own assignment so that
           # `set -e` fails the guard when it errors or is missing: behind the `|| true`, an empty
-          # or partial list would read as "No files under .github/ changed." The `|| true` stays
+          # or partial list would read as "No protected file changed." The `|| true` stays
           # on the grep pipeline, where grep exits 1 when nothing matches.
           CHANGED_PATHS=$(printf '%s\n' "$PR_FILES" | jq -r '.filename, (.previous_filename // empty)')
-          PROTECTED_FILES=$(printf '%s\n' "$CHANGED_PATHS" | grep '^\.github/' | sort -u) || true
+          PROTECTED_FILES=$(printf '%s\n' "$CHANGED_PATHS" | grep -E '^(\.github/|SECURITY\.md$|THREAT_MODEL\.md$)' | sort -u) || true
 
           if [ -z "$PROTECTED_FILES" ]; then
-            echo "No files under .github/ changed."
+            echo "No protected file (.github/, SECURITY.md, THREAT_MODEL.md) changed."
             exit 0
           fi
 
-          echo "Files under .github/ changed:"
+          echo "Protected files changed:"
           printf '%s\n' "$PROTECTED_FILES"
 
           # Dependabot bumps the action pins in `.github/workflows/` — it's configured for
@@ -141,7 +143,7 @@ jobs:
               exit 0
               ;;
             *)
-              echo "Author ${PR_AUTHOR} repo permission: ${AUTHOR_PERMISSION}; not permitted to change .github/."
+              echo "Author ${PR_AUTHOR} repo permission: ${AUTHOR_PERMISSION}; not permitted to change protected files."
               ;;
           esac
 
@@ -161,10 +163,10 @@ jobs:
           if [ -z "$EXISTING" ]; then
             PROTECTED_LIST=$(printf '%s\n' "$PROTECTED_FILES" | awk '{ print "- `" $0 "`" }')
             COMMENT=$(printf '%s\n\n%s\n\n%s\n\n%s\n%s\n\n%s\n' \
-              "Thanks for the PR! One thing blocks it: it changes files under \`.github/\`, which we can only accept from maintainers." \
-              "**What to do:** drop those changes from this branch (\`git checkout origin/main -- .github\` and push) — the rest of your work is unaffected and still very welcome. If the \`.github/\` change is needed for the rest to work, say so in a comment and a maintainer will carry it forward in a separate PR." \
-              "**Why:** everything under \`.github/\` runs with this repository's credentials, so changes to it are a supply-chain boundary. This is an automatic rule, not a judgement on your change." \
-              "Files under \`.github/\` changed by this PR:" \
+              "Thanks for the PR! One thing blocks it: it changes files under \`.github/\`, \`SECURITY.md\` or \`THREAT_MODEL.md\`, which we can only accept from maintainers." \
+              "**What to do:** drop those changes from this branch (\`git checkout origin/main -- <file>\` for each file listed below, and push) — the rest of your work is unaffected and still very welcome. If one of those changes is needed for the rest to work, say so in a comment and a maintainer will carry it forward in a separate PR." \
+              "**Why:** everything under \`.github/\` runs with this repository's credentials, so changes to it are a supply-chain boundary, and \`SECURITY.md\` and \`THREAT_MODEL.md\` define what counts as a vulnerability. This is an automatic rule, not a judgement on your change." \
+              "Protected files changed by this PR:" \
               "$PROTECTED_LIST" \
               "$MARKER")
             # A fork PR's run has a read-only token; `Gate: .github changes by a maintainer` still judges it.

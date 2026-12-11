@@ -28,9 +28,11 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
+    DynamicCapability,
     Instrumentation,
     LocalWorkspace,
     SetToolMetadata,
+    Toolset,
     durable_operation,
 )
 from pydantic_ai.durable_exec import (
@@ -879,6 +881,45 @@ class TestAzureDurableTaskDurability:
         assert observed == ['called']
         assert 'dynamic--agent__dynamic_toolset__dynamic.get_tools' in durable_worker.activity_calls
 
+    def test_dynamic_capability_tools_are_not_repeated_on_a_new_worker(self, durable_worker: InMemoryWorker) -> None:
+        # The capability's tools reach the run through the `DynamicToolset` it contributes, so their calls are activities.
+        calls: list[str] = []
+
+        def tools(ctx: RunContext[object]) -> Toolset[object]:
+            toolset = FunctionToolset[object]()
+
+            @toolset.tool_plain
+            def write() -> str:
+                calls.append('written')
+                return 'ok'
+
+            return Toolset(toolset)
+
+        def make_agent() -> Agent[object, str]:
+            return Agent(
+                TestModel(custom_output_text='done'),
+                name='replay',
+                capabilities=[DynamicCapability(tools, id='writer'), AzureDurableTaskDurability()],
+            )
+
+        durable = make_agent()
+        with registered_agent(durable_worker, durable):
+            handle = schedule_agent(durable_worker, durable, 'Hi', deps=None)
+            while not calls:
+                assert durable_worker.step()
+        assert 'replay__dynamic_toolset__writer.call_tool' in durable_worker.activity_calls
+        replacement = InMemoryWorker()
+        replacement.instances = durable_worker.instances
+        replacement.activity_queue = durable_worker.activity_queue
+        new_durable = make_agent()
+        replacement.add_orchestrator(agent_orchestrator(new_durable, deps=None))
+        with registered_agent(replacement, new_durable):
+            state = replacement.wait(handle)
+        state.raise_if_failed()
+        assert calls == ['written']
+        # Only the run's remaining work: listing the tools for the final request, and the request.
+        assert replacement.activity_calls == ['replay__dynamic_toolset__writer.get_tools', 'replay__model.request']
+
     @pytest.mark.parametrize('resolver', [False, True])
     @pytest.mark.parametrize('kind', ['dynamic', 'mcp-tools', 'mcp-instructions'])
     def test_discovery_inherits_its_bound_retry_policy(
@@ -1025,6 +1066,40 @@ class TestAzureDurableTaskDurability:
         assert durable_worker.activity_calls == [
             'capability__capability__recorder.record',
             'capability__model.request',
+        ]
+
+    def test_in_flight_works_in_orchestrator_code_and_raises_in_activities(
+        self, durable_worker: InMemoryWorker
+    ) -> None:
+        """`ctx.in_flight` works in orchestrator code, such as a capability hook, and raises in an activity."""
+        errors: list[str] = []
+        live: list[int] = []
+
+        class InFlightInOrchestratorCode(AbstractCapability[object]):
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                live.append(len(ctx.in_flight.live()))
+
+        agent = Agent(
+            TestModel(call_tools=['in_activity']),
+            name='in_flight',
+            capabilities=[InFlightInOrchestratorCode(), AzureDurableTaskDurability()],
+        )
+
+        @agent.tool
+        async def in_activity(ctx: RunContext[object]) -> str:
+            with pytest.raises(UserError) as exc_info:
+                _ = ctx.in_flight
+            errors.append(str(exc_info.value))
+            return 'checked'
+
+        with registered_agent(durable_worker, agent):
+            assert 'checked' in run_agent(durable_worker, agent, 'Hi', deps=None).output
+        assert 'in_flight__function_toolset__-x3C-agent-x3E-.call_tool' in durable_worker.activity_calls
+        # Orchestrator code replays on every dispatch, so `before_run` may run more than once.
+        assert set(live) == {0}
+        assert errors == [
+            "`ctx.in_flight` is not supported inside a durable activity: the durable runtime replays the activity's "
+            'recorded result without re-running your code, so work it started or registered would be lost.'
         ]
 
     def test_count_tokens_is_an_activity(self, durable_worker: InMemoryWorker) -> None:
@@ -1339,6 +1414,15 @@ class TestAzureDurableTaskDurability:
 def test_unbound_capability_cannot_register() -> None:
     with pytest.raises(UserError, match=r'Bind .* to an agent'):
         AzureDurableTaskDurability().get_durable_operation_backend()
+
+
+def test_engine_spec_declares_how_orchestrator_code_runs() -> None:
+    """Orchestrator code replays on a loop other threads can't wake.
+
+    Not a VCR test: the spec is a static configuration value that involves no provider request for a cassette to cover.
+    """
+    spec = AzureDurableTaskDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
 
 
 def test_tool_activity_events_are_carried_to_the_run(durable_worker: InMemoryWorker) -> None:

@@ -11,11 +11,14 @@ have in common lives here, so a fix lands once and the two can never disagree:
   keeps for any capability that raises `RetryModelRequest`;
 - opening a candidate's stream so that an error before its first event can still fall back
   (`request_stream_until_first_event`), and the warning for response handlers on a streamed request;
-- pinning a suspended response to the model that started it.
+- pinning a suspended response to the model that started it;
+- the jittered exponential backoff that `RetryOnModelErrors` waits between attempts and `ModelFallback` between
+  passes (`jittered_backoff`).
 """
 
 from __future__ import annotations as _annotations
 
+import hashlib
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
@@ -39,6 +42,11 @@ from .exceptions import (
     FallbackExceptionGroup,
     IncompleteToolCall,
     ModelAPIError,
+    ModelConnectionError,
+    ModelEmptyResponseError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelUnavailableError,
     OutputTokenLimitExceeded,
     UnsupportedSettingWarning,
     UserError,
@@ -49,6 +57,8 @@ from .messages import (
     ModelRequestAttempt,
     ModelResponse,
     ModelResponseStreamEvent,
+    TextPart,
+    ThinkingPart,
 )
 from .models._request_timeout import stream_under_deadline
 
@@ -59,10 +69,12 @@ if TYPE_CHECKING:
     from .settings import ModelSettings
 
 __all__ = (
+    'TRANSIENT_MODEL_ERRORS',
     'ExceptionHandler',
     'ResponseHandler',
     'FallbackOn',
     'FallbackPredicates',
+    'has_no_actionable_output',
     'SpecModelError',
     'spec_list',
     'spec_error_types',
@@ -70,12 +82,34 @@ __all__ = (
     'AttemptLog',
     'request_stream_until_first_event',
     'warn_response_handlers_not_applied',
+    'jittered_backoff',
     'ResponseRejected',
     'raise_fallback_exception_group',
     'stamp_continuation_pin',
     'continuation_pin',
     'FALLBACK_MODEL_PIN_KEY',
 )
+
+TRANSIENT_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
+    ModelRateLimitError,
+    ModelUnavailableError,
+    ModelServerError,
+    ModelConnectionError,
+    ModelEmptyResponseError,
+)
+"""The model errors that waiting may fix, which [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors]
+retries by default.
+
+[`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError],
+[`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] (including an overloaded model),
+[`ModelServerError`][pydantic_ai.exceptions.ModelServerError],
+[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an HTTP
+408) and [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError], which in `retry_on` also stands
+for an empty response the provider ended with `finish_reason='error'`. Extend it to retry another error too, as in
+`retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error against it with
+`isinstance(error, TRANSIENT_MODEL_ERRORS)`.
+"""
+
 
 FALLBACK_MODEL_PIN_KEY = 'fallback_model_id'
 """Where `FallbackModel` pins a suspended response to the inner model that started it."""
@@ -216,6 +250,17 @@ def _exception_types_to_handler(exception_types: tuple[type[Exception], ...]) ->
     return handler
 
 
+def has_no_actionable_output(response: ModelResponse) -> bool:
+    """Whether `response` has nothing the agent can act on: no parts, or only thinking and empty text.
+
+    Unless the agent ends the run first, as for a refusal, it sends such a response the retry prompt, or, when the
+    output type allows `None`, accepts it as `None`.
+    """
+    # An empty `TextPart` carries no text output: adapters keep such parts (e.g. when a gateway returns a text item
+    # with `text: null`) so their IDs round-trip.
+    return all(isinstance(p, ThinkingPart) or (isinstance(p, TextPart) and not p.content) for p in response.parts)
+
+
 @dataclass
 class FallbackPredicates:
     """The parsed `fallback_on` predicates, split by what they inspect."""
@@ -238,6 +283,15 @@ class FallbackPredicates:
     otherwise the run's output, and the rare response with complete output, such as tool calls that all parse, that
     still reached the limit. Streamed responses skip it without a warning, like refusals.
     """
+    empty_error_response: bool = False
+    """Whether the predicates name `ModelEmptyResponseError`, so an empty response the provider ended with an error matches.
+
+    That's a response with `finish_reason='error'` and no actionable output, such as Gemini's `MALFORMED_FUNCTION_CALL`
+    or Bedrock's `malformed_model_output`, which the agent would otherwise send the retry prompt, or, when the output
+    type allows `None`, accept as `None`. A response with text doesn't match: that's the output. Streamed responses
+    skip it without a warning, like refusals.
+    """
+
     unsupported_setting: bool = False
     """Whether `fallback_on` names `UnsupportedSettingWarning`, so a model that would ignore a setting the request
     relies on is moved on from.
@@ -292,10 +346,13 @@ class FallbackPredicates:
 
     def _add_exception_type(self, exception_type: type[Exception], *, param: str, judges_settings: bool) -> None:
         self.exception_handlers.append(_exception_types_to_handler((exception_type,)))
-        # Only the class itself and its subclasses: `UnexpectedModelBehavior` or `Exception` doesn't name refusals or
-        # cut-off responses. `IncompleteToolCall` names only a cut-off tool call, not every cut-off response.
+        # Only the class itself and its subclasses: `UnexpectedModelBehavior`, `ModelAPIError` or `Exception` doesn't
+        # name refusals, cut-off or empty responses. `IncompleteToolCall` names only a cut-off tool call, not every
+        # cut-off response.
         if issubclass(exception_type, ContentFilterError):
             self.content_filter = True
+        elif issubclass(exception_type, ModelEmptyResponseError):
+            self.empty_error_response = True
         elif issubclass(exception_type, OutputTokenLimitExceeded) and not issubclass(
             exception_type, IncompleteToolCall
         ):
@@ -328,6 +385,7 @@ class FallbackPredicates:
         if isinstance(value, ModelResponse) and (
             (self.content_filter and value.finish_reason == 'content_filter')
             or (self.output_token_limit and value.finish_reason == 'length')
+            or (self.empty_error_response and value.finish_reason == 'error' and has_no_actionable_output(value))
         ):
             return True
         handlers = self.exception_handlers if isinstance(value, Exception) else self.response_handlers
@@ -457,6 +515,18 @@ class FallbackChain:
         """Warn that a streamed request accepts its response without consulting the response handlers."""
         if self.predicates.response_handlers:
             warn_response_handlers_not_applied(self.owner)
+
+
+def jittered_backoff(ctx: RunContext[Any], n: int, *, initial_delay: float, max_delay: float, key: str) -> float:
+    """The wait before the `n`th retry, counting from 1: `initial_delay` doubled for each retry before it, up to `max_delay`.
+
+    Up to half of it is taken off at random, so that runs failing at the same moment don't all retry at the same
+    moment too. The random part is derived from the run's ID, step and `key` rather than drawn, so a durable execution
+    engine replaying the run waits the same delay it recorded.
+    """
+    backoff = min(initial_delay * 2 ** (n - 1), max_delay)
+    digest = hashlib.blake2b(f'{ctx.run_id}:{ctx.run_step}:{key}'.encode(), digest_size=8).digest()
+    return backoff * (1 - int.from_bytes(digest, 'big') / 2**64 / 2)
 
 
 def warn_response_handlers_not_applied(owner: str, param: str = 'fallback_on') -> None:

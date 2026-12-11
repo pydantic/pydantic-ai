@@ -13,11 +13,14 @@ from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai.capabilities import AbstractCapability, Hooks
+from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ImageUrl,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -25,8 +28,10 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
@@ -669,6 +674,40 @@ async def test_worker_context_keeps_availability_validation_and_queue_guards() -
     ]
 
 
+async def test_in_flight_works_in_workflow_code_and_raises_in_child_tasks() -> None:
+    """`ctx.in_flight` works in workflow code, such as a capability hook, and raises in a child task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    class InFlightInWorkflowCode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent[None, str](
+        TestModel(call_tools=['in_task']),
+        name='in-flight-contract',
+        deps_type=type(None),
+        capabilities=[InFlightInWorkflowCode(), runtime],
+    )
+
+    @agent.tool
+    async def in_task(ctx: RunContext[None]) -> str:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+        return 'checked'
+
+    context = RecordingTaskContext()
+    assert 'checked' in await run_agent_in_task(agent, runtime, context)
+    assert 'in-flight-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert live == [0]
+    assert errors == [
+        "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded "
+        'result without re-running your code, so work it started or registered would be lost.'
+    ]
+
+
 async def test_model_compaction_preserves_settings_and_rebuilds_the_worker_model() -> None:
     from pydantic_ai import ModelRequestContext
     from pydantic_ai.models import ModelRequestParameters
@@ -752,3 +791,54 @@ def test_model_request_transport_carries_the_attempt() -> None:
         attempt=3,
     )
     assert transport.load(transport.dump(params), runtime=None).attempt == 3
+
+
+def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> None:
+    """The child task redacts a URL-derived MCP identity on the model unit's span, as in-process runs do."""
+    identity = 'mcp.example.test'
+    agent = Agent(TestModel(), name='telemetry-transport', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transports = runtime.get_durable_operation_backend().parameter_transports
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    def parameters() -> ModelRequestParameters:
+        return ModelRequestParameters(
+            function_tools=[ToolDefinition(name='ping', capability_id=identity)],
+            _telemetry_mcp_url_ids={identity},
+            _telemetry_mcp_url_toolset_ids={identity},
+            _telemetry_mcp_url_tool_names={'ping'},
+        )
+
+    def assert_restored(restored: ModelRequestParameters) -> None:
+        assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
+        assert identity not in str(model_request_parameters_attributes(restored))
+
+    request_transport = transports.model_request(ModelResponse)
+    params = ModelRequestParams(
+        None,
+        messages=[ModelRequest.user_text_prompt('hi')],
+        model_settings=None,
+        model_request_parameters=parameters(),
+        run_context=ctx,
+        attempt=1,
+    )
+    assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
+
+    compact_transport = transports.compact_messages()
+    compact = ModelCompactMessagesParams(
+        None,
+        request_context=ModelRequestContext(
+            model=TestModel(),
+            messages=[ModelRequest.user_text_prompt('hi')],
+            model_settings=None,
+            model_request_parameters=parameters(),
+        ),
+        instructions=None,
+        run_context=ctx,
+    )
+    assert_restored(
+        compact_transport.load(compact_transport.dump(compact), runtime=None).request_context.model_request_parameters
+    )

@@ -16,6 +16,7 @@ from rich.console import Console
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import Model
 from pydantic_ai_harness.step_persistence import StepPersistence
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationOrder,
@@ -195,6 +196,7 @@ class Sessions(Generic[DepsT, OutputT]):
     async def generate(self, prompt: str) -> NamingResult | None:
         """Resolve credentials on the owning loop, without loading any coding plugins."""
         name = self.context.settings.session_namer_model
+        owned = bool(name) or self.session.model is not None
         if name:
             model = self.session.resolve_model(name)
             if isinstance(model, Awaitable):
@@ -203,7 +205,8 @@ class Sessions(Generic[DepsT, OutputT]):
             model = await self.session.resolved_model()
         if model is None:
             return None
-        return await generate_name(model=model, prompt=prompt)
+        async with model if owned and isinstance(model, Model) else nullcontext(model):
+            return await generate_name(model=model, prompt=prompt)
 
     def naming_may_see(self, summary: ConversationSummary) -> bool:
         """Whether a naming request may carry `summary`'s excerpts or title.

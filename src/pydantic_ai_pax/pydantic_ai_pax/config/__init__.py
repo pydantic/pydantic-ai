@@ -1,6 +1,7 @@
 """Validated settings, independent of persistence and terminal code."""
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -17,14 +18,17 @@ from pydantic import (
 
 from pydantic_ai_pax.config.input_bindings import (
     BusyDelivery,
+    InputAction,
     InputBindings,
     KeyboardLabels,
     QuestionPlacement,
     QuestionSubmit,
+    canonical_key,
 )
 from pydantic_ai_pax.config.theme_names import names
 
 _WORKTREE_COMMAND_PLACEHOLDER = re.compile(r'{[A-Za-z_]\w*}')
+_PROVIDER = re.compile(r'[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)?')
 _STORED_FOOTER_FIELDS: TypeAdapter[list[str]] = TypeAdapter(list[str])
 
 UpdateChannel = Literal['stable', 'main']
@@ -33,6 +37,8 @@ STORED_MAIN_CHANNEL = 'bleeding'
 """`main`'s former name, still what is saved for it: older builds accept only this name."""
 ToolCallDisplay = Literal['detailed', 'grouped']
 TOOL_CALL_DISPLAYS: tuple[ToolCallDisplay, ...] = get_args(ToolCallDisplay)
+TranscriptDisplay = Literal['full', 'compact']
+TRANSCRIPT_DISPLAYS: tuple[TranscriptDisplay, ...] = get_args(TranscriptDisplay)
 TrustLevel = Literal['trusted', 'untrusted']
 FooterField = Literal[
     'model',
@@ -53,6 +59,9 @@ DEFAULT_FOOTER_FIELDS: tuple[FooterField, ...] = tuple(name for name in FOOTER_F
 PermissionMode = Literal['full', 'auto', 'read-only']
 """harness `PermissionMode`, spelled out so reading settings imports no harness code."""
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
+CodeModeBackend = Literal['monty', 'ipython']
+"""Code mode runner: the Monty sandbox or a local persistent IPython kernel."""
+CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
@@ -61,6 +70,15 @@ DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.codex/AGENTS.md',
 )
 """User-global instruction files loaded before repository instructions by default."""
+DEFAULT_UNTRUSTED_PATHS: tuple[str, ...] = (
+    'node_modules',
+    'vendor',
+    'third_party',
+    '.venv',
+    'venv',
+    'site-packages',
+)
+"""Workspace paths, besides git submodules, whose files have `'none'` authority even in a trusted folder."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -86,6 +104,72 @@ def _validate_worktree_remove_command(argv: list[str]) -> None:
         raise ValueError(f'Unknown worktree command placeholders: {", ".join(sorted(unknown))}')
 
 
+class AccountSettings(BaseModel):
+    """An account the settings list: `PROVIDER` or `PROVIDER@PROFILE`, as model names write it.
+
+    Keys a newer Pax adds, such as usage thresholds, are ignored.
+    """
+
+    model_config = ConfigDict(extra='ignore', frozen=True, strict=True)
+    account: str
+    label: str | None = Field(default=None, min_length=1)
+    settings: dict[str, JsonValue] = Field(default_factory=dict[str, JsonValue])
+    """`/model settings` for every model on this account, beneath each model's own."""
+
+    @field_validator('account')
+    @classmethod
+    def _one_account(cls, value: str) -> str:
+        from pydantic_ai_pax.models import LOGIN_ALIASES
+        from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, split_profile
+
+        provider, profile = split_profile(value)
+        provider = LOGIN_ALIASES.get(provider, provider)
+        if not _PROVIDER.fullmatch(provider) or profile == ALL:
+            raise ValueError(f'{value!r}: name one account, as PROVIDER or PROVIDER@PROFILE.')
+        return account(provider, None if profile == DEFAULT else profile)
+
+    @field_validator('label')
+    @classmethod
+    def _printable(cls, value: str | None) -> str | None:
+        if value is not None and not value.isprintable():
+            raise ValueError('An account label must be printable text.')
+        return value
+
+    @field_validator('settings')
+    @classmethod
+    def _model_settings(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if local := sorted({'base_url', 'api_key', 'custom_params'} & value.keys()):
+            raise ValueError(f'Set {", ".join(local)} in /model settings, which stay on this machine.')
+        if value:
+            from pydantic_ai_pax.models.model_settings import ModelSettingsForm
+
+            ModelSettingsForm.model_validate(value, extra='ignore')
+        return value
+
+    @property
+    def provider(self) -> str:
+        """The model prefix it runs."""
+        return self.account.partition('@')[0]
+
+    @property
+    def profile(self) -> str | None:
+        """`None` for the provider's default account."""
+        return self.account.partition('@')[2] or None
+
+
+def _validate_chains(chains: dict[str, list[str]]) -> dict[str, list[str]]:
+    from pydantic_ai_pax.models.profiles import check_name, parse_model
+
+    for name, models in chains.items():
+        check_name(name, kind='Chain name')
+        if len(models) < 2:
+            raise ValueError(f'chain:{name} needs at least two models.')
+        for model in models:
+            if model.startswith('chain:') or not parse_model(model).provider or not model.isprintable():
+                raise ValueError(f'chain:{name}: {model!r} must be a PROVIDER[@PROFILE]:MODEL, not a chain.')
+    return chains
+
+
 class Settings(BaseModel):
     """An immutable snapshot; storage contains only explicit overrides."""
 
@@ -97,7 +181,7 @@ class Settings(BaseModel):
     )
     input_bindings: InputBindings = Field(
         default=InputBindings(),
-        description='Decoded send, steer and newline keys. /input test checks your terminal.',
+        description='Decoded send, steer, newline, question and queue keys. /input test checks your terminal.',
     )
     keyboard_labels: KeyboardLabels = Field(
         default='neutral',
@@ -118,11 +202,16 @@ class Settings(BaseModel):
         default='picker',
         description=(
             'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
-            'your draft and keys, and F2 reviews the choices.'
+            'your draft and keys, and the question binding (F2 by default) reviews the choices.'
         ),
     )
     request_limit: int = Field(
-        default=10000, gt=0, description='Most model requests one prompt may make before the turn stops.'
+        default=10000,
+        gt=0,
+        description=(
+            'Most model requests one prompt may make. The last one answers with what the model has '
+            'instead of failing the turn.'
+        ),
     )
     tool_retries: int = Field(
         default=3, ge=0, description='Default retries per tool call. Explicit tool retry limits take precedence.'
@@ -134,11 +223,33 @@ class Settings(BaseModel):
             'as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone.'
         ),
     )
+    accounts: list[AccountSettings] = Field(
+        default=[],
+        description=(
+            'JSON list of accounts, each {"account": "PROVIDER[@PROFILE]"} with an optional "label" and "settings" '
+            '(/model settings for every model on it). They come first in /accounts, in this order; a provider '
+            'listed here pools only its listed accounts in @* and accounts.pool.'
+        ),
+    )
+    chains: Annotated[dict[str, list[str]], AfterValidator(_validate_chains)] = Field(
+        default={},
+        description=(
+            'JSON object of fallback chains, each NAME to its PROVIDER[@PROFILE]:MODEL list in order, run as '
+            'chain:NAME. One here replaces a /model chains chain of the same name.'
+        ),
+    )
     code_mode: bool = Field(
         default=True,
         description=(
-            'Fold tools into a sandboxed run_code that runs each statement while the model writes. '
-            'Off, every tool is called natively.'
+            'Fold tools into a run_code tool, running in the Monty sandbox or a local IPython kernel per '
+            'run.code_mode_backend. Off, every tool is called natively.'
+        ),
+    )
+    code_mode_backend: CodeModeBackend = Field(
+        default='monty',
+        description=(
+            'Code mode runner: monty runs inside the Monty sandbox with eager execution; '
+            'ipython runs full CPython in a persistent local IPython kernel (requires pydantic-ai-pax[ipython]).'
         ),
     )
     speculative_code_mode: bool = Field(
@@ -149,10 +260,11 @@ class Settings(BaseModel):
         ),
     )
     permissions: PermissionMode = Field(
-        default='full',
+        default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            'install, or reach the network; read-only asks before every file write and command. /permissions sets it.'
+            "install, or reach the network, always asks before changes to Pax's own settings, and gives run_code "
+            'the workspace read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(
@@ -180,6 +292,14 @@ class Settings(BaseModel):
             'instructions when repo_context global_files is on. Use [] to turn them off.'
         ),
     )
+    workspace_untrusted_paths: list[str] = Field(
+        default=[],
+        description=(
+            'User-only JSON list of workspace paths, such as vendored code, whose files have no authority in a '
+            'trusted folder, added to node_modules, vendor, third_party, .venv, venv, site-packages and every git '
+            'submodule, which always apply.'
+        ),
+    )
     session_namer: bool = Field(
         default=True,
         description=(
@@ -199,11 +319,11 @@ class Settings(BaseModel):
     )
     decision_model: str | None = Field(
         default=None,
-        pattern=r'^system-one(@[^:]+)?:.+',
+        pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
         description=(
-            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
-            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
-            'base_url and api_key. Applies at next start or /reload.'
+            'Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and '
+            'relevance compaction and answers the system_one tool; null turns them off. '
+            'Its /model settings set its base_url and api_key. Applies at next start or /reload.'
         ),
     )
     theme: str = Field(
@@ -222,11 +342,15 @@ class Settings(BaseModel):
             'Use /set to configure the layout or reset it. assistant_age is off by default.'
         ),
     )
+    diff_blocks: bool = Field(
+        default=False,
+        description='Fill added and removed diff lines across the terminal width, instead of only behind their text.',
+    )
     thinking: bool = Field(default=True, description="Show the model's thinking as it streams.")
     task_models: bool = Field(
         default=True,
         description=(
-            'Name the model each subagent runs on in its start row, which waits for the child to report it. '
+            'Name the model each sub-agent runs on in its start row, which waits for the child to report it. '
             'Off, the row prints at once without it.'
         ),
     )
@@ -236,6 +360,15 @@ class Settings(BaseModel):
         description=(
             'Take the whole terminal height from the start, instead of starting compact below the shell '
             'and growing as the session needs room. Takes effect next start.'
+        ),
+    )
+    transcript: TranscriptDisplay = Field(
+        default='full',
+        description=(
+            'How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as '
+            'they arrive; compact folds a turn into a bounded process summary between the prompt and final '
+            'reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and '
+            'display.grep_lines while clipping expanded shell output to display.shell_lines.'
         ),
     )
     tool_calls: ToolCallDisplay = Field(
@@ -249,7 +382,11 @@ class Settings(BaseModel):
         ),
     )
     tool_output: bool = Field(
-        default=False, description='Show shell and grep output below tool summaries. File diffs are always shown.'
+        default=False,
+        description=(
+            'Show shell and grep output below tool summaries. File diffs are always shown, except that '
+            'display.transcript compact folds them under Ctrl+O.'
+        ),
     )
     shell_lines: int = Field(
         default=20, ge=0, le=1000, description='Shell preview lines when display.tool_output is enabled.'
@@ -275,6 +412,23 @@ class Settings(BaseModel):
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description=(
+            'Let Coder delegate tasks to itself in pax acp. Delegated tasks cannot ask the ACP client for '
+            'approval, so a delegated file write or command fails instead of running, and named sub-agents '
+            'are refused.'
+        ),
+    )
+
+    @field_validator('accounts')
+    @classmethod
+    def validate_accounts(cls, value: list[AccountSettings]) -> list[AccountSettings]:
+        """Each account once, so its place and settings are unambiguous."""
+        counts = Counter(item.account for item in value)
+        if duplicates := sorted(name for name, count in counts.items() if count > 1):
+            raise ValueError(f'Accounts listed more than once: {", ".join(duplicates)}')
+        return value
 
     @field_validator('footer_fields')
     @classmethod
@@ -282,6 +436,15 @@ class Settings(BaseModel):
         """One occurrence per visible field; omitted fields are hidden."""
         if len(value) != len(set(value)):
             raise ValueError('Footer fields must be unique')
+        return value
+
+    @field_validator('workspace_untrusted_paths')
+    @classmethod
+    def validate_workspace_untrusted_paths(cls, value: list[str]) -> list[str]:
+        """Each entry names a path: not empty, and without a NUL."""
+        for path in value:
+            if '\0' in path or not path.strip():
+                raise ValueError('Use a path, such as `vendor` or `~/code/shared`.')
         return value
 
     @field_validator('worktree_remove_commands')
@@ -326,10 +489,12 @@ SETTING_FIELDS = {
     'display.thinking': 'thinking',
     'display.task_models': 'task_models',
     'display.theme': 'theme',
+    'display.diff_blocks': 'diff_blocks',
     'display.spinner': 'spinner',
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',
     'display.full_screen': 'full_screen',
+    'display.transcript': 'transcript',
     'display.tool_calls': 'tool_calls',
     'display.tool_output': 'tool_output',
     'display.shell_lines': 'shell_lines',
@@ -338,10 +503,13 @@ SETTING_FIELDS = {
     'display.smooth_seconds': 'smooth_seconds',
     'run.tool_retries': 'tool_retries',
     'run.code_mode': 'code_mode',
+    'run.code_mode_backend': 'code_mode_backend',
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
     'accounts.pool': 'pool_accounts',
+    'accounts.list': 'accounts',
+    'models.chains': 'chains',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
     'sessions.import_external': 'session_import_external',
@@ -350,12 +518,14 @@ SETTING_FIELDS = {
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
     'repo_context.global_file_paths': 'repo_context_global_file_paths',
+    'workspace.untrusted_paths': 'workspace_untrusted_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
     'input.bindings': 'input_bindings',
     'input.keyboard_labels': 'keyboard_labels',
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.sub_agents': 'acp_sub_agents',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -371,8 +541,10 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
         'repo_context_global_file_paths',
+        'workspace_untrusted_paths',
         'worktree_remove_commands',
         'update_channel',
+        'acp_sub_agents',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""
@@ -385,9 +557,11 @@ STRING_SETTINGS = frozenset(
         'input.question_submit',
         'input.questions',
         'input.busy_delivery',
+        'run.code_mode_backend',
         'run.permissions',
         'display.theme',
         'display.spinner',
+        'display.transcript',
         'display.tool_calls',
         'updates.channel',
     }
@@ -395,7 +569,53 @@ STRING_SETTINGS = frozenset(
 """Keys whose typed value is taken as text rather than parsed as JSON."""
 
 NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
-"""Keys whose typed value is taken as text, except `null`, which resets them."""
+"""Keys whose typed value is taken as text, except `null`, which resets them, and a JSON string."""
+
+
+def parse_setting_text(key: str, raw: str) -> JsonValue:
+    """The value that text typed for `key` stands for, before it is checked against `Settings`."""
+    json_form = raw.strip() == 'null' or raw.lstrip().startswith('"')
+    if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and not json_form):
+        return raw
+    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+    return adapter.validate_json(raw)
+
+
+_BINDING_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
+
+
+def _colliding_bindings(chosen: dict[InputAction, str], defaults: InputBindings) -> set[InputAction]:
+    seen: dict[str, InputAction] = {}
+    drop: set[InputAction] = set()
+    for action in _BINDING_ACTIONS:
+        key = chosen.get(action, defaults.key(action))
+        if key in seen:
+            drop.add(action if action in chosen else seen[key])
+        else:
+            seen[key] = action
+    return drop
+
+
+def _sanitize_stored_bindings(raw: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Drop future actions, future keys, and cross-version collisions; preserve invalid types for validation."""
+    chosen: dict[InputAction, str] = {}
+    invalid: dict[str, JsonValue] = {}
+    for action in _BINDING_ACTIONS:
+        if action not in raw:
+            continue
+        value = raw[action]
+        if not isinstance(value, str):
+            invalid[action] = value
+            continue
+        try:
+            chosen[action] = canonical_key(value)
+        except ValueError:
+            continue
+    defaults = InputBindings()
+    while drop := _colliding_bindings(chosen, defaults):
+        for action in drop:
+            chosen.pop(action, None)
+    return {**chosen, **invalid}
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:
@@ -408,11 +628,14 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
         # Project and store overrides remain raw; only the effective snapshot skips future names.
         fields = _STORED_FOOTER_FIELDS.validate_python(values['footer_fields'], strict=True)
         values['footer_fields'] = [field for name in fields for field in FOOTER_FIELDS if field == name]
+    if stored and isinstance(stored_bindings := values.get('input_bindings'), dict):
+        values['input_bindings'] = _sanitize_stored_bindings(stored_bindings)
     return Settings.model_validate(values)
 
 
 _CODER_FACTORY = 'pydantic_ai_harness.coder:Coder'
 _FORMER_PACKAGE = re.compile(r'^pydantic_clai2(?=[.:]|$)')
+_FORMER_FOLDER_PACKAGE = re.compile(r'^pydantic_clai2_plugins_')
 
 
 class PluginSettings(BaseModel):
@@ -431,8 +654,9 @@ class PluginSettings(BaseModel):
         """Name a module of `pydantic_clai2`, this package's name before `pydantic_ai_pax`, by its current path.
 
         `pydantic_clai2` still imports, so without this one module would pass checks that compare factories.
+        Saved drop-in plugin namespaces (`pydantic_clai2_plugins_*`) are also mapped to `pax_plugins_*`.
         """
-        return _FORMER_PACKAGE.sub('pydantic_ai_pax', factory)
+        return _FORMER_FOLDER_PACKAGE.sub('pax_plugins_', _FORMER_PACKAGE.sub('pydantic_ai_pax', factory))
 
     @model_validator(mode='after')
     def _coder_without_delegation(self) -> 'PluginSettings':

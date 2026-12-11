@@ -1114,7 +1114,7 @@ async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_
     outcome = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened?')
     result = await Agent(model, output_type=outcome).run('The page loaded.')
 
-    assert result.output in (200, 404)
+    assert result.output == 200
     question = model.requests[0].questions['response']
     assert isinstance(question, ChoiceQuestion)
     assert question.criteria == {'200': 'It worked.', '404': 'There is nothing there.'}
@@ -1217,7 +1217,8 @@ async def test_a_rubric_with_a_level_left_undescribed_warns_that_it_is_a_pick_on
     """
     model = InMemoryDecisionModel()
     with pytest.warns(
-        PartialRubricWarning, match="Output field 'urgency' has levels 0 to 2, but not every level is described"
+        PartialRubricWarning,
+        match=r"Output field 'urgency' has levels 0 to 2, but not every level is described.*mix `UseAsRubric`.*`Rubric\(\.\.\.\)`",
     ):
         result = await Agent(model, output_type=UrgencyReview).run('Triage this.')
 
@@ -1306,6 +1307,34 @@ async def test_a_use_as_rubric_enum_is_scored(allow_model_requests: None):
     assert result.response.provider_details['probabilities'] == snapshot({'level': {'0': 0.1, '1': 0.8, '2': 0.1}})
 
 
+async def test_a_use_as_rubric_enum_with_an_alias_is_scored(allow_model_requests: None):
+    """An alias repeats a level in the schema's `enum`, so the scale is checked on the distinct levels.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class AliasedLevel(UseAsRubric, IntEnum):
+        low = 0
+        """It can wait a few days."""
+        middle = 1
+        """It should be handled today."""
+        high = 2
+        """Money is at risk until someone acts."""
+        urgent = 2
+
+    class AliasedReview(BaseModel):
+        level: AliasedLevel = Field(description='How urgent is this?')
+
+    model = ScoringDecisionModel()
+    result = await Agent(model, output_type=AliasedReview).run('Triage this.')
+
+    assert result.output == AliasedReview(level=AliasedLevel.high)
+    question = model.requests[0].questions['level']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == CRITERIA
+
+
 async def test_a_one_based_use_as_rubric_enum_is_scored_in_its_own_numbers(allow_model_requests: None):
     """The model scores from 0, and the field gets the level nearest, numbered as the field numbers it.
 
@@ -1379,7 +1408,9 @@ async def test_an_inferred_enum_rubric_is_scored_with_a_deprecation_warning(allo
         level: Inferred = Field(description='How urgent is this?')
 
     model = ScoringDecisionModel()
-    with pytest.warns(PydanticAIDeprecationWarning, match=r"'level' is scored as a rubric only because.*UseAsRubric"):
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match=r'An output field is scored as a rubric only because.*UseAsRubric'
+    ):
         result = await Agent(model, output_type=Review).run('Triage this.')
 
     assert result.output == Review(level=Inferred.high)
@@ -1393,7 +1424,7 @@ async def test_an_inferred_choices_rubric_is_scored_with_a_deprecation_warning(a
     model = ScoringDecisionModel()
     with pytest.warns(
         PydanticAIDeprecationWarning,
-        match=r"'response' is scored as a rubric only because its levels are the whole numbers 0 to 1.*`Rubric\(",
+        match=r'An output field is scored as a rubric only because its levels are the whole numbers from 0 up.*`Rubric\(',
     ):
         result = await Agent(model, output_type=Choices({0: 'It can wait.', 1: 'Handle it today.'})).run('x')
 

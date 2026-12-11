@@ -411,7 +411,7 @@ Files whose [`UploadedFile.provider_name`][pydantic_ai.messages.UploadedFile.pro
 
 #### Anthropic
 
-```py {title="code_execution_with_files_anthropic.py" test="skip" line_length="120"}
+```py {title="code_execution_with_files_anthropic.py" test="skip - uploads a local data.csv to the Anthropic Files API" line_length="120"}
 import asyncio
 
 import anthropic
@@ -444,7 +444,7 @@ For details on file management, persistence, and container behavior, see the [An
 
 #### OpenAI
 
-```py {title="code_execution_with_files_openai.py" test="skip" line_length="120"}
+```py {title="code_execution_with_files_openai.py" test="skip - uploads a local data.csv to the OpenAI Files API" line_length="120"}
 import asyncio
 
 from openai import AsyncOpenAI
@@ -657,7 +657,7 @@ For more details, check the [API documentation][pydantic_ai.native_tools.ImageGe
 | `output_format` | ✅ | ✅ (Google Cloud only) | ✅ (png (default), jpeg) |
 | `provider_settings.openai.partial_images` | ✅ | ❌ | ❌ |
 | `provider_settings.openai.quality` | ✅ (`gpt-image-2` and earlier models reject `xhigh` and `max`) | ❌ | ❌ |
-| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K) | ✅ (512, 1K, 2K, 4K) |
+| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K, 8K on Nano Banana 3) | ✅ (512, 1K, 2K, 4K, 8K on Nano Banana 3) |
 | `aspect_ratio` | ✅ (1:1, 2:3, 3:2) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) |
 
 !!! note "Notes"
@@ -905,7 +905,7 @@ The [`AdvisorTool`][pydantic_ai.native_tools.AdvisorTool] lets an executor model
 
 ### Usage
 
-```py {title="advisor_anthropic.py" test="skip"}
+```py {title="advisor_anthropic.py"}
 from pydantic_ai import AdvisorTool, Agent
 from pydantic_ai.capabilities import NativeTool
 
@@ -916,11 +916,12 @@ agent = Agent(
 
 result = agent.run_sync('Design a caching strategy for our API. Consult your advisor first.')
 print(result.output)
+#> Cache reads at the edge and invalidate on write.
 ```
 
 For OpenRouter, use any `openrouter:` executor and pass an OpenRouter model slug to `model`, for example `anthropic/claude-opus-4.8`. By default, the advisor sees only the prompt from the tool call; use the [OpenRouter advisor settings](models/openrouter.md#advisor) to forward the full conversation. `max_uses` and the Anthropic caching setting are ignored. Pydantic AI surfaces aggregate consultation counts under [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] `['server_tool_use']`.
 
-With Anthropic, Pydantic AI preserves plaintext and encrypted advisor results in message history, and strips advisor blocks when the tool is no longer enabled. Streaming pauses while the advisor runs. Advisor usage is reported under `advisor_*` keys in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] and excluded from the executor's top-level token totals.
+With Anthropic, Pydantic AI preserves plaintext and encrypted advisor results in message history, and strips advisor blocks when the tool is no longer enabled. Thinking blocks that this would leave directly after another thinking block are left out too, since Anthropic rejects them. Streaming pauses while the advisor runs. Advisor usage is reported under `advisor_*` keys in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] and excluded from the executor's top-level token totals.
 
 ### Configuration Options
 
@@ -1121,7 +1122,7 @@ Set [`max_num_results`][pydantic_ai.native_tools.FileSearchTool.max_num_results]
 
 With OpenAI, you need to first [upload files to a vector store](https://developers.openai.com/api/docs/guides/tools-file-search), then reference the vector store IDs when using the `FileSearchTool`.
 
-```py {title="file_search_openai_upload.py" test="skip"}
+```py {title="file_search_openai_upload.py" test="skip - uploads a local file to an OpenAI vector store"}
 import asyncio
 
 from pydantic_ai import Agent, FileSearchTool
@@ -1157,7 +1158,7 @@ asyncio.run(main())
 
 With Gemini, you need to first [create a file search store via the Files API](https://ai.google.dev/gemini-api/docs/files), then reference the file search store names.
 
-```py {title="file_search_google_upload.py" test="skip" gateway_toggle="skip"}
+```py {title="file_search_google_upload.py" test="skip - uploads a file to a Gemini file search store" gateway_toggle="skip"}
 import asyncio
 
 from pydantic_ai import Agent, FileSearchTool
@@ -1196,9 +1197,7 @@ asyncio.run(main())
 
 With xAI, `FileSearchTool` maps to the [collections search](https://docs.x.ai/developers/tools/collections-search) tool. Pass collection IDs as `file_store_ids`.
 
-```py {title="file_search_xai.py" test="skip"}
-import asyncio
-
+```py {title="file_search_xai.py"}
 from pydantic_ai import Agent, FileSearchTool
 from pydantic_ai.capabilities import NativeTool
 
@@ -1212,15 +1211,13 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
-asyncio.run(main())
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 xAI's collections search also accepts options to control result count, ranking guidance, and retrieval strategy. Result count is configured with `max_num_results`; the xAI-specific `instructions` and `retrieval_mode` options belong under `provider_settings.xai`. When omitted, the server applies its own defaults (10 results, hybrid retrieval).
 
-```py {title="file_search_xai_options.py" test="skip"}
-import asyncio
-
+```py {title="file_search_xai_options.py"}
 from pydantic_ai import Agent, FileSearchTool
 from pydantic_ai.capabilities import NativeTool
 
@@ -1247,10 +1244,9 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
-
-asyncio.run(main())
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 ## Citations
 

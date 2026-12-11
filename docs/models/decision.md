@@ -10,13 +10,14 @@ A decision model answers typed questions about a text rather than writing text: 
 
 A decision model can also work together with a language model. When it picks a route it cannot continue down — a tool with an argument it cannot fill, such as a free-form `str`, or one of several output types with such a field — it escalates: with [`ModelFallback`](../capabilities/model-fallback.md), a language model takes that whole step, with the same tools and output types to choose from. The same fallback can take the steps the decision model [was unsure about](#falling-back-on-low-confidence). The cheap model answers what it can, and the expensive one only runs when it is needed.
 
-Pydantic AI supports five decision model backends out of the box:
+Pydantic AI supports six decision model backends out of the box:
 
 - TypeSafe's Jev, through [`TypeSafeModel`](typesafe.md), as `typesafe:jev-latest`.
 - Any other decision model behind the same `/v1/systemone` API as Jev, such as [Contrastive Language Models](https://huggingface.co/Contrastive-LM/CLM-v0.1-8B) (CLM), [Laya](https://huggingface.co/convaiinnovations/laya), or the models [Ollama](system-one.md#ollama) runs locally, through [`SystemOneModel`](system-one.md), as `system-one:<model>`.
 - OpenAI's `gpt-6-luna` on its Decisions API, with image input support, through [`OpenAIDecisionsModel`](openai.md#decisions-api), as `openai-decisions:gpt-6-luna`.
 - Google's Gemini decision model on the Gemini API, with image input support, through [`GoogleDecisionsModel`](google.md#decisions-api), as `google-decisions:gemini-decision-1`.
 - Cloudflare's Clef on Workers AI, with image input support, through [`CloudflareDecisionsModel`](cloudflare.md#decisions), as `cloudflare-decisions:@cf/cloudflare/clef`.
+- The decision models OpenRouter serves, such as Liquid's, Microsoft's and Perplexity's, through [`OpenRouterDecisionsModel`](openrouter.md#decision-models), as `openrouter-decisions:<vendor>/<model>`.
 
 The examples on this page use Jev, and run on any other decision model by changing the model name. This page covers what `DecisionModel` does for any backend; each backend's page covers its setup, its own limits and what it answers badly. To use another backend, [implement `decide`](#implementing-a-decision-model).
 
@@ -395,7 +396,7 @@ On the wire a rubric is plain JSON Schema: an integer whose `anyOf` lists each l
 
 Any other whole numbers are labels rather than levels, and are a pick-one like strings: `Literal[200, 404, 500]`, an `IntEnum` of codes, a described `IntEnum` that does not mix in `UseAsRubric`, `Choices` of whole numbers, or `Literal['a', 1]` mixing the two. A pick-one weighs its options without their order. The model picks a number by its digits, and the field gets back the option itself, number and all. A number whose digits are already a string option is offered as `1 (number)`, so `Literal['1', 1]` is still two options.
 
-Before a rubric had to be spelled out, whole numbers from 0 upwards with every level described were scored as one. That still works, with a `PydanticAIDeprecationWarning` naming the field, and becomes a pick-one in v3: mix in `UseAsRubric` or use `Rubric()` to keep it a rubric. When some levels from 0 upwards are described and others are not, the field is asked as a pick-one with a [`PartialRubricWarning`][pydantic_ai.exceptions.PartialRubricWarning]; if a pick-one is what you meant, silence it with `warnings.filterwarnings('ignore', category=PartialRubricWarning)`.
+Before a rubric had to be spelled out, whole numbers from 0 upwards with every level described were scored as one. That still works, with a `PydanticAIDeprecationWarning`, and becomes a pick-one in v3: mix in `UseAsRubric` or use `Rubric()` to keep it a rubric. When some levels from 0 upwards are described and others are not, the field is asked as a pick-one with a [`PartialRubricWarning`][pydantic_ai.exceptions.PartialRubricWarning]; if a pick-one is what you meant, silence it with `warnings.filterwarnings('ignore', category=PartialRubricWarning)`.
 
 ```python {title="grade_with_a_rubric.py"}
 from enum import IntEnum
@@ -497,7 +498,7 @@ print(result.response.provider_details['probabilities'])
 
 The keys can be whole numbers instead of strings, and then the answer is the number: `Choices({200: 'It worked.', 404: 'There is nothing there.', 500: 'The server failed.'})` is a pick-one whose answer is an `int`.
 
-Levels of a [rubric](#what-each-field-type-does) known only at run time are built with [`Rubric()`][pydantic_ai.output.Rubric] instead, from a list of descriptions, where each level's number is its position from 0, or from a mapping of whole numbers to descriptions when the scale starts elsewhere. `Rubric(['It can wait.', 'Handle it today.', 'Money is at risk.'])` is scored against, where the same levels as `Choices({0: ..., 1: ..., 2: ...})` are picked from. Like `Choices()`, it returns a type that is an `int`.
+Levels of a [rubric](#what-each-field-type-does) known only at run time are built with [`Rubric()`][pydantic_ai.output.Rubric] instead, from a list of descriptions, where each level's number is its position from 0, or from a mapping of whole numbers to descriptions when the scale starts elsewhere. `Rubric(['It can wait.', 'Handle it today.', 'Money is at risk.'])` is scored against, where the same levels as `Choices({0: ..., 1: ..., 2: ...})` are a pick-one in v3 (see [What each field type does](#what-each-field-type-does)). Like `Choices()`, it returns a type that is an `int`.
 
 ## Routes: which thing to do
 

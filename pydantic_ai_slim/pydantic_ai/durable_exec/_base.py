@@ -22,7 +22,7 @@ from contextlib import (
     nullcontext,
     suppress,
 )
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import fields, replace
 from functools import partial
 from typing import Any, ClassVar, Literal, NamedTuple, Protocol, Self, TypeVar, cast, runtime_checkable
@@ -60,6 +60,7 @@ from pydantic_ai.external_events import _refuse_unsupported_external_events  # p
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentStreamEvent,
+    FunctionToolCallEvent,
     ModelRequest,
     ModelResponse,
     ModelResponseOrigin,
@@ -89,7 +90,8 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
-from .._model_request_attempts import AttemptStart, mark_attempt_timing
+from .._context_size import mark_context_window
+from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -108,6 +110,7 @@ from ._capability_operation import (
     collect_capability_operations,
     recover_capability,
 )
+from ._engine_support import dump_function_call_args
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -131,6 +134,8 @@ from ._operation import (
     ToolsetGetToolsParams,
     ToolsetKind,
     ToolsetValidateToolArgumentsId,
+    event_stream_handler_params,
+    handled_events,
 )
 from ._operation_backend import (
     BoundDurableOperation,
@@ -153,6 +158,7 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    discovered_fingerprint_of,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
@@ -160,6 +166,7 @@ from ._toolset import (
     resolve_tool_durable_config,
     run_args_validator,
     tool_call_side_effects,
+    tool_call_usage_delta,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
     unwrap_tool_call_result,
@@ -170,6 +177,7 @@ from ._utils import (
     DurableModel,
     ResolvedOutputModeResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
     agent_instrumentation_settings,
     consume_event_stream,
     managed_model_scope,
@@ -344,11 +352,30 @@ class _RestrictedRunContext(Protocol):
 
 MODEL_RESPONSE_STREAM_EVENT_TYPES = get_union_args(ModelResponseStreamEvent)
 
+CHILD_WORKFLOW_USAGE_PATCH = 'pydantic_ai:child_workflow_usage'
+"""Patch marker ID of the executions in which a run adds its tool calls' child workflow usage to its own."""
+
 REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 """Patch ID marking durable histories in which a `ModelResponseRejectedEvent` is handed to the `event_stream_handler`.
 
 The handler runs in a durable unit that a history recorded before the event existed doesn't have, so engines
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
+"""
+
+RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
+"""Patch ID marking durable histories in which `run_stream()` gives a deferred tool call it streamed to the handlers.
+
+A history recorded before ended the run on the call there, so its next recorded unit is the caller's, not the
+handler's, tool call's or next model request's. Engines with a patch primitive (Temporal, DBOS) take the new path
+only where it is set.
+"""
+
+REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
+"""Patch ID marking durable histories in which an output tool call is refused while work runs or content is queued.
+
+A history recorded before ended the run on that output, and its end-of-run drain sent the queued content in another
+model request. The same units follow, but the request carries a refusal in place of the accepted output, so engines
+with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -453,9 +480,183 @@ class _CompactMessagesCacheIdentity(CacheIdentity[ModelCompactMessagesParams]):
         return (params.model_id, params.request_context, params.instructions, params.run_context)
 
 
+_PENDING_EVENT_DISPATCH: ContextVar[_BatchedEventDispatch | None] = ContextVar(
+    'pydantic_ai_pending_event_dispatch', default=None
+)
+"""The batched event dispatch whose pulled events a model request in this task waits for."""
+
+
+async def _await_pending_event_dispatch(run_id: str | None) -> None:
+    """Let every workflow-side event pulled before a model request reach the handler before that request does.
+
+    A model-request unit hands its events to the handler live, so under batched dispatch it would otherwise start
+    while an earlier event's handler unit is still in flight, and the handler would see the events out of order.
+    Raises when one of those earlier units failed, so the request doesn't run after events the handler never saw.
+    Only a request of the run whose stream is dispatched waits: tasks the stream starts, like tools, inherit the
+    dispatch, and an agent such a tool delegates to must not wait for the delegating run's events.
+    """
+    if (dispatch := _PENDING_EVENT_DISPATCH.get()) is None or dispatch.run_id != run_id:
+        return
+    await dispatch.drain()
+    if (error := dispatch.dispatch_error) is not None:
+        raise RuntimeError(
+            'The event stream handler failed for an earlier event, so this model request was not started.'
+        ) from error
+
+
+_DispatchItem = tuple[AgentStreamEvent, 'asyncio.Future[None]']
+
+
+class _BatchedEventDispatch:
+    """Hands a node's workflow-side events to the handler in bursts, while the node's stream runs ahead.
+
+    The producer pulls the stream, which is what runs the node's tools, so tools start while earlier events are
+    still being dispatched. The dispatcher sends the tool call events that became ready during the previous dispatch
+    as one durable unit, and every other event in a unit of its own (see `_take_burst`). Events reach the caller in
+    stream order, each dispatched one only once its unit recorded it.
+    Burst boundaries follow task scheduling: see `BaseDurabilityCapability._batch_event_stream_dispatch`.
+    """
+
+    def __init__(
+        self,
+        dispatch_events: Callable[[list[AgentStreamEvent]], Awaitable[None]],
+        stream: AsyncIterable[AgentStreamEvent],
+        run_id: str | None,
+    ) -> None:
+        self._dispatch_events = dispatch_events
+        self.run_id = run_id
+        """The run whose model requests wait for this dispatch; see `_await_pending_event_dispatch`."""
+        self._stream = stream
+        self._ready: list[_DispatchItem] = []
+        self._available = asyncio.Event()  # noqa: TID251  (runs on Temporal's deterministic workflow event loop)
+        self._output: asyncio.Queue[_DispatchItem | BaseException | None] = asyncio.Queue()  # noqa: TID251  (runs on Temporal's deterministic workflow event loop)
+        self._producer_done = False
+        self.dispatch_error: BaseException | None = None
+        """The error a burst's handler unit raised, once one has failed; no later model request starts."""
+        self._last_dispatched: asyncio.Future[None] | None = None
+
+    async def events(self) -> AsyncIterator[AgentStreamEvent]:
+        # The producer pulls the stream, so the model requests the stream runs happen in its task: give that task
+        # this dispatch so they wait for the events pulled before them (see `_await_pending_event_dispatch`).
+        producer_context = copy_context()
+        producer_context.run(_PENDING_EVENT_DISPATCH.set, self)
+        producer = asyncio.create_task(self._produce(), context=producer_context)
+        dispatcher = asyncio.create_task(self._dispatch())
+        try:
+            while item := await self._output.get():
+                if isinstance(item, BaseException):
+                    raise item
+                event, acknowledged = item
+                if isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES):
+                    # Acknowledge only once the caller has consumed it, releasing the producer to
+                    # pull the next event off the model stream. See `_produce`.
+                    yield event
+                    acknowledged.set_result(None)
+                    continue
+                # A dispatched event is only safe to hand on once its handler operation has
+                # recorded it, so the burst's future gates the yield rather than following it.
+                await acknowledged
+                yield event
+            await producer
+            await dispatcher
+        finally:
+            # The producer closes the stream itself (see `_produce`). It always got to run before this: it was
+            # scheduled before this generator could resume.
+            producer.cancel()
+            dispatcher.cancel()
+            await asyncio.gather(producer, dispatcher, return_exceptions=True)
+
+    async def drain(self) -> None:
+        """Wait until every event pulled so far has been dispatched, or its burst has failed (see `dispatch_error`)."""
+        if (pending := self._last_dispatched) is not None:
+            # Not `asyncio.shield` (see `agent_docs/concurrency.md`): cancelling the waiting model request must not
+            # cancel the dispatch it waits for, and `asyncio.wait` neither forwards that cancellation into `pending`
+            # nor raises `pending`'s own failure, which `dispatch_error` reports.
+            await asyncio.wait((pending,))  # workflow-nondeterminism-ok: one future, no completion order
+
+    async def _produce(self) -> None:
+        try:
+            async for event in self._stream:
+                acknowledged = asyncio.get_running_loop().create_future()
+                self._output.put_nowait((event, acknowledged))
+                if isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES):
+                    # Replayed model events go to no handler, so nothing else will resolve their
+                    # future: the consumer does, after yielding. Waiting for it here is what keeps
+                    # the model stream's backpressure intact. Running ahead instead advances the
+                    # shared stream accumulator underneath events the caller has not seen yet, so
+                    # earlier events observe accumulated text and later deltas apply twice.
+                    await acknowledged
+                    continue
+                self._ready.append((event, acknowledged))
+                self._last_dispatched = acknowledged
+                self._available.set()
+        except asyncio.CancelledError:
+            # The consumer's teardown cancelled the producer: the task ends cancelled.
+            raise
+        except BaseException as exc:
+            self._output.put_nowait(exc)
+        finally:
+            self._producer_done = True
+            self._available.set()
+            self._output.put_nowait(None)
+            # Closed in the task and context that iterated it, so the stream's teardown (a `ContextVar` reset, a
+            # cancel scope's exit) runs where its setup did, even when the consumer stopped early.
+            await aclose_if_supported(self._stream)
+
+    async def _dispatch(self) -> None:
+        while True:
+            await self._available.wait()
+            self._available.clear()
+            if self._ready:
+                await self._dispatch_ready()
+            if self._ready:
+                self._available.set()
+            elif self._producer_done:
+                return
+
+    def _take_burst(self) -> list[_DispatchItem]:
+        """The ready events one unit dispatches: a run of tool call events, or any other event on its own.
+
+        The calls in one node's stream all come from one model response, which already fit in a payload, so a burst
+        of them can't outgrow what one event's unit carried before batching, while results of tools run in parallel
+        could. The split depends only on the events' types, so an upgrade that changes how an event serializes
+        can't move it and change the number of units an in-flight run schedules.
+        """
+        count = 1
+        if isinstance(self._ready[0][0], FunctionToolCallEvent):
+            while count < len(self._ready) and isinstance(self._ready[count][0], FunctionToolCallEvent):
+                count += 1
+        burst, self._ready = self._ready[:count], self._ready[count:]
+        return burst
+
+    async def _dispatch_ready(self) -> None:
+        burst = self._take_burst()
+        try:
+            await self._dispatch_events([event for event, _ in burst])
+        except asyncio.CancelledError:
+            # Teardown: nothing reads these futures' outcome any more.
+            for _, acknowledged in burst:
+                acknowledged.cancel()
+            raise
+        except BaseException as exc:
+            self.dispatch_error = exc
+            burst[0][1].set_exception(exc)
+            # The rest of the burst and the events queued behind it will never be dispatched: settle their futures
+            # so a model request draining this dispatch raises `dispatch_error` instead of waiting forever.
+            for _, acknowledged in (*burst[1:], *self._ready):
+                acknowledged.cancel()
+            self._ready = []
+            raise
+        for _, acknowledged in burst:
+            acknowledged.set_result(None)
+
+
 class _EventStreamHandlerCacheIdentity(CacheIdentity[EventStreamHandlerParams]):
     def project(self, params: EventStreamHandlerParams) -> tuple[object, ...]:
-        return (params.event,)
+        # A one-event unit keeps the single-event identity, so engines that dispatch per event keep the cache keys
+        # their recorded runs were written with.
+        events = handled_events(params)
+        return (params.event,) if len(events) == 1 else (events,)
 
 
 class _GetToolsCacheIdentity(CacheIdentity[ToolsetGetToolsParams]):
@@ -578,6 +779,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     An engine opts in once a durable unit inserted where an earlier release ran the tool in the container is safe for
     the containers that release left in flight, as `_record_wrapper_toolset_leaves_in_run` decides per run. On an
     engine that doesn't, those tools keep running in the container, as they did on every engine before.
+    """
+
+    _times_streamed_responses: ClassVar[bool] = False
+    """Whether a model stream's unit returns its timing with the response, as a `TimedStreamResult`.
+
+    An engine opts in when a replay would otherwise hand a durable unit different input: the run times an attempt a
+    hook cut short by the stream its units ran (see `_ContinuationStreamedResponse.durable_timing`), and hands the
+    `ModelResponseRejectedEvent` carrying it to the event stream handler's unit. A result recorded without the timing
+    leaves the attempt timed in workflow code, as it was on every engine before.
     """
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
@@ -719,7 +929,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return
 
         async def handler(params: WorkspaceCallParams) -> WorkspaceCallResult:
-            return await execute_call(self._unit_workspace(params), params.call)
+            # So the backend, which takes no `ctx`, finds the run's context inside the unit, as it does in-process.
+            with self._tool_run_context_scope(params.run_context):
+                return await execute_call(self._unit_workspace(params), params.call, create_token=params.create_token)
 
         backend = self.get_durable_operation_backend()
         self._bound_workspace_operation = backend.bind(
@@ -736,6 +948,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _call_workspace(self, params: WorkspaceCallParams) -> WorkspaceCallResult:
         assert self._bound_workspace_operation is not None
         return await self._bound_workspace_operation(params)
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        """A random token that every retry and replay of this point in the run gets again, or `None`.
+
+        Drawn in workflow code for an `ensure` that may create an environment, and carried in its unit's
+        input, so a backend can name what it creates from it and a retried `ensure` finds it. Engines that can
+        record a random value override this. Engines that replay workflow code gate the draw by a patch marker,
+        so a history recorded before replays without it. An engine that returns a token must carry
+        `WorkspaceCallParams.create_token` across its workspace transport. `None` leaves the backend to name a
+        new environment itself.
+        """
+        return None
 
     def _unit_workspace(self, params: WorkspaceCallParams) -> Workspace:
         """The workspace a unit calls, without the durable wrapper.
@@ -1232,6 +1456,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         elif event_stream_handler is not None:
             dispatch_events = True
 
+        if dispatch_events and self._batch_event_stream_dispatch:
+            stream = self._batched_event_stream(ctx, stream)
+            dispatch_events = False
+
         try:
             async for event in stream:
                 # `ModelResponseStreamEvent`s were already delivered live to the handler inside the
@@ -1242,6 +1470,23 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 yield event
         finally:
             await aclose_if_supported(stream)
+
+    @property
+    def _batch_event_stream_dispatch(self) -> bool:
+        """Whether this durable run dispatches workflow-side events in bursts, one durable unit per burst.
+
+        A burst is the run of `FunctionToolCallEvent`s that became ready while the previous unit was in flight, so
+        its boundaries follow task scheduling; every other event still gets a unit of its own. Only an engine whose
+        workflow code replays with the same scheduling, such as Temporal's deterministic workflow event loop, may
+        enable this: on any other engine a replay can form different bursts and so a different sequence of durable
+        units. Every other engine dispatches one unit per event, in stream order.
+        """
+        return False
+
+    def _batched_event_stream(
+        self, ctx: RunContext[AgentDepsT], stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterator[AgentStreamEvent]:
+        return _BatchedEventDispatch(partial(self._dispatch_event_stream_events, ctx), stream, ctx.run_id).events()
 
     @property
     @abstractmethod
@@ -1616,13 +1861,29 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _recorded_tool_result(
         self, payload: CallToolResult, ctx: RunContext[AgentDepsT], *, run_here: set[str]
     ) -> Any:
-        """Apply what a tool call's unit enqueued and emitted to the run, then unwrap its recorded result.
+        """Apply what a tool call's unit enqueued, emitted and used to the run, then unwrap its recorded result.
 
         `run_here` holds the unit body executions that ran in this process during the call, whose events
         already reached the run live.
         """
         await apply_unit_side_effects(ctx, tool_call_side_effects(payload), run_here=run_here)
+        if (usage_delta := tool_call_usage_delta(payload)) is not None and self._rolls_up_child_workflow_usage():
+            # Not `record_usage`: like an in-process delegate's usage, it counts towards the run's totals without
+            # being what this run's own span reports.
+            ctx.usage.incr(usage_delta)  # usage-attribution: ok
+            if ctx.usage_limits is not None:  # pragma: no branch
+                ctx.usage_limits.check_tokens(ctx.usage)
+                ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
         return self._unwrap_tool_result(payload)
+
+    def _rolls_up_child_workflow_usage(self) -> bool:
+        """Whether the run adds the usage a tool call's child workflow recorded to its own.
+
+        Engines with child workflows override this with their patch marker, so a history recorded before the
+        roll-up replays without it.
+        """
+        # Only the engines with child workflows record a usage delta, and they override this.
+        return False  # pragma: no cover
 
     @contextmanager
     def _tool_call_payload_errors(self, tool_name: str) -> Generator[None]:
@@ -1672,6 +1933,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -1775,6 +2037,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -1789,6 +2052,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -1830,6 +2094,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -1880,7 +2145,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
@@ -1895,7 +2166,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)
@@ -2164,11 +2441,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             backend, model_id=model_id, model_name=model_name
         )
 
+        # A request's unit is given the history without what its model drops before a compaction part anyway, so the
+        # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
+            await _await_pending_event_dispatch(ctx.run_id)
             return await operations.request(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2177,10 +2457,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             )
 
         async def request_stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
+            await _await_pending_event_dispatch(ctx.run_id)
             return await operations.request_stream(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2317,6 +2598,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
@@ -2329,7 +2611,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_stream_operation(
         self, params: ModelRequestParams
-    ) -> ModelResponse | ResolvedOutputModeResult:
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
         model: Model | None = None
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
@@ -2371,6 +2653,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     response = streamed.get()
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit.
@@ -2387,6 +2670,26 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     return interrupted
             raise
         self._stamp_response(response, params.messages)
+        return self._completed_stream_result(params, model, streamed, response, start)
+
+    def _completed_stream_result(
+        self,
+        params: ModelRequestParams,
+        model: Model,
+        streamed: StreamedResponse,
+        response: ModelResponse,
+        start: AttemptStart,
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
+        """What a completed streamed model request's unit that started at `start` hands the run.
+
+        Its timing too on an engine that opts in with `_times_streamed_responses`.
+        """
+        if self._times_streamed_responses:
+            return TimedStreamResult(
+                response=response,
+                timing=AttemptTiming.since(start),
+                output_mode=_resolved_output_mode(params, model, streamed),
+            )
         return _with_resolved_output_mode(params, model, streamed, response)
 
     def _settle_streamed_failure(
@@ -2548,7 +2851,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         return None
 
     async def _dispatch_event_stream_event(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
-        """Base-owned: deliver one workflow-side event inside a durable unit.
+        """Base-owned compatibility path: deliver one workflow-side event inside a durable unit.
 
         Sufficient for SEQUENCE-keyed engines (Restate/Lambda/Absurd/DBOS/Temporal), where the
         durable unit's identity is its encounter order, so content-identical events map to distinct
@@ -2557,10 +2860,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         (#5477 requirement 4). That override is the one genuine behavioral difference the hash-keyed
         family forces.
         """
+        await self._dispatch_event_stream_events(ctx, [event])
+
+    async def _dispatch_event_stream_events(self, ctx: RunContext[AgentDepsT], events: list[AgentStreamEvent]) -> None:
+        """Deliver a burst of workflow-side events inside one durable unit."""
         bound_operation = self._bound_event_operation or self._bind_event_operation(
             self.get_durable_operation_backend()
         )
-        await bound_operation(EventStreamHandlerParams(event, run_context=ctx))
+        await bound_operation(event_stream_handler_params(events, ctx))
 
     def _bind_event_operation(
         self, backend: DurableOperationBackend[Any]
@@ -2579,7 +2886,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         handler = self._effective_event_stream_handler()
         assert handler is not None
         with self._durable_run_context_scope(params.run_context) as durable_ctx:
-            await handler(durable_ctx, self._single_event_stream(params.event))
+            for event in handled_events(params):
+                await handler(durable_ctx, self._single_event_stream(event))
 
     @staticmethod
     async def _single_event_stream(

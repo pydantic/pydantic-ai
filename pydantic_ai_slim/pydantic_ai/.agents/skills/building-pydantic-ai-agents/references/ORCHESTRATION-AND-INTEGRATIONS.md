@@ -24,7 +24,19 @@ async def research(ctx: RunContext, topic: str) -> str:
 Delegating tools and output functions must be `async def` and use `await delegate.run(...)`; never call
 `run_sync()` or `run_stream_sync()` inside them. The parent may still use `run_sync()` at the application boundary.
 
-Under durable execution, `usage=ctx.usage` doesn't reliably charge the delegate's usage to the parent run; see [Use Durable Execution](#use-durable-execution).
+Under durable execution, `usage=ctx.usage` reliably charges the delegate's usage to the parent run only from some tools, such as Temporal and DBOS child workflows; see [Use Durable Execution](#use-durable-execution).
+
+Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
+application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
+`ctx.prompt`, labelled as the user's, rather than relying on the parent's paraphrase. `ctx.prompt` is the parent run's
+user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`. Word the
+parent's guidance as coming from the parent ("The parent agent asks you to research ..."). Label each with a tag
+registered once at module level (`pydantic_ai.framing.register_tag('user_request')` and
+`register_tag('parent_request')`) and render it with `wrap(tag, body)`, not an f-string, so neither can close the
+other's frame or forge `<system>`; when `ctx.prompt` is a list, `wrap` its `str` parts and pass the other parts
+through unchanged. Keep both, like any other run-time text, out of the delegate's `instructions=` and system prompt,
+which are the application's voice: a delegate that treats whatever the parent model wrote as the application's rules
+also inherits anything the parent was talked into.
 
 Good split:
 
@@ -110,6 +122,14 @@ Connect `g.start_node` explicitly. Node instances and constructor arguments stil
 For independent task functions, import the function and call `g.step(imported_function)` at the composition root.
 See [the graph guide](https://pydantic.dev/docs/ai/graph/graph/#registering-reachable-nodes) for recursive registration and module-qualified postponed annotations.
 
+A graph does not snapshot its own state (`pydantic_graph.persistence` was removed), so a graph that must survive a crash runs inside a [durable execution](#use-durable-execution) workflow. Graph steps then execute as workflow code, which the engine replays after a crash:
+
+- Call `await graph.run(...)` in the workflow, not `graph.run_sync()`: Temporal's workflow event loop can't run the synchronous entry point.
+- Keep step functions deterministic and free of I/O. Run an agent that has a durability capability (`TemporalDurability`, `DBOSDurability`, ...) from a step, so its model requests and tool calls are the durable units; put any other I/O in the engine's own unit (a Temporal activity, a `@DBOS.step`).
+- Don't let a join or reducer depend on arrival order, such as `ReduceFirstValue` or a list that later steps treat as ordered, when the steps run in parallel: key the outputs by index. See [Parallel execution in durable workflows](https://pydantic.dev/docs/ai/graph/builder/parallel/#in-durable-workflows).
+
+Use a graph for a fixed multi-step process and a single durable agent when the model decides the steps; for what a crash costs and which engine to pick, see [Production](./PRODUCTION.md#decide-what-a-crash-costs).
+
 
 ## Call the Model Without Using an Agent
 
@@ -140,9 +160,13 @@ Temporal entry points:
 - `PydanticAIPlugin`
 - `AgentPlugin`
 
+The [overview](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) lists every supported engine and the durability capability or integration each one uses. For an engine that isn't listed, build on the stable [durable execution backend builder](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) (`BaseDurabilityCapability` and `CallableOperationBackend` or `RegisteredOperationBackend` from `pydantic_ai.durable_exec`), which routes each model request and tool call through the engine as its own durable step. Don't wrap a whole `agent.run()` in one engine step: a crash then replays the run from the start, repeating model and tool calls.
+
 To run an async function tool in the workflow code itself rather than in its activity, step or task, on any engine, pass `durable=False` to `@agent.tool`, `Tool(...)`, `@toolset.tool` or `FunctionToolset(...)`, or set `ToolDefinition.durable` in a `prepare` function or `PrepareTools` for tools you don't define. It then re-runs on every replay, so keep it deterministic and I/O-free. An engine's own metadata key (`'temporal'`, `'prefect'`, ...) wins when set; sync, MCP and dynamic-toolset tools raise a `UserError` where the engine wraps the tool (DBOS doesn't check function tools, which it runs in workflow code anyway). See [Running a tool outside the durable unit](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#running-a-tool-outside-the-durable-unit).
 
-For human-in-the-loop approval inside the run, see a `HandleDeferredToolCalls` handler that takes a resume token in [Tools Advanced](./TOOLS-ADVANCED.md#require-tool-approval-human-in-the-loop): it waits in process by default and durably on Temporal (`TemporalDurability`; resolve the token with `pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, decision)`, which signals the workflow) and AWS Lambda durable functions; on DBOS and Prefect the engine refuses it with `UserError` (an unrecorded wait could diverge from the journal on replay), so end the run with `DeferredToolRequests` output there.
+Under DBOS, plain function tools are workflow code by default, not steps: `DBOSDurability` checkpoints model requests and MCP calls, but not your tools. On recovery the workflow re-runs every tool call from the start and skips only recorded steps, so a database write or payment in a tool repeats. A tool that delegates to another agent needs that agent to have its own `DBOSDurability` with a unique `name`, shouldn't call it from inside a `@DBOS.step`, and is best run as a DBOS child workflow (below), so the nested run gets a history of its own (see [Delegating to Another Agent](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#delegating-to-another-agent)). Wrap other I/O in a `@DBOS.step` and make writes idempotent with a key built from `DBOS.workflow_id`, `ctx.run_step` and `ctx.tool_call_id`; a crash inside the step still re-runs it. See [DBOS: Tools with Side Effects](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#tools-with-side-effects).
+
+For human-in-the-loop approval inside the run, see a `HandleDeferredToolCalls` handler that takes a resume token in [Tools Advanced](./TOOLS-ADVANCED.md#require-tool-approval-human-in-the-loop): it waits in process by default and durably on Temporal (`TemporalDurability`; resolve the token with `pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, decision)`, which signals the workflow), DBOS (`DBOSDurability`; resolve with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, decision)`, which sends the workflow a DBOS message) and AWS Lambda durable functions; on Prefect the engine refuses it with `UserError` (an unrecorded wait could diverge from the journal on replay), so end the run with `DeferredToolRequests` output there.
 
 A realtime session can't be durable: every Pydantic AI and Harness engine, through its durability capability or wrapper agent, raises a `UserError` when `agent.realtime(...).session()`, `answer_webrtc_offer()`, `create_client_secret()` or `hang_up()` is called in the code the engine replays (a workflow, flow or orchestration, an AWS Lambda durable handler, or an Absurd or pgtask task), before the provider is contacted; a durability capability passed per call counts too. Inside an activity, step or task (on the Harness engines, one Pydantic AI runs, such as a tool call's), and outside the workflow, they run as usual (outside, the session isn't durable; inside a unit, a retry re-runs the whole call). Open the session in the call-handling process and start durable work from its tools, using `ctx.tool_call_id` as the workflow ID. See [Realtime deployment: durable execution](https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution).
 
@@ -150,7 +174,7 @@ For runs long enough to approach Temporal's history limit, pass `TemporalDurabil
 
 To delegate to a nested durable agent under Temporal, run the delegating async function tool as a child workflow with `metadata={'temporal': {'child_workflow': ChildWorkflowConfig(...)}}` (or the same metadata through `SetToolMetadata`). The nested agent's model requests and tool calls then become activities in the child's own history instead of the parent's. List the nested agent in `__pydantic_ai_agents__` too, and register the worker through `PydanticAIPlugin` or `AgentPlugin`: `TemporalDurability.temporal_activities` raises when a tool uses a child workflow, because it would leave the child workflow definition unregistered. On a worker that only runs activities, use `AgentPlugin(agent, register_workflows=False)` so it doesn't also register the child workflow. The metadata must be in place when the worker is configured; tools added with `@agent.tool` count. An exception in the tool body fails the child workflow, like a failed activity. Child workflows aren't supported for sync, dynamic, or MCP tools.
 
-Delegate usage is not reliably carried back to the parent run under durable execution ([#6886](https://github.com/pydantic/pydantic-ai/issues/6886), open). On Temporal a tool's `RunContext` is a copy rebuilt inside the activity, so a delegate run with `usage=ctx.usage` never reaches the parent's `result.usage` or `UsageLimits`. DBOS and Prefect pass the live context, so it accrues only while the step or task body runs, not when its recorded result is replayed or cached. Until that lands, return the delegate's `result.usage` from the tool, or write it to an external store your `deps` holds a client for (not to `deps` itself, which is also a copy inside a Temporal activity), and add it to the parent's total yourself, rather than relying on `usage=ctx.usage`. The parent's `UsageLimits` still won't count that usage after the fact, so enforce a budget with `usage_limits` on the nested run. See [Temporal: agent run context and dependencies](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#agent-run-context-and-dependencies).
+A Temporal or DBOS child-workflow tool returns the usage it adds to `ctx.usage` (such as a delegate run with `usage=ctx.usage`) with its result; the parent adds it to its own usage and checks token and cost limits then. Inside the child, limits see the usage as of its start, and a child that fails returns none. Elsewhere, delegate usage is not reliably carried back to the parent run under durable execution ([#16262](https://github.com/pydantic/pydantic-ai/issues/16262), open): on Temporal a tool's `RunContext` is a copy rebuilt inside the activity, so a delegate run with `usage=ctx.usage` never reaches the parent's `result.usage` or `UsageLimits`. DBOS steps and Prefect tasks pass the live context, so it accrues only while the step or task body runs, not when its recorded result is replayed or cached. There, run the delegating tool as a child workflow, or return the delegate's `result.usage` from the tool, or write it to an external store your `deps` holds a client for (not to `deps` itself, which is also a copy inside a Temporal activity), and add it to the parent's total yourself. The parent's `UsageLimits` won't count usage you add after the fact, so enforce a budget with `usage_limits` on the nested run. See [Temporal: child workflow usage](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#usage-and-usage-limits).
 
 Under DBOS, use `metadata={'dbos': {'child_workflow': ChildWorkflowConfig(...)}}` (from `pydantic_ai.durable_exec.dbos`, or through `SetToolMetadata`) on an async tool in a `FunctionToolset` with a unique `id`, set before the agent is constructed (not with a later `@agent.tool`). The child's inputs (tool arguments, serialized run context, `deps`) must be serializable.
 
@@ -191,7 +215,7 @@ with a rate limit or server error are submitted again automatically, up to `max_
 that fails transiently is retried at the next poll, and a history whose batch the provider no longer has raises
 `SuspendedResponseExpired`.
 
-Capability hooks that must behave differently in deterministic workflow code check `ctx.in_durable_context`: `True` inside the durable workflow or flow, `False` in Temporal activities and DBOS steps (where tools run) and outside durable execution. Prefect tasks inherit their flow's context, so it is `True` there. Don't detect the engine by module or class name.
+Capability hooks that must behave differently in deterministic workflow code check `ctx.in_durable_context`: `True` inside the durable workflow or flow, `False` in Temporal activities (where Temporal tools run), inside DBOS steps, and outside durable execution. Under DBOS, the hooks around model requests, MCP calls and tool calls run in workflow code and see `True`, even when the call itself (or a `@DBOS.step` the tool calls) runs in a step; only code inside the step sees `False`. Prefect tasks inherit their flow's context, so it is `True` there. Don't detect the engine by module or class name: to adapt to it, read `ctx.durability`, an always-set `RunDurability` (like `ctx.instrumentation`) whose properties say what the engine does with this code: `active`, `replays_code`, `thread_wakeable_loop`, `suspends_by_ending_run`, `runs_function_tools_inline`, `nondeterminism_error_types`, plus `name` and `container_noun` for messages only. Outside a durable workflow or flow, `active` is `False` and the rest are neutral. `ctx.in_durable_context` only considers the agent's own engine; `ctx.durability.active` also counts one passed to `run(capabilities=...)`.
 
 A capability that can't survive durable replay at all (a live browser, connection or process) overrides `durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None` instead of raising from `for_agent` or `before_run`: return a clause saying why, decided from the capability's options and the spec's fields (never `spec.engine_name`), or `None` (the default). The agent raises a `UserError` naming the capability and engine when an agent is built with a durability capability or a run or `override(capabilities=...)` adds one, before anything binds (deferred capabilities included), and when a run inside the workflow or flow adds it via `run(capabilities=...)`, `override(capabilities=...)`, a capability function or a `DynamicCapability`. The deprecated wrapper agents refuse it the same way.
 
@@ -280,6 +304,50 @@ a mapping of measure name to rubric, or a Pydantic model, dataclass or `TypedDic
 questions, and answers all of them in one request. A confidence the judge reports, as a decision model does,
 becomes each answer's reason. The trade is that one failed request loses every measure at once and the
 answers can shift, since each question is answered in the presence of the others.
+
+### Compare two versions of a flow
+
+When the question is "is the new version better?", run both versions as two experiments over the same dataset, not as two sets of hand-picked examples. The cases and evaluators stay fixed and only the task changes, so any difference in outcome scores, cost and latency comes from the change. Each report carries per-case scores, `duration` and the automatic `cost` and token metrics (see the [metrics docs](https://pydantic.dev/docs/ai/evals/how-to/metrics-attributes/)):
+
+```python
+from pydantic_ai import Agent
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import LLMJudge
+
+dataset = Dataset(
+    name='support_replies',
+    cases=[Case(name='refund', inputs='I want my money back')],
+    evaluators=[LLMJudge(rubric='Polite, and states the refund policy', include_input=True)],
+)
+
+old_agent = Agent('openai:gpt-5.2', instructions='Answer support questions.')
+new_agent = Agent('openai:gpt-5.2', instructions='Answer support questions. Cite the policy.')
+
+
+async def run_old(inputs: str) -> str:
+    return (await old_agent.run(inputs)).output
+
+
+async def run_new(inputs: str) -> str:
+    return (await new_agent.run(inputs)).output
+
+
+baseline = dataset.evaluate_sync(run_old, name='old', metadata={'version': 'old'})
+candidate = dataset.evaluate_sync(run_new, name='new', metadata={'version': 'new'})
+candidate.print(baseline=baseline, include_input=True, include_averages=True)  # per-case and average diffs
+```
+
+- Run each case with `repeat=N` when outputs vary, so a single lucky run doesn't decide the comparison. See [multi-run](https://pydantic.dev/docs/ai/evals/how-to/multi-run/).
+- With Logfire configured, both experiments show up side by side for [comparison over time](https://pydantic.dev/docs/ai/evals/how-to/logfire-integration/).
+- Compare a change to the model, instructions, tools or capabilities the same way: only one thing differs between the two tasks.
+
+### Evaluate a multi-agent flow as one unit
+
+Evaluating each agent on its own misses failures that only appear end to end, such as one event fanning out to several agents whose results conflict or get dropped. Make a case the flow's input (the incoming email, webhook or ticket), make the task run the entire flow, and have evaluators score the final state (the replies sent, tickets created, records changed), not any one agent's output. Return that final state from the task so evaluators and reports can see it. Keep per-agent evals for pinpointing which agent to fix once the end-to-end eval fails; [span-based evaluators](https://pydantic.dev/docs/ai/evals/evaluators/span-based/) can check which agents and tools ran.
+
+### Turn human corrections into cases
+
+Cases that a person corrected, rejected or dismissed are the best labeled data: they are real inputs where the agent was wrong, and the correction is the expected output. Capture them from production as they happen (store the input, the agent's output and the correction), and add them with `dataset.add_case(name=..., inputs=..., expected_output=...)` or by writing `Case`s, then save with `dataset.to_file(...)`. Production inputs often contain personal or confidential data: redact or anonymise them before saving, and only commit the file to version control once it's scrubbed (otherwise keep it in access-controlled storage). A dismissal with no correction can still be a case: set the expectation in a case-specific evaluator. Re-run the dataset on every change so a fixed mistake stays fixed.
 
 ## Build Custom Toolsets, Models, or Agents
 

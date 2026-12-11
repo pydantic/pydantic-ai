@@ -399,7 +399,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         """Build the `tool-input-error` chunk closing a tool call that didn't run, in place of `tool-input-available`.
 
         The client keeps the call in `output-error`, which reloads as a `'failed'` return. A discarded call's
-        closeout can be a `'success'` stub ("Tool not executed …") or `'interrupted'`, so that outcome rides the
+        closeout can be a `'skipped'` stub ("Tool not executed …") or `'interrupted'`, so that outcome rides the
         metadata channel as the claim `load_messages` restores, as `dump_messages` does for an outcome the part
         state can't represent.
         """
@@ -413,7 +413,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
                 provider_details=part.provider_details,
                 canonical_system=self._canonical_system_for(part.provider_name),
                 tool_kind=part.tool_kind,
-                outcome=result.outcome if result.outcome in ('success', 'interrupted') else None,
+                outcome=result.outcome if result.outcome in ('success', 'interrupted', 'skipped') else None,
             ),
             error_text=client_error_text(result),
         )
@@ -608,7 +608,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             # it replaces rendered (https://github.com/pydantic/pydantic-ai/pull/4869).
             yield ToolOutputErrorChunk(tool_call_id=tool_call_id, error_text=client_error_text(part))
         else:
-            # `'success'` and `'interrupted'` both render as neutral tool output. Only the error
+            # `'success'`, `'interrupted'` and `'skipped'` all render as neutral tool output. Only the error
             # outcomes are errors; a synthesized `'interrupted'` return (from message-history repair)
             # must never be surfaced as one — its content string carries the interruption message as
             # the output.

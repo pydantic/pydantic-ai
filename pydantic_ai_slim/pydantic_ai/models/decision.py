@@ -76,12 +76,12 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 
 __all__ = (
@@ -954,7 +954,7 @@ class DecisionModel(Model[InterfaceClient]):
             if isinstance(item, BinaryContent):
                 images.append(item)
             else:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 image = BinaryContent(
                     downloaded['data'], media_type=downloaded['data_type'], vendor_metadata=item.vendor_metadata
                 )
@@ -2488,12 +2488,13 @@ def _option_question(
     if (criteria := _rubric(name, prop, options, limits)) is not None:
         if not _marked_rubric(prop, options):
             warnings.warn(
-                f'Output field {name!r} is scored as a rubric only because its levels are the whole numbers '
-                f'0 to {len(options) - 1}, each described. Whole numbers are a pick-one in Pydantic AI v3, '
-                'unless the field says it is a rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the '
-                '`IntEnum`. Until then it is still scored.',
-                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote, and
-                # the message names the field.
+                'An output field is scored as a rubric only because its levels are the whole numbers from 0 up, '
+                'each described. Whole numbers are a pick-one in Pydantic AI v3, unless the field says it is a '
+                'rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the `IntEnum`. Until then it is '
+                'still scored.',
+                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote. The
+                # text is fixed, naming no field: a client can send the tool schema, as AG-UI does, and each distinct
+                # message would add an entry to the warning registry.
                 PydanticAIDeprecationWarning,
             )
         return ScoreQuestion(instructions=asked, criteria=cast('list[JsonValue]', criteria))
@@ -2502,7 +2503,8 @@ def _option_question(
         # docstring could not be read) would otherwise turn it into a pick-one with nothing said.
         warnings.warn(
             f'Output field {name!r} has levels 0 to {len(options) - 1}, but not every level is described, so it '
-            'is asked as a pick-one rather than scored as a rubric. Describe every level to score it.',
+            'is asked as a pick-one rather than scored as a rubric. To score it, mix `UseAsRubric` into the '
+            '`IntEnum`, which requires every level to be described, or build it with `Rubric(...)`.',
             PartialRubricWarning,
         )
     if len(options) == 2 and all(isinstance(option, bool) for option in options):

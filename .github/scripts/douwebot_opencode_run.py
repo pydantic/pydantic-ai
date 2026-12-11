@@ -8,18 +8,22 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import FrameType
 from typing import Annotated, Literal, TextIO, TypeVar
 from urllib.parse import quote
 
 import mistral_vibe
+from douwebot_opencode_result import final_text
 from publish_douwebot_review import ReviewEngine, ReviewResult
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -77,6 +81,8 @@ OPENCODE_GO = Provider(
     frozenset({'provider.go-limit', 'provider.quota'}),
     restart_on_failure=True,
 )
+# A second OpenCode Go subscription, which only a configured chain runs.
+OPENCODE_GO_2 = replace(OPENCODE_GO, secret_variable='OPENCODE_API_KEY_2', plan='OpenCode Go 2')
 # The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only. A configured
 # chain's next link takes a run the Coding Plan's quota or rate limit refused, and restarts a run it rate-limited after
 # steps.
@@ -106,6 +112,8 @@ MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
 # OpenCode Zen's free models, with no key: OpenCode 2.2.5 then sends Zen the key `public`. Zen reports a spent free
 # allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`: `toSessionError` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
+# Zen also answers 403 `RegionError` for a model it does not serve in the runner's country, which OpenCode types
+# `provider.auth`. The link sends no key of its own, so that refusal is about the model, and the next link serves.
 OPENCODE_ZEN_FREE = Provider(
     'opencode',
     'opencode/hy4-flash-free',
@@ -113,7 +121,7 @@ OPENCODE_ZEN_FREE = Provider(
     None,
     'the OpenCode Zen free tier',
     'opencode',
-    frozenset({'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
+    frozenset({'provider.auth', 'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
 )
 # Mistral's API through Mistral's own Vibe CLI, with the key the `MISTRAL_API_KEY` secret holds, the Mistral Pro
 # subscription's. Vibe reads the key from `MISTRAL_API_KEY`. Usage through Vibe counts toward the subscription's Vibe
@@ -134,12 +142,40 @@ MISTRAL = Provider(
     restart_on_failure=True,
     cli='vibe',
 )
+# A second Mistral Pro subscription, which only a configured chain runs.
+MISTRAL_2 = replace(MISTRAL, secret_variable='MISTRAL_API_KEY_2', plan='Mistral Vibe 2')
+# Refuseless's OpenAI-compatible API, which only a configured chain runs. Its 402 codes `insufficient_credits`,
+# `insufficient_credits_for_hold`, `key_budget_exceeded` and `key_daily_budget_exceeded` come out of OpenCode 2.2.5 as
+# `provider.quota`. Its 429 codes `rate_limit_exceeded`, `model_busy` and `model_warming` come out as
+# `provider.rate-limit` once they outlast OpenCode's retries. See https://docs.refuseless.com/guides/errors.md
+REFUSELESS = Provider(
+    'refuseless',
+    'refuseless/deepseek-v4.1-flash-fast',
+    'REFUSELESS_API_KEY',
+    'REFUSELESS_API_KEY',
+    'Refuseless',
+    'opencode',
+    frozenset({'provider.quota', 'provider.rate-limit'}),
+    restart_on_rate_limit=True,
+    restart_on_failure=True,
+    declares_model=True,
+)
+# What a run's config declares about a provider, beside the model and the link's `key_variable` as `env`. OpenCode 2.2.5
+# otherwise learns Refuseless's package, endpoint and key variable only from the catalog it fetches while it runs.
+PROVIDER_DECLARATIONS: dict[str, dict[str, object]] = {
+    'refuseless': {
+        'package': '@opencode/ai/providers/openai-compatible',
+        # https://docs.refuseless.com/quickstart.md
+        'settings': {'baseURL': 'https://api.refuseless.com/v1'},
+    },
+}
 # The links a `PR_REVIEW_MODEL_CHAIN` entry can name, by provider and the secret the entry names. An entry changes
 # only the model, so it can hand a key only to the provider that key belongs to, and only Zen runs without a key.
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
-    (provider.name, provider.secret_variable): provider for provider in (OPENCODE_GO, ZAI, OPENCODE_ZEN_FREE, MISTRAL)
+    (provider.name, provider.secret_variable): provider
+    for provider in (OPENCODE_GO, OPENCODE_GO_2, ZAI, OPENCODE_ZEN_FREE, MISTRAL, MISTRAL_2, REFUSELESS)
 }
 
 
@@ -179,6 +215,8 @@ class Attempt:
     """The `step_finish` events in the run's stream; `None` until the run's process ends."""
     tokens: int | None = None
     """The tokens those events report, every kind summed; `None` until the run's process ends."""
+    tokens_by_kind: Counter[str] = field(default_factory=Counter[str])
+    """The tokens by kind, as `step_tokens` names them."""
     error_type: str | None = None
     status: int | None = None
     code: str | None = None
@@ -273,6 +311,68 @@ def export_spans(token: str, service: str, spans: list[dict[str, object]], *, ti
         print(f'::warning::Could not export spans to Logfire: {error}')
 
 
+def interrupt(signum: int, frame: FrameType | None) -> None:
+    """Raise `KeyboardInterrupt` once, then ignore cancellation's later signals while spans export."""
+    del signum, frame
+    for each in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(each, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def attempt_span_fields(attempts: list[Attempt], prefix: str) -> dict[str, str | int | bool]:
+    """Summarize the chain's attempts for a caller's parent workflow span."""
+    if not attempts:
+        return {}
+    # The provider, model and plan of the last run, which served the task or failed it.
+    last = attempts[-1]
+    failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
+    return {
+        f'{prefix}.provider': last.provider.name,
+        f'{prefix}.model': last.provider.model,
+        f'{prefix}.plan': last.provider.plan,
+        f'{prefix}.attempts': len(attempts),
+        **{f'{prefix}.{key}': value for key, value in failure.items() if value is not None},
+        **({} if last.finished is None else {f'{prefix}.step_finish': last.finished}),
+        # Only a restart moves the chain past a run that finished a step or served a rejected answer.
+        **({f'{prefix}.restarted': True} if any(run.finished or run.rejected for run in attempts[:-1]) else {}),
+    }
+
+
+def cli_runner(
+    prompts: Mapping[str, str] | Mapping[Literal['opencode', 'vibe'], str], *, cwd: Path, deadline: float
+) -> Callable[[list[str], dict[str, str], TextIO, Provider], Usage]:
+    """Return a `run_with_fallback` runner dispatching each provider to OpenCode or Vibe."""
+
+    def launch(command: list[str], cli_env: dict[str, str], log: TextIO, provider: Provider) -> Usage:
+        runner = run_vibe if provider.cli == 'vibe' else run_opencode
+        return runner(
+            command, prompts[provider.cli], cwd=cwd, env=cli_env, log=log, seconds=deadline - time.monotonic()
+        )
+
+    return launch
+
+
+def correction_runner(
+    template: str, *, cwd: Path, deadline: float
+) -> Callable[[list[str], dict[str, str], TextIO, Usage, AnswerInvalid], Usage]:
+    """Return a `run_with_fallback` correction callback continuing the session on the same CLI."""
+
+    def correct(
+        command: list[str], cli_env: dict[str, str], log: TextIO, served: Usage, rejection: AnswerInvalid
+    ) -> Usage:
+        runner = run_vibe if served.cli == 'vibe' else run_opencode
+        return served + runner(
+            command,
+            template.format(rejection=rejection),
+            cwd=cwd,
+            env=cli_env,
+            log=log,
+            seconds=deadline - time.monotonic(),
+        )
+
+    return correct
+
+
 def check_symlinks(root: Path, *, skip_pr_head: bool = False) -> None:
     """Reject links which escape their checkout, do not resolve, or form a cycle."""
     root = root.resolve(strict=True)
@@ -330,13 +430,143 @@ def read_only_config(*, agent: str, provider: Provider, steps: int | None = None
     if provider.declares_model:
         # An empty entry leaves a model the catalog already has as it is.
         declaration = MODEL_DECLARATIONS.get(provider.model, {})
-        config['providers'] = {provider.name: {'models': {provider.model.partition('/')[2]: declaration}}}
+        models = {provider.model.partition('/')[2]: declaration}
+        provider_declaration = PROVIDER_DECLARATIONS.get(provider.name, {})
+        if provider_declaration:
+            provider_declaration = provider_declaration | {'env': [provider.key_variable]}
+        config['providers'] = {provider.name: provider_declaration | {'models': models}}
     return config
 
 
-def _stream_usage(output: Path) -> tuple[int, int]:
-    """Count a run's `step_finish` events and their tokens, skipping every line that is not a valid event."""
-    steps = tokens = 0
+# The tools each CLI gives a read-only caller: Vibe 3.2.0 has no search tool, and runs with only `read_file`.
+TOOLS = {
+    'opencode': 'You have read, grep and glob tools only.',
+    'vibe': 'You have `read_file` only, which reads a file, or lists a directory when given one. You have no search tool.',
+}
+# Errors that hand a run on from an OpenCode Go, Mistral or Refuseless link of a configured chain, before or after
+# steps. OpenCode 2.2.5 retries retryable errors up to 10 times and Vibe retries for up to 5 minutes, so an error here
+# either outlasted those retries or is not retryable on that provider, and the next link can still serve.
+RESTART_ERRORS = frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'})
+
+
+@dataclass
+class Usage:
+    """Steps and tokens a CLI run reported, and whether the runner stopped it at its time budget."""
+
+    steps: int = 0
+    tokens: int = 0
+    tokens_by_kind: Counter[str] = field(default_factory=Counter[str])
+    """The tokens by kind, as `step_tokens` names them."""
+    stopped: bool = False
+    seconds: int = 0
+    cli: Literal['opencode', 'vibe'] = 'opencode'
+    """The CLI that ran the task, which decides the format of its stream."""
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.steps + other.steps,
+            self.tokens + other.tokens,
+            self.tokens_by_kind + other.tokens_by_kind,
+            self.stopped or other.stopped,
+            self.seconds + other.seconds,
+            self.cli,
+        )
+
+
+def final_text_for(cli: Literal['opencode', 'vibe'], stream: Path) -> str:
+    """Return the final assistant message from a completed OpenCode or Vibe stream."""
+    return mistral_vibe.final_text(stream) if cli == 'vibe' else final_text(stream)
+
+
+def run_opencode(
+    command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+) -> Usage:
+    """Stream the event log to `log`, counting steps and tokens, and stop the run at its time budget."""
+    usage = Usage()
+    started = time.monotonic()
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=cwd, env=env, encoding='utf-8'
+    ) as process:
+
+        def stop() -> None:
+            usage.stopped = True
+            process.kill()
+
+        timer = threading.Timer(seconds, stop)
+        timer.start()
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(prompt)
+            process.stdin.close()
+            for line in process.stdout:
+                log.write(line)
+                tokens = step_tokens(line) if line.strip() else None
+                if tokens is None:
+                    continue
+                usage.steps += 1
+                usage.tokens += tokens.total()
+                usage.tokens_by_kind += tokens
+            process.wait()
+        finally:
+            timer.cancel()
+    usage.seconds = round(time.monotonic() - started)
+    if not usage.stopped and process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+    return usage
+
+
+def run_vibe(command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float) -> Usage:
+    """Stream Vibe's entries to `log`, stop the run at its time budget, and read its usage from its export."""
+    usage = Usage(cli='vibe')
+    home = Path(env['VIBE_HOME'])
+    # A correction turn shares its first turn's output directory, so a turn that exports nothing, such as one killed at
+    # the time budget, would count the first turn's export again.
+    (home / mistral_vibe.EXPORT).unlink(missing_ok=True)
+    started = time.monotonic()
+    # Vibe's stderr repeats the provider's error body, and job logs are public; the error is printed from its records.
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=cwd,
+        env=env,
+        encoding='utf-8',
+    ) as process:
+
+        def stop() -> None:
+            usage.stopped = True
+            # SIGTERM stops Vibe 3.2.0 as its own time limit does, so it still exports its usage.
+            process.terminate()
+            try:
+                process.wait(30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+        timer = threading.Timer(seconds, stop)
+        timer.start()
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(prompt)
+            process.stdin.close()
+            for line in process.stdout:
+                log.write(line)
+            process.wait()
+        finally:
+            timer.cancel()
+    usage.seconds = round(time.monotonic() - started)
+    usage.steps, usage.tokens_by_kind = mistral_vibe.usage(home)
+    usage.tokens = usage.tokens_by_kind.total()
+    if not usage.stopped:
+        mistral_vibe.check_exit(home, process.returncode, command)
+    return usage
+
+
+def _stream_usage(output: Path) -> tuple[int, Counter[str]]:
+    """Count a run's `step_finish` events and their tokens by kind, skipping every line that is not a valid event."""
+    steps = 0
+    tokens: Counter[str] = Counter()
     for line in output.read_bytes().decode(errors='replace').split('\n'):
         try:
             step = step_tokens(line)
@@ -344,7 +574,7 @@ def _stream_usage(output: Path) -> tuple[int, int]:
             continue
         if step is not None:
             steps += 1
-            tokens += step.total()
+            tokens += step
     return steps, tokens
 
 
@@ -354,9 +584,20 @@ def _export_run(
     """Export the `OpenCode run` span of one ended run, with its model, usage and how it failed, if `token` is set."""
     if not token:
         return
+    token_kinds: dict[str, int] = (
+        {
+            'input_tokens': attempt.tokens_by_kind['input'],
+            'output_tokens': attempt.tokens_by_kind['output'],
+            'cache_read_tokens': attempt.tokens_by_kind['cache.read'],
+            'reasoning_tokens': attempt.tokens_by_kind['reasoning'],
+        }
+        if attempt.tokens is not None
+        else {}
+    )
     fields = {
         'steps': attempt.steps,
         'tokens': attempt.tokens,
+        **token_kinds,
         'error_type': attempt.error_type,
         'error_status': attempt.status,
         'error_code': attempt.code,
@@ -555,12 +796,12 @@ def _correction_command(
     return [*command, '--session', session]
 
 
-def _attempt_usage(output: Path, vibe_home: Path | None, earlier: tuple[int, int]) -> tuple[int, int]:
-    """A run's steps and tokens so far: its whole OpenCode stream, or its `earlier` Vibe turns plus the last one."""
+def _attempt_usage(output: Path, vibe_home: Path | None, earlier: tuple[int, Counter[str]]) -> tuple[int, Counter[str]]:
+    """A run's steps and tokens by kind so far: its whole OpenCode stream, or its `earlier` Vibe turns plus the last."""
     if vibe_home is None:
         return _stream_usage(output)
     steps, tokens = mistral_vibe.usage(vibe_home)
-    return earlier[0] + steps, earlier[1] + tokens.total()
+    return earlier[0] + steps, earlier[1] + tokens
 
 
 def run_with_fallback(
@@ -585,22 +826,22 @@ def run_with_fallback(
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors`, or answered 410 Gone, before the run finished a step, or, with
-    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also
-    hands it on after an error in `restart_errors`, whether or not the run finished a step. Every link but the last
-    passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks
-    the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
-    the run's session once: `correct` runs the command it is given, which continues the session, in the same environment
-    and stream, sends its own message, and returns the served result with its own added. That turn runs with what is
-    left of `steps`, and `validate` checks its result. The next link runs the run from scratch, and each link runs it at
-    most once. The workflow's run number plus `matrix_index`, the run's place in its job matrix, rotates each run of
-    consecutive links on one model, so such links take turns being tried first. `launch` runs the command in the
-    environment it is given and writes the event stream to the stream it is given, which `output` holds after each run.
-    It also gets the run's provider, whose `cli` says whether the command runs OpenCode or, for a Mistral link, Vibe,
-    and so which stream format `output` holds. Each run gets a config that allows only its provider, or for Vibe only
-    its model and the `read_file` tool, and an environment whose only provider key is that account's. A run whose
-    process fails prints its model, error type, status and provider code, and for a `provider.go-limit` the Go usage
-    window and its retry-after; a Vibe run's error type is the one OpenCode 2.2.5 gives the same HTTP status. Each run
-    appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned result and `output`
+    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's, Mistral's or
+    Refuseless's, also hands it on after an error in `restart_errors`, whether or not the run finished a step. Every
+    link but the last passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too;
+    the caller checks the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the
+    link first continues the run's session once: `correct` runs the command it is given, which continues the session, in
+    the same environment and stream, sends its own message, and returns the served result with its own added. That turn
+    runs with what is left of `steps`, and `validate` checks its result. The next link runs the run from scratch, and
+    each link runs it at most once. The workflow's run number plus `matrix_index`, the run's place in its job matrix,
+    rotates each run of consecutive links on one model, so such links take turns being tried first. `launch` runs the
+    command in the environment it is given and writes the event stream to the stream it is given, which `output` holds
+    after each run. It also gets the run's provider, whose `cli` says whether the command runs OpenCode or, for a
+    Mistral link, Vibe, and so which stream format `output` holds. Each run gets a config that allows only its provider,
+    or for Vibe only its model and the `read_file` tool, and an environment whose only provider key is that account's. A
+    run whose process fails prints its model, error type, status and provider code, and for a `provider.go-limit` the Go
+    usage window and its retry-after; a Vibe run's error type is the one OpenCode 2.2.5 gives the same HTTP status. Each
+    run appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned result and `output`
     come from the run that served, so a run the chain moved past shows only as its `Attempt` and its span, which count
     that run's own steps and tokens.
 
@@ -650,23 +891,25 @@ def run_with_fallback(
                 finally:
                     # The next run overwrites the stream, and a failed run's usage is recorded nowhere else.
                     stream.flush()
-                    attempt.steps, attempt.tokens = _attempt_usage(output, vibe_home, (0, 0))
+                    attempt.steps, attempt.tokens_by_kind = _attempt_usage(output, vibe_home, (0, Counter()))
+                    attempt.tokens = attempt.tokens_by_kind.total()
                 try:
                     check(result)
                 except AnswerInvalid as rejection:
                     session = _session_id(output) if vibe_home is None else mistral_vibe.session_id(vibe_home)
-                    if correct is None or session is None:
+                    # OpenCode and Vibe count a new message's steps from 1, so the turn gets what is left of the run's.
+                    first_steps, first_tokens = attempt.steps or 0, Counter(attempt.tokens_by_kind)
+                    remaining_steps = None if steps is None else steps - first_steps
+                    if correct is None or session is None or (remaining_steps is not None and remaining_steps <= 0):
                         raise
                     print(f'{rejection}, from {provider.model}; continuing its session once to correct the answer.')
                     attempt.correction_turn = True
-                    # OpenCode and Vibe count a new message's steps from 1, so the turn gets what is left of the run's.
-                    first_steps, first_tokens = attempt.steps or 0, attempt.tokens or 0
                     correction = _correction_command(
                         command,
                         session,
                         provider=provider,
                         agent=agent,
-                        steps=None if steps is None else steps - first_steps,
+                        steps=remaining_steps,
                         temp_root=temp_root,
                         vibe_home=vibe_home,
                     )
@@ -679,7 +922,10 @@ def run_with_fallback(
                         raise rejection from None
                     finally:
                         stream.flush()
-                        attempt.steps, attempt.tokens = _attempt_usage(output, vibe_home, (first_steps, first_tokens))
+                        attempt.steps, attempt.tokens_by_kind = _attempt_usage(
+                            output, vibe_home, (first_steps, first_tokens)
+                        )
+                        attempt.tokens = attempt.tokens_by_kind.total()
                     check(result)
                 served = True
         except AnswerRejected:

@@ -6,8 +6,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import CodeExecutionTool
 from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
@@ -757,8 +760,10 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         # Converse rejects `temperature`, `top_p` and `top_k` for these. Reasoning effort takes the Responses API
         # shape, `{'reasoning': {'effort': ...}}`: Converse rejects the flat `reasoning_effort` that gpt-oss takes as an
         # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra, GPT-6.1 Sol
-        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests).
-        return BedrockModelProfile(
+        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests). Converse has no
+        # mid-conversation system role, so the `<system>` blocks follow the OpenAI profile too: sealed on GPT-6.1 Sol.
+        openai_profile = openai_model_profile(model_name)
+        profile = BedrockModelProfile(
             # All ten accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra (at low and high
             # reasoning effort) and GPT-6 Luna (at low effort) answer wrong more often, and GPT-5.6 Luna take extra
             # requests to finish runs with both function tools and an output tool, so those three don't force tool
@@ -768,8 +773,15 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
             bedrock_supports_stop_sequences=False,
             bedrock_thinking_variant='openai_responses',
             supports_thinking=True,
-            thinking_always_enabled=openai_model_profile(model_name).get('thinking_always_enabled', False),
+            thinking_always_enabled=openai_profile.get('thinking_always_enabled', False),
+            # Their model cards say Converse rejects `document` blocks and an `image` inside a `toolResult` for these,
+            # so a tool's image goes in the following user content and a tool's document becomes a note.
+            bedrock_supported_media_kinds_in_tool_returns=frozenset(),
+            supports_document_input=False,
         )
+        if openai_profile.get('needs_sealed_system_blocks', False):
+            profile['needs_sealed_system_blocks'] = True
+        return profile
     # Keep other proprietary GPT models gated until their Converse support is confirmed.
     if not model_name.startswith('gpt-oss'):
         return BedrockModelProfile(bedrock_supported_on_converse=False)
@@ -891,7 +903,7 @@ class BedrockProvider(Provider[BaseClient]):
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str | SecretStr,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
@@ -904,8 +916,8 @@ class BedrockProvider(Provider[BaseClient]):
         self,
         *,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
@@ -918,12 +930,12 @@ class BedrockProvider(Provider[BaseClient]):
         *,
         bedrock_client: BaseClient | None = None,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         aws_read_timeout: float | None = None,
         aws_connect_timeout: float | None = None,
     ) -> None:
@@ -941,6 +953,9 @@ class BedrockProvider(Provider[BaseClient]):
             aws_read_timeout: The read timeout for Bedrock client.
             aws_connect_timeout: The connect timeout for Bedrock client.
         """
+        aws_secret_access_key = secret_value(aws_secret_access_key)
+        aws_session_token = secret_value(aws_session_token)
+        api_key = secret_value(api_key)
         if bedrock_client is not None:
             self._client = bedrock_client
         else:

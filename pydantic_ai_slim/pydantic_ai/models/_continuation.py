@@ -47,7 +47,7 @@ import anyio
 
 from .. import _utils
 from .._fallback import request_stream_until_first_event
-from .._model_request_attempts import carried_attempts, carried_partial_response
+from .._model_request_attempts import AttemptTiming, attempt_timing, carried_attempts, carried_partial_response
 from .._run_context import RunContext, set_current_request_attempt
 from ..exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from ..messages import (
@@ -498,6 +498,15 @@ class _ContinuationStreamedResponse(StreamedResponse):
     `carry_attempts`) when another error ended the request. Kept here so the agent counts only attempts that came out
     of this stream, and not those of an error the consumer raised through it.
     """
+    durable_timing: AttemptTiming | None = field(default=None, init=False)
+    """When the first segment started and how long until the latest one ended, as timed by the durable units that
+    streamed them (see `mark_attempt_timing`).
+
+    A durable model hands a segment over once its unit has streamed it, so a replay, which hands over the unit's
+    recorded result, gets the same timing. `None` once a segment wasn't timed, like every segment outside durable
+    execution, or one recorded by a release that didn't time it.
+    """
+    _untimed_segment: bool = field(default=False, init=False)
     # Two independent ceilings, distinguished by the generic `merge_mode` signal (the same one that
     # drives reindexing): every *fresh-generation* re-suspension (accumulate `pause_turn`, a model
     # change, or a `FallbackModel` replace directive) risks an unbounded model spawning new segments,
@@ -606,6 +615,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
         # has it.
         self._merged_response = seed
         self._current_sub = sub
+        self._time_segment(sub)
         first_events = sub._event_iterator
         if (
             isinstance(first_events, _utils.PeekableAsyncStream)
@@ -669,6 +679,17 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     )
                     raise
                 yield sub
+
+    def _time_segment(self, sub: StreamedResponse) -> None:
+        """Extend `durable_timing` to the end of the segment `sub`, or give it up if `sub` wasn't timed."""
+        if self._untimed_segment:
+            return
+        if (timing := attempt_timing(sub)) is None:
+            self._untimed_segment = True
+            self.durable_timing = None
+            return
+        start = timing.timestamp if self.durable_timing is None else self.durable_timing.timestamp
+        self.durable_timing = AttemptTiming(start, timing.timestamp + timing.duration - start)
 
     def _keep_failed_segment(self, response: ModelResponse | None, error: BaseException) -> None:
         """Keep what the provider billed for a segment that failed to open with `error`, on top of `response`.
@@ -782,6 +803,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
                 async with self._open_segment(messages) as sub:
                     self._requested = True
                     self._current_sub = sub
+                    self._time_segment(sub)
                     async for event in sub:
                         yield self._stitch_event(event, response, sub)
 
@@ -935,24 +957,31 @@ class _ContinuationStreamedResponse(StreamedResponse):
             return sub_response if merged is None else merge_responses(merged, sub_response)
         return merged
 
+    def _response_without_parts(self) -> ModelResponse:
+        merged = self._merged_response
+        if (sub := self._current_sub) is None:
+            return merged or ModelResponse(parts=[])
+        sub_response = sub._response_without_parts()
+        return sub_response if merged is None else merge_responses(replace(merged, parts=[]), sub_response)
+
     @property
     def usage(self) -> RequestUsage:
         """Live usage across all segments so far, including the in-flight sub-stream.
 
         The composite's `_usage` is only refreshed when a segment completes, so — unlike a
         plain segment, whose model updates `_usage` live during iteration — reading it mid
-        segment would omit the in-flight sub's usage. Fold in the current sub's live snapshot
+        segment would omit the in-flight sub's usage. Fold in the current sub's live usage
         so consumers (e.g. `AgentStream.usage`) see the running total at any point.
 
         When the stream resumes a suspended response from history, that response's usage was counted
         by the run that produced it, so this is only what was billed beyond it: see `billed_beyond`.
         """
-        snapshot = self._snapshot()
-        if snapshot is None:
+        if self._merged_response is None and self._current_sub is None:
             return self._usage
+        usage = self._response_without_parts().usage
         if (resumed := self.initial_suspended_response) is not None:
-            return usage_beyond(snapshot.usage, resumed.usage)
-        return snapshot.usage
+            return usage_beyond(usage, resumed.usage)
+        return usage
 
     def get(self) -> ModelResponse:
         """Build the live merged [`ModelResponse`][pydantic_ai.messages.ModelResponse] across all segments so far.

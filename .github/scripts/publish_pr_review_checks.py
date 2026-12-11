@@ -17,6 +17,14 @@ from typing import Literal, Protocol
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
 
+# Optional: a pull request runs its own branch's copy of this workflow but this script from the default branch, and a
+# branch older than #16568 does not check `review_areas.py` out. Area labeling is then skipped until the branch merges
+# main; the status itself still publishes.
+try:
+    import review_areas
+except ImportError:
+    review_areas = None
+
 CONTEXT = 'PR Review Checks'
 RUN_LABEL = 'trusted:ci-run'
 ACCEPTED_LABEL = 'pr-review-checks:accepted'
@@ -28,6 +36,13 @@ WRITE_PERMISSIONS = frozenset({'admin', 'write'})
 Severity = Literal['critical', 'high', 'medium']
 BLOCKING: frozenset[Severity] = frozenset({'critical', 'high'})
 CommitStatus = Literal['pending', 'success', 'failure']
+# The check that labels the pull request with the areas it touches. Its result never decides the status.
+LABELER = 'area-labeler'
+EVIDENCE_LIMIT = 300
+# A check's coverage line in the review body; model text the PR can steer, so it cannot be allowed to fill the body.
+COVERAGE_LIMIT = 1000
+# Why an area label was added: the path floor names a path, a claim carries the labeler's own text.
+AreaEvidence = tuple[Literal['floor', 'claim'], str]
 
 
 class ReviewFinding(BaseModel):
@@ -38,6 +53,16 @@ class ReviewFinding(BaseModel):
     side: Literal['LEFT', 'RIGHT']
     severity: Severity
     body: str = Field(min_length=1)
+
+
+class AreaClaim(BaseModel):
+    """One review area the labeler says the pull request touches. The id is model output, so the publisher validates it."""
+
+    # Not length-checked either: every check's answer carries this field, and one odd id must not invalidate a
+    # security check's answer. Ids outside the table are dropped (`run_pr_review_check` and `valid_claims`).
+    area: str
+    # Not length-checked: one over-long line must not invalidate the answer. `_one_line` truncates it when rendered.
+    evidence: str
 
 
 class CheckResult(BaseModel):
@@ -54,6 +79,8 @@ class CheckResult(BaseModel):
     tokens: int
     """Telemetry only: input, output, reasoning and cache tokens summed over every step."""
     seconds: int
+    areas: list[AreaClaim] = []
+    """The areas the `area-labeler` check claims; empty for every other check."""
 
 
 class Actor(BaseModel):
@@ -87,6 +114,8 @@ class PullFile(BaseModel):
 
     filename: str
     patch: str = ''
+    previous_filename: str = ''
+    """Set for a renamed file."""
 
 
 _HUNK = re.compile(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -130,6 +159,8 @@ class ReviewChecksGitHub(Protocol):
     def permission(self, login: str) -> str: ...
     def labeler(self, label: str) -> Actor | None: ...
     def remove_label(self, label: str) -> None: ...
+    def add_labels(self, labels: list[str]) -> None: ...
+    def label_removals(self) -> list[tuple[Actor, str]]: ...
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None: ...
     def post_review(self, payload: str) -> str | None: ...
     def posted_finding_keys(self) -> set[str]: ...
@@ -202,7 +233,11 @@ def load_results(directory: Path, checks: list[str]) -> dict[str, CheckResult]:
 
 
 def verdict(checks: list[str], results: Mapping[str, CheckResult]) -> tuple[CommitStatus, str]:
-    """Fail on a blocking finding, an incomplete review, or a check that did not report."""
+    """Fail on a blocking finding, an incomplete review, or a check that did not report.
+
+    The area labeler is left out: a labeler that failed leaves only the path floor, and never blocks a pull request.
+    """
+    checks = [check for check in checks if check != LABELER]
     blocking = [
         check for check in checks if check in results and any(f.severity in BLOCKING for f in results[check].findings)
     ]
@@ -230,6 +265,7 @@ def review_payload(
     inline: bool,
     lines: Mapping[str, Mapping[tuple[str, int], str]],
     posted: Set[str] = frozenset(),
+    areas: Mapping[str, AreaEvidence] = {},
 ) -> str:
     """One `COMMENT` review for every check's findings that no earlier run posted, bound to this run and head."""
     comments: list[dict[str, object]] = []
@@ -241,20 +277,96 @@ def review_payload(
             if key in posted:
                 repeated += 1
                 continue
-            text = f'**{finding.severity}** · `{result.check}` check\n\n{finding.body}\n\n<!-- pr-review-checks finding={key} -->'
+            # The body is model text the PR can steer; a comment opener in it could forge another finding's marker.
+            body = finding.body.replace('<!--', '&lt;!--')
+            text = (
+                f'**{finding.severity}** · `{result.check}` check\n\n{body}\n\n<!-- pr-review-checks finding={key} -->'
+            )
             # A finding on a file whose patch GitHub omitted has no line an inline comment can land on.
             if inline and (finding.side, finding.line) in lines[finding.path]:
                 comments.append({'path': finding.path, 'line': finding.line, 'side': finding.side, 'body': text})
             else:
-                sections += f'\n\n### `{finding.path}:{finding.line}` (`{finding.side}`)\n\n{text}'
+                sections += f'\n\n### {_path_span(f"{finding.path}:{finding.line}")} (`{finding.side}`)\n\n{text}'
     body = '## PR Review Checks\n\n' + '\n'.join(
-        f'- `{result.check}` ({result.outcome.lower()}): {result.coverage}' for result in results
+        f'- `{result.check}` ({result.outcome.lower()}): {_one_line(result.coverage, limit=COVERAGE_LIMIT)}'
+        for result in results
     )
+    if areas:
+        body += '\n\nAdded area labels, so that each area is reviewed by its owner:\n\n' + '\n'.join(
+            f'- `{label}`: {_evidence_text(kind, text)}' for label, (kind, text) in areas.items()
+        )
     if repeated:
         body += f'\n\n{repeated} more findings repeat findings an earlier run posted.'
     body += '\n\n<details><summary>Usage</summary>\n\n' + usage_table(results) + '\n\n</details>' + sections
     body += f'\n\n<!-- pr-review-checks run={run_id} head={head} -->'
     return json.dumps({'commit_id': head, 'event': 'COMMENT', 'body': body, 'comments': comments})
+
+
+def _one_line(text: str, *, limit: int | None = EVIDENCE_LIMIT) -> str:
+    """Model text as one line that mentions nobody and opens no tag, code span or link."""
+    line = ' '.join(text.split()).replace('`', "'").replace('@', '@\u200b').replace('<', '&lt;')
+    for char in '[]()':
+        line = line.replace(char, '\\' + char)
+    return line if limit is None else line[:limit]
+
+
+def _evidence_text(kind: str, text: str) -> str:
+    """A floor path goes in a code span with no backtick left to close it; a claim is flattened model text."""
+    if kind == 'floor':
+        return f'path floor, {_path_span(text)} changed'
+    return _one_line(text)
+
+
+def _path_span(path: str) -> str:
+    """An author-controlled file name as a code span: no backtick to close it, no comment opener to forge a marker.
+
+    `posted_finding_keys` reads markers from raw review bodies, so a file named like one would hide a real finding.
+    """
+    return f'`{" ".join(path.replace("`", "").replace("<!--", "&lt;!--").split())}`'
+
+
+def area_labels(
+    github: ReviewChecksGitHub, files: list[PullFile], result: CheckResult | None, existing: set[str]
+) -> dict[str, AreaEvidence]:
+    """Add the `area-review:<id>` labels the path floor and the labeler's claims call for, and return the new ones.
+
+    This only adds. A label a `User` with write access removed stays off, because that removal is a decision;
+    the gate recomputes the path floor itself. The labeler's ids come from model output, so only ids in the area table
+    count, and a label failure never fails the publish.
+    """
+    if review_areas is None:
+        print(f'{LABELER}: review_areas.py is not checked out (a branch older than #16568); area labels skipped.')
+        return {}
+    wanted: dict[str, AreaEvidence] = {}
+    if result is not None:
+        claims = [(claim.area, claim.evidence) for claim in result.areas]
+        accepted = review_areas.valid_claims(claims)
+        if len(claims) != len(accepted):
+            print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
+        wanted = {review_areas.label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
+    floor = review_areas.floor_areas(path for file in files for path in (file.filename, file.previous_filename))
+    wanted |= {review_areas.label_for(area): ('floor', path) for area, path in floor.items()}
+    wanted = {label: evidence for label, evidence in wanted.items() if label not in existing}
+    if not wanted:
+        return {}
+    try:
+        # A removal is a waiver only from a person who may waive: a `User` with write access.
+        writers: dict[str, bool] = {}
+        declined: set[str] = set()
+        for actor, label in github.label_removals():
+            if actor.type != 'User' or not label.startswith(review_areas.LABEL_PREFIX):
+                continue
+            if actor.login not in writers:
+                writers[actor.login] = github.permission(actor.login) in WRITE_PERMISSIONS
+            if writers[actor.login]:
+                declined.add(label)
+        new = {label: evidence for label, evidence in wanted.items() if label not in declined}
+        if new:
+            github.add_labels(sorted(new))
+    except GateError as error:
+        print(f'Could not add the area labels: {error}')
+        return {}
+    return dict(sorted(new.items()))
 
 
 def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
@@ -289,25 +401,47 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         results[check] = result.model_copy(update=update)
     state, description = verdict(checks, results)
     ordered = [results[check] for check in checks if check in results]
+    added = area_labels(github, files, results.get(LABELER), {label.name for label in pull.labels})
     # A finding an earlier run already posted still counts toward the verdict, but is not posted again.
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
-    if any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings):
-        run_id = int(env['GITHUB_RUN_ID'])
-        review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted)
-        review_url = github.post_review(review)
-        if review_url is None:
-            print('GitHub rejected the inline review; retrying with findings in the review body.')
-            review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted)
-            review_url = github.post_review(review)
-        if review_url is None:
-            raise GateError('GitHub rejected the review with its findings in the body.')
-        url = review_url
+    new_findings = any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings)
+    if added or new_findings:
+        try:
+            review_url = _post_review(github, ordered, head, int(env['GITHUB_RUN_ID']), changed, posted, added)
+        except GateError as error:
+            if new_findings:
+                raise
+            # A review that only lists added labels is advisory: losing it must not replace the computed verdict.
+            print(f'Could not post the review that lists the added area labels; the labels stay. {error}')
+        else:
+            url = review_url
     github.status(head, state, description, url)
     summary = f'## {CONTEXT}: {state}\n\n{description}\n\n{usage_table(ordered)}'
     print(summary)
     if summary_path := env.get('GITHUB_STEP_SUMMARY'):
         with open(summary_path, 'a', encoding='utf-8') as file:
             file.write(summary + '\n')
+
+
+def _post_review(
+    github: ReviewChecksGitHub,
+    ordered: list[CheckResult],
+    head: str,
+    run_id: int,
+    changed: Mapping[str, Mapping[tuple[str, int], str]],
+    posted: Set[str],
+    added: Mapping[str, AreaEvidence],
+) -> str:
+    """Post the review inline, or with its findings in the body when GitHub rejects inline comments."""
+    review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted, areas=added)
+    review_url = github.post_review(review)
+    if review_url is None:
+        print('GitHub rejected the inline review; retrying with findings in the review body.')
+        review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted, areas=added)
+        review_url = github.post_review(review)
+    if review_url is None:
+        raise GateError('GitHub rejected the review with its findings in the body.')
+    return review_url
 
 
 def usage_table(results: list[CheckResult]) -> str:
@@ -373,6 +507,19 @@ class ReviewChecksGhCli(GhCli):
 
     def remove_label(self, label: str) -> None:
         self._api('--method', 'DELETE', f'{self._issue}/labels/{label}')
+
+    def add_labels(self, labels: list[str]) -> None:
+        self._api('--method', 'POST', '--input', '-', f'{self._issue}/labels', input=json.dumps({'labels': labels}))
+
+    def label_removals(self) -> list[tuple[Actor, str]]:
+        """Each label removal from this pull request, with the account that removed it."""
+        pages = _EVENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100'))
+        return [
+            (event.actor, event.label.name)
+            for page in pages
+            for event in page
+            if event.event == 'unlabeled' and event.label is not None and event.actor is not None
+        ]
 
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None:
         payload = {'context': CONTEXT, 'state': state, 'description': description, 'target_url': url}
