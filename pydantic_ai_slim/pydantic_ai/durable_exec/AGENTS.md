@@ -62,11 +62,17 @@ engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
   `patch_taken`).
-- Prefect and Render need no gate. Prefect doesn't replay flow code: a unit's cache key comes from its
-  inputs, plus an ordinal among identical inputs, so a new unit doesn't shift an earlier one's key. A
-  retried Render run starts over with no recorded progress.
+- Render needs no gate: a retried run starts over with no recorded progress.
+- Prefect answers `True`, a known limit: it can't tell a flow started before a change from a new one yet.
+  It doesn't replay flow code, but it keys each recorded task on its inputs plus a sequence counter, and all
+  workspace calls in a run share one counter. So when a flow in flight retries on code that adds workspace
+  calls, every later workspace call's key shifts: the call runs again, or, if its parameters match an earlier
+  call's, reuses that call's recorded result.
 - Absurd, AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
   now: a run they recorded before a gated change replays along the new path.
+
+[#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
+answer `True` for now.
 
 Persisted operation names are compatibility data, independent of Python class names. Prefer
 `JournalOperationNamer` when its convention fits. Otherwise implement `DurableOperationNamer` and
