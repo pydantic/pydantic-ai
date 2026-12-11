@@ -384,6 +384,14 @@ _LOSSY_STRICT_TOOL_WARNING_REGISTRY: dict[str | tuple[str, type[Warning], int], 
 
 _LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT = 256
 
+_LOSSY_STRICT_TOOL_WARNING_CLIP = 200
+"""The most characters of a tool name, or of the keywords, in the strict-schema warning."""
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= _LOSSY_STRICT_TOOL_WARNING_CLIP else f'{text[:_LOSSY_STRICT_TOOL_WARNING_CLIP]}...'
+
+
 _CACHE_SETTINGS_KEYS = (
     'anthropic_cache',
     'anthropic_cache_instructions',
@@ -1546,13 +1554,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             if removed := schema_transformer._lost_keywords:  # pyright: ignore[reportPrivateUsage]
                 # The tool name and the keywords can come from a client-submitted tool. `warnings.warn` would keep
                 # every distinct message in its module's registry for the life of the process, so the warning goes
-                # through a registry of its own, cleared when it holds too many.
+                # through a registry of its own, cleared when it holds too many, and the message is clipped.
                 if len(_LOSSY_STRICT_TOOL_WARNING_REGISTRY) > _LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT:
                     _LOSSY_STRICT_TOOL_WARNING_REGISTRY.clear()
                 # A schema key can come from a client-submitted tool, so control characters are escaped.
-                keywords = ', '.join(f'`{keyword.encode("unicode_escape").decode("ascii")}`' for keyword in removed)
+                keywords = _clip(
+                    ', '.join(f'`{keyword.encode("unicode_escape").decode("ascii")}`' for keyword in removed)
+                )
                 warnings.warn_explicit(
-                    f'Tool {tool.name!r}: the schema keywords {keywords} were removed or moved into the description by '
+                    f'Tool {_clip(repr(tool.name))}: the schema keywords {keywords} were removed or moved into the description by '
                     "Anthropic's strict-schema transformation, so the model may not enforce them.",
                     UserWarning,
                     filename=__file__,

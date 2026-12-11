@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 import pytest
 import yaml
+from pydantic import JsonValue
 
 from pydantic_ai._utils import is_str_dict
 
@@ -631,6 +632,6 @@ class CassetteContext:
             last_index = current_index
 
 
-def sse_event(event: str, data: dict[str, Any]) -> str:
+def sse_event(event: str, data: dict[str, JsonValue]) -> str:
     """One server-sent event, as a mock transport streams it."""
     return f'event: {event}\ndata: {json.dumps(data)}\n\n'

@@ -425,16 +425,32 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
 def test_registry_stays_bounded_and_each_tool_still_warns():
     """Past its limit the registry is cleared, so a client submitting many distinct tools can't grow it.
 
+    A tool warned about before the clear warns again after it, so the clear is what the test pins.
+
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
     model = _model()
-    names = [f'lookup_{index}' for index in range(anthropic_models._LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT + 10)]  # pyright: ignore[reportPrivateUsage]
+    limit = anthropic_models._LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT  # pyright: ignore[reportPrivateUsage]
+    names = [f'lookup_{index}' for index in range(limit + 10)]
     with pytest.warns(UserWarning) as record:
         warnings.simplefilter('default')
         model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup(n, True) for n in names]))
+        assert len(anthropic_models._LOSSY_STRICT_TOOL_WARNING_REGISTRY) <= limit  # pyright: ignore[reportPrivateUsage]
+        model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup('lookup_0', True)]))
 
-    assert len(record) == len(names)
-    assert len(anthropic_models._LOSSY_STRICT_TOOL_WARNING_REGISTRY) <= len(names)  # pyright: ignore[reportPrivateUsage]
+    assert len(record) == len(names) + 1
+
+
+def test_warning_clips_a_tool_name_and_keywords_a_client_submits():
+    """The warning keeps a bounded amount of a client's text, however long its tool name and schema keys are.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x' * 10_000: 1}}}
+    parameters = ModelRequestParameters(function_tools=[_lookup('n' * 10_000, True, schema)])
+    with pytest.warns(UserWarning) as record:
+        _model().customize_request_parameters(parameters)
+    assert len(str(record[0].message)) < 1_000
 
 
 def test_a_withheld_tool_does_not_warn():
