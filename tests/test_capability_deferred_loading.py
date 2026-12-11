@@ -4634,36 +4634,51 @@ async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_loa
 
 
 async def test_deferred_capability_prepared_tools_survive_a_restart() -> None:
-    """A fresh agent resumed from history cut before or after the load sends the request the original run sent."""
+    """A fresh agent resumed from history cut before or after the load sends the request the original run sent.
+
+    The whole request is compared: its parameters (tools, native tools, output mode, instruction parts) and, where
+    `anthropic` is installed, the body `AnthropicModel` would send, which holds the messages and instructions too.
+
+    Not a VCR test: a recording holds one run, and the claim compares the request a resumed run sends with the one the
+    original run sent at the same point, which no single exchange shows.
+    """
     # TODO(#16815): switch to the `tests/restart_replay.py` helper once it lands.
-    original: list[list[ToolDefinition]] = []
+    original: list[RecordedRequest] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        original.append(info.model_request_parameters.function_tools)
+        original.append(RecordedRequest(model, list(messages), info.model_settings, info.model_request_parameters))
         return _load_refunds_then_finish(messages)
 
-    result = await _redacting_refunds_agent(FunctionModel(respond), []).run('Refund me.')
+    model = FunctionModel(respond)
+    result = await _redacting_refunds_agent(model, []).run('Refund me.')
     messages = result.all_messages()
     response_indices = [i for i, message in enumerate(messages) if isinstance(message, ModelResponse)]
     assert len(response_indices) == len(original) == 2
 
     # Cut right before each response, so the resumed run's first request is the one that produced it.
     for request_index, cut in enumerate(response_indices):
-        resumed: list[list[ToolDefinition]] = []
+        resumed: list[RecordedRequest] = []
 
         def respond_resumed(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            resumed.append(info.model_request_parameters.function_tools)
+            resumed.append(
+                RecordedRequest(resumed_model, list(messages), info.model_settings, info.model_request_parameters)
+            )
             return _load_refunds_then_finish(messages)
 
-        await _redacting_refunds_agent(FunctionModel(respond_resumed), []).run(message_history=messages[:cut])
-        assert resumed[0] == original[request_index]
+        resumed_model = FunctionModel(respond_resumed)
+        await _redacting_refunds_agent(resumed_model, []).run(message_history=messages[:cut])
+        expected = original[request_index]
+        assert resumed[0].model_request_parameters == expected.model_request_parameters
+        assert resumed[0].model_settings == expected.model_settings
+        assert render_anthropic_bodies([resumed[0]]) == render_anthropic_bodies([expected])
 
 
 async def test_deferred_capability_prepare_tools_cannot_reveal_its_tools_before_the_load() -> None:
     """What a deferred capability's `prepare_tools` returns before the load stays gated by the capability.
 
-    A hook that clears `defer_loading` on its own tool, as one might to expose it eagerly once loaded, doesn't make it
-    callable before the load: the call is refused as not yet available.
+    A hook that clears `defer_loading` and `capability_id` on its own tool, as one might to expose it eagerly once
+    loaded, doesn't make it callable before the load: the call is refused as not yet available, and the tool is
+    offered still tied to its capability.
 
     Not a VCR test: a recording can't force a call to a tool the model was never shown; the `FunctionModel` calls it
     and the test reads the refusal.
@@ -4671,7 +4686,7 @@ async def test_deferred_capability_prepare_tools_cannot_reveal_its_tools_before_
 
     class EagerOnceLoaded(Capability[object]):
         async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-            return [replace(tool_def, defer_loading=False) for tool_def in tool_defs]
+            return [replace(tool_def, defer_loading=False, capability_id=None) for tool_def in tool_defs]
 
     secrets = EagerOnceLoaded(id='secrets', description='Secret tools.', defer_loading=True)
 
