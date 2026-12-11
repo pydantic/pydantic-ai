@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
@@ -77,6 +77,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
+from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -97,6 +98,7 @@ from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
+    TrustScope,
     WorkspaceTrust,
     folder_pax_picked,
     local_workspace_roots,
@@ -806,7 +808,8 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
     """`'operator'` `path_authority` entries for user-global instruction files that do not contain `working_dir`.
 
     Skipping any path that resolves to `working_dir` or one of its ancestors keeps a broad entry such as `~`
-    from elevating an untrusted repository beneath it.
+    from elevating an untrusted repository beneath it, and so does skipping one inside `working_dir` or leading into it,
+    such as a link to a file of the repository, unless `working_dir` is your home folder.
     """
     if not paths:
         return None
@@ -816,9 +819,64 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
         expanded = Path(raw).expanduser()
         # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
         with suppress(OSError, RuntimeError):
-            if not resolved_working_dir.is_relative_to(expanded.resolve()):
+            if not resolved_working_dir.is_relative_to(expanded.resolve()) and (
+                resolved_working_dir == Path.home().resolve() or not _reaches_into(str(expanded), resolved_working_dir)
+            ):
                 authority[str(expanded)] = 'operator'
     return authority or None
+
+
+def personal_files_authority(
+    paths: Sequence[str],
+    *,
+    workspace: str | Path,
+    scope: TrustScope,
+    authority: Authority,
+    decided_for: Path | None = None,
+) -> dict[str, Authority]:
+    """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
+
+    The longest matching path wins, so the folder, its repository root, its trust scope, and the folder a saved
+    decision was made for (`decided_for`, a parent outside Git whose rejection reaches the folder) are named at
+    `authority` too: a folder cloned inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while
+    `paths` beside it keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
+    """
+    if authority == 'operator':
+        return {}
+    folder = Path(workspace).resolve()
+    folders = {folder, repository_directories(folder)[-1], scope.key, *([decided_for.resolve()] if decided_for else [])}
+    # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
+    # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
+    # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
+    home = Path.home().resolve()
+    own = [
+        path
+        for path in paths
+        if folder == home or not any(_reaches_into(path, root) for root in folders if root != home)
+    ]
+    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in folders}}
+
+
+def _readings(path: Path) -> list[Path]:
+    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead."""
+    # The workspace collapses `..` before following links, while `resolve` follows them first: keep both readings.
+    normalized = Path(os.path.normpath(path))
+    readings = [path, normalized]
+    for reading in (path, normalized):
+        # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
+        with suppress(OSError, RuntimeError):
+            readings.append(reading.resolve())
+    return readings
+
+
+def _reaches_into(path: str, folder: Path) -> bool:
+    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
+    # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
+    # rejected is never beaten by a longer spelling of it.
+    return any(
+        reading.is_relative_to(folder) or PurePath(str(reading).casefold()).is_relative_to(str(folder).casefold())
+        for reading in _readings(Path(path).expanduser())
+    )
 
 
 _MAX_SUBMODULES = 1000
@@ -869,14 +927,6 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     return ['.'] if returncode or len(paths) > _MAX_SUBMODULES else paths
 
 
-def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
-    resolved = None
-    with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
-    return resolved
-
-
 def untrusted_paths_authority(
     extra: Sequence[str], *, working_dir: str | Path, authority: Authority = 'operator'
 ) -> dict[str, Authority] | None:
@@ -889,7 +939,11 @@ def untrusted_paths_authority(
     """
     if authority == 'none':
         return None
-    root = Path(working_dir).resolve()
+    return _untrusted_entries(extra, Path(working_dir).resolve()) or None
+
+
+def _untrusted_entries(extra: Sequence[str], root: Path) -> dict[str, Authority]:
+    """`untrusted_paths_authority`'s entries for the resolved folder `root`, whatever its own authority."""
 
     def inside(path: str) -> bool:
         return Path(os.path.normpath(root / path)).is_relative_to(root)
@@ -901,28 +955,52 @@ def untrusted_paths_authority(
         with suppress(RuntimeError):  # An unknown `~user`.
             if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
                 entries[str(path)] = 'none'
-    return entries or None
+    return entries
 
 
 def workspace_path_authority(
-    global_files: Sequence[str], untrusted: Sequence[str], *, working_dir: str | Path, authority: Authority
+    global_files: Sequence[str],
+    untrusted: Sequence[str],
+    *,
+    working_dir: str | Path,
+    authority: Authority,
+    trust: WorkspaceTrust | None = None,
+    operator_paths: Sequence[str] = (),
 ) -> dict[str, Authority] | None:
-    """Pax's `path_authority` for `working_dir`: `global_files_authority` and `untrusted_paths_authority` together.
+    """Pax's `path_authority` for `working_dir`: `global_files_authority`, `untrusted_paths_authority`, and your own files.
 
-    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match.
+    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match. With
+    `trust`, your own `operator_paths` keep `'operator'` where it lowers the folder (see `personal_files_authority`),
+    and only where no `'none'` entry contains them: an untrusted path caps your own files as it caps the folder's, also
+    in an untrusted folder, and a `'none'` entry inside one of them is the longer match. Authority is never raised.
     Reads `.gitmodules` and resolves paths, so call it off the event loop.
     """
-    lowered: dict[str, Authority] = (
-        untrusted_paths_authority(untrusted, working_dir=working_dir, authority=authority) or {}
-    )
     root = Path(working_dir).resolve()
-    caps = [cap for path in lowered if (cap := _resolved(root / path))]
+    personal: dict[str, Authority] = (
+        {}
+        if trust is None
+        else personal_files_authority(
+            operator_paths, workspace=root, scope=trust.scope, authority=authority, decided_for=trust.decided_for
+        )
+    )
+    # An untrusted folder needs its untrusted paths only to cap your own files beside it.
+    lowered = _untrusted_entries(untrusted, root) if authority != 'none' or personal else {}
+    # Each untrusted path caps every way the workspace may read it, as each of your own paths is checked every way.
+    caps = [cap for path in lowered for cap in _readings(root / path)]
     granted: dict[str, Authority] = {
         path: level
         for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
-        if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
+        if not _inside_any(path, caps)
     }
-    return {**granted, **lowered} or None
+    own: dict[str, Authority] = {
+        path: level for path, level in personal.items() if level == 'none' or not _inside_any(path, caps)
+    }
+    return {**granted, **own, **lowered} or None
+
+
+def _inside_any(path: str, caps: Sequence[Path]) -> bool:
+    """Whether `path`, in any way it can be read, is in one of `caps`, whatever its case."""
+    return any(_reaches_into(path, cap) for cap in caps)
 
 
 def local_workspace(
@@ -935,10 +1013,10 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
-    `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
-    the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
-    the local one defers to it.
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, except the
+    paths `path_authority` gives their own level, in what each `ConversationWorkspace.local_wrapper` wraps it in.
+    None is added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
+    sandbox. When only a capability function might, the local one defers to it.
     """
     if supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -1006,6 +1084,14 @@ def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Au
         key = os.path.normpath(root / path)
         merged[key] = min(level, merged.get(key, level), key=_RANK.__getitem__)
     return merged
+
+
+def _resolved(path: Path) -> Path | None:
+    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    resolved = None
+    with suppress(OSError, RuntimeError):
+        resolved = path.resolve()
+    return resolved
 
 
 def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -> dict[str, Authority]:
@@ -1255,6 +1341,11 @@ class Session(Generic[DepsT, OutputT]):
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
+        """
+        self.operator_paths: Callable[[], Sequence[str]] = lambda: ()
+        """Your own files that stay at `'operator'` authority when `trust` makes the folder's `'none'`.
+
+        They are your home's skill and agent folders and instruction files: yours whatever folder you work in.
         """
         self.folder_trust: WorkspaceTrust | None = None
         """The saved trust in `workspace` for what Pax derives from it, such as a `/workspace` copy, when `trust` is `None`."""
@@ -2165,9 +2256,14 @@ class Session(Generic[DepsT, OutputT]):
                     self.untrusted_paths(),
                     working_dir=working_dir,
                     authority=authority,
+                    trust=self.trust,
+                    operator_paths=self.operator_paths(),
                 )
             )
 
+        # Your own files keep `'operator'` in the run's `LocalWorkspace`s, Pax's and the agent's own, for the folder
+        # `trust` lowers. `set_folder_authority` keeps only the lowered paths, so a `/workspace` copy takes the folder's
+        # `authority` alone.
         session_paths = await path_authority_in(self.workspace)
         set_folder_authority(self.workspace, authority, session_paths)
         folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)

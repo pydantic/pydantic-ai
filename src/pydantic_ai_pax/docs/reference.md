@@ -392,12 +392,23 @@ Which capabilities change their output for an untrusted folder depends on their 
 workspace authority. Today `repo_context` keeps the walk-up `AGENTS.md` files out of the
 instructions: it names the folder's own file there for the model to read with its file tools,
 sends the ones above it as the repository's data, and marks the ones it surfaces as the agent
-works in a subfolder. Agent Skills, your own skill
-folders included, stay out of the skill catalog: the model lists them with `list_skills` and
-reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
+works in a subfolder. Agent Skills from the folder stay out of the skill catalog: the model lists
+them with `list_skills` and reads one with `load_skill`, as tool output.
+
+Your own files in your home folder stay yours, whatever folder you work in: your `~` skill folders
+(`skill_folders` entries starting with `~/`, `~/.agents/skills` and `~/.claude/skills` by default),
+your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
+`agent_folders` name, and any `agent_folders` entry starting with `~/`), and `~/AGENTS.md` and
+`~/CLAUDE.md`. Pax names exactly these in the `LocalWorkspace`'s `path_authority` at `'operator'`, so
+your home skills are in the catalog and your home instruction file is in the instructions. The folders
+between the repository and your home are not on that list: their instruction files are still the
+repository's. The same holds for `pax acp`, with the stock `coder` settings. In your home folder
+itself, an untrusted session therefore treats these files as yours too. A file of yours inside a
+`workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets no authority, as it would in a
+trusted folder. A `/workspace` conversation does not keep these files yours: its workspace is a copy of the folder, and
+takes only the folder's trust. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
-cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
-decision yet.
+cases.
 
 ### Code in a trusted folder that is not yours
 

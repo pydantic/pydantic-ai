@@ -65,6 +65,7 @@ from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMe
 from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
+from pydantic_ai_pax.runtime.workspace_trust import INSTRUCTION_FILES
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -267,6 +268,17 @@ class CoderSettings(BaseModel):
                 project.append(_expand_home(value, home=home))
         return list(dict.fromkeys([*project, *personal]))
 
+    def personal_folders(self, *, home: Path) -> list[str]:
+        """The skill and agent folders under `home`, which are yours whatever the folder you work in."""
+        skills = [_expand_home(value, home=home) for value in self.skill_folders if value.startswith('~/')]
+        agents = [_expand_home(value, home=home) for value in self.agent_folders if value.startswith('~/')] + [
+            (home / f'{prefix}/{value}').as_posix()
+            for value in self.agent_folders
+            if is_folder_name(value)
+            for prefix in ('.agents', '.claude', '.codex')
+        ]
+        return list(dict.fromkeys([*skills, *agents]))
+
     def skill_libraries(self, *, home: Path, parents: Sequence[Path] = ()) -> list[str]:
         """`skill_folders` with `~/` expanded, each once, in precedence order.
 
@@ -284,6 +296,15 @@ class CoderSettings(BaseModel):
             if relative:
                 libraries.extend((parent / folder).as_posix() for parent in parents for folder in folders)
         return list(dict.fromkeys(libraries))
+
+
+def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
+    """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
+
+    That is the skill and agent folders `settings` names under `home`, and `~/AGENTS.md` and `~/CLAUDE.md`. The folders
+    between the repository and `home` are not on it: they belong to whoever put them there.
+    """
+    return [*settings.personal_folders(home=home), *(str(home / name) for name in INSTRUCTION_FILES)]
 
 
 class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):

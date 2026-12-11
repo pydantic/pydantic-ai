@@ -12,9 +12,13 @@ submodule, a clone) gets its own. Outside a repository it is kept for the folder
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
-reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. A `/workspace` conversation's workspace takes the same decision, never
-higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
+reach the model as the repository's, not in the instructions, except your own files in your home (your `~` skill and
+agent folders, `~/AGENTS.md`, `~/CLAUDE.md`), which `Session.operator_paths` keeps at `'operator'` through the
+workspace's `path_authority`, unless an untrusted path holds them. TODO(#11839): disk sub-agents don't read it yet, so
+an untrusted folder's agents still load as before. A `/workspace` conversation's workspace takes the same decision, never
+higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder
+it came from; nor does it keep your home files at `'operator'`. A forked session keeps exactly its parent's home files
+and untrusted paths.
 """
 
 import contextlib
@@ -32,7 +36,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-_INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
+INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 """What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
@@ -420,7 +424,7 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
     prompt_separate: list[str] = []
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
+        name = next((name for name in INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
         if name is not None:
             trusted.append(_label(folder / name, start))
             prompt_found.append(name)
