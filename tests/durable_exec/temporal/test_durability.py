@@ -3649,14 +3649,6 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
 _WRAPPED_HOOKS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
 
 
-def _scheduled_activities(history: WorkflowHistory) -> list[str]:
-    return [
-        event.activity_task_scheduled_event_attributes.activity_type.name
-        for event in history.events
-        if event.HasField('activity_task_scheduled_event_attributes')
-    ]
-
-
 def _patch_ids(history: WorkflowHistory) -> list[str]:
     return [
         json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
@@ -3680,7 +3672,7 @@ async def test_a_wrapped_hook_recorded_inline_replays(monkeypatch: pytest.Monkey
     history = WorkflowHistory.from_json(
         MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID, MAIN_RECORDED_WRAPPED_HOOK_HISTORY.read_text()
     )
-    assert _scheduled_activities(history) == ['agent__temporal_main_recorded_wrapped_hook__model_request']
+    assert scheduled_activity_types(history) == ['agent__temporal_main_recorded_wrapped_hook__model_request']
     assert _WRAPPED_HOOKS_PATCH not in _patch_ids(history)
 
     replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(history)
@@ -3714,7 +3706,7 @@ async def test_a_wrapped_hook_dispatches_to_its_activity_and_replays(client: Cli
         assert await handle.result() == 'read 2 prompts'
     history = await handle.fetch_history()
 
-    assert _scheduled_activities(history) == snapshot(
+    assert scheduled_activity_types(history) == snapshot(
         [
             'agent__temporal_main_recorded_wrapped_hook__capability__house_style_reminder__before_model_request',
             'agent__temporal_main_recorded_wrapped_hook__model_request',
@@ -3754,7 +3746,7 @@ async def test_an_unwrapped_hook_records_no_wrapped_hooks_patch_marker(client: C
         assert await handle.result() == 'done'
     history = await handle.fetch_history()
 
-    assert _scheduled_activities(history) == snapshot(
+    assert scheduled_activity_types(history) == snapshot(
         [
             'agent__unwrapped_hook__capability__house_style_reminder__before_model_request',
             'agent__unwrapped_hook__model_request',
