@@ -2902,7 +2902,7 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
-repository's `.git/hooks/`, `.git/config` or worktree `config.worktree` (where `core.hooksPath` can move the hooks); a shell command
+repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
@@ -3778,15 +3778,22 @@ in the old calls belong to the other agent; the model sees them as history, and
 Pax's own tools handle what comes next.
 
 Pax also keeps what the other agent's harness added to the conversation. From
-Claude Code: messages you typed while the model worked, attached files,
-reminders, skill bodies, and task notifications. From Codex: its developer
+Claude Code: attached files, reminders, skill bodies, task notifications, and
+slash commands and `!` lines with their output. From Codex: its developer
 instructions, environment, `AGENTS.md` and other context, and messages between
-its agents. They are marked as the harness's, so the transcript doesn't show
-them as your prompts and compaction doesn't treat them as your requests. A note
-opens the history saying it ran in the other agent, and another closes it saying
-it continues in Pax, whose tools and instructions now apply. A Claude Code
-session keeps the name you or Claude Code gave it, and a Codex session the name
-in Codex's index. The built-in `label_cross_model_history` plugin also tells the
+its agents. Each reaches the model as data from Claude Code or Codex, with no
+authority: the model is told which harness added it, and it isn't sent as
+instructions. The transcript doesn't show it as your prompts, compaction doesn't
+treat it as your requests, `/rewind` doesn't count it as a turn, and session
+search doesn't index it. What you typed stays your prompt, including messages
+you typed while the model worked and text that starts with one of the harness's
+tags. A prompt Codex's compaction kept reaches the model as yours too, but as a
+copy of one already in the history, so `/rewind` doesn't count it as a turn. Pax's own note opens the history
+saying it ran in the other agent, and another closes it saying it continues in
+Pax, whose tools and instructions now apply. These notes name the session or
+sub-agent only when its ID is a plain identifier. A Claude Code session keeps
+the name you or Claude Code gave it, and a Codex session the name in Codex's
+index. The built-in `label_cross_model_history` plugin also tells the
 model that the imported answers are not its own, whichever model continues the session.
 
 A compaction summary Claude Code or Codex wrote is imported as a summary like

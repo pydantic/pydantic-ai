@@ -452,7 +452,6 @@ _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 # as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
     'ask_user': '#13153',
-    'background_tools': '#13152',
     'code_mode': '#13154',
     'compaction': '#13585',
     'approval_reviewer': '#13585',
