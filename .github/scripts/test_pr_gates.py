@@ -1228,6 +1228,13 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
     assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
 
 
+def merge_group_with(carried: ReviewGitHub) -> ReviewGitHub:
+    return ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+
+
 @pytest.mark.parametrize(
     'carried',
     [
@@ -1241,10 +1248,7 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
     ids=['author', 'pusher', 'closed'],
 )
 def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_fails(carried: ReviewGitHub):
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'failure'}
 
@@ -1391,10 +1395,7 @@ def test_merge_group_reads_the_changed_files_of_a_carried_pull_request_once():
         files=[ChangedFile(filename=SCRIPT)],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert carried.reads == 1
@@ -1408,19 +1409,9 @@ def test_a_failed_disposition_lookup_in_a_merge_group_fails_only_the_disposition
 
     carried = queued_pull(comments=[finding(), reply('Tracked in #12')])
     monkeypatch.setattr(carried, 'issue_created_at', issues_down)
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'failure', 'github-dir': 'success'}
-
-
-def merge_group_with(carried: ReviewGitHub) -> ReviewGitHub:
-    return ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
 
 
 def test_a_review_landing_while_the_merge_group_reads_is_judged_before_the_group_passes(
@@ -1457,10 +1448,7 @@ def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatc
 
 
 def carried_statuses(carried: ReviewGitHub) -> dict[review_gates.ReviewGate, review_gates.CommitStatus]:
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     return merge_group_statuses(github)
 
@@ -1555,10 +1543,7 @@ def test_merge_group_holds_a_path_the_merge_base_lacks_to_the_pull_request_head(
         trees=trees,
         expected={MOVED: group_blob},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == state
 
@@ -1761,10 +1746,7 @@ def test_a_missing_verification_fails_only_a_group_that_needs_a_merge(files: lis
         files=[ChangedFile(filename=name) for name in files],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == (1 if merges else 0)
     assert merge_group_statuses(github)['github-dir'] == state
     assert len(calls) == merges
@@ -1785,10 +1767,7 @@ def test_a_verification_that_leaves_out_a_pull_request_that_needs_a_merge_fails_
         files=[ChangedFile(filename=SCRIPT)],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github)['github-dir'] == 'failure'
 
@@ -1809,10 +1788,7 @@ def test_a_carried_pull_request_with_no_protected_change_makes_no_merge_call():
         files=[ChangedFile(filename='docs/unrelated.md')],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert carried.merges == 0
@@ -1835,10 +1811,7 @@ def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dic
         files=[ChangedFile(filename=SCRIPT)],
         trees={OLD_HEAD: {SCRIPT: '100644 0'}, GROUP: {SCRIPT: '100644 1'}, HEAD: {SCRIPT: '100644 1'}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
 
     def build(
         repo: str, number: int, status_token: str, verified: dict[int, review_gates.VerifiedMerge] | None = None
