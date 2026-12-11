@@ -7,11 +7,16 @@ what is under test is which of Pax's file descriptors the opener process inherit
 import os
 import sys
 import webbrowser
+from functools import partial
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
+from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.ui import browser
 from pydantic_ai_pax.ui.browser import open_browser
+from tests.pax.planted_programs import plant_programs
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the fake openers are POSIX shell scripts')
 
@@ -70,6 +75,78 @@ def test_failing_opener_reports_not_opened(
     use_opener(monkeypatch, tmp_path, f'{NOISE}\nexit 1')
     assert open_browser(URL) is False
     assert capfd.readouterr() == ('', '')
+
+
+def test_a_browser_on_windows_comes_from_path_never_the_working_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows starts a bare `$BROWSER` from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: the lookup runs as on Windows, and `Popen` records the program it is handed instead of
+    starting a process.
+    """
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'opener.exe')
+    handed: list[str] = []
+
+    def popen(argv: list[str], **kwargs: object) -> NoReturn:
+        handed.append(argv[0])
+        raise OSError('the test starts no process')
+
+    monkeypatch.setenv('BROWSER', 'opener')
+    monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(browser.subprocess, 'Popen', popen)
+    assert open_browser(URL) is False
+    assert handed == [str(trusted.resolve() / 'opener.exe')]
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert open_browser(URL) is False
+    assert len(handed) == 1, 'a browser missing from PATH is never taken from the working directory'
+
+
+def test_a_remote_controlled_browser_off_windows_opens_through_webbrowser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off Windows the lookup keeps the bare name, so `webbrowser.open` handles a `UnixBrowser` and its fallbacks."""
+    opened: list[str] = []
+
+    def webbrowser_open(url: str) -> bool:
+        opened.append(url)
+        return True
+
+    monkeypatch.setenv('BROWSER', 'firefox')
+    webbrowser.register('firefox', None, webbrowser.Mozilla('firefox'), preferred=True)
+    monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=False))
+    monkeypatch.setattr(webbrowser, 'open', webbrowser_open)
+    assert open_browser(URL) is True
+    assert opened == [URL]
+
+
+def test_a_remote_controlled_browser_on_windows_comes_from_path_never_the_working_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`webbrowser` on Windows registers `BROWSER=microsoft-edge` as a `UnixBrowser` with a bare program name.
+
+    Simulated on POSIX: the browser is registered as it is on Windows, and `Popen` records the program it is handed
+    instead of starting a process.
+    """
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'MicrosoftEdge.exe')
+    handed: list[str] = []
+
+    class Edge(webbrowser.UnixBrowser):
+        """`webbrowser.Edge`, which Python 3.11 lacks."""
+
+        remote_action = ''
+
+    def popen(argv: list[str], **kwargs: object) -> NoReturn:
+        handed.append(argv[0])
+        raise OSError('the test starts no process')
+
+    monkeypatch.setenv('BROWSER', 'microsoft-edge')
+    webbrowser.register('microsoft-edge', None, Edge('MicrosoftEdge.exe'), preferred=True)
+    monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(browser.subprocess, 'Popen', popen)
+    assert open_browser(URL) is False
+    assert handed == [str(trusted.resolve() / 'MicrosoftEdge.exe')]
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert open_browser(URL) is False
+    assert len(handed) == 1, 'a browser missing from PATH is never taken from the working directory'
 
 
 def test_option_like_url_is_not_passed_to_the_opener(

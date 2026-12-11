@@ -240,9 +240,14 @@ two of one name, so an agent built that way now needs a distinct `id` on each.
   `logfire.variables.prompt__<name>`; Logfire 4.34 and later also set `logfire.variables.prompt__<name>.version`.
 - Resolution happens once per run. A label flip or rollout change that lands in Logfire
   mid-run is picked up when the next run starts.
-- Telemetry: besides the baggage, Logfire records a `Resolve variable prompt__<name>` span per run with the
-  resolved prompt text, the targeting key, and the targeting attributes. `InstrumentationSettings(include_content=False)`
-  does not apply to this span.
 - Resolution runs synchronously on the event loop. With Logfire's remote variables provider, the first
   resolution in a process waits for the initial fetch of the variables config; set
   `block_before_first_resolve=False` in `logfire.VariablesOptions` to resolve against the code default instead.
+
+## Telemetry
+
+`ManagedPrompt` opens no spans itself. It resolves the managed variable once per run in `wrap_run` and attaches the selected label, and the version on Logfire 4.34 and later, as baggage to every span of the run, so a trace shows which prompt each run used.
+
+Resolving the variable makes Logfire record a `Resolve variable prompt__<name>` span per run with the resolved prompt text, the targeting key, and the targeting attributes. `InstrumentationSettings(include_content=False)` does not apply to this span.
+
+If the resolved prompt is not a valid template, the code default is used and the baggage describes that default. The fallback is reported with a `RuntimeWarning` and logged on the Logfire instance, not recorded in the run's trace.

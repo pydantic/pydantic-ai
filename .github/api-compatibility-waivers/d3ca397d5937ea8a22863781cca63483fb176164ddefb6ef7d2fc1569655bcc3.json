@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Additive: `ImageSize` gains `'8K'`, which `gemini-nano-banana-3` serves. Every value it accepted before is still accepted, and no default changes.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16710"
+}

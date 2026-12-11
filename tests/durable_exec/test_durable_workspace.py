@@ -22,6 +22,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, UserError
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import AbstractCapability, Capability, LocalWorkspace, WrapperCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering, WrapRunHandler
 from pydantic_ai.durable_exec import (
@@ -183,6 +184,28 @@ async def test_ensure_runs_once_before_hooks_and_every_side_shares_one_environme
     assert [(backend.name, backend.create_calls, backend.attach_calls) for backend in used] == snapshot(
         [('fresh', 1, 0)]
     )
+
+
+async def test_a_backend_finds_the_runs_context_inside_the_unit() -> None:
+    """A backend method takes no `ctx`, so the workspace unit installs the run's context as the current one."""
+    seen: list[RunContext[Any] | None] = []
+
+    class ContextReadingWorkspace(FakeWorkspace):
+        async def exists(self, path: str) -> bool:
+            seen.append(get_current_run_context())
+            return await super().exists(path)
+
+    class Supplier(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return ContextReadingWorkspace('ctx', ref=ref)
+
+    agent = Agent(TestModel(), name='ws', capabilities=[Supplier(), FakeDurability()])
+    result = await agent.run('go')
+
+    # After the run there is no current run context outside the unit, so only the unit can have installed it.
+    assert get_current_run_context() is None
+    assert await result.workspace.exists('note.txt') is False
+    assert [ctx.run_id if ctx is not None else None for ctx in seen] == [result.run_id]
 
 
 async def test_working_dir_and_resolve_answer_locally_after_ensure() -> None:
@@ -660,6 +683,42 @@ async def test_run_journals_cwd_and_checks_it_inside_the_unit(tmp_path: Path) ->
     assert [call.cwd for call in durability.calls if call.method == 'run'] == ['sub', 'missing']
     call = durability.calls[-1]
     assert JSON_CODEC.load(WorkspaceCall, JSON_CODEC.dump(WorkspaceCall, call)) == call
+
+
+async def test_move_and_copy_are_units_that_journal_both_paths(tmp_path: Path) -> None:
+    durability = FakeDurability()
+    agent = Agent(TestModel(), name='ws', capabilities=[LocalWorkspace(tmp_path), durability])
+    workspace = (await agent.run('go')).workspace
+    (tmp_path / 'a.txt').write_text('a')
+
+    await workspace.copy('a.txt', 'b.txt')
+    await workspace.move('b.txt', 'sub/c.txt')
+    with pytest.raises(FileNotFoundError):
+        await workspace.move('missing.txt', 'x.txt')
+
+    assert sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob('*')) == [
+        'a.txt',
+        'sub',
+        'sub/c.txt',
+    ]
+    assert (tmp_path / 'sub' / 'c.txt').read_text() == 'a'
+    assert _workspace_units(durability) == ['ensure', 'copy', 'move', 'move']
+    assert [(call.method, call.path, call.destination) for call in durability.calls[1:]] == [
+        ('copy', 'a.txt', 'b.txt'),
+        ('move', 'b.txt', 'sub/c.txt'),
+        ('move', 'missing.txt', 'x.txt'),
+    ]
+    call = durability.calls[-1]
+    assert JSON_CODEC.load(WorkspaceCall, JSON_CODEC.dump(WorkspaceCall, call)) == call
+
+    # Once the container has ended, both go straight to the wrapped workspace.
+    bound = FakeDurability.from_agent(agent)
+    assert bound is not None
+    bound.in_container = False
+    await workspace.copy('a.txt', 'd.txt')
+    await workspace.move('d.txt', 'e.txt')
+    assert (tmp_path / 'e.txt').read_text() == 'a'
+    assert _workspace_units(durability) == ['ensure', 'copy', 'move', 'move']
 
 
 def test_non_utf8_bytes_round_trip_through_json_and_pickle() -> None:

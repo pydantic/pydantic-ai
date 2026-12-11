@@ -239,7 +239,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "US"
 
-    ```python {title="openai_sdk.py" test="skip"}
+    ```python {title="openai_sdk.py" test="skip - calls the Gateway through the OpenAI SDK, not a Pydantic AI model"}
     import openai
 
     client = openai.Client(
@@ -257,7 +257,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "EU"
 
-    ```python {title="openai_sdk.py" test="skip"}
+    ```python {title="openai_sdk.py" test="skip - calls the Gateway through the OpenAI SDK, not a Pydantic AI model"}
     import openai
 
     client = openai.Client(
@@ -279,7 +279,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "US"
 
-    ```python {title="anthropic_sdk.py" test="skip"}
+    ```python {title="anthropic_sdk.py" test="skip - calls the Gateway through the Anthropic SDK, not a Pydantic AI model"}
     import anthropic
 
     client = anthropic.Anthropic(
@@ -300,7 +300,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "EU"
 
-    ```python {title="anthropic_sdk.py" test="skip"}
+    ```python {title="anthropic_sdk.py" test="skip - calls the Gateway through the Anthropic SDK, not a Pydantic AI model"}
     import anthropic
 
     client = anthropic.Anthropic(

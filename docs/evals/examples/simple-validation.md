@@ -174,7 +174,7 @@ Note: The `empty_string` case has one failed assertion (`has_capitals`) because 
 
 Save the dataset for future use:
 
-```python {test="skip"}
+```python
 from typing import Any
 
 from pydantic_evals import Case, Dataset
@@ -188,7 +188,7 @@ def to_title_case(text: str) -> str:
 
 
 # Create dataset
-dataset: Dataset[str, str, Any] = Dataset(
+dataset = Dataset[str, str, Any](
     name='title_case_tests',
     cases=[Case(inputs='test', expected_output='Test')],
     evaluators=[EqualsExpected()],
@@ -198,7 +198,7 @@ dataset: Dataset[str, str, Any] = Dataset(
 dataset.to_file('title_case_tests.yaml')
 
 # Load later
-dataset = Dataset.from_file('title_case_tests.yaml')
+dataset = Dataset[str, str, Any].from_file('title_case_tests.yaml')
 report = dataset.evaluate_sync(to_title_case)
 ```
 
@@ -206,7 +206,7 @@ report = dataset.evaluate_sync(to_title_case)
 
 As you find bugs or edge cases, add them to the dataset:
 
-```python {test="skip"}
+```python {test="skip - loads title_case_tests.yaml, which the example above saves"}
 from pydantic_evals import Dataset
 
 # Load existing dataset
