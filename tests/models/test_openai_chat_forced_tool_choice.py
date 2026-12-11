@@ -151,6 +151,26 @@ async def test_rejected_user_forced_tool_choice_is_feature_unsupported(allow_mod
     assert (restored.feature, restored.status_code, restored.body) == ('tool_choice', 400, exc_info.value.body)
 
 
+async def test_a_remembered_downgrade_does_not_unforce_a_later_explicit_tool_choice(allow_model_requests: None) -> None:
+    """Once the run has unforced its own forcing for this API, a step whose settings force explicitly is still forced.
+
+    The first step's output-tool forcing is rejected and sent again as `'auto'`; the second step's settings force a
+    tool call themselves, so it goes out forced and its rejection is the user's `ModelFeatureUnsupportedError`.
+    """
+
+    def force_from_the_second_step(ctx: RunContext[None]) -> ModelSettings:
+        return {'tool_choice': 'required'} if ctx.run_step > 1 else {}
+
+    api = AutoOnlyApi()
+    agent = _weather_agent(api.model(), model_settings=force_from_the_second_step)
+
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        await agent.run('Weather?')
+
+    assert exc_info.value.feature == 'tool_choice'
+    assert api.tool_choices == ['required', 'auto', 'required']
+
+
 async def test_rejected_user_forced_tool_choice_falls_back(allow_model_requests: None) -> None:
     """`ModelFallback` moves on to the next model when the API rejects a `tool_choice` the user forced."""
     api = AutoOnlyApi()
