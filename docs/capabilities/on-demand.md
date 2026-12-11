@@ -83,7 +83,7 @@ Every part of a capability bundle activates together as a single unit:
 | Function tools | Not exposed | Exposed on the next request |
 | Toolsets, including [MCP](mcp.md) servers | Not entered or listed: nothing connects, starts or runs | [Entered once, at the load](#connecting-waits-for-the-load) |
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
-| Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire, except `prepare_tools` (below) | Fire after the capability is loaded |
+| Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
 
 ### Connecting waits for the load {#connecting-waits-for-the-load}
@@ -100,7 +100,7 @@ The toolsets are entered once, when the capability becomes active, and exit when
 
 If a toolset can't be entered or listed when the model loads the capability (an MCP server that is down, say), the load fails. The model reads a failure naming the capability and the error, and the capability stays unloaded. The failure is a retry prompt, charged to the `load_capability` tool's retries like any other, so calling `load_capability` again tries again; once they're spent, the model reads a final result saying so and the run goes on without the capability. Under [durable execution](../durable_execution/overview.md), on an engine that doesn't record that failure, so that a retry of the run could connect where this attempt didn't, the error fails the attempt instead, and the engine retries it. The time to connect is the toolset's own: [`MCPToolset`][pydantic_ai.mcp.MCPToolset]'s `init_timeout`. A load from code that fails raises where the load is applied, ending the run with the toolset's error.
 
-Because the tools of an unloaded capability aren't listed, a call to one by name is refused as an unknown tool, not as one that needs its capability loaded.
+Because the tools of an unloaded capability aren't listed, a call to one by name is refused as an unknown tool, not as one that needs its capability loaded. Its [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] doesn't run over them before the load either: they first reach the model at the load, already prepared, so a tool it hides or a description it rewrites never does.
 
 ## When to use it
 

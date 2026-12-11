@@ -1218,7 +1218,7 @@ Capabilities can filter or modify which tool definitions the model sees on each 
 Both hooks operate at the toolset level — the result flows into both the model's request parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
 !!! note "On a deferred capability"
-    Once the capability is [loaded](on-demand.md), `prepare_tools` receives every function tool, just as it would for an always-on capability. Before the load it receives only the capability's own tools, with `ctx.capability_active` set to `False`: they aren't callable yet, but they can be offered to the model with `defer_loading`, so what it hides or rewrites is shaped there too and the definitions don't change when the capability loads.
+    Once the capability is [loaded](on-demand.md), `prepare_tools` receives every function tool, just as it would for an always-on capability. Before the load the capability's toolsets [aren't listed](on-demand.md#connecting-waits-for-the-load), so its tools first reach the model at the load, already prepared: a tool it hides or a description it rewrites never does. Before the load it runs only over a tool listed outside the capability that claims it (one whose `capability_id` is the capability's), with `ctx.capability_active` set to `False`, and can hide or rewrite that tool but not add one.
 
 ```python {title="prepare_tools_example.py"}
 from dataclasses import dataclass
