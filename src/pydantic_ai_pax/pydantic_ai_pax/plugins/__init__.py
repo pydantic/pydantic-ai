@@ -1414,7 +1414,8 @@ class PluginHost(Generic[DepsT]):
         """Draw this plugin's highlights and notes on `block`, replacing what it drew before; `None` removes them.
 
         Decorations last as long as the block is on screen and the plugin is loaded, and are not saved:
-        draw them again in `on_conversation_changed`. Without a live transcript this does nothing.
+        draw them again in `on_conversation_changed`. Without a live transcript this does nothing, and so
+        does a block whose part is a copy of the text several shown blocks hold.
         """
         if self._decorate is not None:
             self._decorate(block, decoration)

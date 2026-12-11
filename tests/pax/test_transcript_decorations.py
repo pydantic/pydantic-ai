@@ -122,6 +122,10 @@ def test_a_decoration_lands_on_the_very_part_of_two_equal_answers() -> None:
     assert [bool(block.decorations) for block in blocks] == [False, True]
     transcript.decorate('notes', Decoration(notes=('equal',)), part=TextPart('Done.'))
     assert [bool(block.decorations) for block in blocks] == [False, True], 'a copy of both names neither'
+
+
+def test_a_copy_of_an_answer_with_unique_text_lands_on_it() -> None:
+    transcript = TranscriptBuffer()
     only = transcript.markdown(render=rows, width=80)
     only.part = TextPart('Only one.')
     transcript.decorate('notes', Decoration(notes=('copy',)), part=TextPart('Only one.'))
