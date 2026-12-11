@@ -119,7 +119,7 @@ def _add_keys_bytes(total: int, node: dict[object, object]) -> int:
 
 
 def _dict_children(node: dict[object, object], depth: int, in_items: bool) -> list[tuple[object, int, bool]]:
-    return [(value, depth + 1, in_items or key == 'items') for key, value in node.items()]
+    return [(value, depth + 1, in_items or key in ('items', 'additionalProperties')) for key, value in node.items()]
 
 
 def _add_values(seen: int, added: int) -> int:
