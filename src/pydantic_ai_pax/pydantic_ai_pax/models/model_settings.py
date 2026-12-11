@@ -414,13 +414,9 @@ def model_settings_from_json(values: dict[str, JsonValue], *, model: str | None 
     return ModelSettingsForm.model_validate({**defaults, **chosen_codex_speed(values)}, extra='ignore')
 
 
-def saved_model_overrides(
-    store: 'SettingsStore', model: str, *, extra: Mapping[str, JsonValue] | None = None
-) -> ModelSettings | None:
+def saved_model_overrides(store: 'SettingsStore', model: str) -> ModelSettings | None:
     """Saved `/model settings` overrides alone for `model`, without family defaults."""
-    saved = store.model_settings(model)
-    values = {**saved, **extra} if extra else saved
-    return model_settings_from_json(values).to_model_settings()
+    return model_settings_from_json(store.model_settings(model)).to_model_settings()
 
 
 def live_model_overrides(store: 'SettingsStore', model: str) -> Callable[[object], ModelSettings]:

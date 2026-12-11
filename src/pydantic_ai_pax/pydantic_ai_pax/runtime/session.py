@@ -731,9 +731,8 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelRequestContext:
         known = self._ran_as_name(request_context.model)
         name = request_context.model_id or known
-        judged = ctx.run_step
-        if self._judged_step != judged:
-            self._judged_step = judged
+        if self._judged_step != ctx.run_step:
+            self._judged_step = ctx.run_step
             self._on_selection = name in self.selection and (
                 self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None
             )
