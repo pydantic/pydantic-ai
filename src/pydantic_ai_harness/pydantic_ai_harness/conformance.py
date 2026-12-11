@@ -56,7 +56,13 @@ from pydantic_ai.toolsets import FunctionToolset
 from .ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
-from .compaction import CompactOnRequest, DeduplicateFileReads, PruneToolResults, SummarizingCompaction
+from .compaction import (
+    ClearToolResults,
+    CompactOnRequest,
+    DeduplicateFileReads,
+    PruneToolResults,
+    SummarizingCompaction,
+)
 from .conversation_search import ConversationSearch, SnapshotHistorySource
 from .dynamic_output import DynamicOutput, OutputModelStore
 from .file_system import FileSystem
@@ -73,9 +79,11 @@ from .shell import Shell
 from .spend_limits import Budget, SpendLimits
 from .step_persistence import InMemoryStepStore, StepPersistence
 from .sub_agents import SubAgent, SubAgents
+from .system_reminders import Reminder, SystemReminders
 from .timers import Timers
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
+from .trajectory_judge import AllGood, TrajectoryJudge
 from .work_log import InMemoryWorkLogStore, WorkLog, WorkLogEntry
 
 __all__ = ('CALLS', 'HarnessDurableEngineSuite')
@@ -142,6 +150,11 @@ def _permissions(directory: Path) -> list[AbstractCapability[None]]:
 def _read_file_key(call: ToolCallPart) -> str | None:
     args = call.args_as_dict()
     return str(args['path']) if call.tool_name == 'read_file' else None
+
+
+def _compacting(handler: Callable[[], AbstractCapability[None]]) -> CapabilityBuilder:
+    """A compaction handler beside an `echo` tool, with a threshold that requests compaction before every request."""
+    return lambda directory: [CompactionThreshold(tokens=1), *_with_echo(handler)(directory)]
 
 
 def _deduplicate_file_reads(directory: Path) -> list[AbstractCapability[None]]:
@@ -374,6 +387,21 @@ def _repair_tool_arguments() -> AbstractCapability[None]:
     return RepairToolArguments()
 
 
+def _trajectory_judge() -> AbstractCapability[None]:
+    """`TrajectoryJudge` that judges once, after the run's second request, with a stand-in judge.
+
+    The stand-in finds the run on track, and counts each evaluation under `trajectory_judge.evaluate`.
+    """
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        _SUITE_COUNTS['trajectory_judge.evaluate'] += 1
+        [all_good] = [tool.name for tool in info.output_tools if tool.name.endswith(AllGood.__name__)]
+        return ModelResponse(parts=[ToolCallPart(all_good, {})])
+
+    return TrajectoryJudge(model=FunctionModel(judge), every=2, id='trajectory_judge')
+
+
 def _snapshot() -> BinaryContent:
     """A BMP, an image type the case's model profile leaves out."""
     from PIL import Image  # `[convert-files]`
@@ -416,6 +444,8 @@ CALLS: Mapping[str, Calls] = {
         ),
         build=_capability_creation,
     ),
+    # The threshold requests compaction before each request: the second has the call's result to clear.
+    'ClearToolResults': Calls(_ECHO, build=_compacting(lambda: ClearToolResults(keep_pairs=0))),
     'CodeMode': Calls(
         # The program calls `echo` through the sandbox, which dispatches it to the host tool.
         (('run_code', {'code': "await echo(text='hi')"}),),
@@ -512,6 +542,13 @@ CALLS: Mapping[str, Calls] = {
     'SubAgents': Calls(
         (('delegate_task', {'agent_name': 'helper', 'task': 'Summarize the notes.'}),), build=_sub_agents
     ),
+    # The threshold requests compaction before each request: the second has the call and its result to summarize,
+    # with the run's model.
+    'SummarizingCompaction': Calls(_ECHO, build=_compacting(lambda: SummarizingCompaction(keep_messages=1))),
+    # The reminder fires on the run's second request, after the call, and on no request a route adds past it.
+    'SystemReminders': Calls(
+        _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', interval=2, tag=None)]))
+    ),
     'Timers': Calls((('list_timers', {}),), build=lambda _: [Timers()]),
     'ToolBridge': Calls(
         # The model finds `echo` behind the bridge, reads its schema, and calls it.
@@ -525,6 +562,7 @@ CALLS: Mapping[str, Calls] = {
     'ToolBudgets': Calls(_ECHO, build=_with_echo(ToolBudgets)),
     # It declares durable operations and no default id, so a durable agent needs one given.
     'ToolGuardrail': Calls(_ECHO, build=_with_echo(lambda: ToolGuardrail(id='tool_guardrail'))),
+    'TrajectoryJudge': Calls(_ECHO, build=_with_echo(_trajectory_judge)),
     'WorkLog': Calls(
         (
             ('search_work_log', {'query': 'tabs'}),

@@ -693,8 +693,11 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
-        # The step's model answers, so the fallback model is never sent anything.
+        # Built alone, the step's model answers, so this fallback model is never sent anything. Its `calls` make
+        # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
+        calls=CALLS['ModelFallback'],
+        durable_steps=ECHO_STEPS,
     ),
     'RetryOnModelErrors': CapabilityCase(
         Anonymous(

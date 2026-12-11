@@ -14,14 +14,27 @@ names: renaming one is a breaking change. Minor releases can add cases and scena
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..messages import CapabilityEvent, CustomEvent, ModelRequest, ToolReturnPart
-from ..models import ModelRequestContext
+from ..exceptions import ModelAPIError
+from ..messages import (
+    CapabilityEvent,
+    CustomEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from ..models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from ..models.wrapper import WrapperModel
 from ..profiles import ModelProfile
+from ..settings import ModelSettings
 from ..tools import DeferredToolRequests, DeferredToolResults, RunContext
 from ..toolsets import AbstractToolset, FunctionToolset
 from . import (
@@ -30,7 +43,9 @@ from . import (
     HandleDeferredToolCalls,
     IncludeToolReturnSchemas,
     Instrumentation,
+    ModelFallback,
     PrefixTools,
+    ResolveModelId,
     SetToolMetadata,
     Toolset,
     durable_operation,
@@ -142,11 +157,90 @@ def _mcp(_: Path) -> list[AbstractCapability[None]]:
     return [MCP(local=MCPToolset(server, id='extra'))]
 
 
+_FALLBACK_MODEL_ID = 'conformance:fallback'
+"""The model ID `_model_fallback` falls back to, which its `ResolveModelId` builds into `_fallback_model()`."""
+
+
+class _UnavailableStepModel(WrapperModel):
+    """The step model, unavailable for the run's first request, as a provider's API error would make it.
+
+    The fallback model is never unavailable.
+    """
+
+    def _check_available(self, messages: list[ModelMessage]) -> None:
+        if self.wrapped.model_name != _FALLBACK_MODEL_ID and not any(
+            isinstance(message, ModelResponse) for message in messages
+        ):
+            raise ModelAPIError(self.model_name, 'the step model is unavailable')
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        self._check_available(messages)
+        return await super().request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        self._check_available(messages)
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as response:
+            yield response
+
+
+@dataclass
+class _UnavailableFirst(AbstractCapability[None]):
+    """Makes the step model unavailable for the run's first request, so `ModelFallback` moves on from it."""
+
+    def get_wrapper_model(self, model: Model) -> Model | None:
+        return _UnavailableStepModel(model)
+
+
+def _fallback_model() -> Model:
+    """A model that makes the `echo` call, under whatever name the agent gives the tool, with the scripted ID."""
+
+    def call(info: AgentInfo) -> ToolCallPart:
+        [echo] = info.function_tools
+        return ToolCallPart(echo.name, _ECHO[0][1], tool_call_id='call_0')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[call(info)])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        part = call(info)
+        yield {0: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
+
+    return FunctionModel(respond, stream_function=stream, model_name=_FALLBACK_MODEL_ID)
+
+
+def _model_fallback(_: Path) -> list[AbstractCapability[None]]:
+    """`ModelFallback` from a step model that's unavailable for the first request, so a stand-in makes the call.
+
+    The fallback is a model ID that `ResolveModelId` builds, rather than an instance, which a durable engine would
+    need registered, so any engine builds it where the request runs. The step model answers the next step itself,
+    as a step starts at the model selected for it again.
+    """
+    return [
+        ModelFallback[None](_FALLBACK_MODEL_ID),
+        _UnavailableFirst(),
+        ResolveModelId[None](lambda ctx, model_id: _fallback_model() if model_id == _FALLBACK_MODEL_ID else None),
+        Toolset(_echo_toolset()),
+    ]
+
+
 CALLS: Mapping[str, Calls] = {
     'HandleDeferredToolCalls': Calls((('echo', {'text': 'echoed once approved'}),), build=_approve_echo),
     'IncludeToolReturnSchemas': Calls(_ECHO, build=_with_echo(IncludeToolReturnSchemas)),
     'Instrumentation': Calls(_ECHO, build=_with_echo(Instrumentation)),
     'MCP': Calls((('extra_tool', {}),), build=_mcp),
+    'ModelFallback': Calls(_ECHO, build=_model_fallback),
     'PrefixTools': Calls(
         (('extra_echo', {'text': 'hi'}),), build=lambda _: [PrefixTools(Toolset(_echo_toolset()), prefix='extra')]
     ),

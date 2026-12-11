@@ -176,8 +176,8 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 63,
-            'temporal': 63,
+            'dbos': 68,
+            'temporal': 68,
             'prefect': 1,
             'aws_lambda': 1,
             'absurd': 1,
