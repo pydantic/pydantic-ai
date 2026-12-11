@@ -3234,7 +3234,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             and not self.profile.get('supports_inline_system_prompts', False)
             and not _first_request_has_standing_prompt(messages)
         ):
-            announcement = lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks)
+            announcement = lookalike_note_announcement(
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                omits_quoted_content=self.profile.get('announcement_omits_quoted_content', False),
+            )
             parts = [_FrameworkInstructionPart(content=announcement), *(parts or [])]
         return parts
 
@@ -3288,7 +3292,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             (i, message) for i, message in enumerate(messages) if isinstance(message, ModelRequest)
         )
         announcement = _FrameworkNote(
-            content=lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks),
+            content=lookalike_note_announcement(
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                omits_quoted_content=self.profile.get('announcement_omits_quoted_content', False),
+            ),
             timestamp=first_request.timestamp or _utils.now_utc(),
         )
         parts = [announcement, *first_request.parts]
