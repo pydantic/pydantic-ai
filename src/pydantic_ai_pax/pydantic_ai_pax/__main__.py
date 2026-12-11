@@ -36,7 +36,7 @@ def quiet_telemetry_logs() -> Generator[None]:
 
 def main() -> None:
     """Load the project environment, then cover heavyweight imports with the splash."""
-    from pydantic_ai_pax.cli.config_env import launcher_env_vars
+    from pydantic_ai_pax.cli.config_env import launcher_env_vars, load_dotenv_vars
 
     launcher_env = launcher_env_vars()
     dotenv_path = '.env'
@@ -44,7 +44,7 @@ def main() -> None:
         dotenv_path = find_dotenv(usecwd=True)
         # Named pipes must not block automatic startup.
         if Path(dotenv_path).is_file():
-            load_dotenv(dotenv_path)
+            load_dotenv_vars(lambda: load_dotenv(dotenv_path))
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {dotenv_path!r}: {exc}', file=sys.stderr)
 

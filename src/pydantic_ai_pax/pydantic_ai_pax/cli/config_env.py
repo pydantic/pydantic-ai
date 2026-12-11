@@ -6,6 +6,7 @@ launch shares it without module state.
 """
 
 import os
+from collections.abc import Callable
 
 CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
@@ -23,3 +24,21 @@ def restore_config_dir_env(inherited: dict[str, str | None]) -> None:
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+
+
+DOTENV_VARS: set[str] = set()
+"""Names a `.env` set in this process at startup, kept out of the environment of commands Pax starts.
+
+Pax uses these values itself. A variable that was already exported is not in here: the `.env` did not set it.
+This registry is process state because the `.env` is applied to the process environment, and commands
+Pax starts build their environment from it far from startup.
+"""
+
+
+def load_dotenv_vars(load: Callable[[], object]) -> None:
+    """Run `load`, which applies a `.env` to `os.environ`, and record the names it set."""
+    before = set(os.environ)
+    try:
+        load()
+    finally:
+        DOTENV_VARS.update(set(os.environ) - before)
