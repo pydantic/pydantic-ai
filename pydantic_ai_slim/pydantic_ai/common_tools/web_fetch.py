@@ -235,11 +235,9 @@ _WEB_TEXT_CODECS = frozenset(
 
 def _decode_text(response: httpx2.Response) -> str:
     """Decode the body with the charset the server declared, or UTF-8 if it declared none or a non-web one."""
+    # `response.encoding` only reports a charset label Python knows, so the lookup can't fail.
     encoding = response.encoding or 'utf-8'
-    try:
-        if codecs.lookup(encoding).name not in _WEB_TEXT_CODECS:
-            encoding = 'utf-8'
-    except LookupError:
+    if codecs.lookup(encoding).name not in _WEB_TEXT_CODECS:
         encoding = 'utf-8'
     return response.content.decode(encoding, errors='replace')
 
