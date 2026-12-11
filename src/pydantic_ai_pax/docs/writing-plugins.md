@@ -200,7 +200,10 @@ the prompt refuses the fork, and `on_turn_end` runs when the fork finishes.
 Codex token-refresh failures show `/login openai-codex` recovery advice, including
 when the SDK wraps them as connection errors. This changes only the terminal
 message: `TurnEnd.error` still contains the original exception and its chain.
-Headless runs show the same advice on stderr and exit with code 1.
+Headless runs show the same advice on stderr and exit with code 1. Other
+connection failures similarly append the model, transport phase, and underlying
+transport cause to the terminal and stderr message while leaving `TurnEnd.error`
+unchanged.
 
 ### Hook into the agent run: return a `Hooks` capability
 
@@ -1395,7 +1398,8 @@ the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
-(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, ...): that raises
+(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, `deepinfra`,
+`orcarouter`, `refuseless`, `synthetic`, ...): that raises
 `ValueError` during activation. Only a name with a colon is looked up, so a bare
 `my-service` is never routed to the plugin. When two plugins register one prefix, the later one
 wins. Unloading the plugin removes the prefix; a saved model under it stays in
