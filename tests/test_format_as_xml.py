@@ -720,6 +720,38 @@ def test_model_with_non_primitive_types():
 """)
 
 
+@pytest.mark.parametrize(
+    'char, stripped',
+    [
+        ('\x00', True),
+        ('\x08', True),
+        ('\x09', False),
+        ('\x0a', False),
+        ('\x0b', True),
+        ('\x0c', True),
+        ('\x0d', False),
+        ('\x0e', True),
+        ('\x1f', True),
+        ('\x20', False),
+        ('\x7f', False),
+        ('\x85', False),
+        ('\ud7ff', False),
+        ('\ud800', True),
+        ('\udfff', True),
+        ('\ue000', False),
+        ('\ufffd', False),
+        ('\ufffe', True),
+        ('\uffff', True),
+        ('\U00010000', False),
+        ('\U0010ffff', False),
+    ],
+)
+def test_illegal_xml_character_boundaries(char: str, stripped: bool):
+    output = format_as_xml({'k': f'a{char}b'}, root_tag='root')
+    assert ('a' + char + 'b' in output) is not stripped
+    assert ('ab' in output) is stripped
+
+
 def test_illegal_xml_characters_are_stripped():
     """XML 1.0-illegal characters are removed, while legal ones like tab, LF, CR and the C1 controls survive."""
     illegal = ''.join(

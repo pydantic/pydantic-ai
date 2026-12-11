@@ -28,7 +28,7 @@ _NAME_START_CHARS = (
 _XML_NAME = re.compile(f'[{_NAME_START_CHARS}][{_NAME_START_CHARS}\\-.0-9\xb7\u0300-\u036f\u203f\u2040]*')
 # Characters that XML 1.0 forbids anywhere in a document, even as character references (i.e. all code points
 # outside of the `Char` production).
-_ILLEGAL_XML_CHARACTERS = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
+_ILLEGAL_XML_CHARACTERS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
 
 
 def _sanitize_xml_characters(text: str) -> str:
