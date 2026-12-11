@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 try:
     import absurd_sdk  # noqa: F401  # pyright: ignore[reportUnusedImport]
 except ImportError as _import_error:
@@ -43,8 +45,11 @@ excluded because it emits tool events in completion order, which can differ on r
 _default_run_counts: WeakKeyDictionary[AsyncTaskContext, Counter[str]] = WeakKeyDictionary()
 """Agent runs that drew a default `run_id`, per agent name, in each attempt of a task."""
 
-_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, bool]] = WeakKeyDictionary()
-"""Each replay patch's recorded answer, per patch ID, in each attempt of a task, shared by the agent runs in it."""
+_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Future[bool]]] = WeakKeyDictionary()
+"""Each replay patch's answer, per patch ID, in each attempt of a task, shared by the agent runs in it.
+
+Held while it's being recorded too, so a run that asks meanwhile waits for it rather than recording a second marker.
+"""
 
 
 def _has_unreached_checkpoints(task: AsyncTaskContext) -> bool:
@@ -52,16 +57,31 @@ def _has_unreached_checkpoints(task: AsyncTaskContext) -> bool:
 
     Absurd loads every checkpoint the task recorded when an attempt starts, and names the `n`th step of a name
     `name#n` (the first just `name`), counting the steps this attempt has started per name. A step whose own name
-    ends in `#<n>` can't be told apart from the `n`th step of the rest, so it counts as reached when either is.
+    ends in `#<n>`, with `n` from 2, can't be told apart from the `n`th step of the rest, so it counts as reached
+    when either is.
     """
     reached = task._step_name_counter  # pyright: ignore[reportPrivateUsage]
     for checkpoint_name in task._checkpoint_cache:  # pyright: ignore[reportPrivateUsage]
         if checkpoint_name in reached:
             continue
         name, separator, occurrence = checkpoint_name.rpartition('#')
-        if not (separator and occurrence.isdigit() and int(occurrence) <= reached.get(name, 0)):
+        if not (separator and occurrence.isdigit() and 2 <= int(occurrence) <= reached.get(name, 0)):
             return True
     return False
+
+
+async def _record_patch_answer(task: AsyncTaskContext, patch_id: str) -> bool:
+    """Answer whether this task takes the patch, and record the answer, or read the one an earlier attempt recorded.
+
+    Steps are found by name and occurrence, so a step the patch adds can take a recorded step's place. A task recorded
+    past this point without the patch has checkpoints ahead of this attempt, and keeps its old path; a task with none
+    ahead takes the new one. The answer is recorded under a name only this patch uses, which shifts no other step.
+    """
+
+    async def decide() -> bool:
+        return not _has_unreached_checkpoints(task)
+
+    return await task.step(f'pydantic_ai:patch:{patch_id}', decide)
 
 
 @dataclass(init=False)
@@ -161,19 +181,9 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         # Only asked in the durable context, which guarantees a task.
         assert task is not None
         answers = _patch_answers.setdefault(task, {})
-        if (answer := answers.get(patch_id)) is not None:
-            return answer
-
-        # Steps are found by name and occurrence, so a step the patch adds can take a recorded step's place. A task
-        # recorded past this point without the patch has checkpoints ahead of this attempt, and keeps its old path; a
-        # task with none ahead takes the new one. The answer is recorded under a name only this patch uses, which
-        # shifts no other step, so later attempts get it back.
-        async def decide() -> bool:
-            return not _has_unreached_checkpoints(task)
-
-        answer = await task.step(f'pydantic_ai:patch:{patch_id}', decide)
-        answers[patch_id] = answer
-        return answer
+        if (answer := answers.get(patch_id)) is None:
+            answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(task, patch_id))
+        return await asyncio.shield(answer)
 
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None

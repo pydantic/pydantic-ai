@@ -7,6 +7,7 @@ disambiguation and checkpoint storage are Absurd's own.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1641,3 +1642,26 @@ async def test_replay_patch_counts_a_step_named_like_an_occurrence_as_reached(ab
         assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
 
     assert answers == [True]
+
+
+async def test_replay_patch_keeps_a_step_named_like_a_first_occurrence_pending(absurd: AsyncAbsurd) -> None:
+    """Absurd never names a step `name#1`, so a recorded `lookup#1` is only reached by a step of that exact name."""
+    async with running_task_context(absurd, 'patched') as ctx:
+        await ctx.step('lookup#1', _answer_one)
+        await ctx.step('lookup', _answer_one)
+    async with reenter_running_task(absurd, ctx.task_id) as retry:
+        await retry.step('lookup', _answer_one)
+        assert not await AbsurdDurability()._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncAbsurd) -> None:
+    """Runs that ask at once in an attempt wait for one recorded answer, rather than recording a marker each."""
+    durability = AbsurdDurability()
+    async with running_task_context(absurd, 'patched') as ctx:
+        answers = await asyncio.gather(
+            durability._patched('tests:replay_patch'),  # pyright: ignore[reportPrivateUsage]
+            durability._patched('tests:replay_patch'),  # pyright: ignore[reportPrivateUsage]
+        )
+
+    assert answers == [True, True]
+    assert list(await checkpoints(absurd, ctx.task_id)) == ['pydantic_ai:patch:tests:replay_patch']
