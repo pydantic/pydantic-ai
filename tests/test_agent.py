@@ -6446,6 +6446,25 @@ def test_output_retries_exceeded(
     assert (error.tool_name, error.max_retries, error.last_cause) == (tool_name, 1, last_cause)
 
 
+def test_output_retries_exceeded_reports_the_output_tools_own_limit():
+    """An output tool with its own `max_retries` is what `OutputRetriesExceeded` reports, not the agent's budget.
+
+    A scripted `FunctionModel` sends the same invalid output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
+    """
+
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('final_result', {'a': 'x'})])
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(Foo, max_retries=3), retries={'output': 1})
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    assert exc_info.value.max_retries == 3
+    assert exc_info.value.message == 'Exceeded maximum output retries (3)'
+
+
 def _output_tool_agent_raising_from_hook(error: Exception) -> Agent[None, Foo]:
     def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('final_result', {'a': 1, 'b': 'x'})])
