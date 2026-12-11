@@ -102,6 +102,7 @@ zai = ["pydantic-ai-slim[zai]=={{ major }}.{{ minor }}.{{ patch }}{% if distance
 snowflake = ["pydantic-ai-slim[snowflake]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 crusoe = ["pydantic-ai-slim[crusoe]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 cerebras = ["pydantic-ai-slim[cerebras]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
+claude-agent = ["pydantic-ai-slim[claude-agent]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 typesafe = ["pydantic-ai-slim[typesafe]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 huggingface = ["pydantic-ai-slim[huggingface]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # END provider extras
@@ -121,7 +122,7 @@ sprites = ["pydantic-ai-harness[sprites]==0.{{ minor }}.{{ patch }}{% if distanc
 playwright = ["pydantic-ai-harness[playwright]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # Optional IPython kernel backend for code mode (`/set run.code_mode_backend ipython`).
 ipython = ["pydantic-ai-harness[ipython]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
-# Every extra above that installs on every platform: all but `local`, whose SDKs have no Windows wheel.
+# Every extra above that installs on every platform: all but `local`, whose SDKs have no Windows wheel, and `claude-agent`, which bundles a Claude Code binary of several hundred MB (install it by name).
 all = [
     "pydantic-ai-slim[anthropic,bedrock,bedrock-mantle,cerebras,cohere,crusoe,google,groq,huggingface,mistral,openai,openrouter,snowflake,typesafe,xai,zai]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
     "pydantic-ai-harness[boxd,daytona,e2b,ipython,kubernetes,modal,opensandbox,playwright,render,sprites]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",

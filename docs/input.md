@@ -238,6 +238,7 @@ Support for file URLs varies depending on type and provider:
 | [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] | `ImageUrl` | `AudioUrl` (audio models only), `DocumentUrl` | `VideoUrl`. `DocumentUrl` [not supported with `AzureProvider`](models/azure.md#using-azure-with-the-responses-api) or [`AlibabaProvider`](models/compatible-apis.md#alibaba-cloud-model-studio-dashscope) |
 | [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] | `ImageUrl`, `AudioUrl`, `DocumentUrl` | — | `VideoUrl` |
 | [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] | `ImageUrl`, `DocumentUrl` (PDF) | `DocumentUrl` (`text/plain`) | `AudioUrl`, `VideoUrl` |
+| [`ClaudeAgentModel`][pydantic_ai.models.claude_agent.ClaudeAgentModel] | `ImageUrl`, `DocumentUrl` (PDF) in a user prompt | `DocumentUrl` (`text/plain`), and `ImageUrl` with `force_download=True` in a [tool's result](models/claude-agent.md#limitations) | `AudioUrl`, `VideoUrl`, `DocumentUrl`, and `ImageUrl` without `force_download` in a tool's result |
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Google Cloud) | All URL types | — | — |
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Gemini API) | [YouTube](models/google.md#document-image-audio-and-video-input), [Files API](models/google.md#document-image-audio-and-video-input) | All other URLs | — |
 | [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] (both transports) | URLs accepted by the Interactions API | — | — |

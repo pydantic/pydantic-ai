@@ -156,6 +156,7 @@ jobs:
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/review_areas.py
             .github/scripts/check_api_compatibility.py
+            .github/scripts/compliance_lock.py
             .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
@@ -236,7 +237,7 @@ jobs:
               head = pull.head.sha;
             }
             for (const gate of ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
-                                'Gate: review findings dispositioned']) {
+                                'Gate: compliance lock', 'Gate: review findings dispositioned']) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: head, context: gate,
                 state: 'pending', description: 'Reading current files, size and reviews.',
@@ -251,6 +252,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: |
+            .github/scripts/compliance_lock.py
             .github/scripts/pr_gates.py
             .github/scripts/review_gates.py
             .github/scripts/publish_douwebot_review.py

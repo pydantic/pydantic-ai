@@ -50,6 +50,7 @@ zai = ["pydantic-ai-pax[zai]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}
 snowflake = ["pydantic-ai-pax[snowflake]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]
 crusoe = ["pydantic-ai-pax[crusoe]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]
 cerebras = ["pydantic-ai-pax[cerebras]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]
+claude-agent = ["pydantic-ai-pax[claude-agent]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]
 typesafe = ["pydantic-ai-pax[typesafe]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]
 huggingface = ["pydantic-ai-pax[huggingface]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]
 boxd = ["pydantic-ai-pax[boxd]{% if env.PAX_SDIST_URL %} @ {{ env.PAX_SDIST_URL }}{% else %}==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}{% endif %}"]

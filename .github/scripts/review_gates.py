@@ -1,4 +1,4 @@
-"""Publish the review statuses and the `.github/` change gate from trusted default-branch code."""
+"""Publish the review statuses, and the `.github/` and compliance-lock gates, from trusted default-branch code."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
+import compliance_lock as compliance_lock_module
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
     APPROVAL_BODY,
@@ -26,12 +27,13 @@ from publish_douwebot_review import (
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-ReviewGate = Literal['douwebot', 'github-dir', 'dispositions']
+ReviewGate = Literal['douwebot', 'github-dir', 'compliance', 'dispositions']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
 REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
     'github-dir': 'Gate: .github changes by a maintainer',
+    'compliance': 'Gate: compliance lock',
     'dispositions': 'Gate: review findings dispositioned',
 }
 # The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
@@ -139,6 +141,7 @@ class Push(BaseModel):
 
     before: str
     after: str
+    timestamp: datetime
     # `None` for an account GitHub has since deleted.
     actor: ReviewUser | None
 
@@ -276,6 +279,15 @@ class _SizeResult(BaseModel):
     score: int
 
 
+class IssueEvent(BaseModel):
+    """An event in a pull request's history: a label change or a force push, with when GitHub recorded it."""
+
+    event: str
+    actor: ReviewUser | None = None
+    created_at: datetime
+    label: Label | None = None
+
+
 class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
@@ -287,6 +299,7 @@ class ReviewGitHub(Protocol):
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
+    def issue_events(self) -> list[IssueEvent]: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
     def review_comments(self) -> list[ReviewComment]: ...
@@ -308,7 +321,11 @@ def review_verdicts(
     resolved: set[int],
 ) -> dict[ReviewGate, Verdict]:
     """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
-    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'github-dir': github_dir_change(github, pull)}
+    verdicts: dict[ReviewGate, Verdict] = {
+        'douwebot': Verdict(),
+        'github-dir': github_dir_change(github, pull),
+        'compliance': compliance_lock(github, pull, reviews),
+    }
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
     if not size_labels:
@@ -376,9 +393,7 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list
 
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
     """A person with write access, or an allowlisted bot."""
-    return user is not None and (
-        user.login in GITHUB_DIR_BOTS or (user.type == 'User' and github.permission(user.login) in {'write', 'admin'})
-    )
+    return user is not None and (user.login in GITHUB_DIR_BOTS or _maintainer(github, user))
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
@@ -424,6 +439,43 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
         for login, paths in sorted(pushed.items())
         if paths
     ]
+
+
+def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
+    """`Gate: compliance lock`, whose verdict is the locked `compliance_lock.verdict`: this only reads what it needs."""
+    decisions = sorted(
+        (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
+    )
+    return compliance_lock_module.verdict(
+        changed_paths=[
+            path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path
+        ],
+        author=pull.user.login,
+        head_sha=pull.head.sha,
+        decisions=[
+            compliance_lock_module.Decision(
+                reviewer=review.user.login,
+                reviewer_type=review.user.type,
+                state=review.state,
+                commit_id=review.commit_id,
+                submitted_at=review.submitted_at,
+            )
+            for review in decisions
+        ],
+        is_maintainer=lambda login: github.permission(login) in {'write', 'admin'},
+        head_pushes=lambda: [
+            push.timestamp
+            for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref)
+            if push.after == pull.head.sha
+        ],
+        force_pushes=lambda: [
+            event.created_at for event in github.issue_events() if event.event == 'head_ref_force_pushed'
+        ],
+    )
+
+
+def _maintainer(github: ReviewGitHub, user: ReviewUser) -> bool:
+    return user.type == 'User' and github.permission(user.login) in {'write', 'admin'}
 
 
 def douwebot_approval(
@@ -801,7 +853,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
     except (GateError, ValidationError, OSError) as error:
         failed = True
         verdict.failures.append(f'{type(error).__name__}: {error}')
-    for gate in ('douwebot', 'dispositions'):
+    for gate in ('douwebot', 'compliance', 'dispositions'):
         github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
     publish_verdicts(github, group, {'github-dir': verdict}, env, url)
     return int(failed)
@@ -854,6 +906,9 @@ class _PullHead(BaseModel):
 
 
 _PERMISSION = TypeAdapter(_Permission)
+_ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
+
+
 _ISSUE = TypeAdapter(_Issue)
 _COMMIT_PAGES = TypeAdapter(list[list[Commit]])
 _SIZED_FILE_PAGES = TypeAdapter(list[list[_SizedFile]])
@@ -1043,6 +1098,13 @@ class ReviewGhCli(GhCli):
             print(f'No repository permission for @{login}: {error}')
             return 'none'
         return permission.permission
+
+    def issue_events(self) -> list[IssueEvent]:
+        """Read every event of the PR's history, label changes and force pushes included."""
+        pages = _ISSUE_EVENT_PAGES.validate_json(
+            self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100')
+        )
+        return [event for page in pages for event in page]
 
     def size(self, pull: ReviewPullRequest) -> Size:
         """Use the same Git-attribute-aware calculation as PR Bots."""

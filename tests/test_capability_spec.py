@@ -1245,10 +1245,12 @@ def test_spec_provider_names() -> None:
         all_classes.update(
             cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
         )
-    # Left out on purpose: a provider a spec can't configure and a deprecated one.
+    # Left out on purpose: a provider a spec can't configure, a deprecated one, and the one that runs the user's own
+    # Claude Code login, which is for the user's own code rather than a shareable spec.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+    claude_agent = {'ClaudeAgentProvider'} if _package_installed('claude_agent_sdk') else set[str]()
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider', *claude_agent}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')

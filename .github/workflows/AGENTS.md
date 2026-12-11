@@ -298,6 +298,20 @@ A clean OpenCode fallback approval satisfies the same gate as a Claude approval.
 An `engine=opencode-zai` review from before the Coding Plan moved to `glm-5.4` names `glm-5.3-flash` in its attribution.
 The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_ATTRIBUTIONS` in `publish_douwebot_review.py` lists the earlier ones.
 
+`Gate: compliance lock` fails a PR that adds, changes, deletes or renames a file in `LOCKED_PATHS` of
+`.github/scripts/compliance_lock.py`, which lists the module itself, until a maintainer other than its author approves
+its head in a review. The approval counts when GitHub records it on the current head, from a `User` with write access,
+and after GitHub last received that head: after the newest push of it to the PR's branch in the repository activity
+log, and after any force push. The time check exists because GitHub can move an earlier review's `commit_id` to the
+head on a later push. It's the newest push, since a branch can leave a commit and later return to it by a
+fast-forward, which records no force push. The activity log is GitHub's own record, which deleting workflow runs
+doesn't change; commit dates aren't read. A push after the approval needs a new approval, and a head the log shows
+no push of fails closed. The gate runs default-branch code like the others, so a PR can't loosen it for itself.
+The two people are the PR's author and the approver; who pushed to the branch doesn't count. A maintainer's agents
+open and push PRs as that maintainer, so another maintainer approves those, and a maintainer's approval counts on a PR
+someone else opened even after their agents pushed to it. The verdict itself is `verdict` in `compliance_lock.py`, so
+changing it needs the same approval; `review_gates.py` only reads the reviews, pushes and changed files it needs.
+
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.
 The reply's first line that starts with one of these forms answers the finding:
@@ -816,13 +830,15 @@ scheduled run reads the new value without a pull request.
 
 # Code owners review dependency and CI config changes
 
-`.github/CODEOWNERS` owns two scopes:
+`.github/CODEOWNERS` owns three scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the lead maintainers see every ownership change.
+  rest of the directory. `CODEOWNERS` itself is an exception: `@DouweM` and `@adtyavrdhn` own it
+  too, so the lead maintainers see every ownership change. `scripts/compliance_lock.py` is the other.
+- **The compliance-locked files** that `.github/scripts/compliance_lock.py` lists, owned by all four maintainers;
+  `Gate: compliance lock` gates them.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`

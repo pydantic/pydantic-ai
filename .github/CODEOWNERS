@@ -14,6 +14,11 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 # GitHub config: workflows, actions, scripts and everything else under `.github/`
 /.github/                 @dsfaccini
 
+# Compliance-locked files: `.github/scripts/compliance_lock.py` lists them, and `.github/workflows/AGENTS.md` says why.
+/tests/models/test_claude_agent_compliance.py  @DouweM @adtyavrdhn @dsfaccini @mpfaffenberger
+/tests/models/claude_code_fake.py              @DouweM @adtyavrdhn @dsfaccini @mpfaffenberger
+/.github/scripts/compliance_lock.py            @DouweM @adtyavrdhn @dsfaccini @mpfaffenberger
+
 # This file, after `/.github/` because the last matching pattern wins.
 # The lead maintainers review it too, so every ownership change is seen.
 /.github/CODEOWNERS       @DouweM @adtyavrdhn @dsfaccini

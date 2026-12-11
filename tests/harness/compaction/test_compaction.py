@@ -1278,6 +1278,8 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'cerebras_clear_thinking',
         'cerebras_disable_reasoning',
         'citations',
+        'claude_agent_inherit_mcp_servers',
+        'claude_agent_keep_transcripts',
         'decision_boolean_threshold',
         'decision_route_threshold',
         'extra_body',
