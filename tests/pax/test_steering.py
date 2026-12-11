@@ -1115,8 +1115,8 @@ async def test_a_cleared_edit_left_once_idle_brings_back_a_command_draft() -> No
         assert live.buffer.text == '!ls'
 
 
-async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Path) -> None:
-    """Steering the model never read and input still queued are listed when the session closes, not lost silently."""
+async def test_closing_names_the_queued_input_and_turn_end_names_unread_steering(tmp_path: Path) -> None:
+    """Unread steering is reported when the turn ends; input still queued is listed when the session closes."""
     agent = Agent(TestModel())
     started = anyio.Event()
 
@@ -1134,14 +1134,16 @@ async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Pa
         assert shell.steer('also the parser')
         shell.send_input('then the\x1bc lexer\nand tests')
         tasks.cancel_scope.cancel()
+    assert 'Steering the model never read was dropped: also the parser' in transcript.getvalue()
     await shell.close('exit')
     dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
-    assert 'also the parser (steering)' in dropped and 'then the\\x1bc lexer and tests' in dropped
+    assert 'then the\\x1bc lexer and tests' in dropped
+    assert 'also the parser' not in dropped
     assert '\x1b' not in dropped, 'queued text is made inert'
 
 
-async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Path) -> None:
-    """Steering Pax holds until the turn's first request is listed when the turn ends before it; images show as such."""
+async def test_turn_end_names_steering_sent_before_the_first_request(tmp_path: Path) -> None:
+    """Steering Pax holds until the turn's first request is reported when the turn ends before it; images show as such."""
     reached = anyio.Event()
 
     async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1157,31 +1159,47 @@ async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Pa
         assert shell.steer('early')
         assert shell.session.steer('', images=[BinaryContent(b'png', media_type='image/png')])
         tasks.cancel_scope.cancel()
+    assert 'Steering the model never read was dropped: early, [image]' in transcript.getvalue()
     await shell.close('exit')
-    dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
-    assert 'early (steering)' in dropped and '[image] (steering)' in dropped
+    assert 'Input that never ran is dropped:' not in transcript.getvalue()
 
 
-@pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])
-async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path, switch: str) -> None:
+async def test_unread_steering_notice_is_capped_and_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many unread steering messages are capped on one line, and a failing console does not break turn teardown."""
+    reached = anyio.Event()
+
+    async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
+        reached.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
     transcript = StringIO()
-    shell = _headless_shell(Agent(TestModel()), tmp_path, transcript)
-    await shell.session.prompt('hi')
-    saved = shell.session.conversation_id
-    if switch == 'resume':
-        await shell.session.clear()
-    shell.session.unread_steering = ['stale']
-    if switch == 'clear':
-        await shell.session.clear()
-    elif switch == 'fork':
-        await shell.session.fork()
-    elif switch == 'turn':
-        await shell.session.prompt('again')
-    else:
-        await shell.session.resume(saved)
-    assert shell.session.unread_steering == []
+    shell = _headless_shell(Agent(TestModel(), capabilities=[ProcessHistory(hold)]), tmp_path, transcript, width=1000)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        for n in range(25):
+            assert shell.session.steer(f'msg {n}')
+        tasks.cancel_scope.cancel()
+    output = transcript.getvalue()
+    assert 'Steering the model never read was dropped: msg 0' in output
+    assert 'msg 19 (+5 more)' in output
+    assert 'msg 20' not in output
+
+    def unencodable(*args: object, **kwargs: object) -> None:
+        raise UnicodeEncodeError('ascii', 'caf\u00e9', 3, 4, 'ordinal not in range')
+
+    monkeypatch.setattr(shell.console, 'print', unencodable)
+    reached = anyio.Event()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start again')
+        await reached.wait()
+        assert shell.session.steer('caf\u00e9')
+        tasks.cancel_scope.cancel()
+    assert not shell.session.running
     await shell.close('exit')
-    assert 'stale' not in transcript.getvalue()
 
 
 async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:
@@ -1190,3 +1208,31 @@ async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:
     await shell.session.prompt('start')
     await shell.close('exit')
     assert 'dropped' not in transcript.getvalue()
+
+
+async def test_unread_steering_is_reported_when_turn_ends_even_when_next_turn_runs(tmp_path: Path) -> None:
+    """Unread steering is reported at turn end, so a queued prompt starting the next turn cannot silence it."""
+    agent = Agent(TestModel())
+    started = anyio.Event()
+
+    @agent.tool_plain
+    async def wait_for_input() -> str:
+        started.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = StringIO()
+    shell = _headless_shell(agent, tmp_path, transcript, width=200)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await started.wait()
+        assert shell.steer('also the\x1bc parser\nand tests')
+        tasks.cancel_scope.cancel()
+    # Reported immediately when the turn ends, before any follow-up turn or /exit.
+    notice = transcript.getvalue()
+    assert 'Steering the model never read was dropped: also the\\x1bc parser and tests' in notice
+    assert '\x1b' not in notice
+    # A follow-up turn runs without silencing or repeating the previous turn's notice.
+    await shell.session.prompt('next turn')
+    await shell.close('exit')
+    assert transcript.getvalue().count('also the\\x1bc parser and tests') == 1

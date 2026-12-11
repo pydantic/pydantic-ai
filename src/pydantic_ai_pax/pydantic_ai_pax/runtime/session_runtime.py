@@ -1173,19 +1173,34 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.tasks.join()
         self.process.live.add(self)
 
-    async def close(self, reason: SessionEndReason) -> None:
-        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
-        dropped = [
-            *((text, ' (steering)') for text in self.session.unread_steering),
-            *((entry.text, '') for entry in self._queued_prompts()),
-        ]
+    def _dropped_console(self) -> tuple[Console, str]:
+        """Console to warn about dropped input on, and a session suffix when printing to another session's console."""
         shown = self.process.live.shown_console
         out = self.console if self.terminal is not None or shown is None else shown
         where = '' if out is self.console else f' in session {self.session.conversation_id}'
+        return out, where
+
+    def _report_unread_steering(self, unread: Sequence[str]) -> None:
+        """Print a one-line notice for steering the model never read when a turn ends."""
+        out, where = self._dropped_console()
+        shown = ', '.join(_preview(text) for text in unread[:_DROPPED_SHOWN])
+        extra = f' (+{len(unread) - _DROPPED_SHOWN} more)' if len(unread) > _DROPPED_SHOWN else ''
+        with suppress(UnicodeError, OSError):
+            out.print(
+                f'Steering the model never read{where} was dropped: {shown}{extra}',
+                style=theme.color(theme.WARNING),
+                markup=False,
+                highlight=False,
+            )
+
+    async def close(self, reason: SessionEndReason) -> None:
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        dropped = [entry.text for entry in self._queued_prompts()]
+        out, where = self._dropped_console()
         if dropped:
             lines = [
                 f'Input that never ran{where} is dropped:',
-                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
+                *(f'  {_preview(text)}' for text in dropped[:_DROPPED_SHOWN]),
             ]
             if len(dropped) > _DROPPED_SHOWN:
                 lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
@@ -1300,6 +1315,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
+        self.session.on_unread_steering = self._report_unread_steering
         self.session.on_usage_changed = self.refresh_cost
         self.refresh_cost()
         plan_database = (

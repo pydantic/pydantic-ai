@@ -45,6 +45,7 @@ from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_permissions import COMMAND, removing_agent
 from tests.pax.test_plugin_flag import PROBE
@@ -969,9 +970,9 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             # A browser session logs to /dev/null, so the input it drops is named on the launching console.
             assert here.session_id is not None
             hidden = cast(SessionRuntime[None, str], live.runtime(here.session_id))
-            hidden.session.unread_steering = ['left in the browser']
+            hidden._inbox._entries.append(QueuedPrompt('left in the browser'))  # pyright: ignore[reportPrivateUsage]
             await live.close(here.id)
-            assert f'in session {here.session_id} is dropped:\n  left in the browser (steering)' in output.getvalue()
+            assert f'in session {here.session_id} is dropped:\n  left in the browser' in output.getvalue()
             found = re.search(r'Web UI running at (http://[^/\s]+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: 'secret'}) as client:

@@ -1225,8 +1225,6 @@ class Session(Generic[DepsT, OutputT]):
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
-        self.unread_steering: list[str] = []
-        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, str]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
@@ -1238,6 +1236,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
         """Told when a guarded plugin capability rejected its configuration, before the failed turn's error propagates."""
+        self.on_unread_steering: Callable[[Sequence[str]], None] | None = None
+        """Told the steering a turn's model never read when the turn ends with any left."""
 
     @property
     def running(self) -> bool:
@@ -1349,7 +1349,6 @@ class Session(Generic[DepsT, OutputT]):
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
-            self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -1409,7 +1408,6 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = saved
             self._messages = copied
             self._auxiliary_usage.clear()
-            self.unread_steering = []
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1641,7 +1639,6 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
-            self.unread_steering = []
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -2158,13 +2155,17 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._accepting_steering = False
-                self.unread_steering = self._unread_steering()
+                self._report_unread_steering()
                 self._run_context = self._last_context = None
                 self._pending_steering.clear()
                 self._running = False
                 await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    def _report_unread_steering(self) -> None:
+        if (unread := self._unread_steering()) and self.on_unread_steering is not None:
+            self.on_unread_steering(unread)
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
