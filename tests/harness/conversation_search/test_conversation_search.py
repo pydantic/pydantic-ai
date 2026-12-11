@@ -930,10 +930,10 @@ class TestConversationSearch:
         toolset = ConversationSearch(source, scope='conversation', search_when=search_when).get_toolset()
         assert isinstance(toolset, FunctionToolset)
         description = toolset.tools['search_conversation_history'].description or ''
-        assert ('Before acting, for what earlier work taught you' in description) == (search_when == 'always')
         assert ('The information is still in the current conversation context' in description) == (
             search_when == 'when_needed'
         )
+        assert 'The conversation summary or a compaction receipt lacks a detail you need' in description
 
     def test_toolset_rejects_unknown_search_when(self) -> None:
         source = SnapshotHistorySource(InMemoryStepStore())

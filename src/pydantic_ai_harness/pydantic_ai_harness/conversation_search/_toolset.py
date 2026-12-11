@@ -65,28 +65,25 @@ When the conversation is compacted, older messages are replaced by a summary in 
 the active context, but the persisted step history keeps the originals. Use this \
 tool to find specific details the live context no longer carries.
 
-Past runs hold what was asked of the agent, its tool calls and their results, \
+Past runs can hold what was asked of the agent, its tool calls and their results, \
 its final answers, and any feedback it received.
 
 """
 
-_DESCRIPTION_WHEN = """\
+_IN_CONTEXT_BULLET = '- The information is still in the current conversation context\n'
+
+_DESCRIPTION_WHEN = (
+    """\
 When to use:
 - You need to recall exact details from earlier in the conversation
 - The conversation summary or a compaction receipt lacks a detail you need
 - You need specific code, file paths, or decisions from a past run
 
 When NOT to use:
-- The information is still in the current conversation context
-- You need external or real-time information (use web tools instead)"""
-
-_DESCRIPTION_WHEN_ALWAYS = """\
-When to use:
-- Before acting, for what earlier work taught you
-- You need specific code, file paths, or decisions from a past run
-
-When NOT to use:
-- You need external or real-time information (use web tools instead)"""
+"""
+    + _IN_CONTEXT_BULLET
+    + '- You need external or real-time information (use web tools instead)'
+)
 
 SEARCH_HISTORY_DESCRIPTION = (
     _DESCRIPTION_INTRO
@@ -447,7 +444,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         self._scope: SearchScope = scope
         description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
         if search_when == 'always':
-            description = description.replace(_DESCRIPTION_WHEN, _DESCRIPTION_WHEN_ALWAYS)
+            description = description.replace(_IN_CONTEXT_BULLET, '')
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(

@@ -171,12 +171,10 @@ A source counts as searchable when it has a `search` method, even if it also imp
 
 The instruction `ConversationSearch` adds follows `search_when`:
 
-- `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.
+- `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with. This can start a search on a task that looks fully specified.
 - `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
 
-Both lines change what the model is told relative to earlier releases: `'when_needed'` now also asks it to check for relevant history on tasks that look fully specified, so expect more searches per task than a prompt that only mentions missing details.
-
-For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting. [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off: the `'always'` line costs more per task. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
+For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting; [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
 
 ```python {run_agent="agent"}
 from pydantic_ai import Agent
@@ -199,14 +197,15 @@ agent = Agent(
     'test',
     capabilities=[
         StepPersistence(store=store),
-        ConversationSearch(SnapshotHistorySource(store), scope='conversation', add_instructions=False),
+        ConversationSearch(
+            SnapshotHistorySource(store), scope='conversation', add_instructions=False, search_when='always'
+        ),
         ModelInstructions({'gpt-*': always, '*haiku*': always, '*': when_needed}),
     ],
 )
 ```
 
-
-The tool description is the same for every model and keeps the `'when_needed'` guidance, including "When NOT to use: the information is still in the current conversation context". For the models that get the `always` line, that bullet and the line disagree, and the line is the more specific signal. To give every model the `'always'` description instead, pass `search_when='always'` too; the `'*'` models then get a description that says "Before acting" next to their `when_needed` line.
+`search_when='always'` here gives every model a tool description that fits either line.
 
 ## Scope
 
