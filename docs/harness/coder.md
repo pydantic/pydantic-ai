@@ -443,7 +443,7 @@ the model should plan around its budget.
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain next to `Coder`:
+To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers every unscoped one, so a chain listed after it never runs:
 
 ```python
 from pydantic_ai import Agent
@@ -461,7 +461,6 @@ agent = Agent(
     '{{ anthropic:large }}',
     capabilities=[
         LocalWorkspace('.'),
-        Coder(),
         CompactionThreshold(fraction=0.85),
         FallbackCompaction(
             fallback_chain=[
@@ -470,6 +469,7 @@ agent = Agent(
             ],
             fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded, UnexpectedModelBehavior),
         ),
+        Coder(),
     ],
 )
 ```

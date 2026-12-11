@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-from collections.abc import Coroutine, Sequence
+from collections.abc import AsyncIterator, Coroutine, Sequence
 from pathlib import Path
 
 import pytest
@@ -19,10 +19,17 @@ from pydantic_ai.capabilities import (
     ProcessHistory,
     WrapperCapability,
 )
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.compaction import FallbackCompaction, RelevanceCompaction, SlidingWindowCompaction
-from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.commands import Commands
@@ -36,6 +43,7 @@ from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu
 from tests.pax.cli_runner import CliRunner
+from tests.pax.test_app_edges import inputs
 
 CURATED = {
     'coder',
@@ -577,3 +585,68 @@ def test_capability_saved_from_the_old_catalog_still_loads(tmp_path: Path) -> No
     assert store.plugins() == []
     assert plugins.entries() == []
     assert plugins.capabilities() == []
+
+
+class _ReportUsage(AbstractCapability[None]):
+    """Stand in for the provider: each response reports the next input size in `tokens`."""
+
+    def __init__(self, tokens: list[int]) -> None:
+        self.tokens = tokens
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        response.usage = RequestUsage(input_tokens=self.tokens.pop(0) if self.tokens else 0)
+        return response
+
+
+class _RecordCompactions(AbstractCapability[None]):
+    def __init__(self) -> None:
+        self.handlers: list[str] = []
+
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
+        self.handlers.extend(compaction.handler for compaction in result.compactions)
+        return result
+
+
+async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The chain is listed before `coder`, whose `ClearToolResults` answers every compaction request it sees first.
+
+    The first handler to answer a compaction request wins, so with `coder` first the summarizer never ran.
+    """
+    usage = [10_000] * 8 + [72_000, 78_000, 84_000, 88_000, 92_000, 96_000, 97_000, 98_000]
+    requests = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal requests
+        requests += 1
+        if requests > len(usage):
+            yield 'done'
+        else:
+            yield {0: DeltaToolCall(name='list_files', json_args='{}')}
+
+    model = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('Summary.')]),
+        stream_function=stream,
+        profile=ModelProfile(context_window=100_000),
+    )
+    recorded = _RecordCompactions()
+    defaults = {plugin.id: plugin for plugin in DEFAULT_PLUGINS}
+    compaction = defaults['compaction'].model_copy(update={'settings': {'protected_tokens': 0}})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    inputs(monkeypatch, ['go', '/exit'])
+    await chat(
+        Agent(model),
+        deps=None,
+        plugins=[_ReportUsage(list(usage)), recorded],
+        console=Console(file=io.StringIO(), width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[
+            compaction if plugin.id == 'compaction' else plugin
+            for plugin in DEFAULT_PLUGINS
+            if plugin.id in defaults and plugin.id in ('coder', 'compaction')
+        ],
+    )
+    assert 'summarizing' in recorded.handlers
