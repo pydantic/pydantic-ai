@@ -1095,3 +1095,33 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+### Dealport {#dealport-tools}
+
+[Dealport](https://dealport.com) ([source](https://github.com/Dealport-HQ/dealport), [AI bootstrap](https://app.dealport.com/llms.txt)) exposes cited Records across 28M+ US private companies, 160M+ 50-state property parcels, commercial buildings, and human principals as a 47-tool Streamable HTTP MCP server (`https://app.dealport.com/api/mcp`, Official MCP Registry `com.dealport/dealport`) and a zero-dependency Python SDK (`dealport`).
+
+Connect over Streamable HTTP with [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and [`StreamableHttpTransport`](https://gofastmcp.com/clients/transports), or install `dealport` from [`Dealport-HQ/dealport`](https://github.com/Dealport-HQ/dealport) and pass typed functions from `dealport.tools.as_callables` to [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset]:
+
+```python {test="skip" lint="skip"}
+import os
+
+from dealport import Dealport
+from dealport.tools import as_callables
+from fastmcp.client.transports import StreamableHttpTransport
+
+from pydantic_ai import Agent, FunctionToolset
+from pydantic_ai.mcp import MCPToolset
+
+mcp_toolset = MCPToolset(
+    StreamableHttpTransport(
+        'https://app.dealport.com/api/mcp',
+        headers={'Authorization': f'Bearer {os.environ["DP_API_KEY"]}'},
+    )
+)
+
+dp = Dealport()  # reads DP_API_KEY or ~/.config/dealport/credentials.json
+readonly_toolset = FunctionToolset(tools=as_callables(dp, include_paid=False))
+
+agent = Agent('{{ openai:medium }}', toolsets=[readonly_toolset])
+```
+
+Set `DP_API_KEY` from <https://app.dealport.com/connect?tab=keys> (new accounts include a `$5.00` starting USD balance on pay-as-you-go rates). Passing `include_paid=False` restricts `as_callables` to `$0.00` market sizing (`preview_companies`, `preview_market_records`), CSV matching, and Project annotation tools; pass `include_paid=True` when the agent is authorized to open Records (`$0.01`), look up 50-state parcels (`$0.03`), run Playbook checks (`$0.05`), or resolve verified human owner and LLC principal contacts (`$0.09` on hit, `$0.00` on miss).
