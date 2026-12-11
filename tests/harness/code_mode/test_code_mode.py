@@ -3649,14 +3649,14 @@ class TestCodeMode:
         direct, nested = seen
         assert nested == snapshot(
             [
-                ['first'],
+                'first',
                 '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
                 [
                     TextContent(content='<capability_content>'),
                     TextContent(content='page text'),
                     TextContent(content='</capability_content>'),
                 ],
-                ['second'],
+                'second',
             ]
         )
         assert nested[1:3] == direct

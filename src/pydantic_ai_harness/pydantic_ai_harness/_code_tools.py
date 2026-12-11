@@ -249,14 +249,18 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     return NestedCallOutcome(content=result, tool_kind=tool_kind)
 
 
-def content_list(content: str | Sequence[UserContent]) -> list[UserContent]:
-    """`ToolReturn.content` as a list, keeping the capability each tool behind a `ToolBridge` call came from."""
+def segment_content(content: str | Sequence[UserContent]) -> str | list[UserContent]:
+    """`ToolReturn.content` in the shape the tool returned it, as a direct call keeps it.
+
+    A `str` stays one, as on a direct call, and a sequence becomes a list. Content a `ToolBridge` call returned keeps
+    the capability each tool behind it came from.
+    """
     if not isinstance(content, NestedCallContent):
-        return [content] if isinstance(content, str) else list(content)
+        return content if isinstance(content, str) else list(content)
     if not content.matches_segments():
         # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
         return content
-    return NestedCallContent([(capability_id, content_list(each)) for capability_id, each in content.segments])
+    return NestedCallContent([(capability_id, segment_content(each)) for capability_id, each in content.segments])
 
 
 def record_nested_call(
@@ -265,7 +269,7 @@ def record_nested_call(
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, tuple[str | None, list[UserContent]]],
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
@@ -297,7 +301,7 @@ def record_nested_call(
     )
     # Like core, empty content sends the model nothing.
     if outcome.user_content:
-        user_content[tool_call_id] = (outcome.capability_id, content_list(outcome.user_content))
+        user_content[tool_call_id] = (outcome.capability_id, segment_content(outcome.user_content))
 
 
 def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:

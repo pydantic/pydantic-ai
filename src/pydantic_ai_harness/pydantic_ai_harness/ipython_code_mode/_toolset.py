@@ -128,8 +128,8 @@ class _Cell:
     call_count: int = 0
     calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
-    user_content: dict[str, tuple[str | None, list[UserContent]]] = field(
-        default_factory=dict[str, tuple[str | None, list[UserContent]]]
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
+        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
     )
     usage_limit_exceeded: UsageLimitExceeded | None = None
 

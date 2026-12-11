@@ -96,11 +96,6 @@ _WRAPS: dict[Route, Callable[[str, ToolArgs, AgentInfo], ToolCall]] = {
 """How a route that dispatches calls itself makes one, given what the model is offered."""
 
 
-_PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
-_CONTENT = (
-    f"{_PULL}14327: a nested call's `str` `ToolReturn.content` is stored as a one-item list, which the model sees the "
-    'same, framed and attributed alike (`_code_tools.py`, `content_list`)'
-)
 _ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
 _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
@@ -108,8 +103,6 @@ _BACKGROUND_NAME = (
 )
 
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
-    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
