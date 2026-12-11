@@ -135,6 +135,8 @@ _GPT_5_PRO_EFFORTS: frozenset[OpenAIReasoningEffort] = frozenset(('medium', 'hig
 
 _GPT_6_2_MODEL_PREFIXES = ('gpt-6.2-sol', 'gpt-6.2-astra')
 
+_GPT_6_3_MODEL_PREFIXES = ('gpt-6.3-astra',)
+
 _GPT_6_MODEL_PREFIXES = (
     'gpt-6-astra',
     'gpt-6-sol',
@@ -142,6 +144,7 @@ _GPT_6_MODEL_PREFIXES = (
     'gpt-6.1-sol',
     'gpt-6.1-terra',
     *_GPT_6_2_MODEL_PREFIXES,
+    *_GPT_6_3_MODEL_PREFIXES,
 )
 
 _GPT_6_ALWAYS_ON_REASONING = _ReasoningSupport(
@@ -152,6 +155,15 @@ _GPT_6_ALWAYS_ON_REASONING = _ReasoningSupport(
     efforts=frozenset(('low', 'medium', 'high', 'xhigh', 'max')),
 )
 """The GPT-6 models that always reason, at efforts `low` through `max`: they reject `effort='none'` and `'minimal'`."""
+
+_GPT_6_3_ASTRA_REASONING = _ReasoningSupport(
+    enabled_by_default=True,
+    can_be_disabled=False,
+    supports_mode=False,
+    supports_context=True,
+    efforts=frozenset(('low', 'medium', 'high', 'xhigh', 'max')),
+)
+"""GPT-6.3 Astra reasons like GPT-6.2 Astra but rejects `reasoning.mode` (live-verified 2026-12-11)."""
 
 _REASONING_SUPPORT_BY_PREFIX: dict[str, _ReasoningSupport] = {
     # GPT-6 Astra reasons by default and does not accept `effort='none'` (its guide migrates
@@ -165,6 +177,9 @@ _REASONING_SUPPORT_BY_PREFIX: dict[str, _ReasoningSupport] = {
     # https://developers.openai.com/api/docs/guides/latest-model
     'gpt-6.2-sol': _GPT_6_ALWAYS_ON_REASONING,
     'gpt-6.2-astra': _GPT_6_ALWAYS_ON_REASONING,
+    # GPT-6.3 Astra drops `reasoning.mode` ("doesn't support Pro mode"); the rest follows GPT-6.2 Astra.
+    # https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra
+    'gpt-6.3-astra': _GPT_6_3_ASTRA_REASONING,
     # GPT-6.1 Terra, GPT-6 Sol and Luna retain GPT-5.6's default medium reasoning and accept `effort='none'`.
     # https://developers.openai.com/api/docs/guides/latest-model
     'gpt-6.1-terra': _ReasoningSupport(
@@ -482,7 +497,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     included, with reasoning on, before anything is sent: the API rejects the combination with a 400 pointing at
     `/v1/responses` or `reasoning_effort='none'`. `OpenAIProvider` enables it for the GPT-5.4, GPT-5.6 and GPT-6
     families (verified live on gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.6, gpt-5.6-sol, gpt-5.6-luna,
-    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol and gpt-6.2-astra).
+    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol, gpt-6.2-astra and gpt-6.3-astra).
     GPT-5.4 reasons only when asked, so its tool requests are rejected only with reasoning turned on.
     `openai_model_profile` leaves it off, because the restriction is unverified on the OpenAI-compatible endpoints
     that share that profile.
@@ -636,7 +651,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
-    Set by `OpenAIProvider` and `AzureProvider` for `gpt-6.2-sol` and `gpt-6.2-astra` (on Azure, matched against the
+    Set by `OpenAIProvider` (also for `gpt-6.3-astra`) and `AzureProvider` for `gpt-6.2-sol` and `gpt-6.2-astra` (on Azure, matched against the
     deployment name), which put the top-level `instructions` after
     `input` and bill them at the uncached rate on every request:
     https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works.
