@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._json_string_args import decode_json_string_args, record_repaired_args
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -725,22 +726,23 @@ class ToolManager(Generic[AgentDepsT]):
         Returns:
             The validated arguments as a dictionary.
 
+        Arguments that fail validation are validated again with the JSON strings in them decoded where the schema
+        expects an object or array, as some models send them, and the decoded arguments are kept if they pass. They
+        are written back to `call` when they are the model's own arguments.
+
         Raises:
             ValidationError: If argument validation fails.
             ModelRetry: If argument validation fails with a retry request.
             _ValidationDeferral: If the custom validator requested approval or deferred the call.
         """
         raw_args = args_override if args_override is not None else call.args
-        pyd_allow_partial = 'trailing-strings' if allow_partial else 'off'
-        validator = tool.args_validator
-        if isinstance(raw_args, str):
-            args_dict = validator.validate_json(
-                raw_args or '{}', allow_partial=pyd_allow_partial, context=ctx.validation_context
-            )
-        else:
-            args_dict = validator.validate_python(
-                _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
-            )
+        try:
+            args_dict = self._validate_raw_args(tool, ctx, raw_args, allow_partial=allow_partial)
+        except ValidationError as error:
+            # Partial arguments are still streaming in, so a string in them may not be complete JSON yet.
+            if allow_partial or not raw_args:
+                raise
+            args_dict = self._validate_decoded_args(call, tool, ctx, raw_args, error)
 
         if tool.args_validator_func is not None:
             try:
@@ -754,6 +756,49 @@ class ToolManager(Generic[AgentDepsT]):
                 raise _ValidationDeferral(e, args_dict) from e
 
         return args_dict
+
+    def _validate_decoded_args(
+        self,
+        call: ToolCallPart,
+        tool: ToolsetTool[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        raw_args: str | dict[str, Any],
+        error: ValidationError,
+    ) -> dict[str, Any]:
+        """Validate *raw_args* again with their JSON-string objects and arrays decoded, or raise *error* if that fails.
+
+        The decoded arguments are written back to `call` when *raw_args* are the model's own arguments.
+        """
+        decoded = decode_json_string_args(raw_args, tool.tool_def.parameters_json_schema)
+        if decoded is None:
+            raise error
+        try:
+            args_dict = self._validate_raw_args(tool, ctx, decoded, allow_partial=False)
+        except ValidationError:
+            raise error from None
+        # Each stage gets its own copy of the arguments, so equal content, not identity, says they're the model's.
+        if call.args is not None and raw_args == call.args:
+            record_repaired_args(call, original=call.args, repaired=decoded)
+        return args_dict
+
+    @staticmethod
+    def _validate_raw_args(
+        tool: ToolsetTool[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        raw_args: str | dict[str, Any] | None,
+        *,
+        allow_partial: bool,
+    ) -> dict[str, Any]:
+        """Validate *raw_args*, a JSON string or a dictionary, against the tool's arguments validator."""
+        pyd_allow_partial = 'trailing-strings' if allow_partial else 'off'
+        validator = tool.args_validator
+        if isinstance(raw_args, str):
+            return validator.validate_json(
+                raw_args or '{}', allow_partial=pyd_allow_partial, context=ctx.validation_context
+            )
+        return validator.validate_python(
+            _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
+        )
 
     async def _run_validate_hooks(
         self,
