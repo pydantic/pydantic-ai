@@ -1419,6 +1419,11 @@ class GoogleModel(Model[Client]):
         grounding_metadata = candidate.grounding_metadata if candidate else None
         web_search_queries, returned_web_source = _grounding_searches(response)
         billed_per_prompt = self.profile.get('google_web_search_billed_per_prompt', False)
+        # A Gemini 3 response that searches and then calls a function carries `web_search` tool-call parts but no
+        # grounding metadata (https://github.com/pydantic/pydantic-ai/issues/15148, live on `gemini-3.8-flash`).
+        # Per-prompt billing (Gemini 2.5 and older) is excluded: it charges only when a web source came back, which
+        # these parts can't show, and `GoogleModel` doesn't send those models `include_server_side_tool_invocations`,
+        # without which live `gemini-2.5-flash` returned none (2026-12-11). See `_set_web_search_usage` for pricing.
         if grounding_metadata is None and not billed_per_prompt:
             web_search_queries = _tool_call_search_queries(response)
         _set_web_search_usage(usage, web_search_queries, returned_web_source, billed_per_prompt=billed_per_prompt)
@@ -1841,6 +1846,7 @@ class GeminiStreamedResponse(StreamedResponse):
                     yield event
             for event in self._map_trailing_grounding():
                 yield event
+            # Same fallback and exclusion as in `GoogleModel._process_response`.
             if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
                 _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
         except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
