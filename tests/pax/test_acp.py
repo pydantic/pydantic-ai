@@ -24,6 +24,7 @@ from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import SignInCancelled
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -290,7 +291,12 @@ def test_login_signs_in_and_exits(
     'answer, error',
     [
         pytest.param('', 'Sign-in cancelled.', id='picker-dismissed'),
-        pytest.param('GitHub Copilot sign-in cancelled.', 'GitHub Copilot sign-in cancelled.', id='prompt-cancelled'),
+        pytest.param(
+            SignInCancelled('GitHub Copilot sign-in cancelled.'),
+            'GitHub Copilot sign-in cancelled.',
+            id='prompt-cancelled',
+        ),
+        pytest.param(SignInCancelled('Sign-in stopped. Run /login to try again.'), 'Sign-in stopped.', id='reworded'),
     ],
 )
 def test_a_cancelled_login_exits_1(
@@ -305,6 +311,21 @@ def test_a_cancelled_login_exits_1(
     result = run_cli('acp', '--login')
     assert (result.returncode, result.stdout) == (1, '')
     assert error in result.stderr
+
+
+def test_a_plain_login_message_ending_in_cancelled_exits_0(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exit status comes from `SignInCancelled`, not message wording."""
+
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        return 'Signed in; previous session cancelled.'
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    result = run_cli('acp', '--login')
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (
+        0,
+        'Signed in; previous session cancelled.',
+        '',
+    )
 
 
 def test_a_login_pax_cannot_run_exits_1(run_cli: CliRunner) -> None:
@@ -609,6 +630,42 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
     }
 
 
+async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session's skills come from its folder and its repository's root, never the launch folder's repository."""
+    for name in ('launch', 'opened'):
+        repository = tmp_path / name
+        (repository / '.git').mkdir(parents=True)
+        skill = repository / '.agents' / 'skills' / f'{name}-skill'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text(f'---\ndescription: From {name}.\n---\n\nDo it.\n')
+        (repository / 'sub').mkdir()
+    monkeypatch.chdir(tmp_path / 'launch' / 'sub')
+    listed: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            listed.append(answer)
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='list_skills', json_args='{}', tool_call_id='c-skills')}
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(
+        workspace=tmp_path / 'launch' / 'sub',
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path / 'opened' / 'sub'), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('skills?')])
+
+    [answer] = listed
+    assert 'opened-skill' in answer
+    assert 'launch-skill' not in answer
+
+
 async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
     """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
     claude = Path.home() / '.claude' / 'CLAUDE.md'
@@ -694,3 +751,11 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     re_enabled_instructions = await prompt_acp(store)
     assert 'Global ACP rule.' in re_enabled_instructions
     assert 'Untrusted repo rule.' not in re_enabled_instructions
+
+
+async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:
+    """The SDK passes defaults rather than `None` over the wire, so the adapter is initialized directly."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
+    assert not response.auth_methods
