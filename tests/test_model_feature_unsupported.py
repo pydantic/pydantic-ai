@@ -1,8 +1,9 @@
 """A model whose profile can't do what a request asks raises `ModelFeatureUnsupportedError` before sending it.
 
-These are offline tests with `FunctionModel`, plus an `OpenAIChatModel` on a mock client for a forced `tool_choice`,
-rather than recorded requests: the check refuses the request before anything is sent, so there's no request to record,
-and what they pin is which model the fallback moves to and that the incapable one is never called.
+These are offline tests rather than recorded requests: the check refuses the request before anything is sent, so
+there's no request to record, and what they pin is which model the fallback moves to and that the incapable one is never
+called. Besides `FunctionModel`, they use an `OpenAIChatModel` on a mock client for a forced `tool_choice`, and real
+provider models whose providers point at `LOCAL_BASE_URL`, so a request that got past the check couldn't leave the machine.
 """
 
 from __future__ import annotations
@@ -83,7 +84,7 @@ needs_cohere = pytest.mark.skipif(not cohere_available(), reason='cohere not ins
 needs_mistral = pytest.mark.skipif(not mistral_available(), reason='mistral not installed')
 needs_bedrock = pytest.mark.skipif(not bedrock_available(), reason='boto3 not installed')
 
-# The forced `tool_choice` case sends to a mock OpenAI client, which never reaches the network.
+# The models these tests build send to a mock client or to `LOCAL_BASE_URL`, so none can reach the network.
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
 
 
@@ -403,11 +404,12 @@ def _assert_skipped_openai_for_video(result: AgentRunResult[str], seen: list[Mod
 
 
 VIDEO_URL = 'http://localhost/video.mp4'
+LOCAL_BASE_URL = 'http://localhost/v1'
 
 
 def _chat_model() -> OpenAIChatModel:
     # The mapping rejects a `VideoUrl` before any request is made, so this client is never used.
-    return OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test', base_url='http://localhost/v1'))
+    return OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test', base_url=LOCAL_BASE_URL))
 
 
 @needs_openai
@@ -469,7 +471,7 @@ async def test_file_input_feature(
     feature: str,
 ):
     """Cohere takes no files, so each kind of file input reaches its `.feature` through `agent.run`."""
-    model = CohereModel('command-r7b-12-2024', provider=CohereProvider(api_key='test'))
+    model = CohereModel('command-r7b-12-2024', provider=CohereProvider(api_key='test', base_url=LOCAL_BASE_URL))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', item])
     assert exc_info.value.feature == feature
@@ -494,7 +496,7 @@ async def test_anthropic_file_input_feature(
     feature: str,
 ):
     """Each kind of file input Anthropic can't take reaches its `.feature` through `agent.run`, before any request."""
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', item])
     assert exc_info.value.feature == feature
@@ -503,20 +505,23 @@ async def test_anthropic_file_input_feature(
 @needs_mistral
 async def test_mistral_document_url_file_input_feature():
     """Mistral takes only text-like and PDF documents, so a `.docx` reaches `.feature` through `agent.run`, before any request."""
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test'))
+    model = MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test', base_url=LOCAL_BASE_URL))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', DocumentUrl(url='https://example.com/report.docx')])
     assert exc_info.value.feature == 'document_input'
 
 
 @needs_bedrock
-async def test_bedrock_tool_return_audio_url_is_a_feature_error(bedrock_provider: BedrockProvider):
+async def test_bedrock_tool_return_audio_url_is_a_feature_error():
     """An `AudioUrl` in a tool return raises `ModelFeatureUnsupportedError`, which fallbacks move past.
 
     Unit test: an agent run's `prepare_messages` swaps tool-return files the profile can't read for a note, but a
     direct `Model.request` doesn't, and it raises before any request is sent, so there is nothing to record.
     """
-    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    provider = BedrockProvider(
+        region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test', base_url=LOCAL_BASE_URL
+    )
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=provider)
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Play it.')]),
         ModelResponse(parts=[ToolCallPart(tool_name='get_audio', args={}, tool_call_id='tool-1')]),
