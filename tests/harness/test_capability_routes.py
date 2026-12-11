@@ -97,7 +97,10 @@ _WRAPS: dict[Route, Callable[[str, ToolArgs, AgentInfo], ToolCall]] = {
 
 
 _PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
-_CONTENT = f"{_PULL}14327: a nested call's `ToolReturn.content` is attributed to the route's own tool"
+_CONTENT = (
+    f"{_PULL}14327: a nested call's `str` `ToolReturn.content` is stored as a one-item list, which the model sees the "
+    'same, framed and attributed alike (`_code_tools.py`, `content_list`)'
+)
 _ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
 _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
