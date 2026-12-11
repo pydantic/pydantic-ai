@@ -1,6 +1,6 @@
 # UI Adapters
 
-Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md` and `tests/ui_roundtrip/`.
+Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_ui_web.py` and `test_ui_tool_visibility.py` in `tests/`.
 
 Other guides own the neighbouring code. Read the one that matches the change:
 
@@ -22,7 +22,7 @@ The area is also a trust boundary. Everything in the request is under the client
 ## How it's built
 
 - **Request in.** `UIAdapter.from_request()` checks the content type, then `build_run_input()` validates the body into the protocol's run input. The abstract `load_messages()`, and the properties `messages`, `toolset`, `state`, `conversation_id` and `deferred_tool_results`, translate it. `MessagesBuilder` merges the resulting parts into `ModelRequest`s and `ModelResponse`s.
-- **Run.** `run_stream_native()` settles the history (`_run_message_history()`), checks the client's approvals and results, adds its private capabilities (system prompt reinjection, default tool visibility) and calls `Agent.run_stream_events()`. `run_stream()` also transforms the events. `dispatch_request()` is `from_request()` plus `run_stream()` plus `streaming_response()`, and answers 404, 415, 422 and 500 before streaming starts.
+- **Run.** `run_stream_native()` settles the history (`_run_message_history()`), checks the client's approvals and results, adds its private capabilities (system prompt reinjection, default tool visibility) and calls `Agent.run_stream_events()`. `run_stream()` also transforms the events. `dispatch_request()` is `from_request()` plus `run_stream()` plus `streaming_response()`, and before streaming starts it answers 404 (conversation not found), 415, 422, and 500 when the `conversation_store` fails to load.
 - **Who holds the history.** With `manage_message_history='client'` (the default) the client's messages are the conversation. With `'server'`, or with a `conversation_store`, the stored history is, and `_take_new_turn()` takes only the client's new turn. The docs recommend the server (#16827).
 - **Events out.** `UIEventStream.transform_stream()` is one state machine for both protocols. It tracks the turn and the open part, and calls the `before_*`, `handle_*`, `after_*` and `on_*` hooks that `AGUIEventStream` and `VercelAIEventStream` implement.
 - **History out.** `dump_messages()` writes stored history as protocol messages, for a page reload. It and the event stream are two encoders of the same content.
@@ -47,7 +47,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 - Client history is untrusted, whoever wrote the frontend. `UIAdapter.sanitize_messages()` is the one place it is cleaned, for every protocol (#5228, #6169). Caller-supplied `message_history` is trusted and is not sanitized.
 - `sanitize_messages()` runs last. Any step that drops or merges client messages goes before it in `_run_message_history()`, because it strips the unanswered tool calls at the end of the history and has to see the final end.
-- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s and URLs that name a provider-stored file (#6232, #16480); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) has the full list.
+- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s and URLs that name a provider-stored file (#6232, #16480); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the full list; this one names the sources.
 - Trusting more is opt-in, one named flag per decision, with the secure value as the default. A new flag is a `UIAdapter` field that `from_request()` and `dispatch_request()` accept, and the `test_*_visible_in_base_adapter_signatures` tests in `tests/test_ui.py` get a sibling.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
@@ -95,7 +95,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Streaming and `dump_messages()` draw the same message boundaries (#11391).
 - Generators are closed in the task that ran them, the user's callbacks included (#15819).
 
-### Version drift: the installed SDK is the ceiling, the client may be older
+### Backwards compatibility and version drift (especially AG-UI)
 
 Since [3971](https://github.com/pydantic/pydantic-ai/pull/3971#discussion_r3011028336) we decided to introduce the policy of sticking to the lower (existing) version requirement. In short, this means:
 - version requirement bumps are disallowed
