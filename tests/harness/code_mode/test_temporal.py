@@ -386,12 +386,12 @@ _CALL_SITE_SNIPPETS = [
     'import time\nfor _ in range(3):\n    print("x" * 80)\n    time.sleep(0)',
     'n = await add(a=1, b=1)\nn',
     # A sequential tool, an error raised at a call site, an undefined name, and a mounted file read
-    # each resume the paused call directly instead of deferring it.
+    # each settle the paused call where it is made instead of deferring it to the await.
     'from pathlib import Path\n'
     'try:\n    add(3, 4)\nexcept TypeError as e:\n    error = str(e)\n'
     'try:\n    missing_name\nexcept NameError:\n    error += " / NameError"\n'
     'line = Path("/tests/stored_sessions.py").read_text().splitlines()[0]\n'
-    'f"{double(n=n)} | {error} | {line}"',
+    'doubled = await double(n=n)\nf"{doubled} | {error} | {line}"',
     'def broken(:',
     # An argument with no JSON form raises at the call site; a result with none comes back as its `repr`.
     'from dataclasses import dataclass\n'

@@ -306,8 +306,6 @@ def _replay_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo)
         return ModelResponse(parts=[TextPart(content='final answer')])
     prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
     code = f"try:\n    r = await {prompt}()\nexcept Exception:\n    r = 'caught'\nr"
-    if prompt == 'lookup_in_order':
-        code = f"try:\n    r = {prompt}()\nexcept Exception:\n    r = 'caught'\nr"
     return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='replay')])
 
 

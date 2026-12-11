@@ -738,36 +738,18 @@ def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool, host_mo
     return f'{_RUN_CODE_DESCRIPTION_HEAD}\n{restriction}\n{_RUN_CODE_DESCRIPTION_TAIL}'
 
 
-def _functions_header(*, has_sync: bool, has_async: bool) -> str:
+def _functions_header() -> str:
     """Build the functions-header paragraph for the `run_code` tool description."""
-    if has_sync and not has_async:
-        return (
-            '\nThe following functions are available inside the sandbox. Call them directly '
-            '(do **not** redefine or import them). All parameters are keyword-only.'
-            ' All tool functions are synchronous: call them directly, e.g. `tool_name(arg=value)`.'
-        )
-    base = (
+    return (
         '\nThe following functions are available inside the sandbox. These functions are already defined'
         ' in the sandbox; call them by name without redefining or importing them.'
         ' All parameters are keyword-only.'
-    )
-    if has_async and not has_sync:
-        return base + (
-            ' All tool functions are async: invoke them with `await`,'
-            ' e.g. `await tool_name(arg=value)`.'
-            ' Calling without `await` returns an unresolved future, not the value.'
-            # A separate paragraph that leads with the import: next to "without importing them",
-            # models drop `import asyncio` and the first snippet fails the type check.
-            '\n\nTo run calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
-            ' with positional awaitables.'
-            ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
-            ' and wait APIs.'
-        )
-    return base + (
-        ' Async functions (`async def`) must be invoked with `await`,'
+        ' All tool functions are async: invoke them with `await`,'
         ' e.g. `await tool_name(arg=value)`.'
-        ' Sync functions (`def`) are called directly, e.g. `tool_name(arg=value)`.'
-        '\n\nTo run async calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
+        ' Calling without `await` returns an unresolved future, not the value.'
+        # A separate paragraph that leads with the import: next to "without importing them",
+        # models drop `import asyncio` and the first snippet fails the type check.
+        '\n\nTo run calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
         ' with positional awaitables.'
         ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
         ' and wait APIs.'
@@ -1773,7 +1755,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             tools=tool.wrapped_tools,
         )
 
-        # Tools flagged `sequential` are rendered as `def` (sync) and resolved inline.
+        # Tools flagged `sequential` are rendered as `async def` like the rest; the executor settles each one alone.
         global_sequential = global_mode_is_sequential(tool_manager.get_parallel_execution_mode)
         sequential_tools = {name for name, td in callable_defs.items() if td.sequential}
 
@@ -2076,13 +2058,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         sigs, conflicting = signatures_and_conflicts(callable_defs)
         type_blocks = FunctionSignature.render_type_definitions(sigs, conflicting)
         function_blocks = [
-            td.render_signature('...', is_async=not td.sequential, conflicting_type_names=conflicting)
+            td.render_signature('...', is_async=True, conflicting_type_names=conflicting)
             for td in callable_defs.values()
         ]
 
-        has_sync = any(td.sequential for td in callable_defs.values())
-        has_async = any(not td.sequential for td in callable_defs.values())
-        sections = [_functions_header(has_sync=has_sync, has_async=has_async)]
+        sections = [_functions_header()]
         if type_blocks:
             sections.append('```python\n' + '\n\n'.join(type_blocks) + '\n```')
         sections.append('```python\n' + '\n\n'.join(function_blocks) + '\n```')
@@ -2096,9 +2076,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         type_blocks = FunctionSignature.render_type_definitions(sigs, conflicting)
         parts.extend(type_blocks)
         parts.extend(
-            td.render_signature(
-                'raise NotImplementedError()', is_async=not td.sequential, conflicting_type_names=conflicting
-            )
+            td.render_signature('raise NotImplementedError()', is_async=True, conflicting_type_names=conflicting)
             for td in callable_defs.values()
         )
         return '\n\n'.join(parts)

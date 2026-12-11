@@ -301,7 +301,7 @@ Sandboxed tools render as `async def` functions, so code can start several calls
 - `'parallel'` (the default) and `'parallel_ordered_events'` run gathered calls concurrently. `'parallel_ordered_events'`, the `DBOSDurability` default, only orders result events of top-level tool calls, which nested calls don't emit.
 - `'sequential'` runs them one at a time, in the order the code started them.
 
-A `sequential=True` tool renders as a plain `def` and runs alone in every mode, after the calls started before it finish.
+A `sequential=True` tool renders as `async def` and is awaited like every other tool. It runs alone in every mode: when the code calls it, after the calls started before it finish and before any later call starts. Its result and any error arrive at the `await`.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a different order on recovery. Pass `parallel_execution_mode='sequential'` to the durability capability to prevent this.
 
