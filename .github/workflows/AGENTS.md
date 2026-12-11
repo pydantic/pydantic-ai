@@ -508,8 +508,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 - The provider refused the run before its first step: the event stream has no `step_finish` event, and its last
   `error` event has a type the refusing provider hands over. That is `provider.go-limit` or `provider.quota` from Go,
   and `provider.quota`, `provider.rate-limit`, `provider.transport`, `provider.internal` or `provider.auth` from
-  Refuseless, so the next link also takes a run Refuseless cannot serve. OpenCode 2.2.5 retries a rate
-  limit within the run before it writes `provider.rate-limit`, and does not retry the other types; see `isRetryable`
+  Refuseless, so the next link also takes a run Refuseless cannot serve. OpenCode 2.2.5 retries within
+  the run before it writes `provider.rate-limit`, `provider.internal` or, as it did for a refused connection,
+  `provider.transport`, so a Refuseless outage reaches the next link only after those retries. It does not
+  retry `provider.go-limit`, `provider.quota` or `provider.auth`; see `isRetryable`
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
   [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
@@ -568,8 +570,8 @@ the last link there, never restarts a run. The chain leaves out a link without i
 OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
 `provider.quota`. It types any other 429 `provider.rate-limit` and retries it within the run; see `classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
 
-Every other failure fails the job, including a rejected key, a provider outage, a time-budget stop, a timeout and an
-invalid answer that no case above hands on, and a refusal or rate limit on the last link. A fallback run, a restart
+Every other failure fails the job, including a time-budget stop, a timeout, a refusal or rate limit on the last link,
+and a rejected key, a provider outage or an invalid answer that no case above hands on. A fallback run, a restart
 included, gets only the rest of the time budget. Each run's config allows only its provider and pins
 the `title`,
 `compaction` and `summary` agents to its model. Its environment holds no provider key but that account's. The job log names the
