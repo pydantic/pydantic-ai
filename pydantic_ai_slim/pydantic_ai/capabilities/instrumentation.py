@@ -855,7 +855,7 @@ class Instrumentation(AbstractCapability[Any]):
         async def call_with_bound_span(span: Span) -> Any:
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
-            with bind_tool_call_span(span, run_id=ctx.run_id):
+            with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
                 return await handler(args)
 
         return await self._run_tool_span(

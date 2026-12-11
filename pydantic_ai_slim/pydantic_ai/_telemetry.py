@@ -65,8 +65,7 @@ class SpanReference:
     [`RunInstrumentation.run_span`][pydantic_ai.tools.RunInstrumentation.run_span] and
     [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span] return one, and
     [`open_span`][pydantic_ai.tools.RunInstrumentation.open_span] takes one as `parent`. Unlike a live `Span`, it
-    serializes: it travels with the run context into a durable unit on another worker, and a replayed workflow reads
-    the same value.
+    serializes, so it travels with the run context into a durable unit on another worker.
     """
 
     trace_id: str
@@ -149,6 +148,7 @@ class _BoundToolCall(NamedTuple):
 
     span: Span
     run_id: str | None
+    tool_call_id: str | None
     reference: SpanReference | None
     """Taken while the span records, so a task the call starts can still link to it after the span has ended."""
 
@@ -157,12 +157,12 @@ _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bo
 
 
 @contextmanager
-def bind_tool_call_span(span: Span, *, run_id: str | None) -> Generator[None]:
+def bind_tool_call_span(span: Span, *, run_id: str | None, tool_call_id: str | None = None) -> Generator[None]:
     """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call.
 
     The binding lasts for the span's lifetime.
     """
-    token = _bound_tool_call.set(_BoundToolCall(span, run_id, SpanReference.of(span)))
+    token = _bound_tool_call.set(_BoundToolCall(span, run_id, tool_call_id, SpanReference.of(span)))
     try:
         yield
     finally:
@@ -477,7 +477,8 @@ class RunInstrumentation:
         `'run'` puts it under the run's span even where that span isn't current, such as in a task that outlives the
         step that started it or in a durable unit on another worker; when the run span isn't known, the span goes under
         the current one. A [`SpanReference`][pydantic_ai.tools.SpanReference] puts it under that span, and `None`
-        makes it the root of a new trace, for work that outlives the run, which `links` can relate back to.
+        makes it the root of a new trace, for work that outlives the run, which `links` can relate back to; a new trace doesn't
+        carry the run's baggage either, such as the agent name and run id that Logfire copies onto spans.
         `link_tool_call=True` adds a link, carrying `gen_ai.tool.call.id`, to the `execute_tool` span of the tool call
         this context belongs to, from [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span]; it adds
         nothing when the context doesn't belong to a tool call.
@@ -504,7 +505,8 @@ class RunInstrumentation:
     def run_span(self) -> SpanReference | None:
         """The run's span, to parent or link to from work that runs where it isn't current.
 
-        `None` when the run isn't traced. It is stored on the context, so it travels with it, also into a durable unit
+        `None` when the run isn't traced or its span isn't recording. It is stored on the context, so it travels with
+        it, also into a durable unit
         on another worker.
         """
         reference = self._ctx._run_span  # pyright: ignore[reportPrivateUsage]
@@ -523,7 +525,10 @@ class RunInstrumentation:
         # Not `_tool_call_span_of`: a task the call started inherits the binding, and still links to the call's span
         # after it has ended.
         bound = _bound_tool_call.get()
-        return bound.reference if bound is not None and bound.run_id == self._ctx.run_id else None
+        if bound is None or bound.run_id != self._ctx.run_id or bound.tool_call_id != self._ctx.tool_call_id:
+            # A task a call started can later work with another call's context: it isn't that call's span.
+            return None
+        return bound.reference
 
     @property
     def _is_recording_tool_call(self) -> bool:

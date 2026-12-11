@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pytest
@@ -469,6 +469,8 @@ async def test_a_span_opened_after_the_tool_call_parents_at_the_run_and_links_to
         await asyncio.sleep(0)
         with ctx.instrumentation.open_span('example later', parent='run', link_tool_call=True):
             pass
+        # The task inherited this call's binding: a context of another call doesn't get its span.
+        assert replace(ctx, tool_call_id='another-call').instrumentation.tool_call_span is None
 
     @dataclass
     class StartsWork(AbstractCapability[object]):
@@ -599,8 +601,9 @@ def test_span_reference_round_trips_a_span_context():
         reference = SpanReference.of(span)
 
     assert reference is not None
-    assert reference.trace_state == 'vendor=state'
+    assert (reference.trace_flags, reference.trace_state) == (int(span.get_span_context().trace_flags), 'vendor=state')
     restored = reference.span_context()
+    assert restored.trace_flags == span.get_span_context().trace_flags
     assert (restored.trace_id, restored.span_id, restored.is_remote) == (
         span.get_span_context().trace_id,
         span.get_span_context().span_id,
