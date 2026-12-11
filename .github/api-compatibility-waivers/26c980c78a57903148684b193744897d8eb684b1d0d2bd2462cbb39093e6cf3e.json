@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`InstructionDeltaPart.authority` is now derived from `source` rather than stored (#15980). It still reads the same values; only its class-level default is gone.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16521"
+}

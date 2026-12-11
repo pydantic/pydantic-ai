@@ -110,7 +110,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
 | `run.request_limit` | `10000` | Most model requests one prompt may make. The last one answers with what the model has instead of failing the turn (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter","question":"f2","queue":"f4"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
-| `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
+| `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Neutral navigation hints include compact Mac alternatives. Labels describe your keyboard, independently of the server OS or terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
 | `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and the question binding (F2 by default) reviews them. |
 | `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. The queue binding (F4 by default) inspects/changes it. |
@@ -624,9 +624,11 @@ choices in order, wrapping from the last to the first, and saves immediately
 without moving the selection or scroll position. If the current value is unset
 or not listed, Space selects the first choice. This includes booleans, model,
 theme, spinner, and other settings with multiple choices; Space does nothing on
-free-text or single-choice rows. Enter still opens a picker for fields with
-choices (the model list is searchable, with "Type a value..." for anything not
-listed), or a typed input that validates as you go for other fields.
+free-text, single-choice, or action rows. For API Key in `/model settings`,
+press Enter to choose a saved key or add one; Space does not cycle keys.
+Enter still opens a picker for fields with choices (the model list is searchable,
+with "Type a value..." for anything not listed), or a typed input that validates
+as you go for other fields.
 The input opens holding the current value unless it is the default or not
 set: Enter without changes saves nothing, and an empty input resets.
 `R` resets the highlighted setting outside search. Every edit saves and applies
@@ -1040,6 +1042,23 @@ that override effort with `/model settings` first. Models without an effort
 control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
 model's next request.
 
+To override the model or effort for one turn without changing the session model or saved
+settings, include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare
+`+EFFORT` in a prompt sent as its own turn (interactive or headless; prompts steered into a
+running turn do not take overrides); a bare `+EFFORT` counts only as the first or last word
+of the prompt unless a `$MODEL` word is also present. At most one model word and one effort
+word apply per prompt; the matched words are stripped from the text sent to the model, and
+in interactive mode a muted line notes which model and effort the turn ran on (headless
+turns print no notice). A word is treated as an override only when the model resolves
+through Pax's resolver and any effort is one of the target model's supported values; words
+inside code spans are ignored, and a prompt made only of override words (with no image) is
+refused. A `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or
+whose account is signed out fails the turn instead of passing through. Everything else (such
+as `$PATH`, `$5`, `+1`, or extra override words) stays untouched in the prompt. Headless
+prompts need single quotes: `pax -p '$anthropic:claude-opus-4-6 explain'`; double quotes let
+the shell expand `$anthropic` to an empty string, so the turn silently runs on the session
+model with `:claude-opus-4-6 explain` as the prompt.
+
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
 `git push -u origin BRANCH`; on the default branch it asks for `/push confirm`.
@@ -1203,6 +1222,11 @@ if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` po
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
+
+In `/model settings`, choose **API Key** to select a saved key, or choose **Add an API key**
+to name and enter a new one through the masked editor. The new key is saved in `/keys`
+and selected for this model. Esc at any prompt keeps the current selection. Reset the
+row to return to the default credential.
 
 For `/set` and `/model add`, Tab completes setting names, boolean values, and model names from Pydantic AI's
 built-in catalog without network access. Provider prefixes include `openai-codex:`,
@@ -1711,8 +1735,19 @@ transcript panel on the alternate screen, for the rest of the session.
 `/set display.full_screen true` starts there instead, from the next start. The rest of this section describes that panel.
 Both partial and completed output paint above it without repainting unchanged
 input cells. PageUp/PageDown and the mouse wheel scroll the transcript without
-changing the draft. While scrolled back, `↓ more below · PgDn` shows in the rule
-below the draft, covering no transcript text. New output leaves a scrolled view in
+changing the draft. The usual compact Mac mapping is Fn+↑ for Page Up and Fn+↓
+for Page Down. These labels do not detect your physical keyboard mapping. Run
+`/input test` to see what your terminal sends: a received `pageup` or `pagedown`
+report names the paging action without executing it. If the report stays unchanged,
+Pax has received no decoded key; it cannot tell whether the OS, terminal, or another
+part of the connection consumed it. Use the mouse wheel or trackpad to scroll
+when the terminal delivers wheel reports; this moves a few rows at a time, not
+straight to the latest output. While scrolled back, a `↓ more below` hint names the page-down key in
+the rule below the draft, covering no transcript text. `input.keyboard_labels=mac`
+shows `Fn+↓ page down`; `pc` shows `PgDn page down`; the default `neutral` labels
+show both keys. Narrow terminals keep complete controls or a shorter indicator.
+Page Down moves one page toward newer output, rather than jumping to the latest
+output. End moves within the draft. New output leaves a scrolled view in
 place; returning to the bottom or submitting follows new output again. Ctrl+O shows or hides
 the full output of commands in place (see [How tool calls look](#how-tool-calls-look)). Ctrl+L clears the screen, as in
 Claude Code: the transcript is forgotten, but the conversation, your draft, and
@@ -3353,7 +3388,8 @@ Definition files are read as data and never executed.
 - **`/tasks`** opens the live view during a turn or between turns. A sidebar lists the
   conversation's tasks as a tree, and Up and Down select one; the view opens on the newest
   running task. Its transcript streams beside the sidebar, in-flight text included; PgUp
-  and PgDn scroll it. Esc clears the typed message, then closes the view.
+  and PgDn scroll it (Fn+↑ and Fn+↓ on compact Mac keyboards). The footer follows
+  `input.keyboard_labels`. Esc clears the typed message, then closes the view.
 - **Typing a message and pressing Enter** steers the selected running child: it reads the
   message as user input at its next model request. On a finished child that can resume,
   Enter prompts it again from its saved history, apart from the conversation. Explore, Plan
@@ -5326,11 +5362,14 @@ asyncio.run(chat(agent, deps=None))
 `Session(agent, deps=..., plugins=..., on_stream_event=...)` is the noninteractive
 API. Call `await session.prompt(text)` for each turn, or
 `await session.prompt(text, images=[BinaryContent(data=png_bytes, media_type="image/png")])`
-for image input (`BinaryContent` comes from `pydantic_ai.messages`). Native `agent.run` drives the
-loop through tools to completion. Successful turns retain `result.all_messages()`;
-cancelled turns retain the prompt and messages captured by Pydantic AI, including
-interrupted responses and tool results. Failed turns leave the previous history
-intact. External tool side effects may already have occurred. History is in memory
+for image input (`BinaryContent` comes from `pydantic_ai.messages`).
+`await session.prompt(text, model='openai:gpt-5')` runs one turn on another model, chain,
+pool or group, with fallback through its members, sending that model's own saved settings;
+`model_settings=` merges over those for that turn (over the session's settings on a plain
+turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
+`result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
+including interrupted responses and tool results. Failed turns leave the previous history intact.
+External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 
 ## Working on Pax

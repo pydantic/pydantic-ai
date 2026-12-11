@@ -308,8 +308,8 @@ is inactive.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
 (or `max_tokens`, when `threshold_tokens` is set) and `context_window` for every strategy, and
-passes the same trigger to `RelevanceCompaction`. Tag a saved `reset` strategy with `requirements(settings)` in
-`from_host` and `CompactionSource.save`, not with a class-level `requires`: a class-level tag would also drop a
+passes the same trigger to `RelevanceCompaction`. Tag a saved `reset` strategy by passing
+`requirements` to `host.settings` in `from_host`, not with a class-level `requires`: a class-level tag would also drop a
 saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` keeps a delegated task's log (an ID
 `host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
 `ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its

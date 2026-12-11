@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -501,3 +502,77 @@ async def test_histories_recorded_before_the_in_flight_registry_replay(
     ).replay_workflow(history)
 
     assert replay.replay_failure is None
+
+
+async def lookup_dynamic(topic: str) -> str:
+    return f'looked up {topic}'
+
+
+_offered_lookup_schemas: list[list[str]] = []
+
+
+def _dynamic_lookup_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        _offered_lookup_schemas.extend(
+            sorted(tool.parameters_json_schema['properties']) for tool in info.function_tools
+        )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='lookup_dynamic', args={'topic': 'x'}, tool_call_id='lookup-call')]
+        )
+    return ModelResponse(parts=[TextPart(content='done')])
+
+
+_dynamic_lookup_agent = Agent(
+    FunctionModel(_dynamic_lookup_model),
+    name='background_tools_temporal_dynamic_lookup_agent',
+    toolsets=[
+        DynamicToolset(
+            lambda ctx: FunctionToolset([Tool(lookup_dynamic, metadata={'background': 'optional'})]),
+            id='dynamic-lookup-tools',
+        )
+    ],
+    capabilities=[
+        BackgroundTools(),
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=30), retry_policy=RetryPolicy(maximum_attempts=1)
+            )
+        ),
+    ],
+)
+
+
+@workflow.defn
+class BackgroundToolsDynamicLookupWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return str((await _dynamic_lookup_agent.run(prompt)).output)
+
+
+async def test_optional_background_dynamic_tool_runs_in_its_activity(client: Client) -> None:
+    """A dynamic tool `BackgroundTools` offers a `run_in_background` argument for still runs in its call activity.
+
+    `BackgroundTools` adds the argument to the definition outside the dynamic toolset, so the tool the activity
+    rebuilds doesn't have it. The activity compares the rebuilt tool with the one the dynamic toolset returned at
+    discovery, so the call isn't refused.
+    """
+    _offered_lookup_schemas.clear()
+    # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BackgroundToolsDynamicLookupWorkflow],
+        plugins=[AgentPlugin(_dynamic_lookup_agent)],
+        workflow_runner=_workflow_runner(),
+        debug_mode=True,
+    ):
+        output = await client.execute_workflow(
+            BackgroundToolsDynamicLookupWorkflow.run,
+            args=['go'],
+            id='test_background_tools_temporal_dynamic_lookup',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == 'done'
+    # The model was offered the argument the activity's rebuilt tool doesn't have.
+    assert _offered_lookup_schemas == [['run_in_background', 'topic']]

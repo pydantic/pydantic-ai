@@ -18,6 +18,7 @@ from pydantic_ai import (
     Choices,
     ModelRetry,
     NativeOutput,
+    Rubric,
     ToolOutput,
     UnexpectedModelBehavior,
     UserError,
@@ -540,3 +541,85 @@ async def test_choices_round_trips_on_the_wire(allow_model_requests: None, model
     result = await agent.run('The blender arrived smashed. Please send me a replacement unit.')
     assert result.output in INTENTS
     assert result.output == pick
+
+
+def test_a_rubric_is_an_integer_schema_with_its_levels_as_bounds():
+    """The schema is plain JSON Schema: each level in an `anyOf`, and the lowest and highest as `minimum` and `maximum`."""
+    levels = ['It can wait.', 'Handle it today.', 'Money is at risk.']
+    expected = snapshot(
+        {
+            'anyOf': [
+                {'const': 0, 'description': 'It can wait.'},
+                {'const': 1, 'description': 'Handle it today.'},
+                {'const': 2, 'description': 'Money is at risk.'},
+            ],
+            'description': 'How urgent?',
+            'maximum': 2,
+            'minimum': 0,
+            'type': 'integer',
+        }
+    )
+    assert output_tool(Rubric(levels, description='How urgent?'))['parameters']['properties']['response'] == expected
+    mapped = Rubric(dict(enumerate(levels)), description='How urgent?')
+    assert output_tool(mapped)['parameters']['properties']['response'] == expected
+
+
+def test_a_rubric_keeps_the_numbers_of_its_scale():
+    schema = output_tool(Rubric({1: 'Poor.', 2: 'Fair.', 3: 'Good.'}))
+    assert schema['parameters']['properties']['response'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 1, 'description': 'Poor.'},
+                {'const': 2, 'description': 'Fair.'},
+                {'const': 3, 'description': 'Good.'},
+            ],
+            'maximum': 3,
+            'minimum': 1,
+            'type': 'integer',
+        }
+    )
+
+
+def test_a_rubric_only_takes_its_levels():
+    assert Agent(pick(2), output_type=Rubric({1: 'Poor.', 2: 'Fair.'})).run_sync('x').output == 2
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        Agent(pick(3), output_type=Rubric({1: 'Poor.', 2: 'Fair.'}), retries=0).run_sync('x')
+
+
+def test_a_rubric_works_as_a_model_field():
+    Quality = Rubric({1: 'Poor.', 2: 'Fair.'})
+
+    class Review(BaseModel):
+        quality: Annotated[int, Quality]
+
+    assert Review.model_json_schema()['properties']['quality']['minimum'] == 1
+    assert Review.model_validate({'quality': 2}).quality == 2
+    with pytest.raises(ValueError):
+        Review.model_validate({'quality': 0})
+
+
+def test_rubric_construction_is_checked():
+    with pytest.raises(UserError, match='not a single string'):
+        Rubric('abc')
+
+    with pytest.raises(UserError, match=re.escape('requires at least two levels')):
+        Rubric(['Only one.'])
+
+    with pytest.raises(UserError, match=re.escape('without gaps, but got [0, 2].')):
+        Rubric({0: 'Low.', 2: 'High.'})
+
+    # A wide gap is rejected from the endpoints, without building the levels in between.
+    with pytest.raises(UserError, match=re.escape('without gaps, but got [0, 1000000000000].')):
+        Rubric({0: 'Low.', 10**12: 'High.'})
+
+    with pytest.raises(UserError, match=re.escape('numbered with whole numbers, but got [True, False].')):
+        Rubric({True: 'Yes.', False: 'No.'})
+
+    with pytest.raises(UserError, match=re.escape("numbered with whole numbers, but got ['a', 'b'].")):
+        Rubric({'a': 'Low.', 'b': 'High.'})  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(UserError, match=re.escape('each need a description, but [1] lack one.')):
+        Rubric(['Low.', ' '])
+
+    with pytest.raises(UserError, match=re.escape('each need a description, but [1] lack one.')):
+        Rubric({0: 'Low.', 1: ''})
