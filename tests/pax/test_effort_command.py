@@ -28,7 +28,7 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
         ('openai@work:gpt-5', 'openai_reasoning_effort', ('minimal', 'low', 'medium', 'high')),
         ('anthropic:claude-sonnet-4-6', 'anthropic_effort', ('low', 'medium', 'high', 'max')),
         ('anthropic:claude-opus-4-6', 'anthropic_effort', ('low', 'medium', 'high', 'max')),
-        ('vllm:glm-5.3', 'glm_reasoning_effort', ('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none')),
+        ('vllm:glm-5.3', 'glm_reasoning_effort', ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')),
         ('test', None, ()),
         ('google-gla:gemini-3-pro-preview', None, ()),
     ],
@@ -65,7 +65,7 @@ async def test_effort_command(tmp_path: Path, model: str, key: str | None, choic
             assert 'No reasoning effort control' in await shell.commands.execute_async(command)
         assert store.model_settings(model) == saved
         return
-    # The completions follow the served tuple exactly, GLM's reversed order included.
+    # The completions follow the served tuple exactly.
     assert completions[:-1] == list(choices)
     assert completions[-1] == 'reset'
     assert f'({key})' in await shell.commands.execute_async('/effort')

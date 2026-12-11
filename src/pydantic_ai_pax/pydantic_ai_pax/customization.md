@@ -771,9 +771,10 @@ ValueError.
 `/effort` shows the active model's reasoning effort and supported values.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes it. Custom parameters stay unchanged: remove any
-that override effort with `/model settings` first. Models without one say so. Both `/effort` and `/fast` run mid-turn and apply to the model's
-next request. `$PROVIDER:MODEL[+EFFORT]` or a bare `+EFFORT` applies to that turn
-only (see Models and accounts).
+that override effort with `/model settings` first. Models without one say so.
+Both `/effort` and `/fast` run mid-turn and apply to the active model's next
+request. `$MODEL[+EFFORT]` or a bare `+EFFORT` applies to that turn only
+(see reference#models-and-accounts).
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

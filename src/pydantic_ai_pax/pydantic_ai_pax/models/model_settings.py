@@ -33,7 +33,7 @@ ULTRAFAST_CODEX_MODELS = frozenset(
 CodexSpeed = Literal['standard', 'fast', 'ultrafast']
 """A Codex speed, as the Codex CLI's `/fast` and `/ultrafast` select it."""
 
-GlmReasoningEffort = Literal['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none']
+GlmReasoningEffort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 """GLM chain-of-thought effort levels (GLM-5.2 and newer)."""
 
 GLM_REASONING_EFFORTS: tuple[GlmReasoningEffort, ...] = get_args(GlmReasoningEffort)
