@@ -25,7 +25,7 @@ from opentelemetry.trace import Span, SpanKind, get_current_span, use_span
 from pydantic_ai._instrumentation import record_exception, set_error_status
 
 Attribute = str | int | float | bool
-SCOPE = 'clai2'
+SCOPE = 'pax'
 """The instrumentation scope for everything Pax emits itself: session roots, UI records, and handled errors."""
 
 NAMES = frozenset(

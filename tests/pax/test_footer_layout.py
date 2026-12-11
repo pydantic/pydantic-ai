@@ -107,6 +107,17 @@ def test_default_footer_order_and_field_styles_survive_reordering() -> None:
     assert (theme.LITHIUM, '42') in status.toolbar()
 
 
+def test_queued_shows_the_oldest_wait_after_a_minute() -> None:
+    status = Status(fields=lambda: ['queued'], clock=lambda: 10_000.0, queued=lambda: 2, queued_at=lambda: 9_941.0)
+    assert status.text() == 'queued: 2'
+    status.queued_at = lambda: 10_000.0 - 21 * 60 - 59
+    assert status.text() == 'queued: 2, oldest waiting 21m'
+    status.queued_at = lambda: 10_000.0 - 3_725
+    assert status.text() == 'queued: 2, oldest waiting 1h 2m'
+    status.queued = lambda: 0
+    assert status.text() == ''
+
+
 async def test_conditional_fields_empty_layout_and_narrow_terminal() -> None:
     status = Status(fields=lambda: ['cost', 'workspace', 'plugins', 'updates', 'live', 'queued', 'assistant_age'])
     assert status.text() == ''

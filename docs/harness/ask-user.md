@@ -187,7 +187,7 @@ run waits for the thread and then uses its late answer. An abandoned thread keep
 terminal answerer should read input with an async prompt library rather than `input()` in a
 thread, which would take the next line the user types.
 
-```python {test="skip"}
+```python {test="skip - fragment: AskUser and pick_first come from the examples above"}
 AskUser(answerer=pick_first, timeout=300)
 ```
 

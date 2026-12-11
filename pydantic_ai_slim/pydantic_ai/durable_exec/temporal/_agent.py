@@ -20,7 +20,6 @@ from pydantic_ai import (
     CancellationToken,
     _agent_graph,
     _instructions,
-    _run_user,
     _utils,
     messages as _messages,
     models,
@@ -72,7 +71,7 @@ from ._durability import serialization_user_error
 from ._model import TemporalModel, TemporalProviderFactory
 from ._run_context import (
     TemporalRunContext,
-    deserialize_run_context,
+    activity_run_context,
 )
 from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
@@ -234,19 +233,16 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             # and that only ends up calling `event_stream_handler` if it is set.
             assert self.event_stream_handler is not None
 
-            run_context = deserialize_run_context(
+            with activity_run_context(
                 self.run_context_type,
                 params.serialized_run_context,
                 deps=deps,
                 agent=self.wrapped,
-            )
+            ) as run_context:
 
-            async def streamed_response():
-                yield params.event
+                async def streamed_response():
+                    yield params.event
 
-            # An activity doesn't share the workflow's context, so an agent the handler runs inherits the run's
-            # `user_id` from the serialized context instead.
-            with _run_user.bind_user_id(run_context.user_id):
                 await self.event_stream_handler(run_context, streamed_response())
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization

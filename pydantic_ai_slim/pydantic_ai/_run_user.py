@@ -6,7 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-__all__ = ('USER_ID_VAR', 'bind_user_id', 'resolve_user_id')
+__all__ = ('USER_ID_VAR', 'bind_user_id', 'resolve_user_id', 'swap_user_id')
 
 _active: ContextVar[str | None] = ContextVar('pydantic_ai.run_user_id', default=None)
 
@@ -31,3 +31,14 @@ def bind_user_id(user_id: str | None) -> Generator[None]:
         yield
     finally:
         _active.reset(token)
+
+
+def swap_user_id(user_id: str | None) -> str | None:
+    """Make `user_id` what a run started in this context inherits, and return the one it replaced.
+
+    For a scope that can be closed in a different `Context` than it was entered in, where `bind_user_id`'s `reset`
+    raises: restore by swapping the returned value back in.
+    """
+    previous = _active.get()
+    _active.set(user_id)
+    return previous

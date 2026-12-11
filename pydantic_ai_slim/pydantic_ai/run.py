@@ -48,6 +48,7 @@ from .tools import AgentDepsT, DeferredToolRequests
 if TYPE_CHECKING:
     from ._run_context import RunContext
     from .agent.abstract import EventStreamHandler
+    from .capabilities.abstract import AbstractCapability
     from .result import FinalResult
     from .workspaces import Workspace
 
@@ -986,7 +987,14 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         self._graph_run.state.pending_messages.append(pending)
         return pending.enqueue_id
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the run's next model request attempt.
 
         Like [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction], from outside the run:
@@ -997,16 +1005,26 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         it, keeping the more important reason and every focus, as `RunContext.request_compaction` describes. To
         compact before the run's first request, pass `compact=` to the run method instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, or `None` for any of them, as
+                [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction] describes.
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
 
         Raises:
-            UserError: If the run has ended, since there's no next request to compact for.
+            UserError: If the run has ended, since there's no next request to compact for, or if `fallback` is set
+                without `capability`.
         """
         if self._result_override is not None or self._graph_run.output is not None:
             raise exceptions.UserError('The run has ended, so there is no next request to compact for.')
-        self._graph_run.state.compaction_requests.request(RequestedCompaction(reason=reason, focus=focus))
+        self._graph_run.state.compaction_requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.run.AgentRun.enqueue] before it's delivered.

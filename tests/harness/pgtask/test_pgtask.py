@@ -25,7 +25,7 @@ from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.exceptions import ModelRetry, RunCancelled, ToolFailed, UserError
+from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -47,7 +48,7 @@ from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
-from tests.harness._rate_limited_model import rate_limited_once
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
@@ -114,16 +115,12 @@ _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with pgtask'
 
 class TestConstruction:
     def test_engine_spec_declares_how_task_code_runs(self) -> None:
-        """Task code replays against its checkpoints on an ordinary loop, and nothing stops it when it blocks.
+        """Task code replays against its checkpoints on an ordinary loop.
 
         Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
         """
         spec = PGTaskDurability.engine_spec
-        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-            True,
-            True,
-            False,
-        )
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
@@ -1159,6 +1156,65 @@ class TestRetryAfter:
 
         assert counter['calls'] == 1
         assert await checkpoints(pgtask_db, task_id) == {}
+
+
+class TestExecutionAttempt:
+    """A model request streamed again reports a higher `execution_attempt`.
+
+    These run in real pgtask tasks. There is no provider traffic to record: a `FunctionModel` fails its stream on
+    purpose, the one thing that makes the engine run the request again.
+    """
+
+    @staticmethod
+    def _agent(model: FunctionModel, origins: list[ModelResponseOrigin | None]) -> Agent[None, str]:
+        async def handler(run_ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        return Agent(
+            model, name='attempts', deps_type=type(None), capabilities=[PGTaskDurability(event_stream_handler=handler)]
+        )
+
+    @staticmethod
+    def _assert_later_execution(origins: list[ModelResponseOrigin | None]) -> None:
+        first, second = origins
+        assert first is not None and second is not None
+        assert first.execution_attempt < second.execution_attempt
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    async def test_retried_task_streams_a_later_execution(self, pgtask_db: PGTaskDatabase) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        agent = self._agent(streaming_then_failing_once(RuntimeError('connection lost')), origins)
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                with pytest.raises(RuntimeError, match='connection lost'):
+                    await agent.run('hi')
+                raise RuntimeError('retry the task')
+            assert (await agent.run('hi')).output == 'Hello'
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        self._assert_later_execution(origins)
+        assert [origin.execution_attempt for origin in origins if origin] == [1, 2]
+
+    async def test_retry_after_wait_streams_a_later_execution(self, pgtask_db: PGTaskDatabase) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        agent = self._agent(streaming_then_failing_once(error), origins)
+
+        async def body(attempt: int) -> None:
+            assert (await agent.run('hi')).output == 'Hello'
+
+        # A wait that has already passed, so the sleep doesn't suspend the task for long. The task needs an attempt
+        # left after the current one for the model request to wait.
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        self._assert_later_execution(origins)
+        # The wait suspends the task, so the second run is claim 2 plus its one wait.
+        assert [origin.execution_attempt for origin in origins if origin] == [1, 3]
 
 
 @pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
