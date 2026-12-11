@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TypeGuard
 from urllib.parse import quote
 
-SECRET_NAMES = ('GITHUB_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'LOGFIRE_TOKEN')
+GUARDED_VARIABLES = ('GITHUB_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'LOGFIRE_TOKEN')
 
 
 def _base64(data: bytes) -> str:
@@ -86,16 +86,16 @@ def texts(result: str) -> list[str]:
     return [result, *_strings(decoded)]
 
 
-def matching_secrets(result: str, secrets: Mapping[str, str]) -> list[str]:
+def leaked_names(result: str, environment: Mapping[str, str]) -> list[str]:
     """The names of the secrets whose masked values occur in `result`.
 
-    The names come from `SECRET_NAMES`, never from the secrets mapping, so no value flows into what `main` prints.
+    The names come from `GUARDED_VARIABLES`, never from the mapping, so no value flows into what `main` prints.
     """
     haystacks = texts(result)
     return [
         name
-        for name in SECRET_NAMES
-        if any(value in text for value in masked_values(name, secrets.get(name, '')) for text in haystacks)
+        for name in GUARDED_VARIABLES
+        if any(value in text for value in masked_values(name, environment.get(name, '')) for text in haystacks)
     ]
 
 
@@ -103,7 +103,7 @@ def main() -> None:
     """Write the result to `RESULT_PATH` unless it holds a secret value of this job."""
     env = os.environ
     result = env['REVIEW_RESULT']
-    matches = matching_secrets(result, env)
+    matches = leaked_names(result, env)
     if matches:
         print(f'::error::The review result holds the value of {", ".join(matches)}; nothing was published.')
         sys.exit(1)
