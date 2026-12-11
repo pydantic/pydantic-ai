@@ -137,6 +137,7 @@ Check these when working in specific areas:
 - **[Conversation Storage](conversation-storage.md)**: When changing `Conversation`, `ConversationStore` or a backend, editing a run's history from framework code, or changing how a harness capability stores or searches conversations
 - **[Message History & Prompt Caching](message-history-and-caching.md)**: When enqueuing, editing, or rendering messages, contributing instructions or tools, wrapping content in tags, or converting history to or from a UI protocol
 - **[Agent Loop, Run and Output](agent-loop.md)**: When changing how a run starts, steps, retries, streams, pauses or ends, how tool calls and output are processed under `end_strategy`, or the run methods and their results
+- **[Instrumentation](instrumentation.md)**: When changing what a run exports to OpenTelemetry (spans, attributes, events, metrics, content flags, `InstrumentationSettings`, `RunContext.instrumentation`), or reviewing a PR that does
 - **[Pydantic Evals](evals.md)**: When changing `pydantic_evals`, its docs or tests, a span or attribute name that evals reads, or the spec loader in `pydantic_ai/_spec.py`
 - **[Pydantic Graph](graph.md)**: When changing `pydantic_graph`, its docs or tests, or how `pydantic_ai` builds and drives its agent graph
 - **[Tools, Toolsets and MCP](tools-and-mcp.md)**: When changing how a tool is defined, listed, validated, called or deferred, a toolset or wrapper, the MCP client, a native tool or a common tool

@@ -53,6 +53,7 @@ from pydantic_core import to_json
 from pydantic_ai import Agent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.conformance import CapabilityBuilder
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1105,20 +1106,17 @@ Fixture = Callable[[Path], 'AbstractCapability[Any] | Sequence[AbstractCapabilit
 """Builds a configured capability, plus any it depends on (a workspace, say), in the test's `tmp_path`."""
 
 
-def as_capabilities(
-    built: AbstractCapability[Any] | Sequence[AbstractCapability[Any]],
-) -> list[AbstractCapability[Any]]:
-    """What a `Fixture` built, as a list."""
-    return [built] if isinstance(built, AbstractCapability) else list(built)
-
-
-async def build_calls(build: Fixture, directory: Path) -> list[AbstractCapability[Any]]:
+async def build_calls(build: CapabilityBuilder, directory: Path) -> list[AbstractCapability[None]]:
     """What a case's `calls` run against, built in a new `directory`.
 
-    Built off the event loop, as an app builds its agent: building can import a client library.
+    Built off the event loop, as an app builds its agent: building can import a client library. Only a scenario's
+    calls run against a toolset of the agent's own, so a case's build returns capabilities only.
     """
     directory.mkdir()
-    return as_capabilities(await anyio.to_thread.run_sync(build, directory))
+    built = await anyio.to_thread.run_sync(build, directory)
+    capabilities = [part for part in built if isinstance(part, AbstractCapability)]
+    assert len(capabilities) == len(built), 'the calls run against a toolset, which only a scenario may'
+    return capabilities
 
 
 @dataclass
