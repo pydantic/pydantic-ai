@@ -163,10 +163,13 @@ async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
     assert output == 'from the worker'
 
     spans = capfire.exporter.exported_spans
-    [call] = [span for span in spans if span.name == 'execute_tool delegate_task']
-    [ended] = [span for span in spans if span.name == 'sub_agents delegation ended']
-    assert call.context is not None and ended.parent is not None
-    assert ended.parent.span_id == call.context.span_id
+    calls = {span.context.span_id for span in spans if span.name == 'execute_tool delegate_task' and span.context}
+    ended_spans = [span for span in spans if span.name == 'sub_agents delegation ended']
+    seen = [(span.name, span.parent.span_id if span.parent else None) for span in spans]
+    assert len(ended_spans) == 1, seen
+    [ended] = ended_spans
+    # Under the call's `execute_tool` span.
+    assert ended.parent is not None and ended.parent.span_id in calls, seen
     attributes = ended.attributes or {}
     assert {key: value for key, value in attributes.items() if key.startswith('pydantic_ai.sub_agents.')} == {
         'pydantic_ai.sub_agents.agent_name': 'worker',

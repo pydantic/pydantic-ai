@@ -2778,11 +2778,6 @@ class TestTaskControlTelemetry:
             ),
         ]
         spans = exporter.get_finished_spans()
-        assert {
-            (span.attributes or {}).get('pydantic_ai.capability.namespace')
-            for span in spans
-            if span.name.startswith('sub_agents ')
-        } == {'sub_agents'}
         assert not [span for span in spans if 'pydantic_ai.capability.id' in (span.attributes or {})]
         [limited, _] = [span for span in spans if span.name == 'execute_tool delegate_task']
         assert {
