@@ -15,6 +15,9 @@ signed-in Claude Code through the Claude Agent SDK, and these tests pin each par
 Don't change, skip or delete these tests to make a change pass. A failure here means the change moves `ClaudeAgentModel`
 outside what was agreed as compliant: bring it to a maintainer, who decides, and who updates this file in a PR of its
 own.
+
+Like `test_claude_agent.py`, these aren't VCR tests: they read provider signatures, configuration, client attributes and
+module source (via `ast`), and send no model request, so there is no traffic to record as a cassette.
 """
 
 from __future__ import annotations
