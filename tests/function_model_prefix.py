@@ -220,26 +220,35 @@ def render_anthropic_bodies(requests: list[RecordedRequest]) -> list[dict[str, A
         'claude-opus-5-5',
         provider=AnthropicProvider(anthropic_client=cast(AsyncAnthropic, _CapturingAnthropicClient())),
     )
+    # A test model renders a reveal as text, which hides the order the reveals came in; Anthropic reads it from the
+    # delta, so it prepares the history itself. It does so for every request once any holds a reveal: a test model
+    # prepares the rest of the history for its own profile too, so switching only from the request the first reveal
+    # lands in would render the same earlier messages two ways and report a prefix move no real request makes.
+    reprepare = any(
+        isinstance(part, ToolAvailabilityDeltaPart)
+        for recorded in requests
+        for message in recorded.authored_messages or ()
+        for part in message.parts
+    )
     bodies: list[dict[str, Any] | None] = []
     for recorded in requests:
         with warnings.catch_warnings(), override_allow_model_requests(True):
             warnings.simplefilter('ignore')
-            bodies.append(_render_anthropic_body(model, recorded))
+            bodies.append(_render_anthropic_body(model, recorded, reprepare=reprepare))
     return bodies
 
 
-def _render_anthropic_body(model: Model, recorded: RecordedRequest) -> dict[str, Any] | None:
+def _render_anthropic_body(model: Model, recorded: RecordedRequest, *, reprepare: bool) -> dict[str, Any] | None:
     """Build the request body by stepping `model.request` until the stand-in client raises it.
+
+    With `reprepare`, the body is built from the history the test model was given, prepared by `model` itself, rather
+    than from the test model's prepared history.
 
     The coroutine is driven by hand rather than on an event loop: building the body awaits nothing, and a loop of
     our own would shut down whatever default executor the test's code gave it (DBOS gives it its own pool).
     """
     messages = recorded.messages
-    if recorded.authored_messages is not None and any(
-        isinstance(part, ToolAvailabilityDeltaPart) for message in recorded.authored_messages for part in message.parts
-    ):
-        # A test model renders a reveal as text, which hides the order the reveals came in; Anthropic reads it from
-        # the delta, so it prepares the history itself.
+    if reprepare and recorded.authored_messages is not None:
         messages = model.prepare_messages(copy.deepcopy(recorded.authored_messages), recorded.model_request_parameters)
     coroutine = model.request(messages, recorded.model_settings, recorded.model_request_parameters)
     try:
