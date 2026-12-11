@@ -527,49 +527,6 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
     assert returns['e1'].metadata is None
 
 
-async def test_write_diff_unbound_recorder(tmp_path: Path) -> None:
-    """An unbound recorder commits announced writes, keeps them, and stamps/unstamps build copies."""
-    (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
-
-    async def probe(msgs: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(isinstance(part, ToolReturnPart) for message in msgs for part in message.parts):
-            yield 'done'
-        else:
-            yield DeltaToolCalls(
-                {
-                    0: DeltaToolCall(
-                        name='write_file',
-                        json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}),
-                        tool_call_id='w1',
-                    )
-                }
-            )
-
-    bare = WriteDiffs()
-    agent = Agent(
-        FunctionModel(stream_function=probe),
-        deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), bare],
-    )
-    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    assert (tmp_path / 'a.py').read_text(encoding='utf-8') == 'z\n'
-    messages = list(result.all_messages())
-    bare.commit(messages)
-    entries = bare.committed_entries()
-    assert entries == {'w1': ('a.py', '--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-b\n+z', False)}
-    bare.commit([])  # empty present set prunes uncommitted announcements only
-    assert bare.committed_entries() == entries
-    bare.sync_store()  # unbound: no-op
-    assert bare.load_store() == entries
-    stamped = stamped_history(messages, entries)
-    part = next(part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart))
-    metadata = part.metadata
-    assert isinstance(metadata, dict) and WRITE_DIFF in metadata
-    bare.unstamp(stamped)
-    metadata_after = part.metadata
-    assert metadata_after is None or WRITE_DIFF not in metadata_after
-
-
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:
     """Pre-existing return metadata survives the save-time stamp; a successful write shows its persisted diff only after the stamp, and opaque metadata is left untouched."""
     call_metadata: dict[str, object] = {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}

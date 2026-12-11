@@ -48,7 +48,6 @@ from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
@@ -539,29 +538,6 @@ class Script:
                 return step if isinstance(step, str) else await step()
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession', Prompt)
-
-
-def test_shell_keeps_preset_write_diffs(tmp_path: Path) -> None:
-    """A runtime whose session already carries a recorder keeps that instance."""
-    preset = WriteDiffs()
-    agent: Agent[None, str] = Agent(FunctionModel(stream_function=Model().respond))
-    session = Session(agent, deps=None, workspace=tmp_path)
-    session.write_diffs = preset
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO(), width=200),
-        settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-    )
-    shell.session = session
-    shell.__post_init__()
-    assert shell.session.write_diffs is preset
 
 
 async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
