@@ -23,7 +23,7 @@ class SessionWorkLogStore:
     """
 
     files: WorkLogStore
-    """Conversations' logs: a `FileWorkLogStore` beside the settings database, or in memory without one."""
+    """Conversations' logs: a `FileWorkLogStore` beside the settings database, or in memory on a host that saves none."""
 
     task_files: Callable[[str], WorkLogStore]
     """The store for the logs of the tasks a conversation started, given that conversation's ID."""

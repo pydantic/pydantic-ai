@@ -115,6 +115,7 @@ from tests.pax.decision_models import (
 )
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_app_edges import inputs
+from tests.pax.test_plugin_loader import Catalog
 
 
 def make_plugin(
@@ -129,6 +130,7 @@ def make_plugin(
         settings=dict(settings),
         conversation=conversation,
         settings_database=settings_database,
+        sessions=None if settings_database is None else Catalog(),
     )
     return collect(CompactionPlugin.from_host(host))
 
@@ -431,7 +433,7 @@ async def test_reset_strategy_clears_the_conversation_and_points_at_its_work_log
 
 
 async def test_compact_resets_without_a_model_call() -> None:
-    """`/compact` runs the reset too, with the log in memory on a host without a settings database."""
+    """`/compact` runs the reset too, with the log in memory on a host that saves no conversations."""
     model = TestModel()
     transcript = Transcript(messages=tool_rounds(3, 4000), model=model)
     plugin = make_plugin(transcript, strategy='reset')
@@ -509,7 +511,7 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     assert not Path(mine.locate('c')).exists()
     await here.dispatch(ConversationDeleted(conversation_id='c'))
     assert await mine.append('c', work_log_record('4')) == 1
-    # A host without a settings database has no file to delete.
+    # A host that saves no conversations has no file to delete.
     await make_plugin(strategy='reset').dispatch(ConversationDeleted(conversation_id='c'))
 
 
@@ -674,6 +676,7 @@ async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_pat
             settings={'strategy': 'reset', 'threshold_tokens': threshold_tokens},
             conversation=session,
             settings_database=database,
+            sessions=Catalog(),
             tasks=lambda: tasks,
         )
         return collect(CompactionPlugin.from_host(host))
@@ -712,6 +715,18 @@ async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_pat
 
     await restarted.dispatch(ConversationDeleted(conversation_id=session.conversation_id))
     assert [str(path) for path in work_logs.iterdir()] == [logs.locate('background')]
+
+
+def test_work_logs_stay_in_memory_where_no_conversation_is_saved(tmp_path: Path) -> None:
+    """`pax acp` has a settings database but saves no conversation, so nothing would delete a log's file."""
+    host = PluginHost[None](
+        name='compaction',
+        console=Console(file=io.StringIO()),
+        settings={'strategy': 'reset'},
+        settings_database=tmp_path / 'config.db',
+    )
+    logs = session_work_logs(collect(CompactionPlugin.from_host(host)))
+    assert isinstance(logs.files, InMemoryWorkLogStore)
 
 
 async def test_a_finished_task_leaves_its_work_log_where_it_started(tmp_path: Path) -> None:

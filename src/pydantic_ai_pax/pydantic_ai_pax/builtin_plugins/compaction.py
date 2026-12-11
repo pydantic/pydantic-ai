@@ -501,8 +501,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         super().__init__(host, settings)
         self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
         database = host.settings_database
-        # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log.
-        self._work_logs_folder = None if database is None else database.with_name(WORK_LOGS)
+        # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log. A host that saves
+        # none, such as `pax acp`, would never delete a log's file.
+        self._work_logs_folder = None if database is None or host.sessions is None else database.with_name(WORK_LOGS)
         self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
         self._logs = SessionWorkLogStore(
             self._work_logs or InMemoryWorkLogStore(),
@@ -515,7 +516,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()},
         )
         self.work_log: WorkLog[None] = WorkLog(self._logs)
-        """The log of the model's tool calls that `reset` points at, in memory on a host without a settings database.
+        """The log of the model's tool calls that `reset` points at, in memory on a host that saves no conversations.
 
         Bound while the strategy is `reset`, and with another strategy for a conversation an earlier `reset` cleared,
         whose notice still names its tools.
