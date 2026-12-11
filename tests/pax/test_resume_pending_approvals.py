@@ -17,13 +17,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    CombinedCapability,
-    ValidatedToolArgs,
-    WrapToolExecuteHandler,
-)
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     ModelMessage,
@@ -38,7 +32,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
     AskUser,
     AskUserAnswer,
@@ -60,7 +53,6 @@ from pydantic_ai_pax.runtime.pending_deferred import (
 )
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import Session, _GateAroundGroup, _PendingCheckpointGate, _would_flatten_group  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -613,13 +605,11 @@ async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
 async def test_late_clear_retries_delete_and_settle_under_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A lock on the post-turn checkpoint clear defers deletion to the next turn instead of failing it.
+    """A locked late checkpoint delete only logs and defers to the next turn's clear.
 
-    Driven through the shell: cancelling the restored turn settles with a settle that loses to the lock
-    (`False` in the cancel handler, then `None` on the next prompt's begin-turn clear), so the row stays
-    pending behind both; that prompt's post-turn clear retries the settle, succeeds, and deletes the
-    now-cancelled row. A late delete that loses to the lock likewise only logs and keeps the flag, and
-    the same prompt's post-turn clear deletes the row once the lock is gone.
+    Driven through the shell for the cancel half (the strict pre-run delete removes the row, so the
+    cancel settles nothing) and directly for the delete half: a late delete that loses to the lock
+    only logs and keeps the flag, and the next clear deletes the row once the lock is gone.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -653,21 +643,8 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     assert resumed.session.pending_deferred is not None
     store = resumed.session.pending_deferred_store
     assert store is not None
-    real_settle = store.settle
-    settle_attempts: list[str] = []
-
-    async def locked_settle(target: str) -> bool | None:
-        settle_attempts.append(target)
-        if len(settle_attempts) == 1:
-            return False
-        if len(settle_attempts) == 2:
-            return None
-        return await real_settle(target)
-
-    monkeypatch.setattr(store, 'settle', locked_settle)
-    # Cancel the resumed turn: the cancel handler's settle loses to the lock (`False`), so the row stays
-    # pending and the flag stays set. The queued prompt's begin-turn clear then loses again (`None`);
-    # its post-turn clear retries the settle, succeeds, and deletes the now-cancelled row.
+    # Cancel the resumed turn before execution: the strict pre-run delete already removed the row,
+    # so the cancel handler's settle is a no-op and the queued prompt only reports the interruption.
     async with anyio.create_task_group() as tg:
         tg.start_soon(resumed.run)
         await entered_before_run.wait()
@@ -675,48 +652,24 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
         resumed.send_input('continue')
         resumed.send_input('/exit')
     await resumed.close('exit')
-    assert len(settle_attempts) == 3
     assert await store.get(conversation_id) is None
     assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     # The cancelled call was never re-asked or run: the queued prompt only reports the interruption.
     assert asked == []
     assert ran == []
 
-    # A late delete that loses to the lock only logs and keeps the flag; the post-turn clear retries it.
-    settled_id = await _crash_while_waiting_approval(
+    # A late delete that loses to the lock only logs and keeps the flag; the next clear retries it.
+    # Drive `_clear_pending_deferred` directly on a flagged cancelled row (the same clear the
+    # post-turn path runs): first attempt locks and logs, second succeeds and clears the flag.
+    deleter, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran))
+    settled_row_id = await _crash_while_waiting_approval(
         workspace, tmp_path / 'del_before', tmp_path / 'del_after', _removing_agent(ran)
     )
-    entered2 = anyio.Event()
-
-    class ParkBeforeRun2(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            entered2.set()
-            await anyio.sleep_forever()
-
-    settler, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran), plugins=(ParkBeforeRun2(),))
-    await settler.sessions.resume(settled_id)
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(settler.run)
-        await entered2.wait()
-        settler.interrupts.cancel(exit_on_repeat=False)
-        settler.send_input('/exit')
-    await settler.close('exit')
-    settled_store = settler.session.pending_deferred_store
-    assert settled_store is not None
-    settled_row = await settled_store.get(settled_id)
-    assert settled_row is not None and settled_row.cancelled
-
-    asked2: list[PermissionRequest] = []
-
-    async def approve2(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        asked2.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
-
-    deleter, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran), plugins=(approval_handler(approve2),))
-    await deleter.sessions.resume(settled_id)
-    assert deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    await deleter.sessions.resume(settled_row_id)
     deleter_store = deleter.session.pending_deferred_store
     assert deleter_store is not None
+    assert await deleter_store.settle(settled_row_id) is True
+    deleter.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
     real_delete = deleter_store.delete
     delete_attempts: list[str] = []
 
@@ -730,15 +683,14 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
 
     monkeypatch.setattr(deleter_store, 'delete', locked_delete)
     with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
-        deleter.send_input('continue')
-        deleter.send_input('/exit')
-        assert await deleter.run() == 'exit'
+        await deleter.session._clear_pending_deferred()  # pyright: ignore[reportPrivateUsage]
     assert 'Could not delete the answered pending pause yet' in caplog.text
+    assert deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    await deleter.session._clear_pending_deferred()  # pyright: ignore[reportPrivateUsage]
     await deleter.close('exit')
     assert len(delete_attempts) == 2
-    assert await deleter_store.get(settled_id) is None
+    assert await deleter_store.get(settled_row_id) is None
     assert not deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    assert asked2 == []
     assert ran == []
 
 
@@ -1262,7 +1214,7 @@ async def test_resumed_question_runs_before_tool_execute_hook(tmp_path: Path) ->
 
 
 async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(tmp_path: Path) -> None:
-    """Cancelling a resumed `prompt(None)` before `DeferredToolRequestsEvent` settles the pause: restart never re-asks it."""
+    """Cancelling a resumed `prompt(None)` before execution: the pre-run delete already removed the pause, restart never re-asks it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
@@ -1287,12 +1239,11 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
         early_cancel.send_input('/exit')
     await early_cancel.close('exit')
 
-    # The early cancel settles (keeps) the row as cancelled rather than deleting it: a delete here would
-    # be indistinguishable from a settle on the restart below, which falls back to interrupted either way.
+    # The strict pre-run delete already removed the row before the run started, so the early cancel
+    # has nothing to settle: the pause is gone and the restart below falls back interrupted.
     early_store = early_cancel.session.pending_deferred_store
     assert early_store is not None
-    settled = await early_store.get(conversation_id)
-    assert settled is not None and settled.cancelled
+    assert await early_store.get(conversation_id) is None
 
     asked: list[PermissionRequest] = []
 
@@ -1313,13 +1264,14 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
-async def test_locked_gate_delete_blocks_executing_approved_call(
+async def test_locked_observer_delete_blocks_executing_approved_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lock error in the gate's pre-execution delete stops the approved call from running.
+    """A lock error in the observer's pre-execution delete stops the approved call from running.
 
-    The row is deleted by `_PendingCheckpointGate.wrap_tool_execute`, immediately before the
-    approved call's handler runs; the lock error propagates out of that hook, so no call executes
+    Core yields `DeferredToolResultsEvent` before it runs the settled calls, and the observer
+    awaits `_settle_saved_checkpoint` before yielding the event on, so the strict delete lands
+    before any handler runs; the lock error propagates back through the stream, no call executes
     while its checkpoint row survives.
     """
     workspace = tmp_path / 'work'
@@ -1348,20 +1300,20 @@ async def test_locked_gate_delete_blocks_executing_approved_call(
     with pytest.raises(sqlite3.OperationalError, match='database is locked'):
         await resumed.session.prompt(None)
     assert ran == []
-    # The gate's strict delete was blocked; the post-turn lenient clear retried and deleted the row,
-    # so the checkpoint flag is cleared and no call ever executed.
-    assert attempts == 2
-    assert await store.get(conversation_id) is None
-    assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    # The strict pre-run delete was blocked before the run started, so no call executed and the row
+    # survives for the next prompt's clear to retry.
+    assert attempts == 1
+    assert await store.get(conversation_id) is not None
+    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     await resumed.close('exit')
 
 
-async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp_path: Path) -> None:
-    """Cancelling after the tool ran leaves the row already deleted by the gate before execution.
+async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) -> None:
+    """Cancelling after the tool ran leaves the row already deleted by the observer before execution.
 
-    The gate deletes the checkpoint strictly before the approved call executes, so the post-run
-    cancel settles nothing: the row is gone because it was deleted pre-execution, not because the
-    turn completed or a deferred-results event cleared it.
+    `_settle_saved_checkpoint` strictly deletes the checkpoint before the approved call executes,
+    so the post-run cancel settles nothing: the row is gone because it was deleted pre-execution,
+    not because the turn completed.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1414,7 +1366,7 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
 
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]
-    # The gate deletes the row strictly before the approved call executes, so even though the
+    # The observer deletes the row strictly before the approved call executes, so even though the
     # turn was cancelled after execution the checkpoint is already gone.
     assert await store.get(conversation_id) is None
 
@@ -1433,154 +1385,58 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
     assert ran == [COMMAND]
 
 
-async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
-    """Two restored calls executing concurrently share one checkpoint delete.
+@pytest.mark.parametrize('approved', [True, False], ids=['denied', 'approved'])
+async def test_resumed_answer_crash_snapshot_has_no_row(tmp_path: Path, approved: bool) -> None:
+    """A resumed answer (approved runs, denied never executes) leaves no checkpoint row.
 
-    Neither handler runs before the delete completes, and the delete runs once: concurrent callers
-    serialize on the gate's lock, so a slow delete cannot let a second call slip past while the first
-    is still deleting. This drives the gate directly because the shell path cannot hold a delete open
-    across two concurrent restored calls or observe the single shared delete.
+    The strict pre-run delete in `_begin_turn` removes the restored row before the resumed run,
+    so a crash snapshot taken right after the answer finds nothing to re-ask on the next resume:
+    approved runs exactly once, denied never runs, and the pause is never re-asked.
     """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'resumed_before', tmp_path / 'resumed_after', _removing_agent(ran)
+    )
+    assert ran == []
+    answered = anyio.Event()
 
-    order: list[str] = []
-    delete_started = anyio.Event()
-    release_delete = anyio.Event()
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            answered.set()
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+        return ModelResponse(parts=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1')])
 
-    async def slow_delete() -> None:
-        order.append('delete-start')
-        delete_started.set()
-        await release_delete.wait()
-        order.append('delete-done')
+    def run_command(command: str) -> str:
+        ran.append(command)
+        return f'ran {command}'
 
-    tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
+    agent = Agent(
+        streamed(respond),
+        deps_type=type(None),
+        tools=[Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})],
+    )
 
-    async def handler(args: ValidatedToolArgs) -> str:
-        order.append('handler')
-        return 'ok'
+    async def decide(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=approved, reason=None if approved else 'too risky')
 
-    gate = _PendingCheckpointGate[object](slow_delete, frozenset({'a'}))
-    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
-
-    async def call_once() -> str:
-        return await gate.wrap_tool_execute(
-            ctx,
-            call=ToolCallPart(tool_name='remove_file', tool_call_id='a', args={}),
-            tool_def=tool_def,
-            args={},
-            handler=handler,
-        )
-
-    results: list[str] = []
-
-    async def run_once() -> None:
-        results.append(await call_once())
-
+    resumed, _ = _shell(workspace, tmp_path / 'resumed_after', agent, plugins=(approval_handler(decide),))
+    await resumed.sessions.resume(conversation_id)
     async with anyio.create_task_group() as tg:
-        tg.start_soon(run_once)
-        tg.start_soon(run_once)
+        tg.start_soon(resumed.run)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await delete_started.wait()
-        assert order == ['delete-start']
-        release_delete.set()
-    assert results == ['ok', 'ok']
-    assert order == ['delete-start', 'delete-done', 'handler', 'handler']
-
-
-async def test_gate_delete_cancelled_while_waiting_cancels_delete_and_skips_handler() -> None:
-    """Cancelling the caller inside the checkpoint delete cancels the delete and never runs the handler.
-
-    Drives the gate directly because the shell path cancels whole turns, not one gated call
-    mid-delete. A second caller still retries the delete afterwards, since the lock is released
-    only by its holder and `_deleted` stays unset.
-    """
-    order: list[str] = []
-    delete_started = anyio.Event()
-    delete_cancelled = anyio.Event()
-    allow_delete = anyio.Event()
-
-    async def slow_delete() -> None:
-        order.append('delete-start')
-        delete_started.set()
-        try:
-            await allow_delete.wait()
-        except BaseException:
-            order.append('delete-cancelled')
-            delete_cancelled.set()
-            raise
-        order.append('delete-done')
-
-    async def handler(args: ValidatedToolArgs) -> str:
-        order.append('handler')
-        return 'ok'
-
-    gate = _PendingCheckpointGate[object](slow_delete, frozenset({'a'}))
-    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
-    tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
-
-    async def call_once() -> str:
-        return await gate.wrap_tool_execute(
-            ctx,
-            call=ToolCallPart(tool_name='remove_file', tool_call_id='a', args={}),
-            tool_def=tool_def,
-            args={},
-            handler=handler,
-        )
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(call_once)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await delete_started.wait()
-        tg.cancel_scope.cancel()
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await delete_cancelled.wait()
-    assert order == ['delete-start', 'delete-cancelled']
-
-    # The cancelled caller released the lock and left the gate armed, so a later call retries the
-    # delete instead of running its handler against a surviving row.
-    allow_delete.set()
-    assert await call_once() == 'ok'
-    assert order == ['delete-start', 'delete-cancelled', 'delete-start', 'delete-done', 'handler']
-
-
-async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
-    """A sole-group wrap runs the group's execution hooks after the checkpoint delete.
-
-    Regression: bypassing `wrapped.wrap_tool_execute` skipped ToolBudgets enforcement on resume.
-    This drives the composition directly because the shell path cannot observe the delete landing
-    before the wrapped group's hooks.
-    """
-
-    order: list[str] = []
-
-    async def delete() -> None:
-        order.append('delete')
-
-    class _Group(AbstractCapability[object]):
-        async def wrap_tool_execute(
-            self,
-            ctx: RunContext[object],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: ValidatedToolArgs,
-            handler: WrapToolExecuteHandler,
-        ) -> str:
-            order.append('group-before')
-            result = await handler(args)
-            order.append('group-after')
-            return result
-
-    async def handler(args: ValidatedToolArgs) -> str:
-        order.append('handler')
-        return 'ok'
-
-    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
-    call = ToolCallPart(tool_name='remove_file', tool_call_id='a', args={})
-    tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
-    gate = _PendingCheckpointGate[object](delete, frozenset({'a'}))
-    around = _GateAroundGroup[object](gate=gate, wrapped=_Group())
-    assert await around.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args={}, handler=handler) == 'ok'
-    assert order == ['delete', 'group-before', 'handler', 'group-after']
+            await answered.wait()
+        # Snapshot the db as a crash would leave it: the pre-run delete already removed the row.
+        _snapshot_database(tmp_path / 'resumed_after' / 'sessions.db', tmp_path / 'resumed_after' / 'crash.db')
+        resumed.interrupts.cancel(exit_on_repeat=False)
+        resumed.send_input('/exit')
+    await resumed.close('exit')
+    assert ran == ([COMMAND] if approved else [])
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(conversation_id) is None
 
 
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
@@ -1692,34 +1548,6 @@ async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(
     await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
     assert await store.get(conversation_id) is None
     await probe.close('exit')
-
-
-async def test_gate_wraps_sole_combined_group_instead_of_prepending(tmp_path: Path) -> None:
-    """A sole non-deferred `CombinedCapability` subclass is wrapped by the gate, not flattened (#16708).
-
-    Drives `_gate_restored_calls` directly because the run-level capability composition a prompt
-    builds is not observable from outside the run.
-    """
-    workspace = tmp_path / 'work'
-    workspace.mkdir()
-    ran: list[str] = []
-    shell, _ = _shell(workspace, tmp_path / 'group_after', _removing_agent(ran))
-    session: Session[None, str] = shell.session
-    assert session.pending_deferred_store is not None
-    session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
-    pending = DeferredToolRequests(approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1')])
-
-    class SoleGroup(CombinedCapability[None]):
-        pass
-
-    sole = SoleGroup(())
-    assert _would_flatten_group([sole])
-    assert not _would_flatten_group([CombinedCapability[None](())])
-    assert not _would_flatten_group([sole, sole])
-    gated = session._gate_restored_calls([sole], pending)  # pyright: ignore[reportPrivateUsage]
-    assert len(gated) == 1
-    assert isinstance(gated[0], _GateAroundGroup)
-    await shell.close('exit')
 
 
 async def test_pending_question_row_previews_zero_approvals_one_question(

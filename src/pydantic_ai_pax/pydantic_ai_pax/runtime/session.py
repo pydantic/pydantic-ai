@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -41,10 +41,8 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     ModelFallback,
     ResolveModelId,
-    ValidatedToolArgs,
     WindowsWorkspace,
     WrapperCapability,
-    WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -64,7 +62,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
@@ -240,83 +238,6 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
-class _PendingCheckpointGate(AbstractCapability[DepsT]):
-    """Fail-closed gate: a restored call never executes while its checkpoint row survives.
-
-    Core executes inline-approved deferred calls immediately after `on_inline_deferred` fires, inside
-    `DeferredToolResultsEvent` handling and before that event reaches Pax's stream observer, so the
-    strict checkpoint delete cannot live in the observer. The delete runs at `wrap_tool_execute`,
-    immediately before the approved call's handler: after approval, before execution. A lock error
-    propagates and no call runs. Keyed on the restored call IDs, so a fresh approval in the same run
-    is never gated.
-
-    Concurrent restored calls serialize on a lock: the first deletes inside it, the rest wait, so a
-    second call can never run its handler while the delete is still in flight. One that defers or fails
-    validation leaves the gate armed for the retry; one that succeeds disarms it.
-    """
-
-    def __init__(self, delete_checkpoint: Callable[[], Awaitable[None]], call_ids: frozenset[str]) -> None:
-        self._delete_checkpoint = delete_checkpoint
-        self._call_ids = call_ids
-        self._deleting_lock = Lock()
-        self._deleted = False
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position='outermost')
-
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[DepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        if not self._call_ids or self._deleted or call.tool_call_id not in self._call_ids:
-            return await handler(args)
-        async with self._deleting_lock:
-            if not self._deleted:
-                await self._delete_checkpoint()
-                # Delete committed: disarm regardless of handler outcome. A deferral/validation failure
-                # here means the call did not run, but the row is already gone (barrier awaited above,
-                # which also cleared `_pending_checkpoint`), so cancel/settle are no-ops and nothing
-                # resurrects the row. The retry path re-checkpoints on its own
-                # `DeferredToolRequestsEvent` if it pauses again.
-                self._deleted = True
-        return await handler(args)
-
-
-@dataclass
-class _GateAroundGroup(WrapperCapability[DepsT]):
-    """Gate a sole `CombinedCapability` group without flattening it (#16708).
-
-    A second run-level sibling would make core flatten the group and discard its overrides
-    (incl. `get_workspace`). Wrapping it keeps the group intact; `wrap_tool_execute` runs the
-    gate's checkpoint-delete barrier first, then delegates through the wrapped group's hooks
-    (ToolBudgets etc.) around the downstream handler.
-    """
-
-    gate: _PendingCheckpointGate[DepsT]
-
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[DepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        async def gated(args: ValidatedToolArgs) -> Any:
-            # After the checkpoint-delete barrier inside `handler` completes its await, run the wrapped
-            # group's hooks around the downstream handler. Composing the wrapped hook outside the
-            # gate would run group execution hooks before the strict delete commits.
-            return await self.wrapped.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
-
-        return await self.gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=gated)
-
-
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
@@ -330,14 +251,6 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
         if 'wrap_up_at_limits' in ctx.active_capability_ids:
             return request_context
         return await super().before_model_request(ctx, request_context)
-
-
-def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
-    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
-    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
-        return False
-    sole = cast('AbstractCapability[DepsT]', capabilities[0])
-    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
 def _group_supplies(capability: AbstractCapability[DepsT]) -> bool:
@@ -1251,8 +1164,6 @@ class Session(Generic[DepsT, OutputT]):
         self._pending_deferred: DeferredToolRequests | None = None
         self._pending_checkpoint = False
         """Whether a `pending_deferred` row may exist for the current conversation, so clears can skip the table."""
-        self._gating_ids: frozenset[str] | None = None
-        """Call IDs the gate restored this run; a re-emitted pause for them must not re-checkpoint (reset per turn)."""
         self._checkpoint_ids: frozenset[str] = frozenset()
         """Call IDs of the checkpoint this run saved; settled at `DeferredToolResultsEvent` (reset per turn)."""
         self._tracking_deferred = False
@@ -2226,8 +2137,7 @@ class Session(Generic[DepsT, OutputT]):
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
         has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        of raising.
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -2247,7 +2157,7 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _would_flatten_group(capabilities):
+        if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
@@ -2301,10 +2211,6 @@ class Session(Generic[DepsT, OutputT]):
                         models = await self._models()
                         run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
                         self._tracking_deferred = True
-                        # With a restored checkpoint, gate its calls at `wrap_tool_execute` (strict delete
-                        # after approval, before execution) via the run-level capabilities, so the agent's
-                        # bound plugins (incl. the approval handler) keep their place.
-                        capabilities = self._gate_restored_calls(capabilities, pending)
                         result = await self.agent.run(
                             content,
                             deps=self.deps,
@@ -2353,7 +2259,6 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._tracking_deferred = False
-                self._gating_ids = None
                 self._checkpoint_ids = frozenset()
                 self._accepting_steering = False
                 self.unread_steering = self._unread_steering()
@@ -2375,18 +2280,21 @@ class Session(Generic[DepsT, OutputT]):
         pending: DeferredToolRequests | None,
         deferred_results: DeferredToolResults | None,
     ) -> None:
-        """Persist the running turn head and keep any pending deferred checkpoint aligned with `run_id`."""
+        """Persist the running turn head, strictly deleting any restored checkpoint before the run."""
         if pending is None or content is not None:
             await self._clear_pending_deferred()
         # A prompt submitted over a restored pause is kept in the running head: if run setup fails before
         # core incorporates it, the failure handler still has it (and a crash keeps it) instead of dropping it.
         await self._save_running_turn(run_id=run_id, text=text, previous=previous, submitted=submitted)
+        # A restored pause carries its results straight into the run (no results event on this
+        # path), so strictly delete its checkpoint here, before any restored call executes; a lock
+        # error stops the run. An early cancel before execution then finds no row to settle — the
+        # pause is gone, so restart still falls back interrupted and never re-asks it.
+        # `_restore_messages` flags cancelled rows for cleanup without restoring them, so only a
+        # live restored pause (`pending is not None`) reaches this delete.
         if pending is not None and content is None and self.pending_deferred_store is not None:
-            with move_on_after(5, shield=True):
-                await self.pending_deferred_store.save(
-                    self.summary.id, run_id=run_id, requests=pending, messages=previous
-                )
-                self._pending_checkpoint = True
+            await self._delete_checkpoint_row()
+            self._checkpoint_ids = frozenset()
 
     async def _clear_pending_deferred(self) -> None:
         """Drop the checkpoint after a turn settles, without failing the turn on a locked database.
@@ -2416,24 +2324,6 @@ class Session(Generic[DepsT, OutputT]):
         if self._pending_checkpoint and self.pending_deferred_store is not None:
             if await self.pending_deferred_store.settle(self.summary.id):
                 self._pending_checkpoint = False
-
-    def _gate_restored_calls(
-        self, capabilities: list[AgentCapability[DepsT]], pending: DeferredToolRequests | None
-    ) -> list[AgentCapability[DepsT]]:
-        """Prepend the checkpoint gate for a restored pause, so its calls delete the row before executing."""
-        if not (self._pending_checkpoint and self.pending_deferred_store is not None and pending is not None):
-            return capabilities
-        restored_ids = frozenset(c.tool_call_id for c in (*pending.approvals, *pending.calls))
-        self._gating_ids = restored_ids
-        gate = _PendingCheckpointGate[DepsT](self._delete_checkpoint_row, restored_ids)
-        if _would_flatten_group(capabilities):
-            # Sole non-deferred `CombinedCapability` subclass (#16708): appending a second run-level
-            # capability would make core flatten the group and discard its overrides (incl.
-            # `get_workspace`). Wrap the group behind the gate instead of a sibling, so its own
-            # composition (and workspace) survives and the delete still precedes execution.
-            sole = cast('AbstractCapability[DepsT]', capabilities[0])
-            return [_GateAroundGroup(wrapped=sole, gate=gate)]
-        return [gate, *capabilities]
 
     async def _delete_checkpoint_row(self) -> None:
         """Strictly delete the checkpoint row; lock errors propagate so no approved call executes."""
@@ -2545,17 +2435,11 @@ class Session(Generic[DepsT, OutputT]):
             # Checkpoint only when every call in the paused response is itself pending: a sibling that
             # already ran has no saved return yet, so resuming would silently re-execute it. Mixed
             # batches keep the interrupted-history fallback (no automatic tool replay).
-            # Suppress when the gate already handled this pause: after a resumed approved call executes,
-            # core re-emits a requests event for the same pause in the same run, and re-checkpointing
-            # would resurrect the row the gate just strictly deleted.
             pending_ids = {c.tool_call_id for c in (*event.requests.approvals, *event.requests.calls)}
             paused = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
             if paused is None or not all(
                 part.tool_call_id in pending_ids for part in paused.parts if isinstance(part, ToolCallPart)
             ):
-                return
-            # A gated pause's row was strictly deleted before execution; never re-checkpoint it.
-            if self._gating_ids is not None and pending_ids <= self._gating_ids:
                 return
             await self.pending_deferred_store.save(
                 self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
@@ -2564,12 +2448,12 @@ class Session(Generic[DepsT, OutputT]):
             self._checkpoint_ids = frozenset(pending_ids)
 
     async def _settle_saved_checkpoint(self, event: DeferredToolResultsEvent) -> None:
-        """Delete a first-run checkpoint once its inline answer settles every saved call.
+        """Delete the saved checkpoint once its inline answer settles every saved call.
 
-        The batch `DeferredToolResultsEvent` reaches this observer before core executes the settled
-        calls, so a strict delete here is the pre-execution barrier for approved calls and removes
-        the row for denied/failed ones that never reach `wrap_tool_execute`. A partial settle
-        leaves the row for the still-pending calls.
+        Core yields the `DeferredToolResultsEvent` (and this observer awaits the delete) before
+        running the settled calls, so a strict delete here is the pre-execution barrier for
+        approved calls and removes the row for denied ones that would never reach the handler.
+        A partial settle leaves the row for the still-pending calls.
         """
         if not self._pending_checkpoint:
             return
