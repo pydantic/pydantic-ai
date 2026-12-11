@@ -19,6 +19,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     RunContext,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     UserPromptPart,
@@ -31,6 +32,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     ModelFallback,
     ProcessHistory,
+    ReinjectSystemPrompt,
     WrapModelRequestHandler,
     WrapperCapability,
 )
@@ -701,3 +703,93 @@ async def test_a_capability_without_process_history_leaves_the_history_as_it_is(
     assert log == ["one.before_model_request ['hi']"]
     assert texts(seen[0]) == ['hi', 'note']
     assert texts(result.all_messages()) == ['hi', 'done']
+
+
+@pytest.mark.parametrize('rewrite', ['strip', 'edit_metadata'])
+async def test_a_starting_system_prompt_a_processor_rewrites_is_still_replaced(rewrite: str):
+    """
+    `ReinjectSystemPrompt(replace_existing=True)` replaces the history's starting system prompt even when a history
+    processor, which runs first, rewrites it into a copy. A system prompt the processor adds is still kept.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def rewrite_history(messages: list[ModelMessage]) -> list[ModelMessage]:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        parts = [
+            (
+                replace(part, content=part.content.strip())
+                if rewrite == 'strip'
+                else replace(part, metadata={'checked': True})
+            )
+            if isinstance(part, SystemPromptPart)
+            else part
+            for part in first.parts
+        ]
+        added = SystemPromptPart(content='Added by the processor')
+        return [replace(first, parts=[*parts, added]), *messages[1:]]
+
+    agent = Agent(
+        recording(seen),
+        system_prompt='Server prompt',
+        capabilities=[ProcessHistory(rewrite_history), ReinjectSystemPrompt(replace_existing=True)],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='  Client prompt  '), UserPromptPart(content='Hi')]),
+        ModelResponse(parts=[TextPart(content='Hello')]),
+    ]
+    await agent.run('Go', message_history=history)
+
+    # The model renders a system prompt that follows a user prompt as a user prompt.
+    assert [part.content for part in seen[0][0].parts] == snapshot(
+        ['Server prompt', 'Hi', '<system>Added by the processor</system>']
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason='the dynamic system prompt renders differently on every step, by design')
+async def test_a_system_prompt_a_processor_adds_with_a_starting_ones_timestamp_is_kept():
+    """
+    A system prompt added during the run is kept on every step even when it shares its timestamp with one the run
+    started with, as under a frozen or coarse clock, including on a later step that puts a newly rendered system
+    prompt at the head.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id='call_1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    starting = SystemPromptPart(content='Client prompt')
+
+    def add_prompt(messages: list[ModelMessage]) -> list[ModelMessage]:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        if any(isinstance(part, SystemPromptPart) and part.content == 'Added' for part in first.parts):
+            return messages
+        added = SystemPromptPart(content='Added', timestamp=starting.timestamp)
+        return [replace(first, parts=[*first.parts, added]), *messages[1:]]
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[ProcessHistory(add_prompt), ReinjectSystemPrompt(replace_existing=True)],
+    )
+
+    @agent.system_prompt(dynamic=True)
+    def server_prompt() -> str:
+        return f'Server prompt {len(seen) + 1}'
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[starting, UserPromptPart(content='Hi')]),
+        ModelResponse(parts=[TextPart(content='Hello')]),
+    ]
+    await agent.run('Go', message_history=history)
+
+    assert [[part.content for part in request[0].parts] for request in seen] == snapshot(
+        [['Server prompt 1', 'Hi', '<system>Added</system>'], ['Server prompt 2', 'Hi', '<system>Added</system>']]
+    )
