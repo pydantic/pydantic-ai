@@ -136,8 +136,6 @@ _FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None
 absolute paths its `untrusted_paths_authority` lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
-_OVERRIDE_MODELS: ContextVar[frozenset[str]] = ContextVar('pax_override_models', default=frozenset())
-"""The one-turn override models of the run in progress: a parent-run step on one never falls back to the session selection."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
 """The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
 copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
@@ -171,14 +169,15 @@ async def close_unentered_models(models: Iterable[Model]) -> None:
 
 
 @contextmanager
-def _override_models(models: Sequence[str], *, suppressed: frozenset[object] = frozenset()) -> Generator[None]:
-    models_token = _OVERRIDE_MODELS.set(frozenset(models))
-    suppressed_token = _SUPPRESSED_FALLBACK.set(_SUPPRESSED_FALLBACK.get() | suppressed)
+def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
+    # A one-turn override naming part of the session selection keeps the bound fallback off for the
+    # parent run, so its steps never fall back onto the rest of the selection; a non-stock run has
+    # no session fallback at all (`SessionModels` resolves the override's first model only).
+    token = _SUPPRESSED_FALLBACK.set(_SUPPRESSED_FALLBACK.get() | suppressed)
     try:
         yield
     finally:
-        _OVERRIDE_MODELS.reset(models_token)
-        _SUPPRESSED_FALLBACK.reset(suppressed_token)
+        _SUPPRESSED_FALLBACK.reset(token)
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -728,12 +727,6 @@ class SelectionFallback(ModelFallback[DepsT]):
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
 
-    def _parent_override(self, name: str | None) -> bool:
-        # A one-turn override turn marks its parent run: a step on the override model (even a session
-        # model the override names) must not fall back onto the rest of the selection. Delegated tasks
-        # run under a child id with no mark, so they keep the selection's fallback.
-        return name is not None and name in _OVERRIDE_MODELS.get() and DelegationTasks.child_id() is None
-
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -744,7 +737,6 @@ class SelectionFallback(ModelFallback[DepsT]):
             self._judged_step = judged
             self._on_selection = (
                 name in self.selection
-                and not self._parent_override(name)
                 and (self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None)
             )
         if known is None and name is not None:
@@ -1254,9 +1246,7 @@ class Session(Generic[DepsT, OutputT]):
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
         self._running: bool = False
-        """Whether a prompt is running; a second one is refused instead of closing the first turn's models.
-
-        `prompt` reads all of it once at turn start. See `TurnOverride`."""
+        """Whether a prompt is running; a second one is refused instead of closing the first turn's models."""
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
@@ -2425,9 +2415,7 @@ class Session(Generic[DepsT, OutputT]):
         suppressed: frozenset[object] = frozenset()
         if model is not None and (token := self._reselect_for_override(active_models)) is not None:
             suppressed = frozenset({token})
-        with _override_models(
-            active_models if model is not None and len(active_models) == 1 else (), suppressed=suppressed
-        ):
+        with _suppressed_fallback(suppressed):
             return await self.agent.run(
                 content,
                 deps=self.deps,

@@ -13,7 +13,7 @@ from pydantic_ai.models import Model, infer_model
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.runtime.session import (
     ModelNameResolver,
-    close_unentered_models as _close_models,
+    close_unentered_models,
     resolve_model_name,
 )
 
@@ -88,7 +88,7 @@ class PromptOverrides:
         models = list(self.resolved_models.values())
         self.resolved_models.clear()
         with move_on_after(5, shield=True):
-            await _close_models(models)
+            await close_unentered_models(models)
 
 
 def _prompt_tokens(text: str) -> list[_Token]:
@@ -166,7 +166,7 @@ async def parse_prompt_overrides(
                 saved_settings=saved_settings(model or session_model),
             )
         except PromptOverrideError:
-            await _close_models(resolved_models.values())
+            await close_unentered_models(resolved_models.values())
             raise
     stripped = _strip_spans(text, removed)
     return PromptOverrides(
@@ -376,10 +376,10 @@ async def _try_resolve_model(
             if (built := await _probe_member(member, resolve_model=resolve_model)) is not None:
                 resolved[member] = built
     except ModelBuildError:
-        await _close_models(resolved.values())
+        await close_unentered_models(resolved.values())
         raise
     except UserError as exc:
-        await _close_models(resolved.values())
+        await close_unentered_models(resolved.values())
         # The core probe raises for a missing credential on a known provider; surface it as a build
         # failure rather than quietly leaving the word as text. Unknown-provider misses stay misses.
         member_ref = parse_model(candidate)
@@ -387,11 +387,11 @@ async def _try_resolve_model(
             raise ModelBuildError(str(exc)) from exc
         return None
     except (ValueError, ImportError):
-        await _close_models(resolved.values())
+        await close_unentered_models(resolved.values())
         return None
     except BaseException:
         with move_on_after(5, shield=True):
-            await _close_models(resolved.values())
+            await close_unentered_models(resolved.values())
         raise
     return resolved
 
