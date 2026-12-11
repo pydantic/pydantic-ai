@@ -110,7 +110,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
 | `run.request_limit` | `10000` | Most model requests one prompt may make. The last one answers with what the model has instead of failing the turn (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter","question":"f2","queue":"f4"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
-| `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
+| `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Neutral navigation hints include compact Mac alternatives. Labels describe your keyboard, independently of the server OS or terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
 | `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and the question binding (F2 by default) reviews them. |
 | `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. The queue binding (F4 by default) inspects/changes it. |
@@ -624,9 +624,11 @@ choices in order, wrapping from the last to the first, and saves immediately
 without moving the selection or scroll position. If the current value is unset
 or not listed, Space selects the first choice. This includes booleans, model,
 theme, spinner, and other settings with multiple choices; Space does nothing on
-free-text or single-choice rows. Enter still opens a picker for fields with
-choices (the model list is searchable, with "Type a value..." for anything not
-listed), or a typed input that validates as you go for other fields.
+free-text, single-choice, or action rows. For API Key in `/model settings`,
+press Enter to choose a saved key or add one; Space does not cycle keys.
+Enter still opens a picker for fields with choices (the model list is searchable,
+with "Type a value..." for anything not listed), or a typed input that validates
+as you go for other fields.
 The input opens holding the current value unless it is the default or not
 set: Enter without changes saves nothing, and an empty input resets.
 `R` resets the highlighted setting outside search. Every edit saves and applies
@@ -1040,6 +1042,23 @@ that override effort with `/model settings` first. Models without an effort
 control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
 model's next request.
 
+To override the model or effort for one turn without changing the session model or saved
+settings, include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare
+`+EFFORT` in a prompt sent as its own turn (interactive or headless; prompts steered into a
+running turn do not take overrides); a bare `+EFFORT` counts only as the first or last word
+of the prompt unless a `$MODEL` word is also present. At most one model word and one effort
+word apply per prompt; the matched words are stripped from the text sent to the model, and
+in interactive mode a muted line notes which model and effort the turn ran on (headless
+turns print no notice). A word is treated as an override only when the model resolves
+through Pax's resolver and any effort is one of the target model's supported values; words
+inside code spans are ignored, and a prompt made only of override words (with no image) is
+refused. A `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or
+whose account is signed out fails the turn instead of passing through. Everything else (such
+as `$PATH`, `$5`, `+1`, or extra override words) stays untouched in the prompt. Headless
+prompts need single quotes: `pax -p '$anthropic:claude-opus-4-6 explain'`; double quotes let
+the shell expand `$anthropic` to an empty string, so the turn silently runs on the session
+model with `:claude-opus-4-6 explain` as the prompt.
+
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
 `git push -u origin BRANCH`; on the default branch it asks for `/push confirm`.
@@ -1203,6 +1222,11 @@ if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` po
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
+
+In `/model settings`, choose **API Key** to select a saved key, or choose **Add an API key**
+to name and enter a new one through the masked editor. The new key is saved in `/keys`
+and selected for this model. Esc at any prompt keeps the current selection. Reset the
+row to return to the default credential.
 
 For `/set` and `/model add`, Tab completes setting names, boolean values, and model names from Pydantic AI's
 built-in catalog without network access. Provider prefixes include `openai-codex:`,
@@ -1711,8 +1735,19 @@ transcript panel on the alternate screen, for the rest of the session.
 `/set display.full_screen true` starts there instead, from the next start. The rest of this section describes that panel.
 Both partial and completed output paint above it without repainting unchanged
 input cells. PageUp/PageDown and the mouse wheel scroll the transcript without
-changing the draft. While scrolled back, `↓ more below · PgDn` shows in the rule
-below the draft, covering no transcript text. New output leaves a scrolled view in
+changing the draft. The usual compact Mac mapping is Fn+↑ for Page Up and Fn+↓
+for Page Down. These labels do not detect your physical keyboard mapping. Run
+`/input test` to see what your terminal sends: a received `pageup` or `pagedown`
+report names the paging action without executing it. If the report stays unchanged,
+Pax has received no decoded key; it cannot tell whether the OS, terminal, or another
+part of the connection consumed it. Use the mouse wheel or trackpad to scroll
+when the terminal delivers wheel reports; this moves a few rows at a time, not
+straight to the latest output. While scrolled back, a `↓ more below` hint names the page-down key in
+the rule below the draft, covering no transcript text. `input.keyboard_labels=mac`
+shows `Fn+↓ page down`; `pc` shows `PgDn page down`; the default `neutral` labels
+show both keys. Narrow terminals keep complete controls or a shorter indicator.
+Page Down moves one page toward newer output, rather than jumping to the latest
+output. End moves within the draft. New output leaves a scrolled view in
 place; returning to the bottom or submitting follows new output again. Ctrl+O shows or hides
 the full output of commands in place (see [How tool calls look](#how-tool-calls-look)). Ctrl+L clears the screen, as in
 Claude Code: the transcript is forgotten, but the conversation, your draft, and
@@ -2867,7 +2902,7 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
-repository's `.git/hooks/`, `.git/config` or worktree `config.worktree` (where `core.hooksPath` can move the hooks); a shell command
+repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
@@ -2928,6 +2963,7 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
   chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
+  With `strategy` `reset`, which calls no model, it doesn't run.
 
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
 model's server. `/set run.decision_model null` turns all three off.
@@ -2954,7 +2990,8 @@ present-tense label when it has one), `◻` pending, `✗` cancelled, and `!` bl
 
 The built-in `compaction` plugin is on by default, with or without `coder`.
 It uses harness's `FallbackCompaction` with
-`SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback.
+`SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback
+(the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
 still empties tool results older than its last three tool calls. `ModelAPIError`,
@@ -3019,10 +3056,10 @@ You can also redeclare the plugin with your own settings;
 
 | Key | Default | Does |
 |---|---|---|
-| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages |
+| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
-| `protected_tokens` | `50000` | tokens of the most recent messages never compacted |
+| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
@@ -3045,6 +3082,32 @@ than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value
 `/compact` does not override that protection. Run `/compact` to retry the chain,
 or `/new` to clear the history. The figure and colour
 refresh with the next request; `/compact` alone does not change them.
+
+#### Resetting the conversation
+
+With `strategy` set to `reset` (in `/plugins configure compaction`), compaction writes no summary and calls no
+model. Once a request passes the trigger, harness
+[`ResetCompaction`](../../../docs/harness/compaction.md#resetcompaction-clear-the-context-keep-the-work-log)
+clears the conversation down to your first request, what you wrote in later turns, and the last two messages, and
+adds a notice saying it was cleared. The same plugin also binds harness
+[`WorkLog`](../../../docs/harness/work-log.md), which records every tool call with its full result, and the model's
+replies, as the conversation goes. The notice names that log and its `search_work_log` and `read_work_log` tools, so
+the model can look up its earlier work instead of doing it again. The two tools are part of every request while the
+strategy is `reset`, and stay in a conversation a reset cleared after you choose another strategy, since its notice
+still names them. With `compaction` off, neither is offered.
+
+Each conversation has its own log, a file in `work-logs/` beside `sessions.db` named after a hash of the
+conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
+logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
+it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
+while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
+in memory.
+`/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
+`protected_tokens`, `summarization_model`, `background_compaction` and `run.decision_model` don't apply to
+`reset`. A Pax build without `reset` ignores a saved `reset` and summarizes. The search of saved steps
+[below](#searching-what-compaction-dropped) is available with `reset` too, and still finds the messages a reset
+cleared, beside the work log's tool calls.
 
 #### Searching what compaction dropped
 
@@ -3325,7 +3388,8 @@ Definition files are read as data and never executed.
 - **`/tasks`** opens the live view during a turn or between turns. A sidebar lists the
   conversation's tasks as a tree, and Up and Down select one; the view opens on the newest
   running task. Its transcript streams beside the sidebar, in-flight text included; PgUp
-  and PgDn scroll it. Esc clears the typed message, then closes the view.
+  and PgDn scroll it (Fn+↑ and Fn+↓ on compact Mac keyboards). The footer follows
+  `input.keyboard_labels`. Esc clears the typed message, then closes the view.
 - **Typing a message and pressing Enter** steers the selected running child: it reads the
   message as user input at its next model request. On a finished child that can resume,
   Enter prompts it again from its saved history, apart from the conversation. Explore, Plan
@@ -5298,11 +5362,14 @@ asyncio.run(chat(agent, deps=None))
 `Session(agent, deps=..., plugins=..., on_stream_event=...)` is the noninteractive
 API. Call `await session.prompt(text)` for each turn, or
 `await session.prompt(text, images=[BinaryContent(data=png_bytes, media_type="image/png")])`
-for image input (`BinaryContent` comes from `pydantic_ai.messages`). Native `agent.run` drives the
-loop through tools to completion. Successful turns retain `result.all_messages()`;
-cancelled turns retain the prompt and messages captured by Pydantic AI, including
-interrupted responses and tool results. Failed turns leave the previous history
-intact. External tool side effects may already have occurred. History is in memory
+for image input (`BinaryContent` comes from `pydantic_ai.messages`).
+`await session.prompt(text, model='openai:gpt-5')` runs one turn on another model, chain,
+pool or group, with fallback through its members, sending that model's own saved settings;
+`model_settings=` merges over those for that turn (over the session's settings on a plain
+turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
+`result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
+including interrupted responses and tool results. Failed turns leave the previous history intact.
+External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 
 ## Working on Pax

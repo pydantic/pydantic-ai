@@ -40,7 +40,8 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
-from ._telemetry import RunInstrumentation
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -582,6 +583,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
     """The capability whose hook is currently being dispatched, if any."""
 
+    _dispatched_capability: AbstractCapability[RunContextAgentDepsT] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The capability that owned the current tool when its call was dispatched. A realtime session's per-step refresh can
+    take it out of `capabilities` while the call still runs; what the call enqueues or emits after that is still its.
+    """
+
     _dispatched_tool_name: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -595,6 +605,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
     approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
+    _run_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's span, stored when the context is built so it travels with the context, also into a durable unit.
+    Read through `RunInstrumentation.run_span`. Excluded from equality because span ids differ on every attempt.
+    """
+
+    _tool_call_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The `execute_tool` span of the tool call a durable unit's context belongs to, carried in from the dispatching
+    process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
@@ -616,6 +640,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     still receives it, so an unrelated toolset it lists with that context reads its tools' counts
     under the wrapper's names. Excluded from equality because it is listing bookkeeping, not run
     state.
+    """
+
+    user_id: str | None = None
+    """Identifier of the end user this run is for, if the application set one.
+
+    The `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one
+    (for example a tool or delegate calling `agent.run(...)` without its own `user_id`), fixed for the run.
+    It is only ever set by the application: never read from message history, run metadata or client input.
+    It names the user; it doesn't change what anyone, user or model, is allowed to do.
     """
 
     @property
@@ -700,8 +733,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
+    def durability(self) -> RunDurability:
+        """How the durable engine running this code runs it, for a capability that adapts to durable execution.
+
+        Always set: outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False`.
+        Its properties say what the engine does, such as whether it replays this code or runs function tools in it, so a
+        capability can adapt without checking which engine it is. See
+        [`RunDurability`][pydantic_ai.tools.RunDurability].
+        """
+        return RunDurability(self._run_durability)
+
+    @property
     def _run_durability(self) -> BaseDurabilityCapability[object] | None:
-        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too. A run has
+        # at most one: the agent refuses a second before the run starts.
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
@@ -1242,7 +1287,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
                 # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
                 tool_capability_id = tool.tool_def.capability_id
-                return tool_capability_id if tool_capability_id in self.capabilities else None
+                if tool_capability_id in self.capabilities or self._dispatched_capability is not None:
+                    return tool_capability_id
+                return None
         return None
 
     def enqueue(
@@ -1376,6 +1423,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
+        if owner is None:
+            # A tool whose capability a refresh took out of the run while it ran is still held to its authority.
+            owner = self._dispatched_capability
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
         # is the application's, as `emit` treats their events.
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]

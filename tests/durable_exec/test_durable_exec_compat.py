@@ -32,7 +32,7 @@ from pydantic_ai import (
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, WrapperCapability, durable_operation
 from pydantic_ai.durable_exec import (
     IDENTITY_CODEC,
     JSON_CODEC,
@@ -157,7 +157,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import RunDurability, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -1459,6 +1459,98 @@ async def test_in_flight_follows_an_engine_passed_per_run() -> None:
         'units in a different order and read the recorded result of another unit '
         '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
     ]
+
+
+async def test_run_context_durability_is_the_engine_on_the_agent_or_the_run() -> None:
+    """`ctx.durability` describes the run's engine, from the agent or passed per run, and is inactive without one.
+
+    It's found through a `WrapperCapability` around the engine too, wherever the wrapper is attached.
+
+    Not a VCR test: the outcome comes from which stub engine a run hook finds, before any model request, so no provider
+    exchange takes part.
+    """
+    seen: list[tuple[bool, str | None]] = []
+
+    class ReadsDurability(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append((ctx.durability.active, ctx.durability.name))
+
+    agent = Agent(TestModel(), name='durability_lookup', deps_type=type(None), capabilities=[ReadsDurability()])
+    await agent.run('go')
+    await agent.run('go', capabilities=[JournalDurability()])
+    on_agent = Agent(
+        TestModel(),
+        name='durability_on_agent',
+        deps_type=type(None),
+        capabilities=[ReadsDurability(), _StartOrderJournalDurability()],
+    )
+    await on_agent.run('go')
+    await agent.run('go', capabilities=[WrapperCapability[None](wrapped=JournalDurability())])
+    wrapped_on_agent = Agent(
+        TestModel(),
+        name='wrapped_durability_on_agent',
+        deps_type=type(None),
+        capabilities=[ReadsDurability(), WrapperCapability[None](wrapped=_StartOrderJournalDurability())],
+    )
+    await wrapped_on_agent.run('go')
+
+    assert seen == [
+        (False, None),
+        (True, 'Journal compatibility stub'),
+        (True, 'Start-order journal stub'),
+        (True, 'Journal compatibility stub'),
+        (True, 'Start-order journal stub'),
+    ]
+
+
+def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it() -> None:
+    """`RunDurability` reads the engine spec only while its container runs this code, and is neutral otherwise.
+
+    Not a VCR test: it reads properties of a stub engine, with no model request.
+    """
+    outside = RunDurability(None)
+    assert (
+        outside.active,
+        outside.replays_code,
+        outside.thread_wakeable_loop,
+        outside.suspends_by_ending_run,
+        outside.runs_function_tools_inline,
+        outside.nondeterminism_error_types,
+        outside.name,
+        outside.container_noun,
+    ) == (False, False, True, False, False, (), None, None)
+
+    class Suspended(Exception):
+        pass
+
+    class Diverged(Exception):
+        pass
+
+    class UnusualJournalDurability(JournalDurability):
+        """Every spec field `RunDurability` reads set away from its default, so each property's mapping is pinned."""
+
+        engine_spec = replace(
+            JournalDurability.engine_spec,
+            engine_name='Unusual journal stub',
+            durable_container_noun='ledger',
+            replays_orchestrator_code=False,
+            thread_wakeable_loop=False,
+            control_flow_error_types=(Suspended,),
+            wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+            nondeterminism_error_types=(Diverged,),
+        )
+
+    durability = RunDurability(UnusualJournalDurability())
+    assert (
+        durability.active,
+        durability.replays_code,
+        durability.thread_wakeable_loop,
+        durability.suspends_by_ending_run,
+        durability.runs_function_tools_inline,
+        durability.nondeterminism_error_types,
+        durability.name,
+        durability.container_noun,
+    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
 
 
 _NON_USER_CONTENT_ITEMS = [

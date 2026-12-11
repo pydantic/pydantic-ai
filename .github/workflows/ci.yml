@@ -349,7 +349,6 @@ jobs:
           .github/scripts/test_workflow_agent.py
           .github/scripts/test_review_lifecycle.py
           .github/scripts/test_pre_agent_steps_tag_fetch.py
-          .github/scripts/test_agent_provider_health.py
           .github/scripts/test_check_api_compatibility.py
           .github/scripts/test_issue_pr_attention_monitor.py
           .github/scripts/test_latest_versions_canary_report.py
@@ -366,6 +365,7 @@ jobs:
           .github/scripts/test_pr_guard_sweep.py
           .github/scripts/test_lint_exemptions.py
           .github/scripts/test_pr_gates.py
+          .github/scripts/test_pr_readiness.py
           .github/scripts/test_douwebot_config_approval.py
           .github/scripts/test_douwebot_usage_limit.py
           .github/scripts/test_douwebot_opencode_run.py
@@ -627,7 +627,7 @@ jobs:
       - run: ls -lh dist/
       - run: uvx twine check --strict dist/*
 
-      # The gh-aw workflows run the shim on the published engine runtime `shared/engine-zai.md`
+      # The gh-aw workflows run the shim on the published engine runtime `shared/engine-refuseless.md`
       # pins, not on this checkout's packages. A shim that imports a `pydantic_ai` symbol missing
       # from that runtime passes every step above and fails every workflow at "Install
       # repository workflow policy" (#11935, https://github.com/pydantic/pydantic-ai/actions/runs/44225247904).
@@ -654,10 +654,10 @@ jobs:
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # The workflows install the lock of the definition revision `shared/engine-refuseless.md` imports,
           # which can be older than this checkout's.
           revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
-            .github/workflows/shared/engine-zai.md)
+            .github/workflows/shared/engine-refuseless.md)
           git fetch --quiet --depth=1 origin "$revision"
           git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # The install of that definition's "Preinstall Pydantic AI coder agent" step.
@@ -667,9 +667,9 @@ jobs:
           "$HOME/.local/bin/rg" --version
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
-          # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
+          # `shared/engine-refuseless.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
-            python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+            python3 -P -c 'import pydantic_ai_gh_aw_shim.agent; from pydantic_ai_gh_aw_shim import cli; cli.build_model(cli.Args(model="openai-chat:deepseek-v4.1-flash-fast"))'
           # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
           python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 
@@ -2383,15 +2383,15 @@ jobs:
           detect localstack "$H/pydantic_ai_harness/localstack" tests/harness/localstack "$H/integration_tests/localstack"
           # `.github/scripts/test_harness_integration_paths.py` checks each line against the packages and
           # `tests/` helpers its suite imports. The modules a store or backend imports, such as
-          # `_history.py`, are listed by hand.
+          # `_mongo_driver_info.py`, are listed by hand.
           detect mongodb "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_history.py" \
-            "$H/pydantic_ai_harness/_mongo_driver_info.py" tests/harness/step_persistence tests/harness/media \
+            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_mongo_driver_info.py" \
+            tests/harness/step_persistence tests/harness/media \
             tests/harness/conversation_store "$H/integration_tests/mongodb"
           detect postgres "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
             "$H/pydantic_ai_harness/spend_limits" "$H/pydantic_ai_harness/conversation_store" \
             "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
-            "$H/pydantic_ai_harness/_history.py" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
+            tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
             tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
             tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"

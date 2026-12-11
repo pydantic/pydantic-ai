@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event as ThreadEvent
+from typing import get_args
 
 import anyio
 import pytest
@@ -36,6 +37,7 @@ from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOptio
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, InputAction, InputBindings, KeyboardLabels
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
@@ -111,6 +113,41 @@ async def test_long_paste_submission_and_history() -> None:
         with pytest.raises(KeyboardInterrupt):
             await live.read()
         assert live.buffer.display() == ('', 0)
+
+
+@pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
+@pytest.mark.parametrize('windows', [False, True])
+async def test_advertised_composer_bindings_dispatch(keyboard: KeyboardLabels, windows: bool) -> None:
+    bindings = InputBindings(send='ctrl-s', steer='alt-s', newline='super-enter', question='alt-a', queue='ctrl-t')
+    async with editor() as (live, _, _):
+        live.bindings = lambda: bindings
+        live.keyboard_labels = lambda: keyboard
+        live.ctrl_enter_steers = windows
+        expected_labels: dict[InputAction, str] = {
+            'send': 'Ctrl+S',
+            'steer': (
+                ('Ctrl+Return' if keyboard == 'mac' else 'Ctrl+Enter')
+                if windows
+                else ('Option+S' if keyboard == 'mac' else 'Alt+S')
+            ),
+            'newline': (
+                ('Cmd+Return' if keyboard == 'mac' else 'Win+Enter' if keyboard == 'pc' else 'Super+Enter')
+                if windows
+                else 'Ctrl+J'
+            ),
+            'question': 'Option+A' if keyboard == 'mac' else 'Alt+A',
+            'queue': 'Ctrl+T',
+        }
+        for action in get_args(InputAction):
+            hint = live.control_hints().hint(action)
+            assert hint.label == expected_labels[action]
+            for key in hint.keys:
+                assert bindings.action(live.effective_key(key)) == action
+        live.feed('paste', 'send this')
+        live.feed(live.control_hints().hint('newline').keys[0])
+        assert live.buffer.text == 'send this\n'
+        live.feed(live.control_hints().hint('send').keys[0])
+        assert await live.read() == 'send this'
 
 
 async def test_input_queue_and_controls() -> None:
