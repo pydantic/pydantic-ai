@@ -2270,31 +2270,32 @@ class Session(Generic[DepsT, OutputT]):
         """Execute the complete native agent loop, including tool calls.
 
         `model` (or `override.model`) runs this one turn on another model, chain, pool or group, with
-        a `SelectionFallback` through its members. `override` also carries that turn's own settings and
-        pre-resolved models, where an explicit `model=` alone leaves them unset, so the session model's
-        `model_settings`/`model_defaults` never reach another model's turn (`_run_settings`,
+        a `SelectionFallback` through its members; passing both is a `UserError`, since the override's
+        settings and models were built for its own model. `override` also carries that turn's own settings
+        and pre-resolved models, where an explicit `model=` alone leaves them unset, so the session
+        model's `model_settings`/`model_defaults` never reach another model's turn (`_run_settings`,
         `_per_run_capabilities`).
         """
-        if self._running:
-            # A second prompt got no handoff of its own to close; it must not tear down the running turn.
-            raise RuntimeError('A conversation can only run one prompt at a time')
+        if override is not None and model is not None:
+            await close_unentered_models(override.resolved_models.values() if override.resolved_models else ())
+            raise UserError("Pass either `model=` or `override=`, not both: the override's settings and models apply to its own model.")
+        if override is not None and model is None:
+            model = override.model
         override_active = (override is not None and override.model is not None) or model is not None
         model_settings = override.model_settings if override is not None else None
         model_defaults = override.model_defaults if override is not None else None
         resolved_models = override.resolved_models if override is not None else None
-        if override is not None and model is None:
-            model = override.model
-        # Enter the override models before the group refusal: the caller (`take_models`) has given them up,
-        # and the refusal raises before the turn's `finally`, so entering here puts them on `_end_turn_models`'s
-        # stack on every path (no turn is running on this path, so settling the stack is safe).
-        await self._enter_resolved_models(resolved_models)
-        try:
-            if model is not None:
-                _refuse_override_if_group(self._base_agent, self.plugins)
-        except BaseException:
-            await self._end_turn_models()
+        if self._running:
+            # The caller gave up its models (`take_models`), so a refused second prompt closes its own.
             await close_unentered_models(resolved_models.values() if resolved_models else ())
-            raise
+            raise RuntimeError('A conversation can only run one prompt at a time')
+        if model is not None:
+            try:
+                _refuse_override_if_group(self._base_agent, self.plugins)
+            except BaseException:
+                await close_unentered_models(resolved_models.values() if resolved_models else ())
+                raise
+        await self._enter_resolved_models(resolved_models)
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
         self._running = self._in_turn = True

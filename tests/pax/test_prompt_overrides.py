@@ -1335,6 +1335,20 @@ async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path)
     assert session.messages == []
 
 
+async def test_prompt_model_and_override_are_mutually_exclusive(tmp_path: Path) -> None:
+    # No VCR test applies: the refusal happens before any run; the claim is the guard itself.
+    # `model=` with `override=` raises `UserError` and closes the handoff's models unentered.
+    session = Session(
+        Agent(TestModel(custom_output_text='answer'), deps_type=type(None)), deps=None, workspace=tmp_path
+    )
+    refused_model = _TrackedFunctionModel(_noop_stream, model_name='other')
+    override: TurnOverride[None] = TurnOverride(model='other', resolved_models={'other': refused_model})
+    with pytest.raises(UserError, match='not both'):
+        await session.prompt('go', model='openai:gpt-5', override=override)
+    assert refused_model.enters == 1 and refused_model.exits == 1
+    assert session.messages == []
+
+
 async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path) -> None:
     # No VCR test applies: the fakes fail/complete before any request leaves the process.
     # A second `prompt()` during a running turn raises without touching the running turn's models:
@@ -1366,9 +1380,6 @@ async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path
             await session.prompt(
                 'second', override=TurnOverride(model='other', resolved_models={'other': refused_model})
             )
-        assert refused_model.enters == 0 and refused_model.exits == 0
-        async with refused_model:
-            pass
         assert refused_model.enters == 1 and refused_model.exits == 1
         assert running_model.enters == 1 and running_model.exits == 0
         release.set()

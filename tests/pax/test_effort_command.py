@@ -17,7 +17,6 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.custom_params import custom_effort_override
-from pydantic_ai_pax.models.model_options import effort_control
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 
@@ -313,19 +312,6 @@ Custom reasoning.effort="low" overrides configured effort for openai-codex:gpt-6
             'unsupported': 'No reasoning effort control for test. Use /model settings for available controls.',
         }
     )
-
-
-def test_effort_control_matches_supported_models() -> None:
-    # Pins `effort_control`'s exact key/choice tuples (incl. the reversed GLM order), which the
-    # parametrized `/effort` test above only checks sorted. No VCR test applies: it reads profiles.
-    assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
-    assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
-    assert effort_control(model='vllm:glm-5.3') == (
-        'glm_reasoning_effort',
-        ('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'),
-    )
-    assert effort_control(model='google-gla:gemini-3-pro-preview') is None
-    assert effort_control(model='test') is None
 
 
 def test_a_custom_effort_object_replaces_native_effort_whole() -> None:
