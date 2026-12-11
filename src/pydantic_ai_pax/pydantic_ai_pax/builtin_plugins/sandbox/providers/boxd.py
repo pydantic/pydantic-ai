@@ -1,4 +1,4 @@
-"""`/sandbox boxd`: boxd's proxy swaps a stand-in in the machine's `GH_TOKEN` for the user's GitHub token.
+"""`/workspace boxd`: boxd's proxy swaps a stand-in in the machine's `GH_TOKEN` for the user's GitHub token.
 
 boxd's proxy reads only secrets, so each machine gets one of its own, made just before it and deleted after
 it: the user's (`private-unattached`, which no other org member can see or use), bound to `GITHUB_HOSTS` and
@@ -140,7 +140,7 @@ class BoxdProvider:
             await BoxdSandbox[None](client=client).destroy(ref)
             # A secret outlives its machine and only the machine named it, so every GitHub secret of Pax's that
             # no machine names goes: this machine's, and any whose machine boxd deleted itself, such as on an idle
-            # timer. Another `/sandbox boxd` caught between making its secret and its machine fails, as boxd
+            # timer. Another `/workspace boxd` caught between making its secret and its machine fails, as boxd
             # refuses a machine naming a missing secret.
             for secret in await client.secrets.list():
                 if secret.name.startswith(SECRET_PREFIX) and secret.scope == _SCOPE and secret.bound_machines == 0:

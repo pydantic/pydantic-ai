@@ -2,7 +2,7 @@
 
 This guide describes the installed pydantic_ai_pax shell. Read relevant installed
 source before editing: versions of Pydantic AI and Termflow can differ. Do not
-invent registration APIs. PLUGINS.md in the Pax repository is the full plugin
+invent registration APIs. `read_pax_docs('writing-plugins')` is the full plugin
 contract; this guide is shipped with the package for use without a checkout.
 
 ## Choose the extension point
@@ -731,9 +731,9 @@ or deps_schema and no deps is refused at launch. For that session only (without
 changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p, --resume, and
---worktree work as usual; --agent cannot combine with the config or plugins
-subcommands. Use a launcher to pass plugins or builtin_plugins.
+not). Code mode starts off until /set run.code_mode true. -p and --resume work
+as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
+plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -766,7 +766,7 @@ without the prefix and runs in a worker thread before every run with that
 model, so it may read the keyring; raise UserError with setup instructions
 when it cannot build the model. The prefix starts with a lowercase letter,
 followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
-Pax already runs, aliases like openai-chat included, is rejected with
+Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
 `/effort` shows the active model's configured reasoning effort and supported values.
@@ -829,8 +829,8 @@ builders headlessly, with injected runners instead of a real terminal.
 
 In a Pax checkout run Ruff format/check, strict Pyright on changed source/tests,
 and focused pytest tests. Check /plugins list for loading errors, reload after
-edits, and verify disable removes your commands and tools. Keep README.md, docs/reference.md, and
-PLUGINS.md aligned with user-facing API changes. For UI capabilities not exposed
+edits, and verify disable removes your commands and tools. Keep README.md, PLUGINS.md, and docs/*.md
+aligned with user-facing API changes. For UI capabilities not exposed
 by Plugin or PluginHost, state that limitation and propose a focused source change rather
 than monkeypatching a private global registry.
 
