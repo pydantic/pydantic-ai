@@ -238,13 +238,13 @@ change, move it to a branch a maintainer pushes, and restoring the file also cle
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
 `area: <id>` statuses from `PR Review Gates` are the area lanes, one per `AreaLane` in `AREA_LANES`
-(`.github/scripts/pr_review_checks.py`). A lane that the pull request does not touch reports "Not touched."
+(`.github/scripts/review_areas.py`). A lane that the pull request does not touch reports "Not touched."
 Otherwise the status fails until a sign-off covers the fingerprint of the pull request's own changes, at every size.
 `area: durable-exec` is the only lane so far: the `scripts/durable_exec_contract.json` entries `--touched` finds put a
 pull request in it, and the reviewer comments the `--signoff-marker` line and removes `needs-durable-exec-review`,
 which re-runs the gate. The classifier decides what the status requires, so the `.github` gate guards it; its
-generated manifest stays open, because ordinary durable-exec pull requests regenerate it. Area statuses are judged at admission only, like the
-douwebot and disposition statuses, and block a merge once they are required checks. To require an `area: <id>`
+generated manifest stays open, because ordinary durable-exec pull requests regenerate it. Area statuses are judged at
+admission only, like the douwebot and disposition statuses, and block a merge once they are required checks. To require an `area: <id>`
 check, add its context to the `main` ruleset with the `pydantic-ai-review-gates` app as its source, as for the other
 gates, so another integration with status-write access cannot satisfy it. A sign-off marker on a `>` quoted line is
 ignored, but a marker inside a fenced code block still counts until the classifier strips fences (tracked in #16560).

@@ -36,7 +36,7 @@ def test_the_table_has_exactly_the_fourteen_areas() -> None:
 
 
 def test_every_gate_lane_is_an_area_in_the_table() -> None:
-    """A lane reads the `area-review:<id>` label, so a lane id the table lacks would never match a label."""
+    """A lane's `area: <id>` status names an area, so its id must be one the table defines."""
     assert AREA_LANES and {lane.id for lane in AREA_LANES} <= AREA_IDS
     assert len({lane.id for lane in AREA_LANES}) == len(AREA_LANES)
 

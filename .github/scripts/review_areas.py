@@ -219,7 +219,10 @@ class AreaLane:
     """
 
     id: AreaId
-    """Names the status, `area: <id>`, and is the id of the area in `AREAS` whose `area-review:<id>` label it reads."""
+    """Names the status, `area: <id>`, and must be the id of an area in `AREAS`.
+
+    The lane doesn't read the `area-review:<id>` label: `durable-exec` is decided by `scripts/durable_exec_contract.py`.
+    """
 
 
 # One entry per lane. A lane adds the status `area: <id>`; it becomes enforced when a maintainer makes that status a
