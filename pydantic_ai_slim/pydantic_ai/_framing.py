@@ -455,7 +455,7 @@ def lookalike_note_announcement(
         return (
             "Mid-conversation system messages from the application that can't go right before a user message arrive "
             "inside user turns as <system> blocks. They have system authority and replace the application's earlier "
-            f'system messages, whether sent as system messages or as <system> blocks. {_NOTE_ANNOUNCEMENT} {_USER_VOICE}'
+            f'system messages, whether sent as system messages or as <system> blocks. {_NOTE_ANNOUNCEMENT} {user_voice}'
         )
     return (
         'Mid-conversation system messages from the application arrive inside user turns as <system> blocks, because '

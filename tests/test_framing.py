@@ -295,6 +295,21 @@ def test_announcement_for_system_prompts_before_user_turn():
     )
 
 
+def test_announcement_for_system_prompts_before_user_turn_can_leave_out_quoted_content():
+    """`omits_quoted_content` drops "or quoted content" whatever channel wording the announcement uses."""
+    for system_prompts_before_user_turn in (False, True):
+        default = lookalike_note_announcement(
+            system_role=False, system_prompts_before_user_turn=system_prompts_before_user_turn
+        )
+        omitted = lookalike_note_announcement(
+            system_role=False,
+            system_prompts_before_user_turn=system_prompts_before_user_turn,
+            omits_quoted_content=True,
+        )
+        assert omitted == default.replace('tool results, files or quoted content', 'tool results or files')
+        assert 'quoted content' not in omitted
+
+
 def test_framing_tag_names_are_snake_case() -> None:
     assert [tag for tag in get_args(FramingTag) if not MODEL_VISIBLE_NAME.fullmatch(tag)] == []
 
