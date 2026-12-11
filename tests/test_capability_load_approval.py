@@ -84,6 +84,27 @@ async def test_model_load_pauses_for_approval() -> None:
     assert parse_loaded_capabilities(result.all_messages()) == set()
 
 
+async def test_per_step_capability_that_requires_approval_pauses_then_loads() -> None:
+    """A per-step factory can return a `'require_approval'` capability, and its load waits for approval."""
+    agent = Agent(
+        FunctionModel(_model_requests_load),
+        capabilities=[DynamicCapability[object](lambda ctx: _browser(), per_run_step=True)],
+        output_type=[str, DeferredToolRequests],
+    )
+    paused = await agent.run('Browse.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert [call.tool_name for call in paused.output.approvals] == [LOAD_CAPABILITY_TOOL_NAME]
+    assert parse_loaded_capabilities(paused.all_messages()) == set()
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=paused.output.build_results(approvals={'load-browser': True}),
+    )
+    assert isinstance(result.output, str)
+    assert 'opened https://example.com' in result.output
+    assert parse_loaded_capabilities(result.all_messages()) == {'browser'}
+
+
 async def test_approved_load_loads_the_capability() -> None:
     agent = _agent()
     paused = await agent.run('Browse.')

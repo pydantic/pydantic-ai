@@ -391,7 +391,7 @@ def _check_per_step_capability(capability: AbstractCapability[Any]) -> None:
     """
     for branch in _combination_roots(capability):
         name = f'{type(branch).__name__}(id={branch.id!r})'
-        if branch.defer_loading is not True:
+        if not is_deferred(branch):
             raise UserError(
                 f'A `DynamicCapability` with `per_run_step=True` can only return on-demand capabilities, '
                 f'but it returned {name} without `defer_loading=True`.'
