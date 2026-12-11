@@ -863,7 +863,8 @@ async def test_openrouter_summary_false_does_not_read_as_reasoning(
 async def test_google_thinking_config(allow_model_requests: None, request_capture: RequestCapture):
     """The `thinkingConfig` each Gemini model sends for `thinking`, `thinking_summary` and `google_thinking_config`.
 
-    Not a VCR test for the reason `_rejecting_client` gives.
+    Not a VCR test for the reason `_rejecting_client` gives. Inputs that a body-matched case of
+    `test_thinking_wire_contract.py` records are left to it.
     """
     client = _rejecting_client(request_capture)
     google = GoogleProvider(api_key='key', http_client=client)
@@ -873,7 +874,8 @@ async def test_google_thinking_config(allow_model_requests: None, request_captur
     flash_25 = GoogleModel('gemini-2.5-flash', provider=cloud)
     cases: dict[str, tuple[GoogleModel, ModelSettings]] = {}
     for label, settings in _THINKING_SETTINGS.items():
-        cases[f'3-flash {label}'] = (flash_3, settings)
+        if label != "'xhigh'":
+            cases[f'3-flash {label}'] = (flash_3, settings)
         cases[f'2.5-flash cloud {label}'] = (flash_25, settings)
     no_minimal = GoogleModel(
         'gemini-3-flash-preview',
@@ -901,7 +903,6 @@ async def test_google_thinking_config(allow_model_requests: None, request_captur
         'no minimal level, False': (no_minimal, ModelSettings(thinking=False)),
         '2.5-flash cloud False, summary': (flash_25, ModelSettings(thinking=False, thinking_summary=True)),
         "2.5-flash cloud 'high', no summary": (flash_25, ModelSettings(thinking='high', thinking_summary=False)),
-        '2.5-pro False': (pro_25, ModelSettings(thinking=False)),
         '2.5-pro False, summary': (pro_25, ModelSettings(thinking=False, thinking_summary=True)),
         '3.1-pro-cloud False, summary': (
             GoogleModel('gemini-3.1-pro-preview', provider=cloud),
@@ -909,12 +910,11 @@ async def test_google_thinking_config(allow_model_requests: None, request_captur
         ),
     }
     by_name: dict[str, tuple[ThinkingLevel, ...]] = {
-        'gemini-3.1-flash-lite-image': ('low', 'medium', 'xhigh', False),
+        'gemini-3.1-flash-lite-image': ('xhigh', False),
         'gemini-3-pro-preview': ('medium',),
         'gemini-3.7-flash': ('minimal', False),
-        'gemini-3.1-pro-preview': (False,),
-        'gemini-4-hydrogen': ('high', 'xhigh', 'max'),
-        'gemini-4-neon': ('high', 'xhigh', 'max'),
+        'gemini-4-hydrogen': ('high', 'max'),
+        'gemini-4-neon': ('high', 'max'),
         'gemini-2.0-flash': (False, 'low'),
         'gemini-1.5-flash': (False, 'low'),
         'gemini-3.0-pro': (False, 'low'),
@@ -963,7 +963,6 @@ async def test_google_thinking_config(allow_model_requests: None, request_captur
             "2.5-flash cloud 'medium'": {'include_thoughts': True, 'thinking_budget': 8192},
             "3-flash 'high'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
             "2.5-flash cloud 'high'": {'include_thoughts': True, 'thinking_budget': 24576},
-            "3-flash 'xhigh'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
             "2.5-flash cloud 'xhigh'": {'include_thoughts': True, 'thinking_budget': 24576},
             "3-flash 'max'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
             "2.5-flash cloud 'max'": {'include_thoughts': True, 'thinking_budget': 24576},
@@ -978,22 +977,16 @@ async def test_google_thinking_config(allow_model_requests: None, request_captur
             'no minimal level, False': {'thinking_level': 'LOW'},
             '2.5-flash cloud False, summary': {'thinking_budget': 0},
             "2.5-flash cloud 'high', no summary": {'include_thoughts': False, 'thinking_budget': 24576},
-            '2.5-pro False': {'thinking_budget': 128},
             '2.5-pro False, summary': {'include_thoughts': True, 'thinking_budget': 128},
             '3.1-pro-cloud False, summary': {'thinking_budget': 0},
-            "gemini-3.1-flash-lite-image 'low'": {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
-            "gemini-3.1-flash-lite-image 'medium'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
             "gemini-3.1-flash-lite-image 'xhigh'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
             'gemini-3.1-flash-lite-image False': {'thinking_level': 'MINIMAL'},
             "gemini-3-pro-preview 'medium'": {'include_thoughts': True, 'thinking_level': 'LOW'},
             "gemini-3.7-flash 'minimal'": {'include_thoughts': True, 'thinking_level': 'LOW'},
             'gemini-3.7-flash False': {'thinking_level': 'LOW'},
-            'gemini-3.1-pro-preview False': {'thinking_level': 'LOW'},
             "gemini-4-hydrogen 'high'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
-            "gemini-4-hydrogen 'xhigh'": {'include_thoughts': True, 'thinking_level': 'XHIGH'},
             "gemini-4-hydrogen 'max'": {'include_thoughts': True, 'thinking_level': 'XHIGH'},
             "gemini-4-neon 'high'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
-            "gemini-4-neon 'xhigh'": {'include_thoughts': True, 'thinking_level': 'XHIGH'},
             "gemini-4-neon 'max'": {'include_thoughts': True, 'thinking_level': 'XHIGH'},
             'gemini-2.0-flash False': None,
             "gemini-2.0-flash 'low'": None,
@@ -1042,7 +1035,7 @@ async def test_google_malformed_thinking_levels(allow_model_requests: None, requ
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
 async def test_google_interactions_thinking(allow_model_requests: None, request_capture: RequestCapture):
-    """The Interactions API's `generation_config` for every unified `thinking` value.
+    """The Interactions API's `generation_config` for the effort levels `test_thinking_wire_contract.py` doesn't record.
 
     Not a VCR test for the reason `_rejecting_client` gives.
     """
@@ -1050,19 +1043,16 @@ async def test_google_interactions_thinking(allow_model_requests: None, request_
     model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
     sent: dict[str, JsonValue] = {}
     for label, settings in _THINKING_SETTINGS.items():
-        sent[label] = _request_fields(await _sent(request_capture, model, settings))
+        if label not in ('unset', 'False', 'True', "'high'"):
+            sent[label] = _request_fields(await _sent(request_capture, model, settings))
     assert sent == snapshot(
         {
-            'unset': {'store': False},
-            'False': {'generation_config': {'thinking_level': 'low', 'thinking_summaries': 'none'}, 'store': False},
-            'True': {'generation_config': {'thinking_summaries': 'auto'}, 'store': False},
             "'minimal'": {'generation_config': {'thinking_level': 'low', 'thinking_summaries': 'auto'}, 'store': False},
             "'low'": {'generation_config': {'thinking_level': 'low', 'thinking_summaries': 'auto'}, 'store': False},
             "'medium'": {
                 'generation_config': {'thinking_level': 'medium', 'thinking_summaries': 'auto'},
                 'store': False,
             },
-            "'high'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
             "'xhigh'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
             "'max'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
         }
@@ -1092,7 +1082,8 @@ async def test_groq_reasoning_fields(allow_model_requests: None):
         cases: dict[str, tuple[GroqModel, ModelSettings]] = {}
         for label, settings in _THINKING_SETTINGS.items():
             cases[f'qwen3 {label}'] = (qwen, settings)
-            cases[f'gpt-oss {label}'] = (gpt_oss, settings)
+            if label != 'False':  # recorded and body-matched in `test_thinking_wire_contract.py`
+                cases[f'gpt-oss {label}'] = (gpt_oss, settings)
         cases |= {
             'qwen3 True, format wins': (qwen, GroqModelSettings(thinking=True, groq_reasoning_format='raw')),
             'qwen3 False, summary': (qwen, ModelSettings(thinking=False, thinking_summary=True)),
@@ -1118,7 +1109,6 @@ async def test_groq_reasoning_fields(allow_model_requests: None):
             'qwen3 unset': {},
             'gpt-oss unset': {},
             'qwen3 False': {'reasoning_effort': 'none'},
-            'gpt-oss False': {'reasoning_format': 'hidden', 'reasoning_effort': 'low'},
             'qwen3 True': {'reasoning_format': 'parsed'},
             'gpt-oss True': {'reasoning_format': 'parsed', 'reasoning_effort': 'medium'},
             "qwen3 'minimal'": {'reasoning_format': 'parsed'},
