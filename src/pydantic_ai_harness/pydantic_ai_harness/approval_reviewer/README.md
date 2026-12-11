@@ -206,7 +206,7 @@ Either way, what the reviewer is shown leaves the process: a call's arguments go
 
 ## Learning from the person's decisions
 
-A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, or a function that loads them, called for each review. The most recent `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one, and the reviewer is told to answer as that person would.
+A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, or a function that loads them, called for each review. The most recent `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one, and the reviewer is told to answer as that person would. The arguments in that block came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's.
 
 Start in shadow mode: with `shadow=True` the reviewer reviews every selected call but approves none of them, and each review's `decision` is its prediction. Record the prediction next to the person's answer, and compare them before you let the reviewer act:
 
