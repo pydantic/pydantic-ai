@@ -1588,7 +1588,7 @@ jobs:
 
       # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
       # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
-      # the test fixture, where one failed request fails every test in the module (#17181). The key
+      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
       # covers the pinned version and checksums.
       - name: cache the embedded Hatchet engine
         if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
@@ -2224,7 +2224,7 @@ jobs:
 
       # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
       # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
-      # the test fixture, where one failed request fails every test in the module (#17181). The key
+      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
       # covers the pinned version and checksums.
       - name: cache the embedded Hatchet engine
         if: needs.classify.outputs.harness_only != 'true'
