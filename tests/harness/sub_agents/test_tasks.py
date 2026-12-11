@@ -383,7 +383,7 @@ async def test_background_receipt_then_automated_report(tmp_path: Path) -> None:
             with owner.bind():
                 followup = Agent(
                     TestModel(custom_output_text='reviewed'),
-                    capabilities=[DelegationReports(owner=owner, conversation_id='parent')],
+                    capabilities=[DelegationReports(owner, conversation_id='parent')],
                 )
                 result = await followup.run('next turn', conversation_id='parent')
             (report,) = [

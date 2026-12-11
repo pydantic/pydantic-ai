@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import anyio
 import pytest
@@ -22,12 +22,9 @@ from pydantic_ai.capabilities import AbstractCapability, on_event
 from pydantic_ai.messages import CapabilityEvent
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionDef, FunctionModel
-from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
-from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, RunContext
-from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
@@ -46,7 +43,6 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellLaunchTool,
 )
-from pydantic_ai_harness.shell._watcher import _ShellJobReports  # pyright: ignore[reportPrivateUsage]
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -1077,7 +1073,7 @@ class TestShellJobWatcherAndReports:
             watcher.clear()
 
     async def test_wake_if_waiting_closed_queue_and_empty_event_handle(self) -> None:
-        """Not a VCR test: pins `wake_if_waiting()`, closed-queue handling, and `CommandBackgroundedEvent(job=None)`."""
+        """Not a VCR test: pins `wake_if_waiting()` and `CommandBackgroundedEvent(job=None)` handling."""
         active_conv = 'conv-a'
         wakes = 0
 
@@ -1094,37 +1090,46 @@ class TestShellJobWatcherAndReports:
             can_wake=lambda: True,
             wake=wake,
         )
+        seen: list[CommandBackgroundedEvent] = []
+
+        class _ReplayEvents(AbstractCapability[object]):
+            @on_event(CommandBackgroundedEvent)
+            async def replay(self, ctx: RunContext[object], event: CommandBackgroundedEvent) -> None:
+                seen.append(event)
+
+        class _Emitter(AbstractCapability[object]):
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                await ctx.emit(
+                    CommandBackgroundedEvent(
+                        job_id='x' * 32,
+                        command='echo hi',
+                        pid=1,
+                        launch_tool='shell',
+                        output_path='/o',
+                        status_path='/s',
+                        job=None,
+                    )
+                )
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
         async with watcher.opened():
-            reports: _ShellJobReports = cast(_ShellJobReports, watcher.reports(conversation_id='conv-a'))
-            bare_ctx: RunContext[object] = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-
-            # Deserialized/replayed event with `job=None` is safely ignored.
-            await reports.job_backgrounded(
-                bare_ctx,
-                CommandBackgroundedEvent(
-                    job_id='x' * 32,
-                    command='echo hi',
-                    pid=1,
-                    launch_tool='shell',
-                    output_path='/o',
-                    status_path='/s',
-                    job=None,
-                ),
+            # A replayed `CommandBackgroundedEvent(job=None)` reaches listeners but starts no watch.
+            agent = Agent(
+                _streamed(respond),
+                capabilities=[watcher.reports(conversation_id='conv-a'), _ReplayEvents(), _Emitter()],
             )
+            await agent.run('replay', conversation_id='conv-a')
+            assert seen and seen[0].job is None
             assert not watcher.waiting('conv-a')
-
-            # `ShellJobReports.wrap_run` treats a closed/unavailable queue (`UserError`) as undelivered.
+            # A pending notice is delivered into the next run on its conversation.
             watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
-            while not watcher.waiting('conv-a'):
-                await anyio.lowlevel.checkpoint()
-
-            async def fake_handler() -> AgentRunResult[object]:
-                return AgentRunResult(output='ok')
-
-            assert (await reports.wrap_run(bare_ctx, handler=fake_handler)).output == 'ok'
-            assert watcher.waiting('conv-a')
-            watcher.on_job_collected('9' * 32, conversation_id='conv-a')
-
+            delivery_agent = Agent(_streamed(respond), capabilities=[watcher.reports(conversation_id='conv-a')])
+            result = await delivery_agent.run('hi', conversation_id='conv-a')
+            history = result.all_messages()
+            assert _job_notices(history)
+            assert not watcher.waiting('conv-a')
             # `wake_if_waiting` wakes when switching back to a conversation with pending notices.
             watcher.on_job_started(_fake_job(job_id='1' * 32, conversation_id='conv-a', status=status_done))
             active_conv = 'conv-other'

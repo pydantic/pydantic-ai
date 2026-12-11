@@ -565,7 +565,7 @@ class TestInputGuardrailRedaction:
             result = await agent.run(
                 None,
                 message_history=history,
-                capabilities=[DelegationReports(owner=owner, conversation_id='c', priority='asap')],
+                capabilities=[DelegationReports(owner, conversation_id='c', priority='asap')],
             )
         assert result.output == 'reviewed'
         assert guard_calls == ['my secret']
@@ -607,7 +607,7 @@ class TestInputGuardrailRedaction:
             result = await agent.run(
                 None,
                 message_history=history,
-                capabilities=[DelegationReports(owner=owner, conversation_id='c', priority='asap')],
+                capabilities=[DelegationReports(owner, conversation_id='c', priority='asap')],
             )
         assert result.output == 'reviewed'
         assert guard_calls == ['my secret']

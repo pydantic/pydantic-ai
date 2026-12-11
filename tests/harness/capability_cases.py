@@ -142,9 +142,6 @@ from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.shell import ShellJobWatcher
-from pydantic_ai_harness.shell._watcher import (
-    _ShellJobReports,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -661,8 +658,8 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
-def _check_shell_job_reports(merged: _ShellJobReports) -> None:
-    assert merged.conversation_id == 'c2'
+def _check_shell_job_reports(merged: object) -> None:
+    assert getattr(merged, 'conversation_id') == 'c2'
 
 
 def _check_delegation_reports(merged: DelegationReports) -> None:
@@ -1141,8 +1138,8 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'two for one conversation are one delivery surface stated twice; the last owner and conversation win',
             lambda: (
-                DelegationReports(owner=DelegationTasks(directory=Path('a')), conversation_id='c1'),
-                DelegationReports(owner=DelegationTasks(directory=Path('b')), conversation_id='c2'),
+                DelegationReports(DelegationTasks(directory=Path('a')), conversation_id='c1'),
+                DelegationReports(DelegationTasks(directory=Path('b')), conversation_id='c2'),
             ),
             _check_delegation_reports,
         ),

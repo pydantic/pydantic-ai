@@ -2057,7 +2057,7 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. `ShellJobReports` and `_FallbackWrapUp` (when `usage_limits` / `run.request_limit` is set)
+        has as its root. The shell-jobs reports capability and `_FallbackWrapUp` (when `usage_limits` / `run.request_limit` is set)
         are omitted when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
         appending another capability would make core flatten its overrides (#16708). The shell-jobs reports capability is appended via `shell_jobs.reports(...)`.
         """
@@ -2065,7 +2065,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.delegations is not None:
             capabilities.append(
                 DelegationReports(
-                    owner=self.delegations,
+                    self.delegations,
                     conversation_id=self.summary.id,
                     priority='asap' if text is None else 'when_idle',
                 )

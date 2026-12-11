@@ -1541,7 +1541,7 @@ def run_owned(owner: DelegationTasks) -> bool:
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports."""
 
-    owner: DelegationTasks
+    owner: DelegationTasks = field(kw_only=False)
     conversation_id: str
     task_id: str | None = None
     priority: EnqueuePriority = 'when_idle'

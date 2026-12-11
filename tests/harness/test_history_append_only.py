@@ -590,7 +590,7 @@ def _delegation_reports(
     )
     capabilities: list[AbstractCapability[object]] = [
         SubAgents(agents=[SubAgent(child)], agent_folders=None),
-        DelegationReports(owner=owner, conversation_id='parent'),
+        DelegationReports(owner, conversation_id='parent'),
     ]
     return capabilities, scenario, delivered_once
 

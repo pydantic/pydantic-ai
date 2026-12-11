@@ -5,7 +5,7 @@ its own session appends the command's combined stdout and stderr to an output lo
 the exit status as JSON. The tool call returns the PID and the log and status paths, which name
 files inside the same workspace the model's other tools act on; the process is not tied to the
 the run or the event loop. `Shell` does not push completion notifications to the model on its own;
-a host can watch `CommandBackgroundedEvent` (or use `ShellJobWatcher` with `ShellJobReports`) to wake
+a host can watch `CommandBackgroundedEvent` (or use `ShellJobWatcher.reports(...)`) to wake
 a session when a command exits, while the agent inspects the status and output files itself.
 """
 
