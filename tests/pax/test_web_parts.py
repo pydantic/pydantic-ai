@@ -121,9 +121,10 @@ from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, stamped_history
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
@@ -377,6 +378,9 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
                 )
             }
 
+    async def plain_turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Done.'
+
     web_ = make_web(Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem()]))
     url = f'/ws?token={TOKEN}&protocol=2'
     with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
@@ -411,6 +415,36 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
     stamped = stamped_history(round_tripped, web_.shell.session.write_diffs.committed_entries())
     [rebuilt] = [item for item in history_entries(stamped) if isinstance(item, Item) and item.id == 'w1']
     assert rebuilt.diffs == [live_diff]
+
+    # Resume in a fresh runtime: the side store reloads the diff, and the next turn's
+    # whole-conversation rewrite does not wipe the earlier row. A second `make_web` cannot
+    # share this test's tmp_path (its static dir is built once per fixture), so a fresh
+    # `Session` over the same store stands in for the new runtime.
+    conversation_id = web_.shell.session.summary.id
+    database = web_.shell.session.conversations.database
+    committed = web_.shell.session.write_diffs.committed_entries()
+    assert SqliteWriteDiffs(database=database, conversation_id=conversation_id).load() == committed
+
+    async def resume_and_turn() -> dict[str, tuple[str, str, bool]]:
+        session = Session[None, str](
+            Agent(FunctionModel(stream_function=plain_turns), capabilities=[FileSystem()]),
+            deps=None,
+            conversations=SqliteSessionStore(database=database),
+            workspace=Path.cwd(),
+        )
+        session.write_diffs = WriteDiffs()
+        await session.resume(conversation_id)
+        assert session.write_diffs.committed_entries() == committed, 'resume loads the saved write diffs'
+        await session.prompt('again')
+        assert session.write_diffs.committed_entries() == committed, 'the next turn keeps the earlier diff'
+        return session.write_diffs.committed_entries()
+
+    resumed_committed = web_.portal.call(resume_and_turn)
+    assert resumed_committed == committed
+    assert SqliteWriteDiffs(database=database, conversation_id=conversation_id).load() == committed
+    transcript = web_.portal.call(web_.plugin.service.transcript, conversation_id)
+    [resumed_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'w1']
+    assert resumed_item.diffs == [live_diff], 'the earlier overwrite diff survives the resumed turn'
 
 
 def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web: MakeWeb) -> None:

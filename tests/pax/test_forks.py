@@ -587,6 +587,16 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
     listener.child = await shell.fork_session(None, [])
     shell.session.plugins = shell.run_plugins()
     result = await shell.session.prompt('overwrite a.py')
+    # Forking after the write turn: a full fork keeps the committed diff, a truncated one drops the write.
+    assert shell.session.write_diffs is not None
+    committed = shell.session.write_diffs.committed_entries()
+    assert 'w1' in committed
+    full = await shell.fork_session(None, list(shell.session.messages))
+    assert full.write_diffs is not None
+    assert full.write_diffs.committed_entries() == committed, 'a full fork keeps the committed write diffs'
+    truncated = await shell.fork_session(None, list(shell.session.messages)[:2])
+    assert truncated.write_diffs is not None
+    assert truncated.write_diffs.committed_entries() == {}, 'a fork without the write drops its diff'
     [return_part] = [
         part
         for message in result.all_messages()
