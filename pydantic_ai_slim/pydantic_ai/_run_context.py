@@ -1358,11 +1358,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         )
         if pending is None:
             return None
-        if isinstance(guard := self._in_unit().pending_messages, EnqueueGuard):
+        unit = self._in_unit()
+        if isinstance(guard := unit.pending_messages, EnqueueGuard):
             # Inside a durable unit, where the run's state isn't all available: the guard records the message in
-            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't. A
-            # capability's message is held to its authority now, since the container queues it as another caller.
-            if self.__dict__.get('_capability') is not None:  # a context rebuilt in a unit raises for absent fields
+            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't. In a
+            # tool call's unit of its own, the container queues it as the tool, so a capability's message is held to
+            # its authority now. This context is then the live one, unlike one a unit rebuilt from its fields.
+            if unit is not self and self._capability is not None:
                 self._stamp_as_caller(pending)
             guard.append(pending)
             return pending.enqueue_id
