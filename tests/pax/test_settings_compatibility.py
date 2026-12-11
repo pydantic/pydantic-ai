@@ -43,6 +43,7 @@ from pydantic_ai_pax.config.input_bindings import InputBindings
 from pydantic_ai_pax.config.plugin_requirements import apply_requirements, stored_requirements
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.mcp import MCPSettings, StdioServer
 from pydantic_ai_pax.models.model_settings import model_settings_from_json
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
@@ -1644,6 +1645,59 @@ async def test_saved_on_demand_mcp_servers_load_in_builds_with_and_without_the_f
     assert entry.ignored == 'mcp: ignored saved servers (needs mcp-defer-loading); using defaults.'
     assert store.plugins() == saved
     await older.close('exit')
+
+
+@pytest.mark.parametrize('reloads', [True, False], ids=['host.plugins.save_settings', 'host.save_settings'])
+async def test_saving_mcp_settings_tags_the_servers_being_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reloads: bool
+) -> None:
+    """The tags fit the saved servers, not the ones `mcp` loaded with, whether or not the save loads it again."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    row = (
+        '{"id": "mcp", "factory": "pydantic_clai2.mcp", "enabled": true, "settings": '
+        '{"servers": {"docs": {"type": "stdio", "command": "docs"}}}}'
+    )
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('mcp', row))
+
+    def loader() -> PluginLoader[None]:
+        return PluginLoader(
+            store=store,
+            console=Console(file=io.StringIO(), width=200),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    this_build = loader()
+    await this_build.load_all()
+
+    async def save(settings: MCPSettings) -> None:
+        [plugin] = this_build.loaded_plugins()
+        if reloads:
+            await this_build.save_settings('mcp', settings)
+        else:
+            plugin.host.save_settings(settings)
+        assert (plugin not in this_build.loaded_plugins()) is reloads
+
+    # A save writes every field, so even a server that sets neither on-demand key is stored with both.
+    await save(MCPSettings(servers={'docs': StdioServer(type='stdio', command='docs')}))
+    assert store.plugin_requirements('mcp') == {'servers': ['mcp-defer-loading']}
+    with monkeypatch.context() as patched:
+        patched.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'mcp-defer-loading'})
+        older = loader()
+        await older.load_all()
+        [plugin] = older.loaded_plugins()
+        assert plugin.settings == MCPSettings(), 'a build without on-demand servers drops them, not the plugin'
+        await older.close('exit')
+
+    # Loaded again, `mcp` starts with the tag, which neither a save without servers nor `disable` may keep.
+    await this_build.disable('mcp')
+    await this_build.enable('mcp')
+    await save(MCPSettings())
+    assert store.plugin_requirements('mcp') is None
+    await this_build.disable('mcp')
+    assert store.plugin_requirements('mcp') is None, 'disabling does not bring the tag back'
+    await this_build.close('exit')
 
 
 @pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-disabled-skills'])
