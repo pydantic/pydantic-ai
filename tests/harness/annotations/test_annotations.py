@@ -217,6 +217,8 @@ class TestAnnotations:
         )
 
     def test_refuses_durable_execution_only_when_it_reads_a_store(self) -> None:
+        """Not a VCR test: it checks a declaration, with no model request."""
+
         async def read(ctx: RunContext[object]) -> list[Annotation]:
             raise NotImplementedError
 
@@ -227,6 +229,7 @@ class TestAnnotations:
         assert Annotations(pending=read).durable_unsupported_reason(spec) is not None
 
     def test_part_keeps_its_target(self) -> None:
+        """Not a VCR test: it checks what the history stores, with no model request."""
         target = QuoteTarget(run_id='run', response_index=0, part_index=0, start=24, end=37)
         parts = build_annotation_parts(
             [Annotation(id='q1', quote='behind a flag', reaction='eyes', target=target)], history=HISTORY
@@ -247,6 +250,7 @@ class TestAnnotations:
         ],
     )
     def test_refuses_a_quote_the_assistant_did_not_write(self, quote: str) -> None:
+        """Not a VCR test: the quote is refused before any model request."""
         with pytest.raises(UserError, match='not in an assistant message'):
             build_annotation_parts([Annotation(id='q1', quote=quote, reaction='eyes')], history=HISTORY)
 
@@ -260,5 +264,6 @@ class TestAnnotations:
         ],
     )
     def test_refuses_an_incomplete_annotation(self, annotation: Annotation, message: str) -> None:
+        """Not a VCR test: the annotation is refused before any model request."""
         with pytest.raises(UserError, match=message):
             build_annotation_parts([annotation], history=HISTORY)
