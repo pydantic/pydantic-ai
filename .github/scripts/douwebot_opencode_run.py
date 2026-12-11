@@ -122,7 +122,7 @@ MISTRAL_2 = replace(MISTRAL, secret_variable='MISTRAL_API_KEY_2', plan='Mistral 
 # `provider.quota`. Its 429 codes `rate_limit_exceeded`, `model_busy` and `model_warming` come out as
 # `provider.rate-limit` once they outlast OpenCode's retries. See https://docs.refuseless.com/guides/errors.md
 # OpenCode Go backs it up when it cannot serve at all: before a run's first step, OpenCode 2.2.5 typed a refused
-# connection `provider.transport`, a 500 or 503 `provider.internal`, and a 401 or 403 `provider.auth`.
+# connection `provider.transport`, a 502 or 503 `provider.internal`, and a 401 or 403 `provider.auth`.
 REFUSELESS = Provider(
     'refuseless',
     'refuseless/deepseek-v4.1-flash-fast',

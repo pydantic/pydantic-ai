@@ -646,7 +646,8 @@ The value is a JSON list of entries, tried in order. Each entry holds exactly tw
 - `secret`: the name of the repository secret the link runs with, or `null` for a provider that serves without a key.
 
 `CHAIN_LINKS` in `.github/scripts/douwebot_opencode_run.py` pairs each provider with the secrets it accepts. An entry
-outside this table makes the whole value invalid:
+outside this table makes the whole value invalid, and the caller runs the default chain above, which starts with
+Refuseless. The retired `zai-coding-plan` provider (`ZAI_API_KEY`) is one such entry: rewrite a value that names it.
 
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
