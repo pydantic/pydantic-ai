@@ -186,6 +186,14 @@ def _describe(output: str | BaseException) -> str:
     return f'{type(output).__name__}: {output}' if isinstance(output, BaseException) else repr(output)
 
 
+def _unnumbered(counts: Counter[str]) -> Counter[str]:
+    """`counts` with each numbered model request a capability's own run made counted as the first one."""
+    unnumbered: Counter[str] = Counter()
+    for key, count in counts.items():
+        unnumbered[_UNPROMPTED_REQUEST if key.startswith(f'{_UNPROMPTED_REQUEST}.') else key] += count
+    return unnumbered
+
+
 def _repeated(counts: Mapping[str, int]) -> dict[str, int]:
     return {key: count for key, count in counts.items() if count > 1}
 
@@ -197,11 +205,11 @@ class DurableEngineSuite:
     the agent, recovers the run, and checks the cell's level in `support`. A cell `support` doesn't list is
     `supported`:
 
-    - `supported`: the run returns the answer and makes each counted request once. Recovery from the whole record
-      returns the same, records the same units, observes the same, and makes no counted request again. With
-      `can_fork_mid_run`, recovery from the middle of the record returns and observes the same, and keeps the units
-      before the cut. When `expected_units` names the units, the run records exactly those, and when
-      `expected_requests` names the requests, it makes exactly those.
+    - `supported`: the run returns the answer and makes each counted request once, or as many times as
+      `expected_requests` pins it. Recovery from the whole record returns the same, records the same units, observes
+      the same, and makes no counted request again. With `can_fork_mid_run`, recovery from the middle of the record
+      returns and observes the same, and keeps the units before the cut. When `expected_units` names the units, the
+      run records exactly those.
     - `limited`: the same, and the cell's `check` asserts the limit.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
       refused operation records anything: at build or run start, or mid-run. A refused operation that runs in a unit
@@ -252,7 +260,8 @@ class DurableEngineSuite:
     def expected_units(self, name: str) -> Sequence[str] | None:
         """The units a run of the case `name` records besides its model requests, in order, to pin their names.
 
-        `None`, the default, leaves them unpinned. Pinning needs `model_request_unit` too.
+        `None`, the default, leaves them unpinned. Pinning them needs `model_request_unit` as well: a case this pins
+        fails while `model_request_unit` returns `None` for it.
         """
         return None
 
@@ -262,8 +271,9 @@ class DurableEngineSuite:
         They're counted as `count_requests` counts them, together with the suite's own count of the model requests a
         capability's own run makes (`model.unprompted_request`).
 
-        `None`, the default, only checks that the run makes none twice. Pinning them fails a stand-in that stops making
-        its request, which would otherwise leave recovery nothing to repeat.
+        `None`, the default, only checks that the run makes none twice. Pinned, the run makes exactly those, so a case
+        whose run makes a request once per model request, say, pins it at that count. Pinning them also fails a
+        stand-in that stops making its request, which would otherwise leave recovery nothing to repeat.
         """
         return None
 
@@ -351,27 +361,41 @@ class DurableEngineSuite:
     ) -> list[str]:
         """How the first run breaks the cell: its answer, its requests, its units and what it observed."""
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        if repeated := _repeated(first):
-            breaks.append(f'a request was made more than once: {repeated}')
         expected_requests = self.expected_requests(name)
-        if expected_requests is not None and first != Counter(expected_requests):
+        if expected_requests is None:
+            if repeated := _repeated(first):
+                breaks.append(f'a request was made more than once: {repeated}')
+        elif first != Counter(expected_requests):
             breaks.append(f'the run made {dict(first)}, not {dict(expected_requests)}')
         if observed is not None and tuple(run.observed) != observed:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')
         expected = self.expected_units(name)
-        if expected is not None and (model_request := self.model_request_unit(name)) is not None:
-            requests = run.units.count(model_request)
-            if requests != len(calls.made) + calls.follow_ups + 1:
-                breaks.append(
-                    f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
-                    'one to answer'
-                )
-            recorded = tuple(unit for unit in run.units if unit != model_request)
-            if recorded != tuple(expected):
-                breaks.append(
-                    f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
-                    'earlier release recovers by: change it only with a compatibility note'
-                )
+        if expected is not None:
+            breaks += self._unit_breaks(name, calls, run, expected)
+        return breaks
+
+    def _unit_breaks(self, name: str, calls: Calls, run: EngineRun, expected: Sequence[str]) -> list[str]:
+        """How the first run's units break the pin of `expected_units`: one model request per response, and the rest."""
+        model_request = self.model_request_unit(name)
+        if model_request is None:
+            pytest.fail(
+                f'`expected_units` pins {name!r}, but `model_request_unit` returns `None`, so the suite cannot tell '
+                'the model requests from the units it pins',
+                pytrace=False,
+            )
+        breaks: list[str] = []
+        requests = run.units.count(model_request)
+        if requests != len(calls.made) + calls.follow_ups + 1:
+            breaks.append(
+                f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
+                'one to answer'
+            )
+        recorded = tuple(unit for unit in run.units if unit != model_request)
+        if recorded != tuple(expected):
+            breaks.append(
+                f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
+                'earlier release recovers by: change it only with a compatibility note'
+            )
         return breaks
 
     async def _recovery_breaks(
@@ -387,6 +411,8 @@ class DurableEngineSuite:
         recovered = await _observed(engine.recover(run), observer)
         after = await counts()
         if self.recovery.mode == 'restart':
+            # A restart runs a capability's own run on the model again, which numbers its request as a later one.
+            first, after = _unnumbered(first), _unnumbered(after)
             repeated = after - first
             breaks = (
                 [] if repeated == first else [f'a restart made {dict(repeated)} again, not each of {dict(first)} once']

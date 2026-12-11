@@ -18,6 +18,8 @@ from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolRes
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    ModelResponsePart,
+    NativeToolCallPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -28,6 +30,7 @@ from pydantic_ai.messages import (
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
@@ -71,7 +74,7 @@ class Status:
     clock: Callable[[], float] = time.time
     text_updates: int = 0
     last_text_at: float | None = None
-    """Main-assistant text time, independent of the subagent whose figures are shown."""
+    """Main-assistant text time, independent of the sub-agent whose figures are shown."""
     updates: Callable[[], str] = lambda: ''
     live: Callable[[], str] = lambda: ''
     queued: Callable[[], int] = lambda: 0
@@ -79,6 +82,8 @@ class Status:
     """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
+    _seen_native_calls: set[str] = field(default_factory=set[str], init=False, repr=False)
+    _native_replacement: str | None = field(default=None, init=False, repr=False)
     model: str = 'agent default'
     workspace: str = ''
     """The session's working directory; hidden while empty."""
@@ -109,9 +114,9 @@ class Status:
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
-    """The subagent these figures belong to, named after the activity; empty for the main conversation."""
+    """The sub-agent these figures belong to, named after the activity; empty for the main conversation."""
     subagent: 'Callable[[], Status | None]' = lambda: None
-    """The running subagent whose figures replace these on the row until it settles; see `Tasks.focused`."""
+    """The running sub-agent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
     FIT_STEPS: ClassVar[tuple[tuple[Literal['shorten', 'hide'], FooterField], ...]] = (
         ('shorten', 'workspace'),
@@ -147,6 +152,8 @@ class Status:
         self.last_text_at = None
         self._text_response = None
         self._streamed_text = False
+        self._seen_native_calls.clear()
+        self._native_replacement = None
 
     def restore_text_age(self, messages: Sequence[ModelMessage], *, keep_live: bool = True) -> None:
         """Restore from the last textual response's local receipt time, retaining an observed live delta time.
@@ -180,7 +187,7 @@ class Status:
 
     @property
     def agent_activity(self) -> str:
-        """`activity`, followed by the subagent it belongs to, such as `running: grep (Explore [abcd1234])`."""
+        """`activity`, followed by the sub-agent it belongs to, such as `running: grep (Explore [abcd1234])`."""
         return f'{self.activity} ({self.agent})' if self.agent else self.activity
 
     @property
@@ -197,17 +204,40 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def _observe_part_start(self, part: ModelResponsePart) -> None:
+        if isinstance(part, (TextPart, ThinkingPart)):
+            self.streamed_chars += len(part.content)
+            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+        elif isinstance(part, ToolCallPart):
+            self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {part.tool_name}'
+        elif isinstance(part, NativeToolCallPart):
+            if part.tool_call_id not in self._seen_native_calls:
+                self._seen_native_calls.add(part.tool_call_id)
+                if isinstance(part.args, str):
+                    self.streamed_chars += len(part.args)
+                elif part.args is not None:
+                    self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {native_call(part).tool_name}'
+
+    def _settle_native_replacement(self, event: AgentStreamEvent) -> None:
+        if self._native_replacement is None:
+            return
+        pending, self._native_replacement = self._native_replacement, None
+        if not (
+            isinstance(event, PartStartEvent)
+            and isinstance(event.part, NativeToolCallPart)
+            and event.part.tool_call_id == pending
+        ):
+            self._seen_native_calls.discard(pending)
+
     def observe(self, event: AgentStreamEvent) -> None:
         """Include text, thinking, and streamed tool arguments in the estimate."""
         self._observe_text(event)
+        event = native_stream_event(event) or event
+        self._settle_native_replacement(event)
         if isinstance(event, PartStartEvent):
-            part = event.part
-            if isinstance(part, (TextPart, ThinkingPart)):
-                self.streamed_chars += len(part.content)
-                self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
-            elif isinstance(part, ToolCallPart):
-                self.streamed_chars += len(part.args_as_json_str())
-                self.activity = f'tool: {part.tool_name}'
+            self._observe_part_start(event.part)
         elif isinstance(event, PartDeltaEvent):
             delta = event.delta
             if isinstance(delta, (TextPartDelta, ThinkingPartDelta)):
@@ -215,6 +245,8 @@ class Status:
             elif isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str):
                 self.streamed_chars += len(delta.args_delta)
         elif isinstance(event, FunctionToolCallEvent):
+            if event.part.tool_call_id in self._seen_native_calls:
+                self._native_replacement = event.part.tool_call_id
             self.activity = f'running: {event.part.tool_name}'
         elif isinstance(event, FunctionToolResultEvent):
             self.activity = 'working'

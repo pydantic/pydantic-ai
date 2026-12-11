@@ -217,7 +217,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 
 class _PeerTools(FunctionToolset[AgentDepsT]):
     def __init__(self, capability: Peers[AgentDepsT], network: PeerConnection) -> None:
-        super().__init__()
+        super().__init__(id=capability.id)
         self.capability = capability
         self.network = network
         self._sent: set[tuple[str, str]] = set()

@@ -29,9 +29,12 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
+from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
 
+from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -76,9 +79,10 @@ from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
-from .append_only import Fixture, drain_events
+from .append_only import Fixture, ToolCall, drain_events
 from .conftest import try_import
 from .manifests import Exempt
 
@@ -203,8 +207,8 @@ class DurableSteps:
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
     unit flips between the two fails."""
     requests: tuple[str, ...] = ()
-    """The requests the calls make once each, as the built-in engines' suites count them in `REQUESTS`: a case's
-    stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+    """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
+    a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
 
 @dataclass(frozen=True)
@@ -224,6 +228,9 @@ class CapabilityCase:
     they need a stand-in from the tests."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    foreground_under: tuple[Engine, ...] = ()
+    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
+    arrive inline, so the calls cause no follow-up there, whatever `calls.follow_ups` says."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
@@ -236,6 +243,11 @@ class CapabilityCase:
     def reason(self) -> str:
         """Why two of it mean what `combine` says, which is what classifies the capability."""
         return self.combine.reason
+
+    def follow_ups_under(self, engine: Engine) -> int:
+        """How many follow-up requests the calls cause under `engine`."""
+        assert self.calls is not None, 'only a case with calls causes follow-ups'
+        return 0 if engine in self.foreground_under else self.calls.follow_ups
 
     @property
     def fixture(self) -> Fixture | None:
@@ -273,6 +285,41 @@ def caused_by_missing_dependency(exc: BaseException) -> bool:
     return False
 
 
+def import_package_modules(
+    packages: Sequence[str], *, optional: Sequence[str] = ()
+) -> list[tuple[str, ModuleType | None]]:
+    """Import every module under `packages` and `optional`, returning each name with its module.
+
+    A module whose optional dependency group is not installed has `None` in place of the module, and
+    a package in `optional` that is not installed at all is left out. Any other import error is raised.
+    """
+    imported: list[tuple[str, ModuleType | None]] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        for package_name in (*packages, *optional):
+            try:
+                package = importlib.import_module(package_name)
+            except ModuleNotFoundError as exc:
+                if package_name not in optional or exc.name != package_name:
+                    raise
+                continue
+            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
+                try:
+                    module = importlib.import_module(module_info.name)
+                except Exception as exc:
+                    if not caused_by_missing_dependency(exc):
+                        # A real failure -- a broken module, a bad constant -- has to surface.
+                        # Swallowing it drops the module's contents from the walk, and a check over them
+                        # then passes because what it should have caught is invisible rather than absent.
+                        # That is not hypothetical: it is how `AWSLambdaDurability` reached this branch
+                        # with no policy entry while the exhaustiveness check was green locally.
+                        raise
+                    imported.append((module_info.name, None))
+                else:
+                    imported.append((module_info.name, module))
+    return imported
+
+
 def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[AbstractCapability[None]]], list[str]]:
     """Every capability class in `packages`, public or not, and the modules the walk skipped.
 
@@ -283,31 +330,18 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
     found: dict[str, type[AbstractCapability[None]]] = {}
     classes: set[type[AbstractCapability[None]]] = set()
     skipped: list[str] = []
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        for package_name in packages:
-            package = importlib.import_module(package_name)
-            owner = f'{package_name.split(".")[0]}.'
-            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
-                # A `conformance` module's classes are stand-ins its suites build, not capabilities the package ships.
-                if module_info.name.rsplit('.', 1)[-1] == 'conformance':
-                    continue
-                try:
-                    module = importlib.import_module(module_info.name)
-                except Exception as exc:
-                    if not caused_by_missing_dependency(exc):
-                        # A real failure -- a broken module, a bad constant -- has to surface.
-                        # Swallowing it drops the capability from `found`, and the exhaustiveness check
-                        # then passes because the capability it should have caught is invisible
-                        # rather than absent. That is not hypothetical: it is how `AWSLambdaDurability`
-                        # reached this branch with no policy entry while that check was green locally.
-                        raise
-                    skipped.append(module_info.name)
-                    continue
-                for obj in vars(module).values():
-                    if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
-                        found[obj.__name__] = obj
-                        classes.add(obj)
+    for module_name, module in import_package_modules(packages):
+        # A `conformance` module's classes are stand-ins its suites build, not capabilities the package ships.
+        if module_name.rsplit('.', 1)[-1] == 'conformance':
+            continue
+        if module is None:
+            skipped.append(module_name)
+            continue
+        owner = f'{module_name.split(".")[0]}.'
+        for obj in vars(module).values():
+            if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
+                found[obj.__name__] = obj
+                classes.add(obj)
     # `CASES` is keyed by name, so two classes sharing one would collapse into a single entry and let
     # whichever lost ship with no case at all -- the exact gap this guards.
     assert len(found) == len(classes), (
@@ -335,6 +369,24 @@ def _no_op_tool() -> str:
 ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only Temporal's activity
 for it."""
+
+
+def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    return requests.build_results(approve_all=True)
+
+
+_APPROVED_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed once approved'}),)
+"""A call to the `echo` tool `_approve_echo` adds, which needs approval."""
+
+
+def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
+    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
+
+    def echo(text: str) -> str:
+        """Return `text`."""
+        return text
+
+    return [HandleDeferredToolCalls(_approve_all), Toolset(FunctionToolset([echo], id='echo', requires_approval=True))]
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -639,6 +691,8 @@ CASES: dict[str, CapabilityCase] = {
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
+        calls=conformance.Calls(_APPROVED_ECHO, build=_approve_echo),
+        durable_steps=ECHO_STEPS,
     ),
     'RequestInput': CapabilityCase(
         Anonymous('deprecated alias of `HandleDeferredToolCalls`, chained the same way'),
@@ -746,7 +800,11 @@ RENAMED = Contract(
         ),
     },
 )
-"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it."""
+"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it.
+
+A tool return that quotes a tool by the name the model sees, such as `BackgroundTools`' acknowledgement, is the same
+reply under a prefix: the comparison reads `'<prefix>_<tool>'` in it as `'<tool>'`, for every case.
+"""
 
 
 def _buildable(_: str, case: CapabilityCase) -> bool:
@@ -768,10 +826,6 @@ _SKILLS_ID = (
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
-_NO_DURABLE_TOOLSET_ID = (
-    'it declares a default id, but its toolset has none; it refuses durable agents, so no durable unit is '
-    f'named after it: {_ISSUES}13968'
-)
 
 UNSET_ID = Contract(
     'unset_id',
@@ -803,7 +857,6 @@ UNSET_ID = Contract(
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
         'BrowserUse': Exempt(_NO_DEFAULT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
 )
@@ -820,7 +873,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
         'PrefixTools': Exempt(_WRAPPED_TOOLSET),
@@ -829,6 +881,29 @@ CUSTOM_ID = Contract(
 )
 """A capability built with a custom `id` gives it to every toolset it builds, so two with distinct ids never
 share a toolset id, which a durable engine names its units after."""
+
+TOOLSET_ID = Contract(
+    'toolset_id',
+    applies=_buildable,
+    exempt={
+        'MCP': Exempt(_USERS_TOOLSET),
+        'Toolset': Exempt(_USERS_TOOLSET),
+        'PrefixTools': Exempt(_WRAPPED_TOOLSET),
+        'Capability': Exempt(
+            "a bundle of the toolsets and tools the user passes it, which take the id the user gives it; it's "
+            'anonymous, since several per agent is the usual shape'
+        ),
+        'DynamicCapability': Exempt(
+            'the capability its function returns builds the toolset, and is a case of its own; one per capability '
+            'function, so it has no id of its own to give its toolset'
+        ),
+    },
+)
+"""Built with its defaults, every leaf toolset a capability builds has an `id` of its own, the capability's by
+default, since a durable engine names its units after it and Temporal refuses an agent with an id-less leaf.
+
+A hostname-derived MCP id doesn't count: Temporal only names activities after an id that was chosen.
+"""
 
 COMBINE_FIXED_POINT = Contract(
     'combine_fixed_point',
@@ -873,8 +948,6 @@ DECLARES_CALLS = Contract(
         ),
         **dict.fromkeys(
             (
-                'AskUser',
-                'ComputerUse',
                 'Peers',
                 'Pixeltable',
                 'RequireVerification',
@@ -1071,6 +1144,7 @@ CONTRACTS = (
     RENAMED,
     UNSET_ID,
     CUSTOM_ID,
+    TOOLSET_ID,
     COMBINE_FIXED_POINT,
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,

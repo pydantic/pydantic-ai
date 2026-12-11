@@ -8,6 +8,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import TypeAdapter
 
+from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec import DurabilityEngineSpec, ParameterTransports
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, InstructionPart, ModelMessage, ModelResponse
@@ -89,6 +90,9 @@ class _ModelRequestPayload:
     messages: list[ModelMessage]
     model_settings: JSONObject | None
     model_request_parameters: ModelRequestParameters
+    telemetry_mcp_url_ids: set[str] | None = None
+    telemetry_mcp_url_toolset_ids: set[str] | None = None
+    telemetry_mcp_url_tool_names: set[str] | None = None
     run_context: JSONObject
     model_id: str | None = None
     attempt: int = 1
@@ -106,6 +110,9 @@ class _CompactMessagesPayload:
     messages: list[ModelMessage]
     model_settings: JSONObject | None
     model_request_parameters: ModelRequestParameters
+    telemetry_mcp_url_ids: set[str] | None = None
+    telemetry_mcp_url_toolset_ids: set[str] | None = None
+    telemetry_mcp_url_tool_names: set[str] | None = None
     streaming: bool
     instructions: str | None
     run_context: JSONObject
@@ -273,16 +280,29 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
         )
 
 
+def _restore_telemetry(
+    parameters: ModelRequestParameters, payload: _ModelRequestPayload | _CompactMessagesPayload
+) -> None:
+    """Restore the MCP URL provenance the provider request payload omits; telemetry reads it worker-side."""
+    parameters._telemetry_mcp_url_ids = payload.telemetry_mcp_url_ids or set()  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_mcp_url_toolset_ids = payload.telemetry_mcp_url_toolset_ids or set()  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_mcp_url_tool_names = payload.telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+
+
 class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[ModelRequestParams]):
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT], *, result_type: object) -> None:
         self._context_codec = context_codec
         self.result_type = result_type
 
     def dump(self, params: ModelRequestParams) -> JSONObject:
+        parameters = params.model_request_parameters
         payload = _ModelRequestPayload(
             messages=params.messages,
             model_settings=model_settings_to_json(params.model_settings),
-            model_request_parameters=params.model_request_parameters,
+            model_request_parameters=parameters,
+            telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
+            telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
             run_context=self._context_codec.dump(params.run_context),
             model_id=params.model_id,
             attempt=params.attempt,
@@ -292,6 +312,7 @@ class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[Model
     def load(self, payload: JSONObject, *, runtime: object) -> ModelRequestParams:
         del runtime
         decoded = load_json_type(_ModelRequestPayload, payload)
+        _restore_telemetry(decoded.model_request_parameters, decoded)
         return ModelRequestParams(
             decoded.model_id,
             messages=decoded.messages,
@@ -310,10 +331,14 @@ class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJSONTransport[Mo
 
     def dump(self, params: ModelCompactMessagesParams) -> JSONObject:
         request_context = params.request_context
+        parameters = request_context.model_request_parameters
         payload = _CompactMessagesPayload(
             messages=request_context.messages,
             model_settings=model_settings_to_json(request_context.model_settings),
-            model_request_parameters=request_context.model_request_parameters,
+            model_request_parameters=parameters,
+            telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
+            telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
             streaming=request_context.streaming,
             instructions=params.instructions,
             run_context=self._context_codec.dump(params.run_context),
@@ -324,6 +349,7 @@ class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJSONTransport[Mo
     def load(self, payload: JSONObject, *, runtime: object) -> ModelCompactMessagesParams:
         del runtime
         decoded = load_json_type(_CompactMessagesPayload, payload)
+        _restore_telemetry(decoded.model_request_parameters, decoded)
         request_context = make_model_request_context(
             messages=decoded.messages,
             model_settings=model_settings_from_json(decoded.model_settings),

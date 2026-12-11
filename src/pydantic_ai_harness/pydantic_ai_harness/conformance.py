@@ -11,22 +11,31 @@ can add cases. The stand-ins a `build` uses are internal: what they are and thei
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import io
+import threading
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, ParamSpec, TypeVar
 
 import pytest
 
-from pydantic_ai import BinaryContent, Tool
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, Toolset
+from pydantic_ai import BinaryContent, RunContext, Tool, UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+    Toolset,
+)
 from pydantic_ai.capabilities.conformance import (
     _ECHO,  # pyright: ignore[reportPrivateUsage]
     CALLS as _CORE_CALLS,
     Calls,
     CapabilityBuilder,
-    _echo_toolset,  # pyright: ignore[reportPrivateUsage]
+    ToolCall,
     _with_echo,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.durable_exec.conformance import (
@@ -34,6 +43,8 @@ from pydantic_ai.durable_exec.conformance import (
     DurableEngineSuite,
 )
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolSelector
 from pydantic_ai.toolsets import FunctionToolset
@@ -42,7 +53,7 @@ from pydantic_ai.toolsets import FunctionToolset
 # extra, and a suite skips only that capability's case.
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
-from .compaction import CompactOnRequest, DeduplicateFileReads, PruneToolResults, SlidingWindowCompaction
+from .compaction import CompactOnRequest, DeduplicateFileReads, PruneToolResults, SummarizingCompaction
 from .conversation_search import ConversationSearch, SnapshotHistorySource
 from .dynamic_output import DynamicOutput, OutputModelStore
 from .file_system import FileSystem
@@ -131,7 +142,13 @@ def _read_file_key(call: ToolCallPart) -> str | None:
 def _deduplicate_file_reads(directory: Path) -> list[AbstractCapability[None]]:
     """`DeduplicateFileReads`, keyed by `read_file`'s path, over a file system with one file."""
     (directory / 'notes.md').write_text('Sunny.\n')
-    return [DeduplicateFileReads(file_key=_read_file_key), FileSystem(), LocalWorkspace(directory)]
+    # A handler only compacts when something requests it; the threshold does before every request.
+    return [
+        CompactionThreshold(tokens=1),
+        DeduplicateFileReads(file_key=_read_file_key),
+        FileSystem(),
+        LocalWorkspace(directory),
+    ]
 
 
 def _pydantic_ai_docs(directory: Path) -> list[AbstractCapability[None]]:
@@ -196,12 +213,104 @@ class Marker(AbstractCapability):
 """A capability for `CapabilityCreation` to author."""
 
 
+class _Release:
+    """Whether a run has made the model request after the one that called the background `echo`.
+
+    It's shared by every copy of the capability that tracks it, as a run can use a copy of the instance it was given.
+    The request and the tool can run on different threads: under Temporal, the capability's hook runs in workflow code
+    on the workflow thread's own event loop, and `echo` in its activity on the worker's. So the flag and the event
+    change under a lock, and the event is set on the loop that waits on it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._released = False
+        # `asyncio`, not `anyio`: another thread's loop sets the event, through `call_soon_threadsafe`.
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []  # noqa: TID251
+
+    def start(self) -> None:
+        with self._lock:
+            self._released, self._waiters = False, []
+
+    def release(self) -> None:
+        with self._lock:
+            self._released = True
+            waiters, self._waiters = self._waiters, []
+        for loop, event in waiters:
+            loop.call_soon_threadsafe(event.set)
+
+    async def wait(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            event = asyncio.Event()  # noqa: TID251
+            self._waiters.append((asyncio.get_running_loop(), event))
+        await event.wait()
+
+
+@dataclass
+class _FinishAtNextRequest(AbstractCapability[None]):
+    """Lets the background `echo` finish only once the run makes its next model request.
+
+    Its result then always arrives as a follow-up, one more request later. A result that arrived before that request
+    would join the history as a second request in a row instead, which depends on how the tasks are scheduled.
+    """
+
+    release: _Release = field(default_factory=_Release)
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step <= 1:
+            # A new run, such as another run of an agent that a suite builds once: nothing is released yet.
+            self.release.start()
+            if not _tracks_in_flight_work(ctx):
+                # `BackgroundTools` runs `echo` in the foreground, as under DBOS: the run awaits it before its next
+                # request, so it must not wait for that request.
+                self.release.release()
+        else:
+            self.release.release()
+        return request_context
+
+
+def _tracks_in_flight_work(ctx: RunContext[None]) -> bool:
+    """Whether the run tracks work that outlives a step, as `BackgroundTools` needs to run a tool in the background."""
+    try:
+        _ = ctx.in_flight
+    except UserError:
+        return False
+    return True
+
+
+_BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
+"""`_ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the
+voice check finds on the wire by its text."""
+
+
 def _background_echo(_: Path) -> list[AbstractCapability[None]]:
     """`BackgroundTools` with its default selector, beside an `echo` tool marked to run in the background.
 
     Selecting by metadata rather than by name keeps the tool selected under a prefix.
     """
-    return [BackgroundTools(), Toolset(_echo_toolset(background=True))]
+    finish = _FinishAtNextRequest()
+
+    async def echo(ctx: RunContext[None], text: str) -> str:
+        """Return `text`."""
+        # Only a call that runs in the background waits: one the run awaits holds up the next request itself, such
+        # as one another tool dispatches (code mode's `run_code`), or any call of a run whose tools run sequentially.
+        tool_manager = ctx.tool_manager
+        dispatcher = tool_manager.ctx if tool_manager is not None else None
+        dispatched = dispatcher is not None and dispatcher.tool_call_id is not None
+        sequential = tool_manager is not None and tool_manager.get_parallel_execution_mode() == 'sequential'
+        if not dispatched and not sequential:
+            await finish.release.wait()
+        return text
+
+    return [
+        BackgroundTools(),
+        finish,
+        Toolset(FunctionToolset([echo], id='echo', metadata={'background': True})),
+    ]
 
 
 def _prompt_injection_defender() -> AbstractCapability[None]:
@@ -253,7 +362,7 @@ _FILE_EDITS = (
 
 
 CALLS: Mapping[str, Calls] = {
-    'BackgroundTools': Calls(_ECHO, build=_background_echo, follow_ups=1),
+    'BackgroundTools': Calls(_BACKGROUND_ECHO, build=_background_echo, follow_ups=1),
     'CapabilityCreation': Calls(
         (
             ('author_capability', {'name': 'marker', 'code': _AUTHORED}),
@@ -269,8 +378,12 @@ CALLS: Mapping[str, Calls] = {
     ),
     'Coder': Calls(_FILE_EDITS, build=_coder_repo),
     'CompactOnRequest': Calls(
-        (('compact_context', {}),),
-        build=lambda _: [CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2))],
+        (('compact_context', {'focus': 'the plan'}),),
+        # It only requests compaction: the agent's summarizer compacts, in the run's own compaction step.
+        build=lambda _: [
+            SummarizingCompaction(TestModel(custom_output_text='summary'), keep_messages=2),
+            CompactOnRequest(),
+        ],
     ),
     'ConvertFiles': Calls(
         (('snapshot', {}),),

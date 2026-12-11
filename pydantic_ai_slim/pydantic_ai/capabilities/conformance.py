@@ -94,14 +94,14 @@ class ScenarioRun:
     `enqueued:<text>` per enqueued message's event, and `message:<text>` per enqueued message in the history."""
 
 
-def _echo_toolset(*, background: bool = False) -> FunctionToolset[None]:
+def _echo_toolset() -> FunctionToolset[None]:
     """A toolset with one `echo` tool, with the `id` a durable engine names its units after."""
 
     def echo(text: str) -> str:
         """Return `text`."""
         return text
 
-    return FunctionToolset([echo], id='echo', metadata={'background': True} if background else None)
+    return FunctionToolset([echo], id='echo')
 
 
 _ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed back unchanged'}),)

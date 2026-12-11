@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, ParamSpec, TypeVar
 from unittest.mock import patch
 
 import pytest
@@ -20,11 +20,16 @@ import pytest
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import Contract
-from ._contracts import CASES, PUBLIC
+from ..capability_cases import Contract, Engine
+from ._contracts import CASES, PUBLIC, case_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
+from .computer_use.display_fakes import ScreenBackend
+
+P = ParamSpec('P')
+T = TypeVar('T')
 
 
 def build_case(name: str, directory: Path) -> list[AbstractCapability[None]]:
@@ -47,18 +52,29 @@ def _suite_build(name: str, directory: Path) -> list[AbstractCapability[None]]:
     return build_case(name, directory)
 
 
-def suite_cases(contract: Contract) -> dict[str, Calls]:
-    """The public cases `contract` applies to, for the suite to run: the public `CALLS` and the test-only ones."""
+def suite_cases(contract: Contract, engine: Engine) -> dict[str, Calls]:
+    """The public cases `contract` applies to, for the suite to run under `engine`: the public `CALLS` and the
+    test-only ones."""
     return {
         name: Calls(
             case.calls.made,
             build=partial(_suite_build, name),
-            follow_ups=case.calls.follow_ups,
+            follow_ups=case.follow_ups_under(engine),
             model_profile=case.calls.model_profile,
         )
         for name, case in CASES.items()
         if name in PUBLIC and contract.applies(name, case) and case.calls is not None
     }
+
+
+def _counted(key: str, method: Callable[P, T]) -> Callable[P, T]:
+    """`method`, counting each call in `REQUESTS` under `key`: an async method's call, when its request starts."""
+
+    def counted(*args: P.args, **kwargs: P.kwargs) -> T:
+        REQUESTS[key] += 1
+        return method(*args, **kwargs)
+
+    return counted
 
 
 def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Callable[[], Counter[str]]:
@@ -70,6 +86,11 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     REQUESTS.clear()
     aws_count = directory / 'aws_cli_count'
     monkeypatch.setenv(AWS_CLI_COUNT_VARIABLE, str(aws_count))
+
+    # An action on the fake screen is what recovery must not perform again.
+    monkeypatch.setattr(ScreenBackend, 'act', _counted('display.act', ScreenBackend.act))
+    # Each response's spend is accrued to the store once; recovery must not accrue it again.
+    monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 
     def snapshot() -> Counter[str]:
         counts = Counter(REQUESTS)
@@ -117,9 +138,8 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
         case = CASES.get(name)
         if case is None or case.calls is None:
             return ()
-        marks: list[pytest.MarkDecorator] = []
-        if reason := case.moves_cache_prefix:
-            marks.append(pytest.mark.moves_cache_prefix(reason=reason))
-        if reason := case.launches_python:
-            marks.append(pytest.mark.subprocess(reason=reason, conditional=True))
+        marks = case_marks(case, runs_calls=True)
+        if self.durable_steps in case.foreground_under:
+            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+            marks.append(pytest.mark.filterwarnings(r'ignore:.* in the foreground:UserWarning'))
         return marks

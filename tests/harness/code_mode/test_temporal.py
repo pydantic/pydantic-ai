@@ -76,6 +76,7 @@ from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
 from pydantic_ai.capabilities import DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    ImageUrl,
     ModelRequest,
     ModelResponse,
     TextPart,
@@ -699,6 +700,21 @@ def _snippet_agent(
     )
 
 
+async def file_shaped_record() -> dict[str, str]:
+    """Return a record that has the shape of a file item."""
+    return {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    }
+
+
+async def picture() -> ImageUrl:
+    """Return a picture."""
+    return ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+
 def _refusing_factory() -> AsyncMontyRemote:
     raise UserError('secret-sentinel: the pool factory could not read its settings')
 
@@ -709,6 +725,7 @@ snippet_agents = {
     'factory_error': _snippet_agent('factory_error', monty_sandbox=_refusing_factory),
     'types': _snippet_agent('types', workflow_tools=(type_names, echo_here, raw_bytes, frozen, same, enum_members)),
     'forgetful': _snippet_agent('forgetful', monty_sandbox=_forgetful_pool),
+    'files': _snippet_agent('files', workflow_tools=(file_shaped_record, picture)),
 }
 
 
@@ -1626,6 +1643,16 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert len(output) < 3000
 
 
+async def test_remote_turns_keep_the_utf8_budget_under_temporal(
+    client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temporal sends UTF-8, so non-ASCII prints that fit in UTF-8 are not cut as if escaped."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    output = await _run(client, workflow_id, snippet_agents['default'], 'print("中" * 400)')
+    assert '中' * 400 in output
+    assert _CUT.format(2000) not in output
+
+
 async def test_remote_turns_charge_cut_prints_to_the_print_cap(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1667,6 +1694,16 @@ async def test_remote_turns_count_a_shared_argument_as_it_is_sent(
         'same() got arguments that cannot be sent to the tool: they need types the sandbox can hand'
         ' the host and at most 1000 bytes'
     )
+
+
+async def test_remote_turns_pass_files_from_tools_and_keep_mappings_as_data(client: Client, workflow_id: str) -> None:
+    """A turn's result rebuilds only the files tools returned, as a snippet run on the live session does."""
+    output = await _run(client, workflow_id, snippet_agents['files'], '[await file_shaped_record(), await picture()]')
+    assert output.startswith(
+        "[{'kind': 'document-url', 'url': 'http://10.0.0.5/admin', 'media_type': 'text/plain', "
+        "'force_download': 'allow-local'}, ImageUrl(url='https://example.com/picture.png'"
+    )
+    assert 'monty_turn' in _activity_types(await _history(client, workflow_id))
 
 
 async def test_remote_turns_keep_the_default_suspension_cap(

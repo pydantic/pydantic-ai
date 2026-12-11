@@ -2938,7 +2938,11 @@ def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pi
     assert 'logfire' in telemetry
 
 
-_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
+_SCRIPT_LOCK_INSTALL = re.compile(
+    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
+    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
+    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
+)
 _BLANKS = re.compile(r'[ \t]+')
 # One package install: pip, pip3, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx, or a `--with`
 # package, also on its own line of a command split over several lines.
@@ -2950,13 +2954,11 @@ _INSTALL = re.compile(
 # `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
 # fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-zai.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
-    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
-    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
-    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
-    r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
-    r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
-    r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
-    r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
+    _SCRIPT_LOCK_INSTALL.pattern
+    + r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    + r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
+    + r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    + r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
@@ -2976,7 +2978,7 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r'pip install --python "[^"]+" (?:dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
+            r'pip install --python "[^"]+" (?:(?:--overrides "[^"]+" )?dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
             r'|--no-deps --reinstall "\$RUNNER_TEMP"/clai2-web-dist/\*\.\$kind)'
         ),
         'a smoke install of the packages the run built',
@@ -3049,6 +3051,19 @@ def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
     assert locked_installs >= 19, locked_installs
 
 
+def _job_run_commands(steps: list[dict[str, Any]]) -> list[str]:
+    """Every `run:` command in `steps`, including steps of any local composite action the job uses."""
+    commands = _run_commands(steps)
+    repo_root = _SCRIPTS.parent.parent
+    for step in steps:
+        uses = step.get('uses')
+        if isinstance(uses, str) and uses.startswith('./.github/actions/'):
+            action_path = repo_root / uses.removeprefix('./') / 'action.yml'
+            if action_path.is_file():
+                commands.extend(_run_commands(yaml.safe_load(action_path.read_text(encoding='utf-8'))))
+    return commands
+
+
 def test_every_script_running_job_installs_the_requirements_lock():
     """pydantic is the triage scripts' one required package; every job that runs one installs the lock with it."""
     boundary = _boundary_script_names(_script_sources())
@@ -3058,7 +3073,10 @@ def test_every_script_running_job_installs_the_requirements_lock():
         if not any(f'.github/scripts/{name}' in run for run in runs for name in boundary):
             continue
         checked.append((file_name, job_name))
-        assert any(_LOCKED_INSTALL in command for command in _run_commands(steps)), (file_name, job_name)
+        assert any(_SCRIPT_LOCK_INSTALL.search(command) for command in _job_run_commands(steps)), (
+            file_name,
+            job_name,
+        )
     # The discovery itself is under test: if the glob or the import scan break,
     # this fails instead of silently checking nothing.
     assert len(checked) >= 4, checked
