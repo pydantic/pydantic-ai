@@ -228,7 +228,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
 
     If `True`, the parent agent's own tools (registered via `tools=` or `toolsets=`,
     not those contributed by capabilities) are exposed to each sub-agent run, minus
-    the delegate tool. Bind required tools directly to explicit sub-agents, use
+    the delegate tool. A sub-agent calls them through the parent run, so the parent's
+    capabilities prepare and hook them, and approvals they require apply in the
+    sub-agent too. Bind required tools directly to explicit sub-agents, use
     `include_self=True` to delegate to an agent with all of the parent's tools and
     capabilities, or use `tool_resolver` to give disk agents tools."""
 

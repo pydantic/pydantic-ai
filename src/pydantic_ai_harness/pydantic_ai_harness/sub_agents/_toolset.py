@@ -46,6 +46,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolRequests,
@@ -55,7 +56,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
@@ -499,6 +500,36 @@ def _is_capability_contributed(toolset: AbstractToolset[AgentDepsT]) -> bool:
     return _tree_has(toolset, lambda node: isinstance(node, CapabilityOwnedToolset))
 
 
+@dataclass
+class _ParentDispatchedToolset(WrapperToolset[AgentDepsT]):
+    """Parent tools passed to a sub-agent by `inherit_tools`, run through the parent run's tool manager.
+
+    The parent's capabilities prepare its tools and hook its tool calls, and may require approval for a
+    call in either. Calling an inherited tool through the parent's tool manager applies all of that, so a
+    call the parent would defer for approval is deferred in the child too, and is forwarded to the parent
+    or refused like any other deferred call. Tools the parent's capabilities hide are not inherited.
+    """
+
+    parent_tools: ToolManager[AgentDepsT]
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        parent_tools = self.parent_tools.tools or {}
+        return {name: tool for name, tool in (await super().get_tools(ctx)).items() if name in parent_tools}
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        assert ctx.tool_call_id is not None, 'A tool runs with the id of its call'
+        call = ToolCallPart(name, tool_args, tool_call_id=ctx.tool_call_id)
+        result = await self.parent_tools.handle_call(
+            call, approved=ctx.tool_call_approved, metadata=ctx.tool_call_metadata, wrap_validation_errors=False
+        )
+        # The parent's tool manager counts the call if the tool ran. Release the count the child's tool manager adds
+        # once this returns, so the call counts once. usage-attribution: ok
+        ctx.usage.tool_calls -= 1
+        return result
+
+
 def _resumable_here(owner: DelegationTasks, resume: str, *, conversation_id: str, agent_name: str) -> DelegationTask:
     """The task `resume` names, if the delegating run, and not another task, started it.
 
@@ -751,12 +782,18 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         agent = ctx.agent
         if agent is None:  # pragma: no cover - the running agent is always set during a run
             return None
+        # Inherited tools run through the parent's tool manager, so the parent's capabilities prepare and hook
+        # them, and the approvals those require reach the parent as they would for its own calls.
+        parent_tools = ctx.tool_manager
+        assert parent_tools is not None, 'Tools run with the run step tool manager set'
         # Capability toolsets surface as `CombinedToolset(CapabilityOwnedToolset(...))`
         # entries, so ownership is detected by walking each tree. Only core's capability
         # assembly constructs `CapabilityOwnedToolset`, so a tree containing one is
         # capability-contributed in its entirety.
         return [
-            toolset.filtered(lambda _ctx, tool_def: tool_def.name != self._tool_name)
+            _ParentDispatchedToolset(
+                toolset.filtered(lambda _ctx, tool_def: tool_def.name != self._tool_name), parent_tools
+            )
             for toolset in agent.toolsets
             if not _is_capability_contributed(toolset)
         ]
