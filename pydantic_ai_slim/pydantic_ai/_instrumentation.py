@@ -696,6 +696,33 @@ def mcp_telemetry_url_toolset_ids(toolset: AbstractToolset[AgentDepsT]) -> set[s
     return identities
 
 
+def withhold_unowned_toolset_ids(
+    parameters: ModelRequestParameters, current: Sequence[InstructionPart] | None
+) -> ModelRequestParameters:
+    """Withhold from traces the toolset id of each instruction part sent that no `current` part comes from.
+
+    An append-mode part stays in the request after the toolset that wrote it is gone, and so does its id, which
+    may be URL-derived, as an `MCPToolset` takes its server's hostname. With the toolset gone, nothing says
+    whether it is, so the trace withholds it, as `mcp_telemetry_history_ids` does for MCP names in history.
+    The request itself is unchanged.
+    """
+    unowned = _toolset_source_ids(parameters.instruction_parts) - _toolset_source_ids(current)
+    if not unowned:
+        return parameters
+    toolset_ids = parameters._telemetry_mcp_url_toolset_ids | unowned  # pyright: ignore[reportPrivateUsage]
+    return replace(parameters, _telemetry_mcp_url_toolset_ids=toolset_ids)
+
+
+def _toolset_source_ids(parts: Sequence[InstructionPart] | None) -> set[str]:
+    from pydantic_ai.messages import ToolsetInstructionSource
+
+    return {
+        part.id.source.id
+        for part in parts or ()
+        if part.id is not None and isinstance(part.id.source, ToolsetInstructionSource)
+    }
+
+
 def mcp_telemetry_url_tool_names(tools: Mapping[str, ToolsetTool[AgentDepsT]] | None) -> set[str]:
     """Identify resolved tools owned by a URL-derived local MCP toolset."""
     names: set[str] = set()

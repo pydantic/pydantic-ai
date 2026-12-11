@@ -804,6 +804,38 @@ async def test_local_mcp_instruction_id_is_masked_without_tools(explicit_id: str
         assert capability.id not in json.dumps(exported['instruction_parts'])
 
 
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_a_removed_mcp_toolsets_instruction_id_stays_masked() -> None:
+    """An append-mode instruction outlives its MCP toolset, and the trace masks its id with nothing left to classify it."""
+    server = FastMCP('test', instructions='server guidance')
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    assert capability.id is not None
+    sent: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup()
+    first = await Agent(FunctionModel(respond), capabilities=[capability, Instrumentation(settings=settings)]).run('go')
+    exporter.clear()
+    await Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)]).run(
+        'again', message_history=first.all_messages()
+    )
+
+    # The model still reads the instruction; only the trace loses its source's id.
+    assert sent[-1] is not None and 'server guidance' in sent[-1]
+    spans = [span for span in exporter.get_finished_spans() if span.attributes]
+    assert all(capability.id not in json.dumps(dict(span.attributes or {})) for span in spans)
+    for span in spans:
+        if span.attributes and span.attributes.get('gen_ai.operation.name') in ('chat', 'invoke_agent'):
+            instructions = span.attributes['pydantic_ai.instructions']
+            assert isinstance(instructions, str)
+            assert json.loads(instructions) == [
+                {'source': {'kind': 'toolset', 'id': '[REDACTED]'}, 'name': None, 'dynamic': False}
+            ]
+
+
 @pytest.mark.parametrize('explicit_id', [None, 'chosen', 'matching'])
 async def test_direct_model_request_masks_only_url_derived_native_mcp_id(explicit_id: str | None) -> None:
     class SupportsMCP(FunctionModel):
