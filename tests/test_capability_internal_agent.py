@@ -171,6 +171,16 @@ async def test_internal_run_is_not_traced_under_an_uninstrumented_parent(capfire
     assert _spans(capfire) == []
 
 
+async def test_internal_run_is_not_traced_when_the_parent_opts_out_of_instrument_all(capfire: CaptureLogfire) -> None:
+    """`instrument = False` on the parent keeps its internal agents untraced too, even under `Agent.instrument_all`."""
+    Agent.instrument_all(True)
+    parent = Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()])
+    parent.instrument = False
+    await parent.run('hi')
+
+    assert _spans(capfire) == []
+
+
 async def test_internal_run_does_not_show_the_first_run_banner(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
