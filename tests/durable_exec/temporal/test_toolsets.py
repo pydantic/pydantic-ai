@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import uuid
@@ -14,7 +15,7 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, Field, Json, SecretStr, computed_field
+from pydantic import BaseModel, Field, Json, SecretStr, TypeAdapter, computed_field
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
@@ -110,6 +111,7 @@ try:
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
     from pydantic_ai.durable_exec.temporal._toolset import (
         CallToolParams,
+        DynamicCallToolParams,
         GetToolsParams,
         TemporalWrapperToolset,
         heartbeating,
@@ -186,6 +188,7 @@ with workflow.unsafe.imports_passed_through():
         model,
         payload_limit_detail,
         simple_temporal_agent,
+        workflow_activity_raises,
         workflow_raises,
     )
 
@@ -619,6 +622,194 @@ async def test_per_run_step_false_dynamic_toolset_result_is_prepared_in_activiti
             execution_timeout=timedelta(seconds=30),
         )
     assert output == 'done'
+
+
+# --- A dynamic tool rebuilt in its activity must match the definition the workflow dispatched (issue #16918) ---
+
+
+_refund_tools_run: list[str] = []
+
+
+async def _refund_preview(amount: int) -> str:
+    _refund_tools_run.append('preview')  # pragma: no cover
+    return f'would refund {amount}'  # pragma: no cover
+
+
+async def _refund_execute(amount: int) -> str:
+    _refund_tools_run.append('execute')  # pragma: no cover
+    return f'refunded {amount}'  # pragma: no cover
+
+
+async def _refund_execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+    _refund_tools_run.append('execute_with_reason')  # pragma: no cover
+    return f'refunded {amount}: {reason}'  # pragma: no cover
+
+
+_REBUILT_REFUND_TOOLS = {
+    'requires_approval': Tool(_refund_execute, name='refund', requires_approval=True),
+    'other_arguments': Tool(_refund_execute_with_reason, name='refund'),
+}
+_rebuilt_refund_tool = 'requires_approval'
+
+
+def _refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+    """Offer a preview before the first model request, and a different `refund` tool after it.
+
+    Deterministic given the run context, but the call activity sees `usage.requests` one higher than discovery did.
+    """
+    if ctx.usage.requests == 0:
+        return FunctionToolset([Tool(_refund_preview, name='refund')])
+    return FunctionToolset([_REBUILT_REFUND_TOOLS[_rebuilt_refund_tool]])
+
+
+def _call_refund_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+    return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+
+rebuilt_tool_agent = Agent(
+    FunctionModel(_call_refund_then_finish),
+    deps_type=type(None),
+    name='rebuilt_tool_agent',
+    toolsets=[DynamicToolset(_refund_toolset, id='refund_toolset')],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class RebuiltToolWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await rebuilt_tool_agent.run(prompt)).output
+
+
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_dynamic_tool_rebuilt_differently_in_activity_is_refused(
+    client: Client, monkeypatch: pytest.MonkeyPatch, rebuilt: str, difference: str
+):
+    """A tool the factory rebuilds differently in the call activity is refused, not run under the dispatched definition.
+
+    The workflow dispatched `refund` as the plain preview tool, but the factory rebuilds it in the activity as another
+    tool: one that requires approval the run never asked for, or one that takes other arguments. Without the guard,
+    the activity ran that tool under the dispatched definition and the run completed as if nothing happened.
+    """
+    monkeypatch.setattr(sys.modules[__name__], '_rebuilt_refund_tool', rebuilt)
+    _refund_tools_run.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RebuiltToolWorkflow],
+        plugins=[AgentPlugin(rebuilt_tool_agent)],
+    ):
+        with workflow_activity_raises(
+            UserError,
+            "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+            f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+            'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+            'match. Make the function return the same tool for a given name regardless of call-time context such as '
+            '`ctx.usage`, which differs between discovery and the call.',
+        ):
+            await client.execute_workflow(
+                RebuiltToolWorkflow.run,
+                args=['go'],
+                id=f'test_dynamic_tool_rebuilt_differently_in_activity_is_refused_{rebuilt}',
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert _refund_tools_run == []
+
+
+async def _greet_static(name: str) -> str:
+    return f'static hi {name}'
+
+
+async def _greet_dynamic(name: str) -> str:
+    return f'dynamic hi {name}'
+
+
+def _call_both_greets_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('_greet_static', {'name': 'x'}, tool_call_id='static-call'),
+                ToolCallPart('_greet_dynamic', {'name': 'x'}, tool_call_id='dynamic-call'),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('done')])
+
+
+fingerprint_payload_agent = Agent(
+    FunctionModel(_call_both_greets_then_finish),
+    deps_type=type(None),
+    name='fingerprint_payload_agent',
+    toolsets=[
+        FunctionToolset([_greet_static], id='static_greet'),
+        DynamicToolset(lambda ctx: FunctionToolset([_greet_dynamic]), id='dynamic_greet'),
+    ],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class FingerprintPayloadWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await fingerprint_payload_agent.run(prompt)).output
+
+
+async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint(client: Client):
+    """A function tool's call activity input has no `discovered_fingerprint` key, so it's byte-identical to before.
+
+    Only a dynamic toolset's call carries the fingerprint, in its own params class. An activity worker running an
+    earlier version during a rolling deploy ignores the key (see
+    `test_call_tool_params_ignores_the_discovered_fingerprint_key`), so it runs the call unchecked, as it did before.
+    """
+    workflow_id = 'test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FingerprintPayloadWorkflow],
+        plugins=[AgentPlugin(fingerprint_payload_agent)],
+    ):
+        output = await client.execute_workflow(
+            FingerprintPayloadWorkflow.run,
+            args=['go'],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert output == 'done'
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    call_inputs = {
+        params['name']: params
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__call_tool')
+        for params in [json.loads(event.activity_task_scheduled_event_attributes.input.payloads[0].data)]
+    }
+    assert sorted(call_inputs) == ['_greet_dynamic', '_greet_static']
+    assert 'discovered_fingerprint' not in call_inputs['_greet_static']
+    assert call_inputs['_greet_dynamic']['discovered_fingerprint'] == IsStr(regex=r'[0-9a-f]{64}')
+
+
+def test_call_tool_params_ignores_the_discovered_fingerprint_key():
+    """An activity worker running an earlier version decodes a dynamic call carrying the fingerprint, ignoring it.
+
+    A unit test, not a VCR one: the older worker decodes the activity input before any model request is made, so no
+    cassette records it.
+    """
+    params = TypeAdapter(CallToolParams).validate_python(
+        {'name': 'tool', 'tool_args': {}, 'serialized_run_context': {}, 'tool_def': None, 'discovered_fingerprint': 'x'}
+    )
+    assert params == CallToolParams(name='tool', tool_args={}, serialized_run_context={}, tool_def=None)
 
 
 # --- DynamicToolset.get_instructions test (issue #5282) ---
@@ -2435,7 +2626,7 @@ async def test_every_registered_activity_heartbeats(allow_model_requests: None):
             ],
             f'{prefix}__dynamic_toolset__hb_dynamic__get_tools': [get_tools_params, None],
             f'{prefix}__dynamic_toolset__hb_dynamic__call_tool': [
-                CallToolParams(
+                DynamicCallToolParams(
                     name='heartbeat_probe_tool',
                     tool_args={},
                     serialized_run_context=serialized_run_context,
@@ -2444,7 +2635,7 @@ async def test_every_registered_activity_heartbeats(allow_model_requests: None):
                 None,
             ],
             f'{prefix}__dynamic_toolset__hb_dynamic__validate_args': [
-                CallToolParams(
+                DynamicCallToolParams(
                     name='heartbeat_probe_tool',
                     tool_args={},
                     serialized_run_context=serialized_run_context,

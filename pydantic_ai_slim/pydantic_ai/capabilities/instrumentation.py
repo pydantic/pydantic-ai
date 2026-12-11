@@ -44,7 +44,7 @@ from pydantic_ai._instrumentation import (
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
-from pydantic_ai._telemetry import bind_tool_call_span
+from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -370,6 +370,8 @@ class Instrumentation(AbstractCapability[Any]):
             # Entered with the span and exited with it, so `_run_usage` ends up holding exactly
             # the usage this run recorded — nested runs report their own on their own spans.
             _usage_attribution.accumulate(self._run_usage),
+            # The contexts the run builds from here on store the span, so it travels with them.
+            bind_run_span(span, run_id=ctx.run_id),
         ):
             token = _otel_attach(_agent_run_baggage(agent_name, ctx))
             result: AgentRunResult[Any] | None = None
@@ -870,7 +872,7 @@ class Instrumentation(AbstractCapability[Any]):
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
-            with bind_tool_call_span(span, run_id=ctx.run_id):
+            with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
                 return await handler(args)
 
         return await self._run_tool_span(

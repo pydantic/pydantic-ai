@@ -2745,8 +2745,18 @@ def test_effective_authority_has_an_arm_for_every_request_part_kind():
         (CapabilityLoadDeltaPart(loaded=['notes']), 'operator'),
         (ModelSettingsDeltaPart(settings={}), 'operator'),
         (InstructionDeltaPart(id=NOTES_ID, content='Note.'), 'operator'),
-        (InstructionDeltaPart(id=NOTES_ID, content='Note.', authority='user'), 'user'),
-        (InstructionDeltaPart(id=NOTES_ID, content='Note.', authority='none'), 'none'),
+        (
+            InstructionDeltaPart(
+                id=NOTES_ID, content='Note.', source=CapabilitySource(capability_id='notes', authority='user')
+            ),
+            'user',
+        ),
+        (
+            InstructionDeltaPart(
+                id=NOTES_ID, content='Note.', source=CapabilitySource(capability_id='notes', authority='none')
+            ),
+            'none',
+        ),
     ],
 )
 def test_effective_authority_of_each_part_kind(part: ModelRequestPart, authority: Authority):

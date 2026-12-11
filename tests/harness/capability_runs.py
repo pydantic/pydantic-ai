@@ -9,8 +9,9 @@ across the routes a tool call can take, and the wire suite (`test_capability_voi
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from pathlib import Path
 
@@ -119,14 +120,22 @@ def _said(content: str | StructuredContent | Sequence[UserContent]) -> object:
     return items[0] if len(items) == 1 else items
 
 
+def _stable(capability_id: str) -> str:
+    """A capability id without the random suffix the framework gives one with no `id`, which differs every run."""
+    return re.sub(r'^<(\w+):[0-9a-f]{6}>$', r'<\1>', capability_id)
+
+
 def seen_part(part: object, *, with_content: bool = False) -> Seen:
     """What the model sees of `part`."""
     if not isinstance(part, CapabilityPart):
         return Seen(type(part).__name__)
+    source = part.source
     return Seen(
         part.kind,
-        part.source,
-        part.capability_id,
+        replace(source, capability_id=_stable(source.capability_id))
+        if isinstance(source, CapabilitySource)
+        else source,
+        None if part.capability_id is None else _stable(part.capability_id),
         part.source.authority,
         (part.rendering.voice, part.rendering.tag),
         part.scope,

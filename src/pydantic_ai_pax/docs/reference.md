@@ -110,7 +110,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
 | `run.request_limit` | `10000` | Most model requests one prompt may make. The last one answers with what the model has instead of failing the turn (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter","question":"f2","queue":"f4"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
-| `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
+| `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Neutral navigation hints include compact Mac alternatives. Labels describe your keyboard, independently of the server OS or terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
 | `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and the question binding (F2 by default) reviews them. |
 | `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. The queue binding (F4 by default) inspects/changes it. |
@@ -624,9 +624,11 @@ choices in order, wrapping from the last to the first, and saves immediately
 without moving the selection or scroll position. If the current value is unset
 or not listed, Space selects the first choice. This includes booleans, model,
 theme, spinner, and other settings with multiple choices; Space does nothing on
-free-text or single-choice rows. Enter still opens a picker for fields with
-choices (the model list is searchable, with "Type a value..." for anything not
-listed), or a typed input that validates as you go for other fields.
+free-text, single-choice, or action rows. For API Key in `/model settings`,
+press Enter to choose a saved key or add one; Space does not cycle keys.
+Enter still opens a picker for fields with choices (the model list is searchable,
+with "Type a value..." for anything not listed), or a typed input that validates
+as you go for other fields.
 The input opens holding the current value unless it is the default or not
 set: Enter without changes saves nothing, and an empty input resets.
 `R` resets the highlighted setting outside search. Every edit saves and applies
@@ -1221,6 +1223,11 @@ and plugin models take their keys elsewhere and have no API Key row. Pax version
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
 
+In `/model settings`, choose **API Key** to select a saved key, or choose **Add an API key**
+to name and enter a new one through the masked editor. The new key is saved in `/keys`
+and selected for this model. Esc at any prompt keeps the current selection. Reset the
+row to return to the default credential.
+
 For `/set` and `/model add`, Tab completes setting names, boolean values, and model names from Pydantic AI's
 built-in catalog without network access. Provider prefixes include `openai-codex:`,
 which core supports but does not currently include in that model catalog. Complete
@@ -1728,8 +1735,19 @@ transcript panel on the alternate screen, for the rest of the session.
 `/set display.full_screen true` starts there instead, from the next start. The rest of this section describes that panel.
 Both partial and completed output paint above it without repainting unchanged
 input cells. PageUp/PageDown and the mouse wheel scroll the transcript without
-changing the draft. While scrolled back, `↓ more below · PgDn` shows in the rule
-below the draft, covering no transcript text. New output leaves a scrolled view in
+changing the draft. The usual compact Mac mapping is Fn+↑ for Page Up and Fn+↓
+for Page Down. These labels do not detect your physical keyboard mapping. Run
+`/input test` to see what your terminal sends: a received `pageup` or `pagedown`
+report names the paging action without executing it. If the report stays unchanged,
+Pax has received no decoded key; it cannot tell whether the OS, terminal, or another
+part of the connection consumed it. Use the mouse wheel or trackpad to scroll
+when the terminal delivers wheel reports; this moves a few rows at a time, not
+straight to the latest output. While scrolled back, a `↓ more below` hint names the page-down key in
+the rule below the draft, covering no transcript text. `input.keyboard_labels=mac`
+shows `Fn+↓ page down`; `pc` shows `PgDn page down`; the default `neutral` labels
+show both keys. Narrow terminals keep complete controls or a shorter indicator.
+Page Down moves one page toward newer output, rather than jumping to the latest
+output. End moves within the draft. New output leaves a scrolled view in
 place; returning to the bottom or submitting follows new output again. Ctrl+O shows or hides
 the full output of commands in place (see [How tool calls look](#how-tool-calls-look)). Ctrl+L clears the screen, as in
 Claude Code: the transcript is forgotten, but the conversation, your draft, and
@@ -3370,7 +3388,8 @@ Definition files are read as data and never executed.
 - **`/tasks`** opens the live view during a turn or between turns. A sidebar lists the
   conversation's tasks as a tree, and Up and Down select one; the view opens on the newest
   running task. Its transcript streams beside the sidebar, in-flight text included; PgUp
-  and PgDn scroll it. Esc clears the typed message, then closes the view.
+  and PgDn scroll it (Fn+↑ and Fn+↓ on compact Mac keyboards). The footer follows
+  `input.keyboard_labels`. Esc clears the typed message, then closes the view.
 - **Typing a message and pressing Enter** steers the selected running child: it reads the
   message as user input at its next model request. On a finished child that can resume,
   Enter prompts it again from its saved history, apart from the conversation. Explore, Plan

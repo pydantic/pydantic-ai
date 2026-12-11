@@ -292,7 +292,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_instructions_name_a_non_default_reach(self, chrome: FakeChrome):
@@ -308,7 +309,9 @@ class TestCDPBrowser:
         assert seen[0] is not None
         assert seen[0].splitlines()[-1] == snapshot(
             'Hosts the browser may reach: example.com (and their subdomains) (allowlist bounds subresource) '
-            '(private/internal addresses blocked). A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            '(private/internal addresses blocked). '
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_every_target_is_guarded(self, chrome: FakeChrome):
@@ -434,7 +437,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com, other.org (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_malformed_messages_are_ignored(self, chrome: FakeChrome):
