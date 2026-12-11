@@ -229,7 +229,8 @@ streamed, the processors run again, in the background, over what they returned t
 session recorded since, as a standard run's next request starts from its processed history. They run one at a time,
 and the session keeps recording while they do: what it records meanwhile goes to the next run. Each run gets a copy of
 the run context whose [`messages`][pydantic_ai.tools.RunContext.messages] is the history it processes. The messages
-are copies, so a processor that edits one in place changes what it returns, not what the session recorded.
+and their parts are copies, so a processor that sets their fields in place changes what it returns, not what the
+session recorded. What the fields hold, such as a tool's return value, isn't copied.
 
 Until a run is done, [`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages] returns what the processors
 returned the last time, followed by the messages recorded since, as recorded. A tool's

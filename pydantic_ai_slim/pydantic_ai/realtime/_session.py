@@ -19,8 +19,8 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AsyncExitStack
-from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from copy import copy
+from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from time import time_ns
 from types import TracebackType
@@ -1967,22 +1967,22 @@ class RealtimeSession:
         # A copy of the run's context, with its own `messages`: the session's is shared with the tools under way and the
         # instruction refresh, which set it to the history they run on.
         #
-        # The processors get copies: a processor that edits a message in place mustn't edit the core's records, or
-        # leave the message looking passed through, so that a late update to it (a cut) brings back what it edited
-        # out. A copy that comes back unchanged is put back as the message it copies, so it's still passed through.
-        # (Copying shares the immutable content, such as retained audio's bytes.)
-        copies = deepcopy(run.messages)
-        originals = {id(message_copy): message for message_copy, message in zip(copies, run.messages)}
+        # The processors get copies of the messages and their parts: a processor that sets a field in place mustn't
+        # edit the core's records, or leave the message looking passed through, so that a late update to it (a cut)
+        # brings back what it edited out. A copy that comes back unchanged, holding the very objects it was handed, is
+        # put back as the message it copies, so it's still passed through. What the fields hold isn't copied (a tool's
+        # return value may not be copyable, or comparable), as a standard run doesn't copy its history at all.
+        copies = [replace(message, parts=[copy(part) for part in message.parts]) for message in run.messages]
+        originals = {
+            id(message_copy): (message, _held(message_copy)) for message_copy, message in zip(copies, run.messages)
+        }
         run_context = replace(ctx, messages=list(copies), run_step=max(ctx.run_step, self._tool_run_step))
         try:
             output = await process_history(run_context, list(copies))
         except BaseException:
             processed.abandon_run()
             raise
-        messages = [
-            original if (original := originals.get(id(message))) is not None and message == original else message
-            for message in output
-        ]
+        messages = [_passed_through(message, originals) for message in output]
         # What the model has loaded and had revealed isn't refreshed from the result, as it is from the processed
         # seed: the provider's conversation keeps the turns that loaded and revealed them, so the model keeps their
         # tools, and the session can't take a tool back from it mid-session anyway (see `_advertised_tools`).
@@ -3879,3 +3879,21 @@ class RealtimeSession:
             self._stream_exhausted = True
             return True
         return False
+
+
+def _held(message: ModelMessage) -> list[object]:
+    """What `message` and its parts hold, to tell whether a processor set any of their fields in place."""
+    held: list[object] = [getattr(message, message_field.name) for message_field in fields(message)]
+    for part in message.parts:
+        held.extend(getattr(part, part_field.name) for part_field in fields(part))
+    return held
+
+
+def _passed_through(message: ModelMessage, originals: dict[int, tuple[ModelMessage, list[object]]]) -> ModelMessage:
+    """The message the processors' copy `message` was made from, if it still holds what it was handed; or `message`."""
+    if (handed_out := originals.get(id(message))) is None:
+        return message
+    original, held = handed_out
+    holds = _held(message)
+    unchanged = len(holds) == len(held) and all(now is then for now, then in zip(holds, held))
+    return original if unchanged else message

@@ -1111,6 +1111,41 @@ async def test_new_messages_follow_processors_that_trim_the_history() -> None:
     assert _replies(session.result.new_messages()) == ['One.']
 
 
+class _Uncopyable:
+    """A tool return value that can't be copied and has no `__eq__`, like one holding a client or a lock."""
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _Uncopyable:
+        raise TypeError('cannot copy')
+
+
+async def test_process_history_hands_out_tool_return_values_uncopied() -> None:
+    """The processors' copies hold what the messages hold, so a tool's return value needn't be copyable or comparable.
+
+    And a message holding one that the processors return untouched is still passed through.
+    """
+    returned = _Uncopyable()
+    seeded: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Look it up.')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='call-1')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', returned, tool_call_id='call-1')]),
+    ]
+    runs: list[list[ModelMessage]] = []
+
+    def record(messages: list[ModelMessage]) -> list[ModelMessage]:
+        runs.append(messages)
+        return messages
+
+    agent = Agent(capabilities=[ProcessHistory(record)], deps_type=type(None))
+    conn = _Exchanges(_said('Found it.'))
+    async with agent.realtime(FakeRealtimeModel(conn), message_history=seeded).session() as session:
+        await _consume_until(aiter(session), _is_turn_complete)
+        await _until(lambda: _processed(session))
+        assert session.all_messages()[2] is seeded[2]
+
+    assert len(runs) >= 2
+    assert session.result is not None
+
+
 async def test_process_history_runs_as_the_session_closes() -> None:
     """What the session recorded after its last exchange is processed as it closes, before the run result is built.
 
