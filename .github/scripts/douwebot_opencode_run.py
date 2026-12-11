@@ -144,13 +144,39 @@ MISTRAL = Provider(
 )
 # A second Mistral Pro subscription, which only a configured chain runs.
 MISTRAL_2 = replace(MISTRAL, secret_variable='MISTRAL_API_KEY_2', plan='Mistral Vibe 2')
+# Refuseless's OpenAI-compatible API, which only a configured chain runs. Its 402 codes `insufficient_credits`,
+# `insufficient_credits_for_hold`, `key_budget_exceeded` and `key_daily_budget_exceeded` come out of OpenCode 2.2.5 as
+# `provider.quota`. Its 429 codes `rate_limit_exceeded`, `model_busy` and `model_warming` come out as
+# `provider.rate-limit` once they outlast OpenCode's retries. See https://docs.refuseless.com/guides/errors.md
+REFUSELESS = Provider(
+    'refuseless',
+    'refuseless/deepseek-v4.1-flash-fast',
+    'REFUSELESS_API_KEY',
+    'REFUSELESS_API_KEY',
+    'Refuseless',
+    'opencode',
+    frozenset({'provider.quota', 'provider.rate-limit'}),
+    restart_on_rate_limit=True,
+    restart_on_failure=True,
+    declares_model=True,
+)
+# What a run's config declares about a provider, beside the model. OpenCode 2.2.5 otherwise learns Refuseless's package,
+# endpoint and key variable only from the catalog it fetches while it runs.
+PROVIDER_DECLARATIONS: dict[str, dict[str, object]] = {
+    'refuseless': {
+        'package': '@opencode/ai/providers/openai-compatible',
+        'env': ['REFUSELESS_API_KEY'],
+        # https://docs.refuseless.com/quickstart.md
+        'settings': {'baseURL': 'https://api.refuseless.com/v1'},
+    },
+}
 # The links a `PR_REVIEW_MODEL_CHAIN` entry can name, by provider and the secret the entry names. An entry changes
 # only the model, so it can hand a key only to the provider that key belongs to, and only Zen runs without a key.
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
     (provider.name, provider.secret_variable): provider
-    for provider in (OPENCODE_GO, OPENCODE_GO_2, ZAI, OPENCODE_ZEN_FREE, MISTRAL, MISTRAL_2)
+    for provider in (OPENCODE_GO, OPENCODE_GO_2, ZAI, OPENCODE_ZEN_FREE, MISTRAL, MISTRAL_2, REFUSELESS)
 }
 
 
@@ -405,7 +431,8 @@ def read_only_config(*, agent: str, provider: Provider, steps: int | None = None
     if provider.declares_model:
         # An empty entry leaves a model the catalog already has as it is.
         declaration = MODEL_DECLARATIONS.get(provider.model, {})
-        config['providers'] = {provider.name: {'models': {provider.model.partition('/')[2]: declaration}}}
+        models = {provider.model.partition('/')[2]: declaration}
+        config['providers'] = {provider.name: PROVIDER_DECLARATIONS.get(provider.name, {}) | {'models': models}}
     return config
 
 
@@ -414,7 +441,7 @@ TOOLS = {
     'opencode': 'You have read, grep and glob tools only.',
     'vibe': 'You have `read_file` only, which reads a file, or lists a directory when given one. You have no search tool.',
 }
-# Errors that hand a run on to the next OpenCode Go or Mistral link on a configured chain, before or after steps.
+# Errors that hand a run on from an OpenCode Go, Mistral or Refuseless link of a configured chain, before or after steps.
 # OpenCode 2.2.5 retries retryable errors up to 10 times and Vibe retries for up to 5 minutes, so an error here
 # either outlasted those retries or is not retryable on that provider, and the next link can still serve.
 RESTART_ERRORS = frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'})
@@ -797,8 +824,8 @@ def run_with_fallback(
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors`, or answered 410 Gone, before the run finished a step, or, with
-    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also
-    hands it on after an error in `restart_errors`, whether or not the run finished a step. Every link but the last
+    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's, Mistral's or
+    Refuseless's, also hands it on after an error in `restart_errors`, whether or not the run finished a step. Every link but the last
     passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks
     the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
     the run's session once: `correct` runs the command it is given, which continues the session, in the same environment

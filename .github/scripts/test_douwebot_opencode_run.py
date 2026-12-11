@@ -30,6 +30,7 @@ from douwebot_opencode_run import (
     OPENCODE_GO,
     OPENCODE_GO_2,
     OPENCODE_ZEN_FREE,
+    REFUSELESS,
     ZAI,
     Provider,
     check_symlinks,
@@ -329,7 +330,8 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
         {'action': 'provider.use', 'resource': provider.name, 'effect': 'allow'},
     ]
     model = provider.model.partition('/')[2]
-    declared = {provider.name: {'models': {model: MODEL_DECLARATIONS.get(provider.model, {})}}}
+    declaration = douwebot_opencode_run.PROVIDER_DECLARATIONS.get(provider.name, {})
+    declared = {provider.name: {**declaration, 'models': {model: MODEL_DECLARATIONS.get(provider.model, {})}}}
     assert launch.config.providers == (declared if provider.declares_model else {})
     secrets = {
         'OPENCODE_API_KEY': 'go-key',
@@ -338,6 +340,7 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
         'SECOND_ZAI_KEY': 'second-zai-key',
         'MISTRAL_API_KEY': 'mistral-key',
         'MISTRAL_API_KEY_2': 'mistral-key-2',
+        'REFUSELESS_API_KEY': 'refuseless-key',
     }
     names = {*secrets, OPENCODE_GO.key_variable, ZAI.key_variable}
     assert {name: value for name, value in launch.env.items() if name in names} == (
@@ -815,6 +818,7 @@ def review_on(
     configured_chain: str,
     matrix_index: int = 0,
     attempts: list[douwebot_opencode_run.Attempt] | None = None,
+    restart_errors: frozenset[str] = frozenset(),
 ) -> Provider:
     """Run the fallback chain with `configured_chain` and `matrix_index`, appending each run to `attempts`; return the
     provider that served."""
@@ -827,6 +831,7 @@ def review_on(
         matrix_index=matrix_index,
         attempts=attempts,
         configured_chain=configured_chain,
+        restart_errors=restart_errors,
     )
     return provider
 
@@ -1187,6 +1192,49 @@ def test_configured_chain_runs_a_second_go_subscription_with_its_own_key(
     chain = json.dumps([{'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY_2'}])
     assert review_on(review_env, chain) == second
     assert_runs_on(invoked[0], second)
+
+
+def test_only_the_refuseless_link_declares_its_provider() -> None:
+    """Refuseless's run does not depend on the catalog OpenCode fetches; every other link declares only its model."""
+    for link in douwebot_opencode_run.CHAIN_LINKS.values():
+        config = read_only_config(agent='reviewer', provider=replace(link, declares_model=True))
+        providers = TypeAdapter(dict[str, dict[str, object]]).validate_python(config['providers'])
+        if link.name != 'refuseless':
+            assert list(providers[link.name]) == ['models']
+            continue
+        assert providers == {
+            'refuseless': {
+                'package': '@opencode/ai/providers/openai-compatible',
+                'env': ['REFUSELESS_API_KEY'],
+                'settings': {'baseURL': 'https://api.refuseless.com/v1'},
+                'models': {'deepseek-v4.1-flash-fast': {}},
+            }
+        }
+
+
+@pytest.mark.parametrize(
+    ('events', 'kind', 'status'),
+    [
+        pytest.param([REFUSED[0]], 'provider.quota', 402, id='spent'),
+        pytest.param([REFUSED[0]], 'provider.rate-limit', 429, id='rate-limited'),
+        pytest.param(FINISHED, 'provider.quota', 402, id='spent-after-a-step'),
+        pytest.param(FINISHED, 'provider.rate-limit', 429, id='rate-limited-after-a-step'),
+    ],
+)
+def test_refuseless_link_hands_the_run_on_with_its_own_key(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, events: list[dict[str, object]], kind: str, status: int
+) -> None:
+    """A spent or rate-limited Refuseless link hands the run to the next link, before or after it took steps."""
+    monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    failed = [*events, {'type': 'error', 'error': {'type': kind, 'status': status}}]
+    invoked = fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    # Only a caller that passes `restart_errors` restarts a run after a quota spent mid-run.
+    restart_errors = douwebot_opencode_run.RESTART_ERRORS
+    zai = replace(ZAI, declares_model=True)
+    assert review_on(review_env, json.dumps(chain), restart_errors=restart_errors) == zai
+    assert_runs_on(invoked[0], REFUSELESS)
+    assert_runs_on(invoked[1], zai)
 
 
 INVALID_CHAIN_WARNING = (
