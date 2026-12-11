@@ -1,5 +1,5 @@
 {
-  "against": "v2.79.0",
+  "against": "v2.80.0",
   "reason": "`sanitize_messages` lowers a `SystemPromptPart` above the new `max_authority` ceiling (`'user'` by default) to framed user-level data instead of dropping it, so `strip_system_prompts` defaults to `None` rather than `True`. Passing `strip_system_prompts=True` still drops system prompts and instruction records, with a deprecation warning; pass `max_authority='operator'` where you passed `False`.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16263"
 }
