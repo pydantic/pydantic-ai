@@ -49,6 +49,7 @@ from .. import _utils
 from .._fallback import request_stream_until_first_event
 from .._model_request_attempts import AttemptTiming, attempt_timing, carried_attempts, carried_partial_response
 from .._run_context import RunContext, set_current_request_attempt
+from .._run_user import bind_user_id
 from ..exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from ..messages import (
     FinalResultEvent,
@@ -704,12 +705,20 @@ class _ContinuationStreamedResponse(StreamedResponse):
                 partial if response is None else replace(response, usage=merge_responses(response, partial).usage)
             )
 
-    def _opening_segment(self) -> AbstractContextManager[None]:
+    @contextmanager
+    def _opening_segment(self) -> Generator[None]:
         """Entered while a segment's `request_stream(...)` is opened, for a model that reads the attempt it's for.
+
+        The run's `user_id` is bound too: later segments open while the caller iterates the stream, outside the
+        node that started the request, and the request (and anything it starts) is still for the run's user.
 
         Only while it's opened: a segment can be closed from another task, which can't reset a context variable.
         """
-        return set_current_request_attempt(1 if self.request_context is None else self.request_context.attempt)
+        attempt = 1 if self.request_context is None else self.request_context.attempt
+        # Without a run context (a direct `model_request_stream()`), whatever user is already bound stays bound.
+        user = nullcontext() if self.run_context is None else bind_user_id(self.run_context.user_id)
+        with set_current_request_attempt(attempt), user:
+            yield
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         """Cancel-teardown errors to suppress, extended with the in-flight sub-stream's own.

@@ -24,11 +24,15 @@ from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.durable_exec.conformance import (
+    PROMPT,
+    _scripted_model,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec.temporal import TemporalDurability
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._contracts import CASES
-from ._durable_cases import PROMPT, build_case, observe_run, streaming_one_call_per_response
+from ._durable_cases import build_case
 
 TASK_QUEUE = 'capability-cases'
 
@@ -52,7 +56,8 @@ class CaseWorkflow:
 
     @workflow.run
     async def run(self, name: str) -> str:
-        return (await AGENTS[name].run(PROMPT)).output
+        # Only `record_durable_histories.py` runs it now that `TestTemporal` runs `DurableEngineSuite`'s workflow.
+        return (await AGENTS[name].run(PROMPT)).output  # pragma: no cover
 
 
 @workflow.defn(name='CaseWorkflow')
@@ -66,25 +71,6 @@ class ReplayedCaseWorkflow:
     @workflow.run
     async def run(self, name: str) -> str:
         return (await AGENTS[name].run(PROMPT)).output
-
-
-@workflow.defn(failure_exception_types=[Exception])
-class ScenarioWorkflow:
-    """Runs the agent of the scenario it's given, and returns what the run observed."""
-
-    @workflow.run
-    async def run(self, scenario: str) -> list[str]:
-        return await observe_run(AGENTS[scenario])
-
-
-@workflow.defn(name='ScenarioWorkflow')
-class ReplayedScenarioWorkflow:
-    """`ScenarioWorkflow` for a `Replayer`, without its `failure_exception_types`, for the reason `ReplayedCaseWorkflow`
-    gives."""
-
-    @workflow.run
-    async def run(self, scenario: str) -> list[str]:
-        return await observe_run(AGENTS[scenario])
 
 
 def history_case_directory(name: str) -> Path:
@@ -112,7 +98,7 @@ def build_case_agent(
     calls = CASES[name].calls
     assert calls is not None
     return Agent(
-        streaming_one_call_per_response(calls.made, calls.model_profile),
+        _scripted_model(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*capabilities, durability],

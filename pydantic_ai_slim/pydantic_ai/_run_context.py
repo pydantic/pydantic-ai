@@ -583,6 +583,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
     """The capability whose hook is currently being dispatched, if any."""
 
+    _dispatched_capability: AbstractCapability[RunContextAgentDepsT] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The capability that owned the current tool when its call was dispatched. A realtime session's per-step refresh can
+    take it out of `capabilities` while the call still runs; what the call enqueues or emits after that is still its.
+    """
+
     _dispatched_tool_name: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -631,6 +640,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     still receives it, so an unrelated toolset it lists with that context reads its tools' counts
     under the wrapper's names. Excluded from equality because it is listing bookkeeping, not run
     state.
+    """
+
+    user_id: str | None = None
+    """Identifier of the end user this run is for, if the application set one.
+
+    The `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one
+    (for example a tool or delegate calling `agent.run(...)` without its own `user_id`), fixed for the run.
+    It is only ever set by the application: never read from message history, run metadata or client input.
+    It names the user; it doesn't change what anyone, user or model, is allowed to do.
     """
 
     @property
@@ -1269,7 +1287,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
                 # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
                 tool_capability_id = tool.tool_def.capability_id
-                return tool_capability_id if tool_capability_id in self.capabilities else None
+                if tool_capability_id in self.capabilities or self._dispatched_capability is not None:
+                    return tool_capability_id
+                return None
         return None
 
     def enqueue(
@@ -1403,6 +1423,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
+        if owner is None:
+            # A tool whose capability a refresh took out of the run while it ran is still held to its authority.
+            owner = self._dispatched_capability
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
         # is the application's, as `emit` treats their events.
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]

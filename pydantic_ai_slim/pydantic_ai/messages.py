@@ -4054,7 +4054,9 @@ class ToolAvailabilityDeltaPart:
 class CapabilityLoadDeltaPart:
     """Records a change to the set of loaded [on-demand capabilities](../capabilities/on-demand.md) at this point, without a `load_capability` call.
 
-    Additions only, in `loaded`: unloading a capability isn't supported yet.
+    Loads are in `loaded`, and unloads in `unloaded`: a capability a
+    [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
+    by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
 
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
@@ -4065,11 +4067,14 @@ class CapabilityLoadDeltaPart:
     and its model settings and hooks apply.
 
     Never sent to the model: `prepare_messages` drops it, and the model sees the capability's instructions and
-    tools instead.
+    tools instead, or, for an unload, its instructions withdrawn, its tools gone, and the catalog's change.
     """
 
     loaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities loaded at this point in history, in load order."""
+
+    unloaded: list[str] = field(default_factory=lambda: [])
+    """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
 
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""
@@ -4079,7 +4084,12 @@ class CapabilityLoadDeltaPart:
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
-        changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
+        changes = ', '.join(
+            [
+                *(f'-{capability_id}' for capability_id in self.unloaded),
+                *(f'+{capability_id}' for capability_id in self.loaded),
+            ]
+        )
         return [
             _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
         ]
@@ -7370,8 +7380,10 @@ def sanitize_messages(
       `strip_system_prompts=False`). The system prompt is the server's to own; a client that can inject one can
       override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
       dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
-      isn't checked like a user prompt's. If stripping leaves a `ModelRequest` with no
-      parts, the request is dropped from history entirely.
+      isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
+      always has `unloaded` reset, and is dropped if it loads nothing: the server enforces an unload from the history
+      it holds, so a client can't unload a capability. If stripping leaves a `ModelRequest` with no parts, the
+      request is dropped from history entirely.
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
       sees why it corrected itself: feedback that reaches the model in the user voice is kept as
       sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
@@ -7871,6 +7883,8 @@ def _sanitize_request_parts(
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
+        if (part := _without_client_unload(part)) is None:
+            continue
         if strip_system_prompts and isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart):
             stripped_system_prompt = True
             continue
@@ -7906,6 +7920,17 @@ def _sanitize_request_parts(
         else:
             new_parts.append(part)
     return new_parts, stripped_system_prompt, dropped_capability_part
+
+
+def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
+    """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
+
+    The server enforces an unload from the history it holds, so a client's record of one is never taken, whatever the
+    options: it could otherwise deactivate a capability the server loaded, a guardrail included.
+    """
+    if not isinstance(part, CapabilityLoadDeltaPart) or not part.unloaded:
+        return part
+    return replace(part, unloaded=[]) if part.loaded else None
 
 
 def _filter_user_content(
