@@ -2011,7 +2011,8 @@ def _record_ended(
 
     A task in the background settles after its tool call returned the receipt and its `execute_tool` span ended, so
     its end is the decision `sub_agents task settled`, under the run's span and linked to that call's span. Any other
-    delegation ends within its tool call, so its end goes on that call's `execute_tool` span.
+    delegation ends within its tool call, so its end goes on that call's `execute_tool` span, or, where that span
+    isn't open in this process, on a `sub_agents delegation ended` span under it.
     """
     ctx = telemetry.ctx
     attributes: dict[str, str] = {'pydantic_ai.sub_agents.outcome': outcome}
@@ -2026,7 +2027,17 @@ def _record_ended(
         )
         return
     name_attributes, name_content = telemetry.agent_name_attributes(agent_name)
-    ctx.instrumentation.annotate_tool_call({**name_attributes, **attributes}, content=name_content)
+    attributes = {**name_attributes, **attributes}
+    instrumentation = ctx.instrumentation
+    if instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
+        instrumentation.annotate_tool_call(attributes, content=name_content)
+    elif (tool_call := instrumentation.tool_call_span) is not None:
+        # In a durable unit that runs the whole tool call, such as a Temporal activity, the call's span is open in the
+        # workflow, out of reach, so the outcome goes on a span of its own under it.
+        with instrumentation.open_span(
+            'sub_agents delegation ended', attributes=attributes, content=name_content, parent=tool_call
+        ):
+            pass
 
 
 def _start_child(

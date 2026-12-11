@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from datetime import timedelta
 
 import pytest
+from logfire.testing import CaptureLogfire
 
 try:
     from temporalio import workflow
@@ -20,7 +21,7 @@ try:
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
     from temporalio.workflow import ActivityConfig
 
-    from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+    from pydantic_ai.durable_exec.temporal import AgentPlugin, LogfirePlugin, PydanticAIPlugin, TemporalDurability
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
@@ -108,6 +109,70 @@ async def test_delegation_to_a_named_agent_with_its_own_model(client: Client) ->
             execution_timeout=timedelta(seconds=60),
         )
     assert output == 'from the worker'
+
+
+traced_named_agent = Agent(
+    _delegator({'agent_name': 'worker', 'task': 'Work on it'}),
+    name='traced_named_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(worker)]),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class TracedNamedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await traced_named_agent.run(prompt)).output
+
+
+@pytest.fixture
+async def client_with_logfire(client: Client, capfire: CaptureLogfire) -> AsyncIterator[Client]:
+    """A client whose workers trace to `capfire`, which `LogfirePlugin` reads when it connects."""
+    try:
+        yield await Client.connect(f'localhost:{TEMPORAL_PORT}', plugins=[PydanticAIPlugin(), LogfirePlugin()])
+    finally:
+        # `LogfirePlugin` instruments every agent; later tests here expect them uninstrumented.
+        Agent.instrument_all(False)
+
+
+async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
+    client_with_logfire: Client, capfire: CaptureLogfire
+) -> None:
+    """The delegation runs in the tool call's activity, where the call's `execute_tool` span is out of reach.
+
+    So its outcome goes on a `sub_agents delegation ended` span under that call's span, with the model that answered.
+    """
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[TracedNamedWorkflow],
+        plugins=[AgentPlugin(traced_named_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client_with_logfire.execute_workflow(
+            TracedNamedWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_traced_named',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'from the worker'
+
+    spans = capfire.exporter.exported_spans
+    [call] = [span for span in spans if span.name == 'execute_tool delegate_task']
+    [ended] = [span for span in spans if span.name == 'sub_agents delegation ended']
+    assert call.context is not None and ended.parent is not None
+    assert ended.parent.span_id == call.context.span_id
+    attributes = ended.attributes or {}
+    assert {key: value for key, value in attributes.items() if key.startswith('pydantic_ai.sub_agents.')} == {
+        'pydantic_ai.sub_agents.agent_name': 'worker',
+        'pydantic_ai.sub_agents.outcome': 'ok',
+        'pydantic_ai.sub_agents.model': 'function:function:_worker:',
+    }
 
 
 fast = FunctionModel(_worker)
