@@ -1757,6 +1757,28 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             id='gpt-6.2-sol',
         ),
         pytest.param(
+            'gpt-6.3-astra',
+            snapshot(
+                {
+                    'instructions': 'Today is 2026-08-18.',
+                    'input': [
+                        {'role': 'system', 'content': 'Support policies.'},
+                        {
+                            'role': 'system',
+                            'content': """\
+<pyai:context id="agent:queue">
+Queue: open.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+                        },
+                        {'role': 'user', 'content': 'Where is order 1234?'},
+                    ],
+                }
+            ),
+            id='gpt-6.3-astra',
+        ),
+        pytest.param(
             'gpt-6.1-sol',
             snapshot(
                 {
