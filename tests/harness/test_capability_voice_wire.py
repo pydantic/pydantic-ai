@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
 )
 
 from ..provider_capture import CAPTURED_PROVIDERS, CapturedProvider, CapturedRequest, Voice, capture
+from ._contracts import calls_marks
 from .capability_runs import PROBES, SUBJECTS, RouteRun, case_calls, run_native
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
@@ -112,11 +113,7 @@ KNOWN: dict[tuple[str, CapturedProvider], str] = {}
 def _matrix() -> Iterator[ParameterSet]:
     for name, calls in SUBJECTS.items():
         for provider in CAPTURED_PROVIDERS:
-            marks: list[pytest.MarkDecorator] = []
-            if calls.moves_cache_prefix is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
-            if calls.launches_python is not None:
-                marks.append(pytest.mark.subprocess(reason=calls.launches_python, conditional=True))
+            marks = calls_marks(calls, runs_calls=True)
             if (known := KNOWN.get((name, provider))) is not None:  # pragma: lax no cover
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=known))
             yield pytest.param(name, provider, marks=marks, id=f'{name}-{provider}')
