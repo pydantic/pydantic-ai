@@ -125,7 +125,7 @@ from pydantic_ai_harness import (
     WorkLog,
     WrapUpAtLimits,
 )
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
@@ -170,6 +170,7 @@ from ..capability_cases import (
 )
 from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
+    REQUESTS,
     ExaAgentRuns,
     ExaClient,
     FirecrawlClient,
@@ -396,6 +397,22 @@ async def _goal_met(ctx: RunContext[None], output: object) -> None:
 async def _decline(request: AskUserRequest) -> AskUserResponse:
     """Only here to construct `AskUser`; the combine tests never call a tool."""
     return AskUserResponse(cancelled=True)  # pragma: no cover
+
+
+async def _pick_first(request: AskUserRequest) -> AskUserResponse:
+    """An answerer that picks each question's first option, counting the question it was asked."""
+    REQUESTS['ask_user.answer'] += 1
+    return AskUserResponse(
+        answers=tuple(AskUserAnswer(header=q.header, selected=(q.options[0].label,)) for q in request.questions)
+    )
+
+
+_QUESTION = {
+    'header': 'Format',
+    'question': 'Which format should the report use?',
+    'options': [{'label': 'Markdown'}, {'label': 'PDF'}],
+}
+"""A question for `AskUser`'s `ask_user_question` tool."""
 
 
 COMBINE_ROOT_A = Path(tempfile.mkdtemp(prefix='combine-a-'))
@@ -1436,6 +1453,16 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(answerer=_decline), cls(answerer=None)),
         ),
         build=lambda _: AskUser(answerer=None),
+        calls=Calls(
+            (('ask_user_question', {'questions': [_QUESTION]}),),
+            lambda _: AskUser(answerer=_pick_first),
+            # The answer is an external event the run waits for, which the answerer sends from the `ask` operation.
+            durable_steps=DurableSteps(
+                dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
+                temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
+                requests=('ask_user.answer',),
+            ),
+        ),
     ),
     'Peers': CapabilityCase(
         Narrows(
