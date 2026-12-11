@@ -224,7 +224,7 @@ def _with_record_ids(built: list[ModelMessage], scope: str) -> list[ModelMessage
     for index, message in enumerate(built):
         if isinstance(message, ModelRequest):
             message.parts = [
-                replace(part, record_id=uuid5(_RECORDS, f'{scope}:{index}:{position}').hex)
+                replace(part, record_id=str(uuid5(_RECORDS, f'{scope}:{index}:{position}')))
                 if isinstance(part, CapabilityPart)
                 else part
                 for position, part in enumerate(message.parts)
