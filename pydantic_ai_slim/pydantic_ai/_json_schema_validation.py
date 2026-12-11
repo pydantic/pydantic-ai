@@ -89,7 +89,8 @@ def _schema_problems(validator: Any, value: dict[str, Any], unresolvable: type[E
     """
     max_problems = 20
     try:
-        errors = list(itertools.islice(validator.iter_errors(value), max_problems + 1))
+        found: Iterator[Any] = validator.iter_errors(value)
+        errors = list(itertools.islice(found, max_problems + 1))
         problems = [_error_message(error) for error in sorted(errors[:max_problems], key=_error_path)]
         if len(errors) > max_problems:
             problems.append(f'(only the first {max_problems} problems are listed)')
