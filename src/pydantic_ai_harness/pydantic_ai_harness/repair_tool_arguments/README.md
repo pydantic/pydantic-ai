@@ -55,7 +55,7 @@ print(result.output)
 
 `RepairToolArguments` uses `json-repair` in `before_tool_validate`, before normal Pydantic AI tool
 schema validation. It applies to all tools on the agent, including tools supplied by other capabilities.
-Valid arguments pass through unchanged, unless they hit the second repair below. Missing fields and invalid
+Valid arguments pass through unchanged. Missing fields and invalid
 field types still follow normal validation and retry behavior. If the repair parser raises `ValueError`
 or `RecursionError`, the original arguments go through normal validation.
 
@@ -65,10 +65,11 @@ reaches validation, which fails with "Input should be a valid dictionary" and of
 retry. `RepairToolArguments` also decodes these, with no option: it walks the tool's parameter schema,
 and where a field's schema says `object` or `array` and the value is a string holding JSON of that
 kind, it uses the decoded value. Nested fields are decoded the same way through `properties`, `items`
-and local `$ref`s, one level per schema node. This is on by default because such a call could never
-validate, so a call that would have worked is never changed. Fields typed `string`, untyped fields, a
-string that is not JSON of the expected kind, and `anyOf` unions where any branch could take a string
-are left to normal validation. A union is decoded only when no branch takes a string and exactly one
+and local `$ref`s, one level per schema node. It decodes only once the arguments as sent have failed
+validation, and keeps the decoded arguments only if they then pass, so a call that validates is never
+changed. A tool that takes the string, like an MCP or frontend tool that doesn't check its schema, gets
+it as before. Fields typed `string`, untyped fields, a string that is not JSON of the expected kind, and
+`anyOf`/`oneOf` unions where any branch could take a string are left to normal validation. A union is decoded only when no branch takes a string and exactly one
 branch is an object or array, such as an optional model.
 
 Repair is heuristic: malformed input can be ambiguous, and inferred strings may differ from the model's

@@ -49,8 +49,9 @@ agent. Needs the `repair-tool-arguments` extra, which installs `json-repair`
 (`uv add "pydantic-ai-harness[repair-tool-arguments]"`; `[coder]` includes it); no options.
 It also decodes a string argument whose schema expects an object or array (a model sent
 `{"group": "{...}"}`) when the string holds JSON of that kind, through `properties`, `items` and local `$ref`s;
-this is always on because such a call could never validate. `string`/untyped fields and `anyOf` unions where any
-branch takes a string are left alone.
+this is always on, and runs only after the arguments as sent fail validation, so a call that validates, including
+one to a tool that doesn't check its schema (MCP, frontend), is never changed. `string`/untyped fields and
+`anyOf`/`oneOf` unions where any branch takes a string are left alone.
 A repair is written back to the `ToolCallPart` in history (original args in
 `provider_details['original_args']`), so later requests replay the repaired arguments.
 

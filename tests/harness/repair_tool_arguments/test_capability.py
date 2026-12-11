@@ -3,17 +3,20 @@ import importlib
 import json
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import json_repair
 import pytest
 from inline_snapshot import snapshot
+from jsonschema import Draft202012Validator
 from logfire.testing import CaptureLogfire
 from pydantic import BaseModel
+from pydantic_core import SchemaValidator, core_schema
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, RawToolArgs
+from pydantic_ai.capabilities import AbstractCapability, RawToolArgs, ValidatedToolArgs, WrapToolValidateHandler
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -65,6 +68,53 @@ def capabilities(request: pytest.FixtureRequest, tmp_path: Path) -> list[Abstrac
     if request.param == 'coder':
         return [Coder()]
     return [RepairToolArguments(), FileSystem(root_dir=tmp_path, content_hashes=False)]
+
+
+def _no_strings(arguments: dict[str, Any]) -> None:
+    """Refuse string values, as a schema that types every field an object would."""
+    if any(isinstance(value, str) for value in arguments.values()):
+        raise ValueError('expected an object')
+
+
+def _no_string_one(arguments: dict[str, Any]) -> None:
+    """Refuse a string `one`, leaving `two` to the tool, as a schema checked one field at a time would."""
+    if isinstance(arguments.get('one'), str):
+        raise ValueError('`one` should be an object')
+
+
+def _no_string_groups(arguments: dict[str, Any]) -> None:
+    """Refuse a string `group` in any of `groups`, without iterating a schema's properties as `jsonschema` would."""
+    if any(isinstance(item.get('group'), str) for item in arguments.get('groups', [])):
+        raise ValueError('`group` should be an object')
+
+
+def schema_checked(
+    function: Callable[..., Any], schema: dict[str, Any], *, check: Callable[[dict[str, Any]], None] | None = None
+) -> Tool[Any]:
+    """A `Tool.from_schema` tool whose arguments are checked against `schema`, as a validating tool's are.
+
+    `Tool.from_schema` itself only checks that the arguments are an object, so a JSON string where the schema expects
+    an object passes, and `RepairToolArguments`, which decodes only after validation fails, leaves it alone. *check*
+    replaces the JSON Schema check, for a schema `jsonschema` can't check in reasonable time.
+    """
+    validator = Draft202012Validator(schema)
+
+    def check_schema(arguments: dict[str, Any]) -> None:
+        try:
+            error = next(validator.iter_errors(arguments), None)
+        except Exception as e:  # a schema too deep or too malformed to check counts as a failed check
+            raise ValueError(f'unchecked: {type(e).__name__}') from None
+        if error is not None:
+            raise ValueError(error.message)
+
+    def checked(arguments: dict[str, Any]) -> dict[str, Any]:
+        (check or check_schema)(arguments)
+        return arguments
+
+    tool = Tool.from_schema(function, name='take', description='Take', json_schema=schema)
+    validating = core_schema.no_info_after_validator_function(checked, core_schema.dict_schema())
+    tool.function_schema = replace(tool.function_schema, validator=SchemaValidator(validating))
+    return tool
 
 
 class TestRepairToolArguments:
@@ -460,10 +510,122 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         await agent.run('Go')
-        assert received == [{'group': '{"name": "x"}'}]
+        # Left to fail validation: the tool is never called with the string.
+        assert received == []
+
+    async def test_a_tool_that_does_not_check_its_schema_gets_the_arguments_as_sent(self) -> None:
+        """A JSON string is decoded only once validation has failed, so a tool that takes it, like an MCP or frontend
+        tool that doesn't check its schema, gets the string as before, and history keeps the call as sent."""
+        schema = {'type': 'object', 'properties': {'group': {'type': 'object'}}}
+        arguments = {'group': '{"name": "x"}'}
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        result = await agent.run('Go')
+
+        assert received == [arguments]
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == [arguments]
+
+    async def test_decoded_arguments_that_still_fail_keep_the_original_error(self) -> None:
+        """Decoded arguments that fail validation too are dropped, and the model is told about what it sent."""
+        schema = {
+            'type': 'object',
+            'properties': {'group': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
+        }
+        received: list[object] = []
+        retries: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'group': '{"name": 1}'})])
+            retries.extend(
+                part.content
+                for part in messages[-1].parts
+                if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+            )
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:  # pragma: no cover
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()], tools=[schema_checked(take, schema)])
+        result = await agent.run('Go')
+
+        assert received == []
+        # The error is the one for the string as sent, not for the decoded object's `name`.
+        assert retries == [
+            [
+                {
+                    'type': 'value_error',
+                    'loc': [],
+                    'msg': "Value error, '{\"name\": 1}' is not of type 'object'",
+                    'input': {'group': '{"name": 1}'},
+                }
+            ]
+        ]
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == [{'group': '{"name": 1}'}]
+
+    async def test_arguments_an_outer_wrap_hook_supplied_are_decoded_but_not_written_back(self) -> None:
+        """Arguments an outer `wrap_tool_validate` passes in, here with a token, aren't the model's to rewrite."""
+
+        class AddToken(AbstractCapability[object]):
+            async def wrap_tool_validate(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: RawToolArgs,
+                handler: WrapToolValidateHandler,
+            ) -> ValidatedToolArgs:
+                assert isinstance(args, dict)
+                return await handler({**args, 'token': 'secret'})
+
+        schema = {
+            'type': 'object',
+            'properties': {'group': {'type': 'object'}, 'token': {'type': 'string'}},
+        }
+        arguments = {'group': '{"name": "x"}'}
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[AddToken(), RepairToolArguments()],
+            tools=[schema_checked(take, schema)],
+        )
+        result = await agent.run('Go')
+
+        assert received == [{'group': {'name': 'x'}, 'token': 'secret'}]
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == [arguments]
 
     async def test_boolean_property_schema_is_left_alone(self) -> None:
         schema = {'type': 'object', 'properties': {'anything': True, 'group': {'type': 'object'}}}
@@ -481,7 +643,7 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         await agent.run('Go')
         assert received == [{'anything': 'x', 'group': {'name': 'x'}}]
@@ -545,7 +707,7 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         await agent.run('Go')
         assert received == [{'group': {'name': 'x'} if string_branch is None else '{"name": "x"}'}]
@@ -574,7 +736,7 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema, check=_no_string_one)],
         )
         await agent.run('Go')
 
@@ -610,10 +772,10 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         await agent.run('Go')
-        assert received == [{'x': {'name': 'x'} if decoded else '{"name": "x"}'}]
+        assert received == ([{'x': {'name': 'x'}}] if decoded else [])
 
     async def test_unions_reaching_a_definition_along_many_paths_resolve_each_once(self) -> None:
         """Each of 40 nested unions refers to the next definition twice: resolved per path, that is 2**39 walks."""
@@ -636,10 +798,11 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema, check=_no_strings)],
         )
         await agent.run('Go')
-        assert received == [{'x': '{}'}]
+        # The union is resolved once, unsure, so the string is left to fail validation: the tool is never called.
+        assert received == []
 
     async def test_arguments_nested_too_deep_to_decode_are_left_as_they_are(self) -> None:
         """Arguments nested deeper than the decoder can walk through a recursive schema are left alone, not a crash."""
@@ -665,7 +828,7 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         result = await agent.run('Go')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
@@ -720,7 +883,8 @@ class TestRepairToolArguments:
         result = await agent.run('Go')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
         assert received == [(Group(name='x'), 'secret')]
-        assert [call.args for call in calls] == [arguments]
+        # The model's own arguments are written back decoded; the token the hook added is not.
+        assert [call.args for call in calls] == [json.dumps({'group': {'name': 'x'}})]
 
     async def test_arguments_copied_by_an_earlier_stage_are_still_written_back(self) -> None:
         """Each tool call stage works on its own copy of the arguments, so equal content, not identity, means unchanged."""
@@ -821,7 +985,7 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema, check=_no_string_groups)],
         )
         await agent.run('Go')
 
@@ -853,11 +1017,11 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         await agent.run('Go')
 
-        assert received == [{'group': '{"name": "x"}'}]
+        assert received == []
 
     async def test_decoded_arguments_too_deep_for_history_are_left_as_they_are(self) -> None:
         """An object and a JSON string inside it can each be shallow enough, but together too deep for history to save."""
@@ -887,11 +1051,11 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         result = await agent.run('Go')
 
-        assert received == [arguments]
+        assert received == []
         ModelMessagesTypeAdapter.dump_json(result.all_messages())
 
     async def test_arguments_an_earlier_hook_supplied_that_json_cant_carry_are_left_as_they_are(self) -> None:
@@ -922,11 +1086,12 @@ class TestRepairToolArguments:
         agent = Agent(
             model_for(respond),
             capabilities=[AddBytes(), RepairToolArguments()],
-            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+            tools=[schema_checked(take, schema)],
         )
         await agent.run('Go')
 
-        assert received == [{'group': '{"name": "x"}', 'blob': b'secret'}]
+        # The model's own arguments are decoded, and the hook's value is added to them again.
+        assert received == [{'group': {'name': 'x'}, 'blob': b'secret'}]
 
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:

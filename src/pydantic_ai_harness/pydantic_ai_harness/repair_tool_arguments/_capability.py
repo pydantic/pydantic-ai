@@ -14,11 +14,12 @@ except ImportError as _import_error:
         'or `pydantic-ai-harness[repair-tool-arguments]` to use `RepairToolArguments` on its own.'
     ) from _import_error
 
+from pydantic import ValidationError
 from pydantic_core import from_json, to_json
 
 from pydantic_ai import RunContext
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, RawToolArgs
+from pydantic_ai.capabilities import AbstractCapability, RawToolArgs, ValidatedToolArgs, WrapToolValidateHandler
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 
@@ -34,7 +35,8 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
       kind, as some models and hosts send an object-typed `group` argument as a string of JSON.
       Nested fields are decoded through the schema's `properties`, `items` and local `$ref`s. Fields
       typed `string`, untyped fields, and `anyOf`/`oneOf` unions where any branch could take a string
-      are left alone. Such a call could never validate, so decoding it cannot break a valid call.
+      are left alone. This runs only once the arguments as sent fail validation, so a call that validates is
+      never changed, including one to a tool that doesn't check its schema.
 
     Valid arguments pass through unchanged. Repairs are heuristic; normal schema validation and
     retries still apply after a repair attempt.
@@ -48,35 +50,50 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: RawToolArgs,
     ) -> RawToolArgs:
-        """Repair malformed JSON and JSON-string objects or arrays before normal tool schema validation.
+        """Repair malformed JSON before normal tool schema validation.
 
         A repair is also written back to `call`, the part in the run's message history, so later
         requests replay the arguments that ran rather than the malformed ones. The model's original
         arguments and provider item ID are kept in `call.provider_details` when the call has a
         `provider_name`.
         """
-        current = _repair_syntax(ctx, args) if isinstance(args, str) else args
-        repaired = current
-        parsed = _load(current)
-        if is_str_dict(parsed):
-            schema = tool_def.parameters_json_schema
-            try:
-                decoded = _decode(parsed, schema, _Schemas(schema.get('$defs', {})))
-                text = _serialized(decoded) if decoded is not parsed else ''
-            # Left for validation to reject: arguments nested deeper than the decoder can walk, decoded arguments
-            # history can't carry, and a client-supplied schema whose nodes aren't the shapes JSON Schema gives them,
-            # like `"properties": null`.
-            except (ValueError, RecursionError, TypeError, AttributeError):
-                decoded, text = parsed, ''
-            if decoded is not parsed:
-                with ctx.tracer.start_as_current_span('repair_tool_arguments'):
-                    current = text if isinstance(args, str) else decoded
-                if args == call.args:  # each stage gets its own copy of the arguments, so not `is`
-                    repaired = current
-        # Arguments an earlier hook supplied (e.g. with a credential added) aren't written back, only syntax repairs.
+        if not isinstance(args, str):
+            return args
+        repaired = _repair_syntax(ctx, args)
         if repaired is not args:
             _write_back(call, original=args, repaired=repaired)
-        return current
+        return repaired
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        handler: WrapToolValidateHandler,
+    ) -> ValidatedToolArgs:
+        """Validate again with JSON-string objects and arrays decoded, only when the arguments as sent fail.
+
+        A call that validates is never changed, whatever its tool checks. The decoded arguments are written back to
+        `call` once they validate, unless an outer hook supplied *args*, which then aren't the model's to rewrite.
+        """
+        model_args = call.args
+        try:
+            return await handler(args)
+        except ValidationError as error:
+            # The lifecycle wrote the model's own arguments back with any syntax repair, so decode those rather than
+            # repair the same text again.
+            decoded = _decoded(ctx, tool_def, call.args if args == model_args else args)
+            if decoded is None:
+                raise
+            try:
+                validated = await handler(decoded)
+            except ValidationError:
+                raise error from None
+            if args == model_args:  # each stage gets its own copy of the arguments, so not `is`
+                _write_back(call, original=model_args, repaired=decoded)
+            return validated
 
 
 def _serialized(decoded: object) -> str:
@@ -88,6 +105,25 @@ def _serialized(decoded: object) -> str:
     """
     to_json(decoded)
     return json.dumps(decoded, ensure_ascii=False, allow_nan=False)
+
+
+def _decoded(ctx: RunContext[Any], tool_def: ToolDefinition, args: RawToolArgs) -> RawToolArgs | None:
+    """*args* with JSON-string objects and arrays decoded where the schema expects them, or `None` if none are."""
+    parsed = _load(_repair_syntax(ctx, args) if isinstance(args, str) else args)
+    if not is_str_dict(parsed):
+        return None
+    schema = tool_def.parameters_json_schema
+    try:
+        decoded = _decode(parsed, schema, _Schemas(schema.get('$defs', {})))
+        if decoded is parsed:
+            return None
+        text = _serialized(decoded)
+    # Left as they are: arguments nested deeper than the decoder can walk, decoded arguments history can't carry,
+    # and a client-supplied schema whose nodes aren't the shapes JSON Schema gives them, like `"properties": null`.
+    except (ValueError, RecursionError, TypeError, AttributeError):
+        return None
+    with ctx.tracer.start_as_current_span('repair_tool_arguments'):
+        return text if isinstance(args, str) else decoded
 
 
 def _load(args: RawToolArgs) -> object:
