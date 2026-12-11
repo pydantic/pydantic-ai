@@ -986,6 +986,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Check fizzbuzz.py for bugs.': ToolCallPart(
         tool_name='read_file', args={'path': 'fizzbuzz.py'}, tool_call_id='pyd_ai_tool_call_id'
     ),
+    # docs/agent.md (run user ID)
+    'How many open tickets do I have?': ToolCallPart(
+        tool_name='open_ticket_count', args={}, tool_call_id='pyd_ai_tool_call_id'
+    ),
     # docs/capabilities/caching.md
     'Can I expense a home office chair?': 'Yes, up to $300 with manager approval.',
     'Is remote work allowed on Fridays?': 'Yes, every Friday is a remote day.',
@@ -2270,6 +2274,9 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'issue_refund':
         # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran
         return ModelResponse(parts=[TextPart("I've refunded $50 for order 1234.")])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
+        # docs/agent.md: the run user ID
+        return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]
