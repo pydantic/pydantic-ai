@@ -1899,6 +1899,50 @@ In `run_stream()`, values set by an async `before_model_request` hook are availa
 
 Test custom capabilities the same way you [test agents](../testing.md) — using [`TestModel`][pydantic_ai.models.test.TestModel] or [`FunctionModel`][pydantic_ai.models.function.FunctionModel]. Create an agent with your capability and assert on the run result, messages, or any observable side effects of your hooks.
 
+To unit-test a hook by calling it directly, build a `RunContext` and pass it through [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] first. During a run, each hook receives a context that acts as its capability's own. A bare `RunContext` acts as application code, so [`ctx.instrumentation`](#tracing) raises a `UserError` on it:
+
+```python {title="test_capability_hook.py"}
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+
+
+@dataclass
+class RecordToolCalls(AbstractCapability[Any]):
+    telemetry_namespace = 'acme.record_tool_calls'
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        ctx.instrumentation.record_decision(
+            'record_tool_calls saw call', attributes={'acme.record_tool_calls.tool': tool_def.name}
+        )
+        return args
+
+
+async def main():
+    capability = RecordToolCalls()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).attributed_to(capability)
+    args = await capability.before_tool_execute(
+        ctx,
+        call=ToolCallPart('lookup', {'query': 'q'}),
+        tool_def=ToolDefinition(name='lookup'),
+        args={'query': 'q'},
+    )
+    print(args)
+    #> {'query': 'q'}
+```
+
 ## Examples
 
 ### Guardrail (PII redaction)
