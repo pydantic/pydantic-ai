@@ -209,7 +209,11 @@ _THINKING_SETTINGS: dict[str, ModelSettings] = {
 
 
 def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
-    """For a test that only reads the request, so that no response has to be built."""
+    """Answers every request with an error, for tests that only read the request.
+
+    Not VCR tests: cassettes match on method and URI only, so a request body that changed would still replay. These
+    assert on the request the code builds, which is decided before any response.
+    """
     reject = httpx2.MockTransport(lambda _: httpx2.Response(400, json={'error': {'message': 'no'}}))
     return capture.http_client(transport=reject)
 
@@ -421,7 +425,7 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
 
     sent: dict[str, object] = {}
     for label, settings in _THINKING_SETTINGS.items():
-        sent[f'claude-sonnet-5 {label}'] = (await _sent(request_capture, hybrid, settings)).get('reasoning')
+        sent[f'claude-sonnet-5 {label}'] = _request_fields(await _sent(request_capture, hybrid, settings))
     routes = [
         'moonshotai/kimi-k2.6',
         'qwen/qwen3-235b-a22b',
@@ -436,7 +440,7 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
     ]
     for route in routes:
         body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking=False))
-        sent[f'{route} False'] = body.get('reasoning')
+        sent[f'{route} False'] = _request_fields(body)
 
     cases: dict[str, ModelSettings] = {
         'summary false, no thinking': ModelSettings(thinking_summary=False),
@@ -447,35 +451,35 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
         ),
     }
     for label, settings in cases.items():
-        sent[label] = (await _sent(request_capture, hybrid, settings)).get('reasoning')
+        sent[label] = _request_fields(await _sent(request_capture, hybrid, settings))
     body = await _sent(request_capture, hybrid, OpenAIChatModelSettings(thinking='high', openai_reasoning_effort='low'))
-    sent['openai_reasoning_effort beside thinking'] = {k: body.get(k) for k in ('reasoning', 'reasoning_effort')}
+    sent['openai_reasoning_effort beside thinking'] = _request_fields(body)
 
     assert sent == snapshot(
         {
-            'claude-sonnet-5 unset': None,
-            'claude-sonnet-5 False': {'effort': 'none'},
-            'claude-sonnet-5 True': {'effort': 'medium', 'enabled': True},
-            "claude-sonnet-5 'minimal'": {'effort': 'low', 'enabled': True},
-            "claude-sonnet-5 'low'": {'effort': 'low', 'enabled': True},
-            "claude-sonnet-5 'medium'": {'effort': 'medium', 'enabled': True},
-            "claude-sonnet-5 'high'": {'effort': 'high', 'enabled': True},
-            "claude-sonnet-5 'xhigh'": {'effort': 'high', 'enabled': True},
-            "claude-sonnet-5 'max'": {'effort': 'max', 'enabled': True},
-            'moonshotai/kimi-k2.6 False': {'effort': 'none'},
-            'qwen/qwen3-235b-a22b False': {'effort': 'none'},
-            'z-ai/glm-4.6 False': {'effort': 'none'},
-            'anthropic/claude-sonnet-4.5 False': {'effort': 'none'},
-            'x-ai/grok-3-mini False': {'effort': 'none'},
-            'openai/o3 False': {'effort': 'low'},
-            'openai/gpt-5 False': {'effort': 'low'},
-            'mistralai/magistral-medium-2509 False': {'effort': 'low'},
-            'deepseek/deepseek-r1 False': {'effort': 'low'},
-            'openai/gpt-oss-120b False': {'effort': 'minimal'},
-            'summary false, no thinking': {'exclude': True},
-            'summary false, high': {'effort': 'high', 'enabled': True, 'exclude': True},
-            'summary true': None,
-            'openrouter_reasoning wins over summary': {'effort': 'low'},
+            'claude-sonnet-5 unset': {},
+            'claude-sonnet-5 False': {'reasoning': {'effort': 'none'}},
+            'claude-sonnet-5 True': {'reasoning': {'effort': 'medium', 'enabled': True}},
+            "claude-sonnet-5 'minimal'": {'reasoning': {'effort': 'low', 'enabled': True}},
+            "claude-sonnet-5 'low'": {'reasoning': {'effort': 'low', 'enabled': True}},
+            "claude-sonnet-5 'medium'": {'reasoning': {'effort': 'medium', 'enabled': True}},
+            "claude-sonnet-5 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "claude-sonnet-5 'xhigh'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "claude-sonnet-5 'max'": {'reasoning': {'effort': 'max', 'enabled': True}},
+            'moonshotai/kimi-k2.6 False': {'reasoning': {'effort': 'none'}},
+            'qwen/qwen3-235b-a22b False': {'reasoning': {'effort': 'none'}},
+            'z-ai/glm-4.6 False': {'reasoning': {'effort': 'none'}},
+            'anthropic/claude-sonnet-4.5 False': {'reasoning': {'effort': 'none'}},
+            'x-ai/grok-3-mini False': {'reasoning': {'effort': 'none'}},
+            'openai/o3 False': {'reasoning': {'effort': 'low'}},
+            'openai/gpt-5 False': {'reasoning': {'effort': 'low'}},
+            'mistralai/magistral-medium-2509 False': {'reasoning': {'effort': 'low'}},
+            'deepseek/deepseek-r1 False': {'reasoning': {'effort': 'low'}},
+            'openai/gpt-oss-120b False': {'reasoning': {'effort': 'minimal'}},
+            'summary false, no thinking': {'reasoning': {'exclude': True}},
+            'summary false, high': {'reasoning': {'effort': 'high', 'enabled': True, 'exclude': True}},
+            'summary true': {},
+            'openrouter_reasoning wins over summary': {'reasoning': {'effort': 'low'}},
             'openai_reasoning_effort beside thinking': {
                 'reasoning': {'effort': 'high', 'enabled': True},
                 'reasoning_effort': 'low',
@@ -571,7 +575,7 @@ async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_ca
     zai = ZaiProvider(api_key='key', http_client=client)
     sent: dict[str, object] = {}
     for label, settings in _THINKING_SETTINGS.items():
-        sent[f'snowflake-claude {label}'] = (await _sent(request_capture, snowflake, settings)).get('reasoning')
+        sent[f'snowflake-claude {label}'] = _request_fields(await _sent(request_capture, snowflake, settings))
     for name in ('glm-5.2', 'glm-5.3'):
         model = ZaiModel(name, provider=zai)
         for label, settings in _THINKING_SETTINGS.items():
@@ -582,20 +586,19 @@ async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_ca
     snowflake_gpt = SnowflakeModel(
         'openai-gpt-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
     )
-    sent['snowflake-gpt-5 high'] = (await _sent(request_capture, snowflake_gpt, ModelSettings(thinking='high'))).get(
-        'reasoning_effort'
-    )
+    body = await _sent(request_capture, snowflake_gpt, ModelSettings(thinking='high'))
+    sent['snowflake-gpt-5 high'] = _request_fields(body)
     assert sent == snapshot(
         {
-            'snowflake-claude unset': None,
-            'snowflake-claude False': None,
-            'snowflake-claude True': {'effort': 'medium'},
-            "snowflake-claude 'minimal'": {'effort': 'low'},
-            "snowflake-claude 'low'": {'effort': 'low'},
-            "snowflake-claude 'medium'": {'effort': 'medium'},
-            "snowflake-claude 'high'": {'effort': 'high'},
-            "snowflake-claude 'xhigh'": {'effort': 'high'},
-            "snowflake-claude 'max'": {'effort': 'high'},
+            'snowflake-claude unset': {},
+            'snowflake-claude False': {},
+            'snowflake-claude True': {'temperature': 1, 'reasoning': {'effort': 'medium'}},
+            "snowflake-claude 'minimal'": {'temperature': 1, 'reasoning': {'effort': 'low'}},
+            "snowflake-claude 'low'": {'temperature': 1, 'reasoning': {'effort': 'low'}},
+            "snowflake-claude 'medium'": {'temperature': 1, 'reasoning': {'effort': 'medium'}},
+            "snowflake-claude 'high'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            "snowflake-claude 'xhigh'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            "snowflake-claude 'max'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
             'glm-5.2 unset': {'thinking': {'clear_thinking': False}},
             'glm-5.2 False': {'thinking': {'type': 'disabled', 'clear_thinking': False}},
             'glm-5.2 True': {'thinking': {'type': 'enabled', 'clear_thinking': False}},
@@ -621,7 +624,7 @@ async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_ca
             "glm-5.3 'xhigh'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
             "glm-5.3 'max'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
             'glm-4-32b (no thinking) True': {},
-            'snowflake-gpt-5 high': 'high',
+            'snowflake-gpt-5 high': {'reasoning_effort': 'high'},
         }
     )
 
