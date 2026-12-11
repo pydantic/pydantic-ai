@@ -1524,12 +1524,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if (
             PREPARE_WARNINGS_SUPPRESSED.get()
             or _COUNTING_STRICT_SCHEMAS.get()
+            or not self.profile.get('supports_json_schema_output', False)
             or transformer is None
             or not issubclass(transformer, AnthropicJsonSchemaTransformer)
         ):
             return customized
         for tool in model_request_parameters.declared_tool_defs.values():
-            if tool.strict is not True or not self.profile.get('supports_json_schema_output', False):
+            if tool.strict is not True:
                 continue
             # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
             # that walk's other warnings.

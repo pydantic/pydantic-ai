@@ -337,8 +337,6 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
         return {keyword} if not isinstance(after, dict) else _removed_dict_keywords(before, after, keyword, name_map)
     if isinstance(before, list):
         return {keyword} if not isinstance(after, list) else _removed_list_keywords(before, after, keyword)
-    if isinstance(before, str) and isinstance(after, str):
-        return set() if before in after else {keyword}
     return set() if before == after else {keyword}
 
 

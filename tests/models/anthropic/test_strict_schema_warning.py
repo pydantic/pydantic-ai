@@ -175,14 +175,19 @@ async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constrain
         "Tool 'lookup_invoice': the schema keywords `minLength`, `pattern` were removed or moved into the "
         "description by Anthropic's strict-schema transformation, so the model may not enforce them.",
     ]
-    tools = request_capture.body('/v1/messages')['tools']
-    assert isinstance(tools, list)
-    assert tools[0] == {
-        'name': 'lookup_order',
-        'description': 'Look up an order',
-        'input_schema': transform_schema(_ORDER_SCHEMA),
-        'strict': True,
-    }
+    assert request_capture.body('/v1/messages')['tools'] == [
+        {
+            'name': name,
+            'description': 'Look up an order',
+            'input_schema': transform_schema(schema),
+            'strict': True,
+        }
+        for name, schema in [
+            ('lookup_order', _ORDER_SCHEMA),
+            ('lookup_invoice', _INVOICE_SCHEMA),
+            ('lookup_plain', _PLAIN_SCHEMA),
+        ]
+    ]
 
 
 @pytest.mark.parametrize('client_name', ['bedrock', 'vertex'])
@@ -593,7 +598,7 @@ def test_warning_escapes_control_characters_in_keywords():
         pytest.param({'enum': ['a', 'b']}, {'enum': ['b', 'a']}, {'enum'}, id='list-reordered'),
         pytest.param({'items': {'type': 'string'}}, {'items': 'string'}, {'items'}, id='schema-replaced'),
         pytest.param({'minimum': 1}, {'minimum': 2}, {'minimum'}, id='value-changed'),
-        pytest.param({'description': 'a'}, {'description': 'a, and more'}, set[str](), id='text-kept'),
+        pytest.param({'pattern': 'a'}, {'pattern': 'ab'}, {'pattern'}, id='text-changed'),
     ],
 )
 def test_removed_keywords_compares_lists_schemas_and_values(
