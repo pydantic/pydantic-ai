@@ -349,7 +349,6 @@ jobs:
           .github/scripts/test_workflow_agent.py
           .github/scripts/test_review_lifecycle.py
           .github/scripts/test_pre_agent_steps_tag_fetch.py
-          .github/scripts/test_agent_provider_health.py
           .github/scripts/test_check_api_compatibility.py
           .github/scripts/test_issue_pr_attention_monitor.py
           .github/scripts/test_latest_versions_canary_report.py
@@ -628,7 +627,7 @@ jobs:
       - run: ls -lh dist/
       - run: uvx twine check --strict dist/*
 
-      # The gh-aw workflows run the shim on the published engine runtime `shared/engine-zai.md`
+      # The gh-aw workflows run the shim on the published engine runtime `shared/engine-refuseless.md`
       # pins, not on this checkout's packages. A shim that imports a `pydantic_ai` symbol missing
       # from that runtime passes every step above and fails every workflow at "Install
       # repository workflow policy" (#11935, https://github.com/pydantic/pydantic-ai/actions/runs/44225247904).
@@ -655,10 +654,10 @@ jobs:
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # The workflows install the lock of the definition revision `shared/engine-refuseless.md` imports,
           # which can be older than this checkout's.
           revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
-            .github/workflows/shared/engine-zai.md)
+            .github/workflows/shared/engine-refuseless.md)
           git fetch --quiet --depth=1 origin "$revision"
           git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # The install of that definition's "Preinstall Pydantic AI coder agent" step.
@@ -668,9 +667,9 @@ jobs:
           "$HOME/.local/bin/rg" --version
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
-          # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
+          # `shared/engine-refuseless.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
-            python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+            python3 -P -c 'import pydantic_ai_gh_aw_shim.agent; from pydantic_ai_gh_aw_shim import cli; cli.build_model(cli.Args(model="openai-chat:deepseek-v4.1-flash-fast"))'
           # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
           python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 

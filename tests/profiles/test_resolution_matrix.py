@@ -4488,6 +4488,37 @@ def test_meta_muse():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_provider_muse_route():
+    """A Muse id on an OpenAI-compatible route turns forced tool choice off."""
+    assert _normalize(OpenAIProvider.model_profile('meta/muse-spark-open')) == snapshot(
+        {
+            'json_schema_transformer': _OpenAIJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supports_inline_system_prompts': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'tool_addition_mode': 'with_definitions',
+            'tool_deferral_mode': 'with_tool_search',
+            'supports_cache': False,
+            'supported_cache_retentions': (),
+            'supports_audio_file_input': False,
+            'openai_responses_supports_max_reasoning_effort': False,
+            'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_supports_batch_api': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'rejects_unpaired_tool_calls': True,
+            'may_tokenize_special_tokens_in_content': False,
+            'supports_forced_tool_choice': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_meta_non_text_model():
     """Image and transcription models only get the endpoint-wide facts, not the Muse text-model profile."""
     assert _normalize(MetaProvider.model_profile('muse-image-1.0')) == snapshot(
