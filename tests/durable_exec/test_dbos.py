@@ -4308,6 +4308,7 @@ async def test_dbos_refuses_dynamic_tool_rebuilt_differently_in_step(dbos: DBOS,
     agent = Agent(
         FunctionModel(model),
         name=f'dbos_rebuilt_tool_{rebuilt}',
+        deps_type=type(None),
         toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
         capabilities=[DBOSDurability()],
     )
@@ -4343,6 +4344,9 @@ async def test_dbos_runs_dynamic_tool_whose_definition_a_wrapper_changed(dbos: D
     async def require_approval(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [replace(tool_def, kind='unapproved', description='Needs approval.') for tool_def in tool_defs]
 
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        return FunctionToolset([refund])
+
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5}, tool_call_id='refund_call')])
@@ -4351,10 +4355,9 @@ async def test_dbos_runs_dynamic_tool_whose_definition_a_wrapper_changed(dbos: D
     agent = Agent(
         FunctionModel(model),
         name='dbos_wrapper_changed_dynamic_tool',
+        deps_type=type(None),
         output_type=[str, DeferredToolRequests],
-        toolsets=[
-            DynamicToolset(lambda ctx: FunctionToolset([refund]), id='refund_toolset').prepared(require_approval)
-        ],
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset').prepared(require_approval)],
         capabilities=[DBOSDurability()],
     )
 
@@ -4425,11 +4428,17 @@ async def test_dbos_runs_dynamic_tool_whose_schema_or_kind_a_prepare_tools_chang
         return ModelResponse(parts=[TextPart('done')])
 
     tool = Tool(refund, requires_approval=change == 'remove_approval')
-    toolset_type = _BuildsToolFromDefinition if wrapper == 'builds_from_definition' else FunctionToolset[None]
-    dynamic = DynamicToolset(lambda ctx: toolset_type([tool]), id='refund_toolset')
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if wrapper == 'builds_from_definition':
+            return _BuildsToolFromDefinition([tool])
+        return FunctionToolset([tool])
+
+    dynamic = DynamicToolset(refund_toolset, id='refund_toolset')
     agent = Agent(
         FunctionModel(model),
         name=f'dbos_prepared_dynamic_tool_{change}_{wrapper}',
+        deps_type=type(None),
         toolsets=[dynamic.prepared(prepare) if wrapper == 'toolset' else dynamic],
         capabilities=[
             *([] if wrapper == 'toolset' else [PrepareTools(prepare)]),

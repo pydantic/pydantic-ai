@@ -7,7 +7,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import cast
 
 import anyio
 import anyio.lowlevel
@@ -508,12 +507,14 @@ async def lookup_dynamic(topic: str) -> str:
     return f'looked up {topic}'
 
 
-_offered_lookup_schemas: list[dict[str, object]] = []
+_offered_lookup_schemas: list[list[str]] = []
 
 
 def _dynamic_lookup_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
     if len(messages) == 1:
-        _offered_lookup_schemas.extend(tool.parameters_json_schema for tool in info.function_tools)
+        _offered_lookup_schemas.extend(
+            sorted(tool.parameters_json_schema['properties']) for tool in info.function_tools
+        )
         return ModelResponse(
             parts=[ToolCallPart(tool_name='lookup_dynamic', args={'topic': 'x'}, tool_call_id='lookup-call')]
         )
@@ -573,6 +574,4 @@ async def test_optional_background_dynamic_tool_runs_in_its_activity(client: Cli
 
     assert output == 'done'
     # The model was offered the argument the activity's rebuilt tool doesn't have.
-    assert [sorted(cast(dict[str, object], schema['properties'])) for schema in _offered_lookup_schemas] == [
-        ['run_in_background', 'topic']
-    ]
+    assert _offered_lookup_schemas == [['run_in_background', 'topic']]
