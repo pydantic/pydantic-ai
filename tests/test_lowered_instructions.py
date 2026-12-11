@@ -447,9 +447,15 @@ def test_instruction_delta_authority_and_source_are_one_fact():
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
-def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_validated(authority: Authority):
-    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
-    stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': authority}
+@pytest.mark.parametrize('block_id', ['capability:mcp', 'capability::id:mcp'])
+def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_validated(
+    authority: Authority, block_id: str
+):
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+
+    Both the older `capability:<id>` key and the `capability::id:<id>` one give the capability's `id`.
+    """
+    stored = {'part_kind': 'instruction-delta', 'id': block_id, 'content': 'Note.', 'authority': authority}
     source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
 
     direct = TypeAdapter(InstructionDeltaPart).validate_python(stored)

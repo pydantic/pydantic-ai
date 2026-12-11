@@ -3699,7 +3699,7 @@ class InstructionDeltaPart(_SerializesItself):
     instructions of a capability whose authority is lowered, by
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] or its class's `authority`, such as
     an MCP server you don't trust. Such a block never enters the prefix: every statement of it is a change like this
-    one, keyed `capability:<id>`, rendered as framed data at this authority the way a
+    one, keyed `capability::id:<id>`, rendered as framed data at this authority the way a
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] at that authority is, never in the application's voice.
     A compaction ends it.
 
