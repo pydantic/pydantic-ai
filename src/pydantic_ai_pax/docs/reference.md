@@ -129,7 +129,8 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.tool_arg_chars` | `40` | Characters shown per tool argument value; 0 hides arguments. |
 | `display.smooth_seconds` | `0.5` | Catch-up window for smoothed response streaming, 0.1 to 5 seconds. |
 | `run.tool_retries` | `3` | Default retries per tool call. Explicit tool retry limits take precedence. |
-| `run.code_mode` | `true` | Fold tools into a sandboxed run_code that runs each statement while the model writes. Off, every tool is called natively. |
+| `run.code_mode` | `true` | Fold tools into a `run_code` tool, running in the Monty sandbox or a local IPython kernel per `run.code_mode_backend`. Off, every tool is called natively. |
+| `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
@@ -1266,6 +1267,11 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
+Other connection failures (with an OpenAI key, a vllm server, a gateway, or any
+other provider) name the model, the transport phase when known, and the
+underlying transport cause in the terminal and stderr message, without changing
+`TurnEnd.error`. The Codex refresh advice above takes precedence over this format.
+
 When no usable keyring backend exists (keyring raises `NoKeyringError`, `InitError`,
 `RuntimeError`, or `PasswordSetError`, `kwallet.DBusKeyring` cannot open a wallet, Secret
 Service's default collection stays locked (`Failed to unlock the collection!`), or the backend
@@ -1498,6 +1504,30 @@ Manual entry still accepts a key from https://openrouter.ai/keys in a masked pro
 
 The connection is saved in the configured Python keyring backend after selection, or in a per-user `0600` file when no keyring backend exists, as described in [Codex authentication](#codex-authentication). Backend security depends on your keyring configuration. Tokens are not stored in SQLite or command history. The selected model persists across restarts. Select the provider again to browse its live models or reconfigure the saved connection. Discovery is explicit and has a 20-second network timeout; redirects are not followed. Agent inference uses Pydantic AI core.
 
+### OrcaRouter, Refuseless, Synthetic, and DeepInfra
+
+Pax runs these services through their OpenAI-compatible Chat Completions APIs:
+
+| Provider prefix | Environment variable | Default endpoint |
+| --- | --- | --- |
+| `orcarouter` | `ORCAROUTER_API_KEY` | `https://api.orcarouter.ai/v1` |
+| `refuseless` | `REFUSELESS_API_KEY` | `https://api.refuseless.com/v1` |
+| `synthetic` ([synthetic.new](https://synthetic.new)) | `SYNTHETIC_API_KEY` | `https://api.synthetic.new/openai/v1` |
+| `deepinfra` | `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` |
+
+Set the service's environment variable, or run `/login PROVIDER` to enter a key
+privately or choose a `/keys` entry. A saved login takes precedence over the
+environment. Named accounts work with `/login PROVIDER@PROFILE` too.
+
+Choose a starter model in `/model add`, or type `/model PROVIDER:MODEL_ID` for
+any model the service offers. Model IDs retain slashes and colons, for example
+`/model synthetic:syn:small:text`. The picker uses the bundled catalog, not a
+live discovery request. A model's **API key** and **Base URL** rows in
+`/model settings` can override the login key and default endpoint.
+
+These prefixes are Pax integrations, not Pydantic AI core model identifiers.
+In a Python agent, use core's `OpenAICompatibleProvider` with the endpoint above.
+
 ### Saved API keys
 
 Open `/keys` to browse and manage saved API keys in a full-screen menu.
@@ -1639,7 +1669,8 @@ model | context: ... | running: shell
 ```
 
 The prompt sits above the footer with one editable line when empty, after a `❯ `
-marker in the theme's accent colour; wrapped and multiline text is indented to match. It grows
+marker in the theme's accent colour (changing to `! ` while typing a `!` shell command);
+wrapped and multiline text is indented to match. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
 lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
 is still submitted and saved in input history. Move the cursor inside a folded
@@ -2639,6 +2670,18 @@ native as `CodeMode` keeps them by default.
 the host clock (through `datetime`), and no network. The model writes one snippet that calls many tools, and Pax runs it while the model
 is still writing.
 
+To run `run_code` in a persistent local IPython kernel instead of Monty, install
+Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),
+enable `/permissions full`, and set `/set run.code_mode_backend ipython`. Folded
+tools become synchronous functions inside the kernel (no `await`), while
+`write_file` and `edit_file` stay native and `shell` still folds in. The kernel
+runs full CPython on this machine with your local permissions (not a sandbox),
+requires `/permissions full`, keeps state in memory across `run_code` calls and
+prompts for the live session, and is shut down on `/new`, `/resume`, or exit.
+Read-only, bubblewrapped, remote, and VM `/workspace` sandboxes refuse the
+IPython backend, and Monty-only features (eager and speculative execution,
+saved `sessions.repl/` state, workspace mounts, and `/monty`) do not apply.
+
 The sandbox keeps its variables, functions, and imports from one prompt to the
 next. Pax saves them with the session when each turn ends, so `/resume` and
 `--resume` bring them back with the history, and `--fork-session`, `/fork`, and
@@ -2834,7 +2877,9 @@ a sandbox. `full` lets these run too.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
-[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does.
+[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does. To add your own pre-action check alongside
+`/permissions`, attach a `ToolGuardrail` plugin or a `before_tool` hook; see
+[Custom tool guardrails](../PLUGINS.md#custom-tool-guardrails).
 
 ### Plan mode
 
@@ -3007,8 +3052,8 @@ each turn's steps are recorded before the next compaction.
 
 In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
 searches both the current conversation's saved steps and earlier sessions in the same repository.
-When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
-search without cross-session recall — setting `search_history` to `true` (in
+When `coder` or its `session_recall` is off (for example, when you want current-conversation-only
+search without cross-session recall), setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
 tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
@@ -4308,7 +4353,8 @@ many sessions run at once.
   saving nothing. **Fork to continue here** continues it in a fork, as resuming a
   busy session does, so it reuses a fork made before.
 - **The terminal.** With `/web` from a terminal, the terminal shows one live session
-  at a time, and its toolbar shows `N live` while more than one is. `/resume ID` of a
+  at a time, and its toolbar shows `N live` while more than one is, plus `M waiting`
+  when other live sessions wait on you. `/resume ID` of a
   session live in the browser shows that session in the terminal, even mid-turn,
   instead of copying it; the session shown before keeps running.
 - **`/update now` and `/reload`** restart Pax, so `/update now` runs only in the session
@@ -4436,6 +4482,14 @@ by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
 `block_private_addresses` settings. See
 [PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
 
+`/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
+on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
+code review on the current branch and fix the confirmed findings (the review tool is held for
+approval outside `full` or in plan mode), so it can modify workspace
+files. It needs the `macroscope` CLI installed and signed in, and a POSIX `sh` in the workspace,
+which the harness runs it through. Running a review uploads the branch diff to Macroscope.
+See [PLUGINS.md](../PLUGINS.md#macroscope-local-code-review-through-macroscope).
+
 ### Plugins for one launch
 
 ```sh
@@ -4526,7 +4580,7 @@ otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser` and `browser` plugins, load on demand: the model
+`web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
@@ -4564,8 +4618,9 @@ the servers and runs the same form and subcommands in the page.
 ### Desktop notifications
 
 The built-in `notifications` plugin is enabled by default. Interactive sessions
-send a desktop notification when a turn finishes or fails, and when the model
-asks a question through `ask_user`. Cancelled turns do not notify. Messages use
+send a desktop notification when a turn finishes or fails, when `/permissions`
+holds a tool call for approval, and when the model asks a question through
+`ask_user`. Cancelled turns do not notify. Messages use
 the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 
 macOS uses the system `osascript` notification service. Allow notifications for
@@ -5274,7 +5329,12 @@ plugin.
 
 ### CI coverage
 
-The `Pax coverage` check requires 100% branch coverage for `src/pydantic_ai_pax`.
-It is separate from Harness coverage;
-passing Pax test jobs alone does not mean either coverage gate has passed.
-Tracked under [#875](https://github.com/pydantic/pydantic-ai-harness/issues/875).
+There is no separate Pax coverage check. The Pax source (`src/pydantic_ai_pax`) is in
+`[tool.coverage.run] include` alongside slim, evals, graph and harness source, and the shared
+`coverage` job holds it to 100% branch coverage (`fail_under`); `runtime/reloading.py` is omitted
+because it runs only in `tests/pax/test_reload.py`'s subprocesses on a copy of the package, where
+coverage cannot attribute it. A Pax-only change reports `src/pydantic_ai_pax/*` alongside
+`tests/pax/*` in the coverage report, and a harness-only change does too, since both run the Pax
+suite — so the fast tier reports the same Pax source the full run gates and a Pax change that fails
+coverage fails it on the PR itself. Passing Pax
+test jobs alone does not mean the coverage gate has passed.
