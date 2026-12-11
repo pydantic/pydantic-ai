@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass
-from typing import Annotated, Any, TypeVar, assert_never, get_args
+from typing import Annotated, Any, TypeVar, assert_never
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
@@ -24,6 +24,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SearchScope,
     SearchWhen,
     check_scope,
+    check_search_when,
 )
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
@@ -182,8 +183,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
         check_scope(self.effective_scope)
-        if self.search_when not in get_args(SearchWhen):
-            raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {self.search_when!r}.")
+        check_search_when(self.search_when)
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
         if self.domain is not None and not self.domain.strip():
@@ -233,7 +233,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             return None
         runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
         if self.effective_scope == 'all':
-            sources = f'earlier turns and {runs} in the same store, whether saved in a `ConversationStore` or recorded by `StepPersistence`'
+            sources = f'earlier turns, {runs} and saved conversations in the same store'
         else:
             sources = f'earlier turns and {runs} of this conversation'
         corpus = f'{sources}, including what compaction dropped from your context'

@@ -205,6 +205,9 @@ agent = Agent(
 )
 ```
 
+
+The tool description is the same for every model and keeps the `'when_needed'` guidance, including "When NOT to use: the information is still in the current conversation context". For the models that get the `always` line, that bullet and the line disagree, and the line is the more specific signal. To give every model the `'always'` description instead, pass `search_when='always'` too; the `'*'` models then get a description that says "Before acting" next to their `when_needed` line.
+
 ## Scope
 
 `scope='conversation'` restricts the corpus to runs whose `conversation_id` matches the calling run's. The tool description tells the model so, and the `run_id` argument cannot reach past it: over a `HistorySource`, an out-of-scope run gets the same "no persisted history" answer as one that does not exist.

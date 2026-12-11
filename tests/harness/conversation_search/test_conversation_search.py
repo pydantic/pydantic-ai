@@ -870,7 +870,7 @@ class TestConversationSearch:
         assert (scoped, store_wide) == snapshot(
             (
                 "The `search_conversation_history` tool searches earlier turns and past runs of this conversation, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
-                "The `search_conversation_history` tool searches earlier turns and past runs in the same store, whether saved in a `ConversationStore` or recorded by `StepPersistence`, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
+                "The `search_conversation_history` tool searches earlier turns, past runs and saved conversations in the same store, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
             )
         )
 
@@ -909,7 +909,7 @@ class TestConversationSearch:
         assert (generic, named) == snapshot(
             (
                 'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, including what compaction dropped from your context, for what earlier work taught you.',
-                'Before acting, use `search_conversation_history` to search earlier turns and past customer support runs in the same store, whether saved in a `ConversationStore` or recorded by `StepPersistence`, including what compaction dropped from your context, for what earlier work taught you.',
+                'Before acting, use `search_conversation_history` to search earlier turns, past customer support runs and saved conversations in the same store, including what compaction dropped from your context, for what earlier work taught you.',
             )
         )
 
@@ -934,6 +934,18 @@ class TestConversationSearch:
         assert ('The information is still in the current conversation context' in description) == (
             search_when == 'when_needed'
         )
+
+    def test_toolset_rejects_unknown_search_when(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(ValueError, match='`search_when` must be'):
+            ConversationSearchToolset(
+                source,
+                tool_id='x',
+                max_matches=1,
+                context_lines=0,
+                scope='conversation',
+                search_when='never',  # pyright: ignore[reportArgumentType]
+            )
 
     def test_unknown_search_when(self) -> None:
         source = SnapshotHistorySource(InMemoryStepStore())

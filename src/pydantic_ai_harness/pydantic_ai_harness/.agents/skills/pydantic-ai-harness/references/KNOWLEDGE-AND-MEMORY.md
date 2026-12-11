@@ -247,7 +247,7 @@ Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySou
 `search_when` picks the instruction: `'when_needed'` searches when the task depends on earlier work; `'always'` searches
 before acting and costs more, and only it takes `domain=` (what the past runs are about). For models your evals show
 under-search (such as `gpt-*` or small models), set `add_instructions=False` and send both lines through
-`ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each.
+`ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each. The tool description stays the `'when_needed'` one for every model unless you also pass `search_when='always'`.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your

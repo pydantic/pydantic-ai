@@ -117,13 +117,21 @@ _CONVERSATION_SCOPE_NOTE = (
 )
 
 SearchScope = Literal['all', 'conversation']
-SearchWhen = Literal['when_needed', 'always']
 """How much of the store one search may reach.
 
 `conversation` restricts the corpus to runs whose `conversation_id` matches the calling
 run's. `all` searches everything the source holds and must only be used when the store
 is already isolated to one principal; otherwise, a run can retrieve verbatim excerpts
 from other conversations in the store.
+"""
+
+SearchWhen = Literal['when_needed', 'always']
+"""How readily the model is told to search earlier turns and past runs.
+
+`when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
+specified, to check first if it names someone or something there's history with. `always` tells it to search
+before acting, which costs more per task, and the tool description then drops its "information is still in
+the current conversation context" reason not to search.
 """
 
 SCOPE_DEFAULT_CHANGE_IMPACT = (
@@ -154,6 +162,12 @@ def check_scope(scope: SearchScope) -> None:
     """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
     if scope not in get_args(SearchScope):
         raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
+
+
+def check_search_when(search_when: SearchWhen) -> None:
+    """Reject an unknown `search_when`: any other value would silently get the `when_needed` text."""
+    if search_when not in get_args(SearchWhen):
+        raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {search_when!r}.")
 
 
 def _echo_query(query: str) -> str:
@@ -407,6 +421,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             scope = 'conversation'
         super().__init__(id=tool_id)
         check_scope(scope)
+        check_search_when(search_when)
         if max_matches < 0:
             raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
         if context_lines < 0:
