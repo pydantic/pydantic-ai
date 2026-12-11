@@ -158,8 +158,11 @@ class TurnOverride(Generic[DepsT]):
     resolved_models: dict[str, Model] | None = None
 
 
-async def _close_turn_models(models: Iterable[Model]) -> None:
-    """Close models this call resolved but will not run (see the `_running` refusal in `Session.prompt`)."""
+async def close_models(models: Iterable[Model]) -> None:
+    """Close models a call resolved but will not run (a refused turn's pre-resolved models).
+
+    Shared by `Session.prompt`'s refusals and `prompt_overrides`' builds, so the two can't drift.
+    """
     for model in models:
         with suppress(Exception):
             async with model:
@@ -1253,8 +1256,6 @@ class Session(Generic[DepsT, OutputT]):
         """The next turn's override handoff, set by `SessionRuntime` before a turn and cleared after it.
 
         `prompt` reads all of it once at turn start. See `TurnOverride`."""
-        self._override_active = False
-        # Whether the current turn runs on an override model, so the session model's defaults stay off it.
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
@@ -1817,14 +1818,18 @@ class Session(Generic[DepsT, OutputT]):
         return await model if isinstance(model, Awaitable) else model
 
     def _run_settings(
-        self, models: Sequence[str], *, model_settings: AgentModelSettings[DepsT] | None = None
+        self,
+        models: Sequence[str],
+        *,
+        model_settings: AgentModelSettings[DepsT] | None = None,
+        override_active: bool = False,
     ) -> AgentModelSettings[DepsT] | None:
         """`model_settings` for requests on this turn's model only: any of `models`, else the agent's own.
 
-        With no turn `model_settings`, the session model's apply only when this turn runs on the session
-        model (`_override_active` is off); an override turn without its own gets none, never the session's.
+        With no turn `model_settings`, the session model's apply only when this run is on the session model
+        (`override_active` is off, this run's own flag); an override run without its own gets none.
         """
-        settings = self.model_settings if model_settings is None and not self._override_active else model_settings
+        settings = self.model_settings if model_settings is None and not override_active else model_settings
         own = self.agent.model
         names = set(models) or ({own if isinstance(own, str) else own.model_name} if own is not None else set())
         if settings is None or not names:
@@ -1851,6 +1856,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         override_models: Sequence[str] = (),
         model_defaults: FamilyDefaults | None = None,
+        override_active: bool = False,
     ) -> tuple[str | None, list[AgentCapability[DepsT]]]:
         """The model to pass to the next run and its run-level capabilities, rebinding a stock agent first.
 
@@ -1875,7 +1881,10 @@ class Session(Generic[DepsT, OutputT]):
             run_model, capabilities = self._apply_override_selection(
                 capabilities, selected=selected, override_models=override_models
             )
-        return run_model, [*capabilities, *self._per_run_capabilities(model_defaults=model_defaults)]
+        return run_model, [
+            *capabilities,
+            *self._per_run_capabilities(model_defaults=model_defaults, override_active=override_active),
+        ]
 
     def _bind_stock_selection(
         self, selection: list[AgentCapability[DepsT]], models: Sequence[str], selected: str | None
@@ -1926,11 +1935,13 @@ class Session(Generic[DepsT, OutputT]):
         base = capabilities if is_stock else [*self.plugins]
         return override_models[0], [*base, *additions]
 
-    def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
+    def _per_run_capabilities(
+        self, *, model_defaults: FamilyDefaults | None = None, override_active: bool = False
+    ) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
         capabilities: list[AgentCapability[DepsT]] = []
-        # `model_defaults` here is the turn's (an override model's own), or the session's for the session model only: another model's run must not get the session model's defaults (and `model_settings` likewise, via `_run_settings`); `_override_active` covers both a `turn_override` and an explicit `prompt(model=...)`.
-        defaults = model_defaults if model_defaults is not None or self._override_active else self.model_defaults
+        # `model_defaults` here is the turn's (an override model's own), or the session's for the session model only: another model's run must not get the session model's defaults (and `model_settings` likewise, via `_run_settings`). `override_active` is this run's own (a `turn_override` or an explicit `prompt(model=...)`), passed in rather than kept on the session, so runs beside a turn keep the session defaults.
+        defaults = model_defaults if model_defaults is not None or override_active else self.model_defaults
         if defaults is not None:
             capabilities.append(ModelDefaults[DepsT](defaults))
         if self.saved_context_window is not None:
@@ -2197,6 +2208,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         model: str | None = None,
         model_defaults: FamilyDefaults | None = None,
+        override_active: bool = False,
     ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
@@ -2208,7 +2220,10 @@ class Session(Generic[DepsT, OutputT]):
         session_models = await self._models()
         override_models = await self._models(model=model) if model is not None else ()
         run_model, capabilities = self._bind(
-            session_models, override_models=override_models, model_defaults=model_defaults
+            session_models,
+            override_models=override_models,
+            model_defaults=model_defaults,
+            override_active=override_active,
         )
         if self.delegations is not None:
             capabilities.append(
@@ -2260,7 +2275,7 @@ class Session(Generic[DepsT, OutputT]):
         if self._running:
             # A second prompt must not tear down the running turn: close only this call's models, directly.
             if self.turn_override is not None and self.turn_override.resolved_models:
-                await _close_turn_models(self.turn_override.resolved_models.values())
+                await close_models(self.turn_override.resolved_models.values())
             raise RuntimeError('A conversation can only run one prompt at a time')
         override = self.turn_override
         override_active = (override is not None and override.model is not None) or model is not None
@@ -2269,7 +2284,6 @@ class Session(Generic[DepsT, OutputT]):
         resolved_models = override.resolved_models if override is not None else None
         if override is not None and model is None:
             model = override.model
-        self._override_active = override_active
         # Enter the override models before the group refusal: the caller (`take_models`) has given them up,
         # and the refusal raises before the turn's `finally`, so entering here puts them on `_end_turn_models`'s
         # stack on every path (no turn is running on this path, so settling the stack is safe).
@@ -2291,6 +2305,7 @@ class Session(Generic[DepsT, OutputT]):
                 submitted=submitted,
                 content=content,
                 model=model,
+                override_active=override_active,
                 model_settings=model_settings,
                 model_defaults=model_defaults,
             )
@@ -2303,6 +2318,7 @@ class Session(Generic[DepsT, OutputT]):
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
         model: str | None,
+        override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
         model_defaults: FamilyDefaults | None,
     ) -> AgentRunResult[OutputT]:
@@ -2329,7 +2345,7 @@ class Session(Generic[DepsT, OutputT]):
                     # failed or cancelled observer still finalizes the `running` head saved above.
                     await self._publish()
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
-                        text, previous, model=model, model_defaults=model_defaults
+                        text, previous, model=model, model_defaults=model_defaults, override_active=override_active
                     )
                     result = await self._run_prompt_turn(
                         content,
@@ -2337,6 +2353,7 @@ class Session(Generic[DepsT, OutputT]):
                         run_model=run_model,
                         active_models=active_models,
                         model=model,
+                        override_active=override_active,
                         model_settings=model_settings,
                         run_id=run_id,
                         capabilities=capabilities,
@@ -2373,7 +2390,6 @@ class Session(Generic[DepsT, OutputT]):
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
-            self._override_active = False
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
@@ -2397,6 +2413,7 @@ class Session(Generic[DepsT, OutputT]):
         run_model: str | None,
         active_models: Sequence[str],
         model: str | None,
+        override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
         run_id: str,
         capabilities: list[AgentCapability[DepsT]],
@@ -2413,7 +2430,9 @@ class Session(Generic[DepsT, OutputT]):
                 content,
                 deps=self.deps,
                 model=run_model,
-                model_settings=self._run_settings(active_models, model_settings=model_settings),
+                model_settings=self._run_settings(
+                    active_models, model_settings=model_settings, override_active=override_active
+                ),
                 # Run-level, not a capability: composing one more would split a plugin group that
                 # supplies the workspace into its members. A rebuilt stock agent has them bound already.
                 instructions=self._user_instructions if self.agent is self._base_agent else None,

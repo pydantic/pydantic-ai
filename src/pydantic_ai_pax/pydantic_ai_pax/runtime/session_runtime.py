@@ -2400,7 +2400,6 @@ async def _prompt_with_steering(
     echo: Callable[[str], Awaitable[None]],
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
-    prompt_call = partial(session.prompt, text, images=images)
     send, receive = steering
 
     async def consume() -> None:
@@ -2413,7 +2412,7 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await prompt_call()
+            result = await session.prompt(text, images=images)
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:

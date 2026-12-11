@@ -52,7 +52,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
     PromptOverrideError,
     parse_prompt_overrides,
 )
-from pydantic_ai_pax.runtime.session import Session, TurnOverride
+from pydantic_ai_pax.runtime.session import ModelDefaults, Session, TurnOverride
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 
@@ -1563,6 +1563,72 @@ class _SettingsCapturingCompaction(AbstractCapability[None]):
         self.seen_settings.append(request.conversation_request.settings)
         part = CompactionPart(content='summary')
         return CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='capture')
+
+
+async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes answer locally; the claim is which capabilities a bind carries.
+    # `prompt_task` resumes a task beside a turn by binding exactly `self._bind(await self._models())`
+    # on the session model; while an override turn runs, that bind must still carry the session model's
+    # defaults (the task's run is not the override), while the turn's own bind must not.
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def slow_stream(messages: Sequence[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        started.set()
+        await release.wait()
+        yield 'done'
+
+    session = Session(
+        Agent(TestModel(custom_output_text='unused'), deps_type=type(None)), deps=None, workspace=tmp_path
+    )
+    session.resolve_model = lambda name: _TrackedFunctionModel(slow_stream, model_name=name)
+    session.model = 'a:first'
+    session.model_defaults = lambda name: ModelSettings(temperature=0.7) if name == 'a:first' else None
+    models = await session._models()  # pyright: ignore[reportPrivateUsage] -- white-box: the bind `prompt_task` makes
+    _, turn_caps = session._bind(models, override_models=['b:second'], override_active=True)  # pyright: ignore[reportPrivateUsage]
+    assert not any(isinstance(cap, ModelDefaults) for cap in turn_caps)
+    async with anyio.create_task_group() as tg:
+
+        async def run_turn() -> None:
+            await session.prompt('first', model='b:second')
+
+        tg.start_soon(run_turn)
+        await started.wait()
+        # `prompt_task`'s bind, while the override turn is running:
+        _, caps = session._bind(await session._models())  # pyright: ignore[reportPrivateUsage]
+        assert any(isinstance(cap, ModelDefaults) for cap in caps)
+        release.set()
+    await session.close_models()
+
+
+async def test_compact_after_refused_override_keeps_session_settings(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes answer locally; the claim is which settings compaction sends with.
+    # A refused override turn (the group gate raises before any turn runs) must leave nothing behind:
+    # a `/compact` right after it still carries the session model's `model_settings`.
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+
+    class SandboxGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:
+            return LocalWorkspaceBackend(sandbox)
+
+    capture = _SettingsCapturingCompaction()
+    session = Session(
+        Agent(TestModel(custom_output_text='answer'), deps_type=type(None)),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[SandboxGroup([AbstractCapability[None]()])],
+    )
+    session.resolve_model = lambda name: TestModel(custom_output_text='answer')
+    session.model = 'openai:gpt-5'
+    session.model_settings = ModelSettings(max_tokens=9)
+    await session.prompt('seed the history')
+    with pytest.raises(UserError, match="aren't available with this agent"):
+        await session.prompt('go', model='openai:gpt-5')
+    result = await session.compact_history(capabilities=[capture])
+    assert result.compactions, result
+    assert capture.seen_settings and capture.seen_settings[0] is not None
+    assert (capture.seen_settings[0] or {}).get('max_tokens') == 9
 
 
 async def test_prompt_model_arg_never_gets_session_model_settings(tmp_path: Path) -> None:

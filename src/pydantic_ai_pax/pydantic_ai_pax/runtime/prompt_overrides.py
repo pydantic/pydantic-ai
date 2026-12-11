@@ -1,8 +1,7 @@
 """Inline per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` overrides."""
 
 import re
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from json import dumps
 
@@ -12,7 +11,7 @@ from pydantic import JsonValue, ValidationError
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.runtime.session import ModelNameResolver, resolve_model_name
+from pydantic_ai_pax.runtime.session import ModelNameResolver, close_models as _close_models, resolve_model_name
 
 _TOKEN = re.compile(r'\S+')
 _URL_NAME = re.compile(r'[a-z][a-z0-9+.-]*://', re.IGNORECASE)
@@ -391,13 +390,6 @@ async def _try_resolve_model(
             await _close_models(resolved.values())
         raise
     return resolved
-
-
-async def _close_models(models: Iterable[Model]) -> None:
-    for model in models:
-        with suppress(Exception):
-            async with model:
-                pass
 
 
 def _strip_spans(text: str, spans: Sequence[_Span]) -> str:
