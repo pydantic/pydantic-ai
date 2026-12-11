@@ -28,7 +28,7 @@ from triage_models import AgentItem, agent_items, item_labels, parse_time, snaps
 
 _IGNORED_DAYS = 14
 _MIN_INTERACTIONS = 3
-_CANDIDATE_LIMIT = 8
+CANDIDATE_LIMIT = 8
 _COMMENT_LIMIT = 20
 _COMMENT_TEXT_LIMIT = 700
 _BODY_TEXT_LIMIT = 2_000
@@ -108,7 +108,7 @@ def build_snapshot(client: attention.GitHubClient, repo: str, *, now: dt.datetim
                 'recent_comments': _thread(client, repo, number),
             }
         )
-        if len(candidates) == _CANDIDATE_LIMIT:
+        if len(candidates) == CANDIDATE_LIMIT:
             break
     snapshot: dict[str, object] = {'generated_at': now.isoformat(), 'candidates': candidates}
     # Shedding from the end keeps the sweep alive on a fat backlog instead of
@@ -130,8 +130,8 @@ def write_snapshot(client: attention.GitHubClient, repo: str, path: str, *, now:
 
 def apply_verdicts(client: attention.GitHubClient, repo: str, output_path: str, snapshot_path: str) -> list[str]:
     """Revalidate allowlisted model verdicts, then label genuine demand."""
-    candidates = snapshot_candidates(snapshot_path, limit=_CANDIDATE_LIMIT)
-    verdicts = agent_items(output_path, Verdict, tag='record_community_verdict', limit=_CANDIDATE_LIMIT)
+    candidates = snapshot_candidates(snapshot_path, limit=CANDIDATE_LIMIT)
+    verdicts = agent_items(output_path, Verdict, tag='record_community_verdict', limit=CANDIDATE_LIMIT)
     if {entry.item_number for entry in verdicts} != candidates.keys():
         raise ValueError('Agent output must classify every snapshot candidate exactly once')
     attention.ensure_labels(client, repo)

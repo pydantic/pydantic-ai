@@ -321,6 +321,16 @@ class AnthropicModelProfile(ModelProfile, total=False):
     send those versions, but haven't been verified to accept `allowed_callers` with citations.
     """
 
+    anthropic_fits_thinking_budget_to_max_tokens: bool
+    """Whether to lower the `budget_tokens` that unified `thinking` maps to when an explicit `max_tokens` is at or below
+    it, which the Claude API rejects. Default: `False`.
+
+    The budget becomes `max_tokens - 4096`, at least 1024. It isn't changed when `max_tokens` is 1024 or less, when the
+    request has the `interleaved-thinking-2025-05-14` beta, or when `anthropic_thinking` sets the budget. When the
+    provider's profile doesn't set it, `AnthropicModel` turns it on for Claude models on the `AsyncAnthropic` client,
+    and leaves it off for the other clients, where it's unverified.
+    """
+
     anthropic_supports_inference_geo: bool
     """Whether the endpoint takes the `inference_geo` request parameter for
     [data residency](https://platform.claude.com/docs/en/manage-claude/data-residency). Default: `False`.

@@ -293,7 +293,7 @@ dataset = Dataset(
 
 This example shows how to use both dataset-level and case-specific evaluators:
 
-```python {title="recipe_evaluation.py" test="skip"}
+```python {title="recipe_evaluation.py" test="skip - the LLM judge and the recipe agent need real models to produce this report"}
 from __future__ import annotations
 
 from typing import Any
