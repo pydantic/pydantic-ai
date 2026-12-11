@@ -800,19 +800,22 @@ scheduled run reads the new value without a pull request.
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the durable runtime owners see every ownership change.
+  rest of the directory, with two exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
+  itself, so the durable runtime owners see every ownership change. `api-compatibility-waivers/`
+  has no owner, so a PR that adds a waiver requests no review for it.
 - **The durable runtime and its deep harness integrations**, owned by `@DouweM` and `@adtyavrdhn`
   only: the runtime under `pydantic_ai_slim/pydantic_ai/durable_exec/`, every harness durable
   engine (a `BaseDurabilityCapability` subclass), the harness's shared durable helper, and the
   `SubAgents` code that runs a delegated agent run inside a durable unit. Other capabilities that
   use `@durable_operation` or check for durable execution stay outside this scope. `CODEOWNERS`
   lists the exact paths.
-- **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`, and
-  everything under `agent_docs/`, `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. These
-  lines follow the other scopes, so every such file requests `@dsfaccini`. A file inside another
-  scope keeps that scope's owners too: when you add an agent file to a scope `@dsfaccini` does not
-  own, add a line after these that names both, as the durable runtime's lines do.
+- **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`,
+  everything under an `agent_docs/` directory at any depth, and everything under the root
+  `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. The skills a package ships in its own
+  `.agents/` directory stay outside this scope. These lines follow the other scopes, so every such
+  file requests `@dsfaccini`. A file inside another scope keeps that scope's owners too: when you
+  add an agent file to a scope `@dsfaccini` does not own, add a line after these that names both,
+  as the durable runtime's lines do.
 
 GitHub requests a review from the owners of each path a PR changes. That request is not a merge
 gate. The `main` ruleset has no `pull_request` rule, so it does not require code-owner review, and

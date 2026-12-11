@@ -13,6 +13,8 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 
 # GitHub config: workflows, actions, scripts and everything else under `.github/`
 /.github/                 @dsfaccini
+# except the API compatibility waivers, which have no owner
+/.github/api-compatibility-waivers/
 
 # Durable runtime: the durable-execution base and the Temporal, DBOS and Prefect engines
 /pydantic_ai_slim/pydantic_ai/durable_exec/                            @DouweM @adtyavrdhn
@@ -35,7 +37,7 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 # Agent instructions and config, after the scopes above because the last matching pattern wins
 CLAUDE.md                 @dsfaccini
 AGENTS.md                 @dsfaccini
-/agent_docs/              @dsfaccini
+agent_docs/               @dsfaccini
 /.agents/                 @dsfaccini
 /.claude/                 @dsfaccini
 /.gemini/                 @dsfaccini
