@@ -249,11 +249,12 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
 def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """*messages* without what compaction wrote into them, which is never indexed.
 
-    That is the summary `SummarizingCompaction` marks as its own, a truncation's note, the notice and current state
-    `ResetCompaction` leaves, and any strategy's receipt: each compaction writes a new one in place of the last. A
-    summary an application wrote itself stays searchable. In a history saved before `SummarizingCompaction` wrote one, the
-    summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts are removed, since continuing a history
-    merges their requests with the real turns next to them; a request left with nothing else is dropped.
+    That is the summary `SummarizingCompaction` marks as its own, the notice and current state `ResetCompaction`
+    leaves, and any strategy's receipt or truncation note, an application's included: each compaction writes a new one
+    in place of the last. A summary an application wrote itself stays searchable. In a history saved before
+    `SummarizingCompaction` wrote one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts
+    are removed, since continuing a history merges their requests with the real turns next to them; a request left with
+    nothing else is dropped.
     """
     out: list[ModelMessage] = []
     for message in messages:

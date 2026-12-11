@@ -72,7 +72,15 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 `StepPersistence` saves the full history at every step. A compaction that persists its edits (like `SummarizingCompaction`) changes later snapshots only, so the earlier snapshots of the same run still hold the originals.
 
-`SnapshotHistorySource` replays a run's `complete` snapshots in order, leaves out what a compaction wrote itself (a summary, a note of what was left out, a receipt, or a `ResetCompaction` notice and current state), and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. `interrupted` snapshots (unsettled tool work, synthesized tool returns) stay out. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
+`SnapshotHistorySource` replays a run's `complete` snapshots in order and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
+
+These stay out of the record:
+
+- `interrupted` snapshots (unsettled tool work, synthesized tool returns).
+- A `SummarizingCompaction` summary. Other summaries, such as one from `InContextCompaction` or your own strategy, stay searchable.
+- A compaction's note of what it left out (`kind='truncation'`), including your own strategy's.
+- A compaction receipt.
+- A `ResetCompaction` notice and current state.
 
 `SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
 
