@@ -448,9 +448,8 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert 'build-ok' not in notices[0].content
     # While the watcher is active, `ShellJobReports.prepare_tools` rewrites `shell`'s description sentence.
     assert 'No notification arrives when a background job finishes.' not in shell_description
-    assert (
-        'Background shell jobs you start in this session notify you automatically when they finish' in shell_description
-    )
+    assert 'Background jobs started this session notify automatically; see instructions.' in shell_description
+    assert 'notify you automatically when they finish' not in shell_description
     assert 'Despite what the `shell` tool description says' not in turn_instructions
     assert (
         'Background shell jobs you start in this session notify you automatically when they finish' in turn_instructions
@@ -1450,7 +1449,12 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
-    shell.shell_jobs._liveness_check_interval = 0.05  # pyright: ignore[reportPrivateUsage]
+    shell.shell_jobs = ShellJobWatcher(
+        conversation_id=lambda: shell.session.summary.id,
+        can_wake=lambda: shell.can_wake,
+        wake=shell.wake,
+        liveness_check_interval=0.05,
+    )
     await shell.loader.load_all()
 
     async def drive() -> None:

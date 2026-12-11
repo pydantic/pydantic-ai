@@ -1303,6 +1303,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             conversation_id=lambda: self.session.summary.id,
             can_wake=lambda: self.can_wake,
             wake=wake,
+            liveness_check_interval=0.05,
         )
         self.status.subagent = self.tasks.focused
 

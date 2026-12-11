@@ -43,8 +43,14 @@ from pydantic_ai_harness.shell._limits import (
     validate_byte_limit,
     validate_file_limit,
 )
-from pydantic_ai_harness.shell._persistent import MAX_FOREGROUND_WAIT, CommandMode, run_persistent_command
+from pydantic_ai_harness.shell._persistent import (
+    MAX_FOREGROUND_WAIT,
+    CommandMode,
+    run_persistent_command,
+    stop_failed_call,
+)
 from pydantic_ai_harness.shell._policy import is_interactive_command, recoverable, run_model_command
+from pydantic_ai_harness.shell._temporal import unit_abandoned
 
 RUN_SCOPED_TOOL_NAMES: tuple[str, ...] = ('run_command', 'start_command', 'check_command', 'stop_command')
 """The default tools. Background commands keep running until they exit, `stop_command` stops them, or the workspace ends."""
@@ -639,30 +645,37 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         )
         command_id = ctx.workspace.paths.basename(job.directory)
         track_job(ctx, command_id, command)
-        await _emit_best_effort(
-            ctx,
-            CommandBackgroundedEvent(
-                tool_call_id=ctx.tool_call_id,
-                job_id=command_id,
-                command=command,
-                pid=job.pid,
-                launch_tool='start_command',
-                output_path=job.output_path,
-                status_path=job.status_path,
-                job=make_background_shell_job(
+        try:
+            await _emit_best_effort(
+                ctx,
+                CommandBackgroundedEvent(
+                    tool_call_id=ctx.tool_call_id,
                     job_id=command_id,
                     command=command,
                     pid=job.pid,
                     launch_tool='start_command',
-                    tool_call_id=ctx.tool_call_id,
-                    conversation_id=ctx.conversation_id,
                     output_path=job.output_path,
                     status_path=job.status_path,
-                    status=job.status,
-                    is_alive=job.is_alive,
+                    job=make_background_shell_job(
+                        job_id=command_id,
+                        command=command,
+                        pid=job.pid,
+                        launch_tool='start_command',
+                        tool_call_id=ctx.tool_call_id,
+                        conversation_id=ctx.conversation_id,
+                        output_path=job.output_path,
+                        status_path=job.status_path,
+                        status=job.status,
+                        is_alive=job.is_alive,
+                    ),
                 ),
-            ),
-        )
+            )
+        except BaseException as error:
+            # No ID can be returned, so the launch must not outlive the call (mirrors `run_persistent_command`).
+            if not unit_abandoned(ctx):
+                await stop_failed_call(job, error)
+                settle_job(ctx, command_id)
+            raise
         return f'Started background command: {command!r}\nID: {command_id}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:

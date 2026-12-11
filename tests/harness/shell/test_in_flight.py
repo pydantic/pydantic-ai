@@ -12,7 +12,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
 from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai_harness.shell import CommandStartedEvent, Shell, ShellToolset
+from pydantic_ai_harness.shell import CommandBackgroundedEvent, CommandStartedEvent, Shell, ShellToolset
 from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -261,4 +261,53 @@ async def test_a_failed_persistent_call_settles_the_job_it_stopped(tmp_path: Pat
     with pytest.raises(RuntimeError, match='boom'):
         await agent.run('go')
     # The call could not hand back its handles, so it stopped the job and no longer lists it.
+    assert _live(registries[0]) == []
+
+
+async def test_a_cancelled_backgrounded_emit_stops_the_launched_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registries: list[InFlightRegistry] = []
+    emit = RunContext.emit
+
+    async def cancelled_emit(self: RunContext[None], event: object) -> object:
+        if isinstance(event, CommandBackgroundedEvent):
+            registries.append(self.in_flight)
+            assert _live(self.in_flight) != []
+            raise anyio.get_cancelled_exc_class()('cancelled at emit')
+        return await emit(self, event)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
+    agent = Agent(
+        scripted_model([('shell', {'command': 'sleep 300', 'mode': 'background'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell'])],
+    )
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('go')
+    # Cancellation at the emit cannot return the handles, so the covered cleanup stops and settles the job.
+    assert _live(registries[0]) == []
+
+
+async def test_a_cancelled_start_command_emit_stops_the_launched_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registries: list[InFlightRegistry] = []
+    emit = RunContext.emit
+
+    async def cancelled_emit(self: RunContext[None], event: object) -> object:
+        if isinstance(event, CommandBackgroundedEvent):
+            registries.append(self.in_flight)
+            assert _live(self.in_flight) != []
+            raise anyio.get_cancelled_exc_class()('cancelled at emit')
+        return await emit(self, event)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
+    agent = Agent(
+        scripted_model([('start_command', {'command': 'sleep 300'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['start_command'])],
+    )
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('go')
     assert _live(registries[0]) == []

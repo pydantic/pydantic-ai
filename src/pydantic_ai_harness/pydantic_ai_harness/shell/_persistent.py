@@ -269,37 +269,38 @@ async def run_persistent_command(
         # wait's last sleep.
         if job.exited:
             settle_job(ctx, command_id)
-    except BaseException as error:
-        # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
-        # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
-        if not unit_abandoned(ctx):
-            await _stop_failed_call(job, error)
-            settle_job(ctx, command_id)
-        raise
-    if output.ctx is not None and (mode == 'background' or exit_code is None):
-        await output.ctx.emit(
-            CommandBackgroundedEvent(
-                tool_call_id=ctx.tool_call_id,
-                job_id=command_id,
-                command=command,
-                pid=job.pid,
-                launch_tool='shell',
-                output_path=job.output_path,
-                status_path=job.status_path,
-                job=make_background_shell_job(
+        # Emit while still covered: a failure or cancellation here cannot return the handles either.
+        if output.ctx is not None and (mode == 'background' or exit_code is None):
+            await output.ctx.emit(
+                CommandBackgroundedEvent(
+                    tool_call_id=ctx.tool_call_id,
                     job_id=command_id,
                     command=command,
                     pid=job.pid,
                     launch_tool='shell',
-                    tool_call_id=ctx.tool_call_id,
-                    conversation_id=ctx.conversation_id,
                     output_path=job.output_path,
                     status_path=job.status_path,
-                    status=job.status,
-                    is_alive=job.is_alive,
-                ),
+                    job=make_background_shell_job(
+                        job_id=command_id,
+                        command=command,
+                        pid=job.pid,
+                        launch_tool='shell',
+                        tool_call_id=ctx.tool_call_id,
+                        conversation_id=ctx.conversation_id,
+                        output_path=job.output_path,
+                        status_path=job.status_path,
+                        status=job.status,
+                        is_alive=job.is_alive,
+                    ),
+                )
             )
-        )
+    except BaseException as error:
+        # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
+        # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
+        if not unit_abandoned(ctx):
+            await stop_failed_call(job, error)
+            settle_job(ctx, command_id)
+        raise
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
 
 
@@ -358,7 +359,7 @@ async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: 
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
 
 
-async def _stop_failed_call(job: Job, error: BaseException) -> None:
+async def stop_failed_call(job: Job, error: BaseException) -> None:
     """Stop and remove the job of a call that is raising `error`.
 
     A stop or removal that fails too is noted on `error` rather than replacing it; a failed stop leaves the job's
