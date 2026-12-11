@@ -53,6 +53,7 @@ from pydantic_ai import Agent, ModelRequestNode, capture_run_messages
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, ToolDefinition
 from pydantic_graph import End
 
@@ -111,7 +112,7 @@ class SentRequest:
     native_tools: list[AbstractNativeTool] = field(default_factory=list[AbstractNativeTool])
     output_mode: str | None = None
     allow_text_output: bool = True
-    model_settings: dict[str, Any] | None = None
+    model_settings: ModelSettings | None = None
 
     @classmethod
     def of(cls, messages: list[ModelMessage], info: AgentInfo) -> SentRequest:
@@ -123,7 +124,7 @@ class SentRequest:
             native_tools=copy.deepcopy(info.model_request_parameters.native_tools),
             output_mode=info.model_request_parameters.output_mode,
             allow_text_output=info.allow_text_output,
-            model_settings=copy.deepcopy(dict(info.model_settings)) if info.model_settings is not None else None,
+            model_settings=copy.deepcopy(info.model_settings),
         )
 
     @property

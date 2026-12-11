@@ -34,7 +34,9 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     OperatorSource,
     TextPart,
     ToolCallPart,
@@ -336,7 +338,7 @@ def _note_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
     return ModelResponse(parts=[TextPart('done')])
 
 
-def _parts(messages: Sequence[ModelMessage]) -> list[Any]:
+def _parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
     return [part for message in messages for part in message.parts]
 
 
