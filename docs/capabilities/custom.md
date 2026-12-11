@@ -437,7 +437,8 @@ A piece of text gets the [authority][pydantic_ai.messages.Authority] of whoever 
 
 - Fixed text in your code and your own configuration is `'operator'`.
 - The user's own words are `'user'`.
-- Text a model wrote, such as a judge, a reminder model, a sub-agent or a summarizer, and external content, such as tool output, files and servers, is `'none'`, unless the place it was configured from says otherwise, as with a [workspace's authority][pydantic_ai.workspaces.Workspace.authority].
+- A file read from a workspace gets that [workspace's authority][pydantic_ai.workspaces.Workspace.authority]: `'operator'` unless lowered, because the workspace is your configuration.
+- Text a model wrote, such as a judge, a reminder model, a sub-agent or a summarizer, and other external content, such as tool output and server content, is `'none'`.
 
 Model-written text is `'none'` even when you configured the model: it read the conversation, tool results included, so anything it read can reach the agent through it. Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content, and so which of these it gets:
 
