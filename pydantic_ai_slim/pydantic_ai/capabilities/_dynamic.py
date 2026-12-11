@@ -99,7 +99,7 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
     async def _call(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         """Call the factory and bind what it returns to the agent, without calling its `for_run`."""
         # The factory is this capability's code, so what it enqueues is held to this capability's authority.
-        capability = self.capability_func(ctx.attributed_to(self))
+        capability = self.capability_func(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
         if inspect.isawaitable(capability):
             capability = await capability
         if capability is None:

@@ -795,7 +795,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
         """
-        return self._keep_authority(await self.for_run(ctx.attributed_to(self)))
+        return self._keep_authority(await self.for_run(ctx._attributed_to(self)))  # pyright: ignore[reportPrivateUsage]
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return the capability instance to use for this agent run.

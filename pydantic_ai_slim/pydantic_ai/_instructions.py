@@ -255,7 +255,7 @@ async def resolve_sourced_instructions_and_removals(
                 sourced,
                 instruction,
                 # What a capability's instruction function enqueues is held to that capability's authority.
-                run_context if sourced.owner is None else run_context.attributed_to(sourced.owner),
+                run_context if sourced.owner is None else run_context._attributed_to(sourced.owner),  # pyright: ignore[reportPrivateUsage]
             )
         ) is not None:
             if part.id is not None and part.on_change != 'append' and not part.content:

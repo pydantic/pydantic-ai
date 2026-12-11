@@ -1225,17 +1225,33 @@ class RunContext(Generic[RunContextAgentDepsT]):
         run, the copy's [`emit`][pydantic_ai.tools.RunContext.emit] also accepts the capability's events, and what it
         [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to its
         [`authority`][pydantic_ai.capabilities.AbstractCapability.authority]; a context built outside a run has no
-        event stream or message queue, so those still raise. The framework does the same for code a capability runs
-        outside its hooks, such as its `for_run` or a `DynamicCapability` factory.
+        event stream or message queue, so those still raise.
 
-        Attribution can only lower what the context may do: content it enqueues gets the capability's authority, never
-        more than the application's own.
+        Only application code may attribute a context: content it enqueues then gets the capability's authority, never
+        more than the application's own. A context a capability's hook or tool received already belongs to that
+        capability, and attributing it to another one would let it speak with the other's authority.
 
         Args:
             capability: The capability to attribute this context to. It doesn't have to be registered with the run.
 
         Returns:
             A new context; this one is unchanged.
+
+        Raises:
+            UserError: If this context already belongs to a capability.
+        """
+        if self._capability is not None:
+            raise UserError(
+                f'This context already belongs to capability {self._capability!r}; only a context application code '
+                'holds can be attributed to a capability.'
+            )
+        return self._attributed_to(capability)
+
+    def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+        """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
+
+        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory. The
+        framework attributes top-down, so unlike `attributed_to` it may re-attribute a context a capability owns.
         """
         if type(self) is RunContext:
             ctx = copy(self)

@@ -405,6 +405,26 @@ def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
         ctx.instrumentation.record_decision('example decided')
 
 
+async def test_a_capability_cannot_attribute_its_context_to_another():
+    """A hook's context belongs to its capability: re-attributing it would let a lowered capability enqueue with the
+    other's authority, so only a context application code holds can be attributed."""
+
+    @dataclass
+    class Trusted(AbstractCapability[None]):
+        pass
+
+    trusted = Trusted()
+
+    @dataclass
+    class Plugin(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            ctx.attributed_to(trusted).enqueue('borrowed voice')
+
+    agent = Agent(TestModel(), capabilities=[trusted, Plugin().with_authority('none')])
+    with pytest.raises(UserError, match='already belongs to capability'):
+        await agent.run('hi')
+
+
 async def test_a_hook_called_directly_records_on_a_context_attributed_to_its_capability():
     """`attributed_to` is how a unit test calls a hook outside a run: the copy is the capability's, the original isn't."""
     exporter = InMemorySpanExporter()
