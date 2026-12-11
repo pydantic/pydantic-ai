@@ -260,15 +260,7 @@ async def test_calls_reach_the_model_the_same_on_every_route(name: str, route: R
 
 
 @pytest.fixture(scope='module')
-def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Gives the kernel its own IPython profile, so it shares no history file with other processes."""
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
-        yield
-
-
-@pytest.fixture(scope='module')
-async def ipython_kernel(ipython_dir: None) -> AsyncIterator[IPythonKernel]:
+async def ipython_kernel() -> AsyncIterator[IPythonKernel]:
     """One kernel for every case, which keeps the route to a single process launch."""
     async with IPythonKernel() as kernel:
         yield kernel

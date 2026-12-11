@@ -1841,6 +1841,10 @@ CASES: dict[str, CapabilityCase] = {
         # launching a kernel process for every provider.
         build=lambda _: _ipython_code_mode(),
         requires='jupyter_client',
+        # Each run of the calls launches its own kernel: a suite builds them from this factory, which no fixture
+        # reaches, and a contract checks a fresh run, which a kernel kept across tests isn't. The voice-wire matrix
+        # runs them once per worker, and the durable cells refuse before any launch. The `ipython_code_mode` route
+        # test, which runs every case through code, shares one kernel instead.
         calls=Calls(
             (('run_code', {'code': "echo(text='hi')"}),),
             with_echo(lambda: _ipython_code_mode('all')),
