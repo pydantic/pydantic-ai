@@ -15,7 +15,9 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
-from pydantic_ai._utils import cancel_and_drain
+from pydantic_ai._capability_parts import tool_result_attachment_parts
+from pydantic_ai._tool_execution import tool_result_attachments
+from pydantic_ai._utils import cancel_and_drain, now_utc
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
@@ -553,7 +555,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         while work_id in self._works:
             repeats += 1
             work_id = f'{task_id}#{repeats}'
-        run = self._background_run(ctx, call, args, handler, dispatched, work_id)
+        run = self._background_run(ctx, call, tool_def, args, handler, dispatched, work_id)
         work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         ctx.usage.tool_calls += 1
         self._works[work_id] = work
@@ -581,6 +583,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self,
         ctx: RunContext[AgentDepsT],
         call: ToolCallPart,
+        tool_def: ToolDefinition,
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
         dispatched: tuple[int, int],
@@ -618,12 +621,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 ctx.cancel()
                 return
             else:
+                attachments = tool_result_attachments(result, call=call, capability_id=tool_def.capability_id)
                 completion = _Completion(
                     tool_name,
                     ctx.max_retries,
                     _format_background_result(tool_name, task_id, result),
                     dispatched,
                     succeeded=True,
+                    attachments=tool_result_attachment_parts(attachments, timestamp=now_utc()),
                 )
             self._completed.append(completion)
 
