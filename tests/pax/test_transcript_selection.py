@@ -1,6 +1,6 @@
 """Plugins learn which assistant text the user selected in the live transcript.
 
-Not VCR tests: no model request is involved. The pure helpers (`source_span`, `flow_rows`, `transcript_block`) are
+Not VCR tests: no model request is involved. The pure helpers (`source_span`, `flow_rows`, `Session.locate_part`) are
 unit tests of edge cases the painted-screen tests cannot place on purpose, and the rest drive the live prompt and
 shell in process.
 """
@@ -15,7 +15,7 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, PartEndEvent, PartStartEvent, TextPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -34,9 +34,8 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
-from pydantic_ai_pax.runtime import session_runtime
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.transcript_blocks import transcript_block
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
@@ -46,6 +45,11 @@ from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_prompt_surface import drag, press, release
 from tests.pax.test_terminal_focus import Desk, settle
+
+
+def plugin(cls: type[Plugin]) -> PluginSettings:
+    """A built-in declaration of `cls`, named for it."""
+    return PluginSettings(id=cls.__name__.lower(), factory=f'{__name__}:{cls.__name__}')
 
 
 class Selections(Plugin):
@@ -81,6 +85,7 @@ class Selections(Plugin):
         ('one two', ' -- ', '', None),
         ('one two', 'one three', '', None),
         ('[go](go) go', 'go', 'go ', 'go'),
+        ('\\[x](y) z', 'y z', '', 'y) z'),
         ('See [the docs][1] first', 'the docs first', '', 'the docs][1] first'),
         ('See [docs](first) first now', 'first now', 'See docs ', 'first now'),
         ('a [b](c) d [e](f) b', 'b', 'a b d e ', 'b'),
@@ -111,6 +116,7 @@ def test_source_span(source: str, selected: str, preceding: str, expected: str |
         'x\n```\nvalue = "[label](target)"\n```\ny target',
         'x `[label](target)` y target',
         'x\n~~~\nvalue = "[label](target)"',
+        'x\n```\n~~~\n[a](target)\n```\ny target',
     ],
 )
 def test_link_syntax_inside_code_hides_nothing(source: str) -> None:
@@ -135,18 +141,18 @@ def test_a_block_is_hashable_and_equal_for_the_same_part_of_the_same_response() 
     assert {selection: 1}[TranscriptSelection(block=block, start=0, end=4)] == 1
 
 
-def test_transcript_block_prefers_the_part_itself() -> None:
+def test_locate_part_prefers_the_part_itself() -> None:
     first, second = TextPart('same'), TextPart('same')
     messages: list[ModelMessage] = [
         ModelRequest.user_text_prompt('hi'),
         ModelResponse(parts=[first]),
         ModelResponse(parts=[second]),
     ]
-    itself = transcript_block(first, messages)
-    assert itself is not None and itself.response is messages[1] and itself.part_index == 0
-    equal = transcript_block(TextPart('same'), messages)
-    assert equal is not None and equal.response is messages[2]
-    assert transcript_block(TextPart('other'), messages) is None
+    session = Session(Agent(TestModel()), deps=None)
+    session.replace_messages(messages)
+    assert session.locate_part(first) == (messages[1], 0)
+    assert session.locate_part(TextPart('same')) == (messages[2], 0), 'an equal part names the latest response'
+    assert session.locate_part(TextPart('other')) is None
 
 
 @pytest.mark.parametrize('renderer_type', [StreamRenderer, CompactStreamRenderer])
@@ -166,7 +172,7 @@ async def test_a_drag_over_an_answer_reaches_the_plugin(tmp_path: Path, renderer
         console=console,
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        builtin_plugins=[plugin(Selections)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -252,7 +258,7 @@ def test_selections_that_name_no_part_report_nothing() -> None:
         assert surface.selected_spans() == [], 'plain output has no part, and the words are not in the source'
 
 
-@pytest.mark.parametrize('plugins', [[], [PluginSettings(id='selections', factory=f'{__name__}:Selections')]])
+@pytest.mark.parametrize('plugins', [[], [plugin(Selections)]])
 async def test_select_ignores_what_no_plugin_can_act_on(tmp_path: Path, plugins: list[PluginSettings]) -> None:
     Selections.heard.clear()
     shell = create_shell(
@@ -280,9 +286,7 @@ class SharedSelections(Selections):
 async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_path: Path) -> None:
     Selections.hosts.clear()
     store = SettingsStore(tmp_path / 'config.db')
-    process = ProcessPlugins[None](
-        store=store, builtin=(PluginSettings(id='shared', factory=f'{__name__}:SharedSelections'),)
-    )
+    process = ProcessPlugins[None](store=store, builtin=(plugin(SharedSelections),))
     surface = PromptSurface(output=SurfaceTerminal(width=80, height=12), size=lambda: (80, 12))
     answer = TextPart('words')
 
@@ -302,7 +306,7 @@ async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_pat
     history = [ModelResponse(parts=[answer])]
 
     def blocks() -> list[TranscriptBlock]:
-        return [block for part in surface.transcript.parts() if (block := transcript_block(part, history))]
+        return [TranscriptBlock(response=history[0], part_index=0) for _ in surface.transcript.parts()]
 
     shown = session(surface, Transcript(messages=history), blocks)
     await loading.load_all()
@@ -347,7 +351,7 @@ async def test_closing_the_session_ends_a_running_selection_handler(tmp_path: Pa
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='slow', factory=f'{__name__}:Slow')],
+        builtin_plugins=[plugin(Slow)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -370,7 +374,7 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
         return []
 
     Selections.hosts.clear()
-    for plugins in ([], [PluginSettings(id='selections', factory=f'{__name__}:Selections')]):
+    for plugins in ([], [plugin(Selections)]):
         shell = create_shell(
             Agent(TestModel()),
             deps=None,
@@ -390,37 +394,22 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
         assert asked == (['asked'] if plugins else [])
 
 
-class Neighbour(Plugin):
-    ended: ClassVar[anyio.Event]
-
-    async def on_session_end(self, event: SessionEnd) -> None:
-        self.ended.set()
-
-
-class Stubborn(Plugin):
+class Once(Plugin):
     started: ClassVar[anyio.Event]
-    release: ClassVar[anyio.Event]
-    finished: ClassVar[anyio.Event]
+    heard: ClassVar[list[str]] = []
 
     async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.heard.append(event.text)
         self.started.set()
         try:
-            while not self.release.is_set():
-                try:
-                    await self.release.wait()
-                except asyncio.CancelledError:
-                    pass
-        finally:
-            self.finished.set()
+            await anyio.sleep_forever()
+        except asyncio.CancelledError:
+            pass  # A handler that swallows the one cancel: the queued event after it must not run.
 
 
-async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_cancellation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    Stubborn.started, Stubborn.release, Stubborn.finished = anyio.Event(), anyio.Event(), anyio.Event()
-    Neighbour.ended = anyio.Event()
-    monkeypatch.setattr(session_runtime.SessionRuntime, '_SELECTION_DRAIN_SECONDS', 0.05)
-    answer = TextPart('words')
+async def test_closing_the_session_refuses_new_selections_and_stops_queued_ones(tmp_path: Path) -> None:
+    Once.started, Once.heard = anyio.Event(), []
+    first, second = TextPart('one'), TextPart('two')
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -429,24 +418,18 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[
-            PluginSettings(id='stubborn', factory=f'{__name__}:Stubborn'),
-            PluginSettings(id='neighbour', factory=f'{__name__}:Neighbour'),
-        ],
+        builtin_plugins=[plugin(Once)],
         project=ProjectSettings(),
         headless=True,
     )
     await shell.loader.load_all()
-    shell.session.replace_messages([ModelResponse(parts=[answer])])
-    shell.select(lambda: [(answer, 0, 3)])
+    shell.session.replace_messages([ModelResponse(parts=[first]), ModelResponse(parts=[second])])
+    shell.select(lambda: [(first, 0, 3), (second, 0, 3)])
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await Stubborn.started.wait()
+        await Once.started.wait()
         await shell.close('exit')
-    assert Neighbour.ended.is_set(), 'the other plugin ended while the stubborn handler still ran'
-    assert not Stubborn.finished.is_set()
-    Stubborn.release.set()
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await Stubborn.finished.wait()
+    shell.select(lambda: [(second, 0, 3)])
+    assert Once.heard == ['one'], 'the queued second event never ran, and the one after close was refused'
 
 
 async def test_a_part_the_running_turn_finished_receiving_is_reported(tmp_path: Path) -> None:
@@ -466,9 +449,9 @@ async def test_a_part_the_running_turn_finished_receiving_is_reported(tmp_path: 
 
     agent = Agent(FunctionModel(stream_function=stream))
 
-    @agent.tool_plain
-    async def look() -> str:
-        [response] = [m for m in shell.session.messages_so_far if isinstance(m, ModelResponse)]
+    @agent.tool
+    async def look(ctx: RunContext[object]) -> str:
+        [response] = [m for m in ctx.messages if isinstance(m, ModelResponse)]
         part = response.parts[0]
         assert isinstance(part, TextPart)
         block = surface.markdown(render=markdown_rows, width=80)
@@ -488,7 +471,7 @@ async def test_a_part_the_running_turn_finished_receiving_is_reported(tmp_path: 
         console=Console(file=surface, force_terminal=True, width=80),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        builtin_plugins=[plugin(Selections)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -515,7 +498,7 @@ async def test_a_selection_over_several_answers_reaches_the_plugin_in_order(tmp_
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        builtin_plugins=[plugin(Selections)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -557,7 +540,7 @@ async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_pa
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='holding', factory=f'{__name__}:Holding')],
+        builtin_plugins=[plugin(Holding)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -585,7 +568,7 @@ async def test_a_plugin_ends_once_the_last_hold_is_released(tmp_path: Path) -> N
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='holding', factory=f'{__name__}:Holding')],
+        builtin_plugins=[plugin(Holding)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -614,7 +597,7 @@ async def test_a_painted_drag_across_two_answers_reaches_the_plugin_for_each(tmp
         console=console,
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        builtin_plugins=[plugin(Selections)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -649,7 +632,7 @@ async def test_a_drag_in_a_real_terminal_reaches_the_plugin(tmp_path: Path) -> N
     Selections.hosts.clear()
     Selections.heard.clear()
     Selections.selected, Selections.expected = anyio.Event(), 1
-    desk = Desk(tmp_path, builtin=(PluginSettings(id='selections', factory=f'{__name__}:Selections'),))
+    desk = Desk(tmp_path, builtin=(plugin(Selections),))
 
     async def body() -> None:
         await settle(lambda: desk.terminal.editor is not None and bool(Selections.hosts))
