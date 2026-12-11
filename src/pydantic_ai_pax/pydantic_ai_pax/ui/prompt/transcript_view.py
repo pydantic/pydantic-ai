@@ -74,6 +74,10 @@ class TranscriptView(Widget):
 
     def scroll(self, rows: int) -> None:
         """Move back (positive) or forward (negative) by `rows`; reaching the end follows again."""
+        with self.transcript.painting():
+            self._scroll(rows)
+
+    def _scroll(self, rows: int) -> None:
         self._memo = {}
         position: _Position | None = self._bottom()
         step = self._before if rows > 0 else self._after
@@ -95,6 +99,10 @@ class TranscriptView(Widget):
 
     def window(self, *, width: int, height: int) -> list[str]:
         """The rows to show, top-aligned when the transcript is shorter than `height`."""
+        with self.transcript.painting():
+            return self._window(width=width, height=height)
+
+    def _window(self, *, width: int, height: int) -> list[str]:
         if (width, height) != (self._width, self._height):
             self._width, self._height = width, height
         self._memo = {}
@@ -115,6 +123,10 @@ class TranscriptView(Widget):
         One more entry follows: whether the row after the last one, off screen, wraps on from it.
         The first entry says whether the top row wraps on from a row scrolled out above.
         """
+        with self.transcript.painting():
+            return self._joins()
+
+    def _joins(self) -> tuple[bool, ...]:
         if not self._shown:
             return (False,)
         after = self._after(self._shown[-1])

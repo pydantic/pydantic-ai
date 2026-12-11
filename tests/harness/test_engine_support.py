@@ -165,8 +165,8 @@ def test_measured_cells_only_go_up() -> None:
     counts = {engine: measured if engine in SUITES else 0 for engine in ENGINES}
     assert counts == snapshot(
         {
-            'dbos': 57,
-            'temporal': 57,
+            'dbos': 63,
+            'temporal': 63,
             'prefect': 0,
             'aws_lambda': 0,
             'absurd': 0,
@@ -248,9 +248,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
-    assert DURABLE_TEMPORAL.exempt['CompactOnRequest'].reason.endswith(
-        'https://github.com/pydantic/pydantic-ai/issues/14403'
-    )
+    assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
 
 

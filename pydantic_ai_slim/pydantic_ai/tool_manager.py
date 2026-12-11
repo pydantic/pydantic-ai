@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -24,7 +24,8 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, set_current_run_context
+from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -484,6 +485,8 @@ class ToolManager(Generic[AgentDepsT]):
 
     `None` before the manager has been prepared for a run step.
     """
+    _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
+    """Optional limiter shared by tool calls made by this agent."""
 
     @classmethod
     @contextmanager
@@ -557,6 +560,7 @@ class ToolManager(Generic[AgentDepsT]):
             # under-count the retries the next step's carry-over derives from them.
             failed_tools=self.failed_tools if same_step else set[str](),
             succeeded_tools=self.succeeded_tools if same_step else set[str](),
+            _tool_concurrency_limiter=self._tool_concurrency_limiter,
         )
         # Make the prepared ToolManager accessible from RunContext so that
         # wrapper toolsets (e.g. CodeModeToolset) can dispatch tool calls
@@ -589,6 +593,16 @@ class ToolManager(Generic[AgentDepsT]):
         run into serial execution.
         """
         return _parallel_execution_mode_ctx_var.get()
+
+    def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:
+        """Hold one of the run's `max_tool_concurrency` slots for a tool call while the returned context is open.
+
+        Every executor of the run's tool calls (the agent graph and a realtime session) enters it around each call.
+        The limiter sees the call as `tool:<tool_name>`, or `tool:unknown` for a name the model made up, so a waiting
+        span never carries arbitrary model output. Without a limit, the context does nothing.
+        """
+        source = f'tool:{tool_name}' if self.get_tool_def(tool_name) is not None else 'tool:unknown'
+        return get_concurrency_context(self._tool_concurrency_limiter, source)
 
     def is_sequential(self, call: ToolCallPart) -> bool:
         """Whether a tool call must run as a barrier (`sequential=True`), executing alone.
@@ -692,6 +706,8 @@ class ToolManager(Generic[AgentDepsT]):
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
+            _answered_by=None,
             partial_output=allow_partial,
         )
 
@@ -1105,7 +1121,10 @@ class ToolManager(Generic[AgentDepsT]):
         try:
             _name, tool = self._resolve_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
-            validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
+            # without a `RunContext` find the call they belong to, as in the execute phase.
+            with set_current_run_context(ctx):
+                validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
@@ -1491,9 +1510,12 @@ class ToolManager(Generic[AgentDepsT]):
             raise RuntimeError('External tools cannot be called')
 
         try:
-            tool_result = await self._run_execute_hooks(
-                validated, usage=usage, wrap_validation_errors=wrap_validation_errors
-            )
+            # The tool call's own context, so the execute hooks, the tool and code they call without a
+            # `RunContext` find the call they belong to.
+            with set_current_run_context(validated.ctx):
+                tool_result = await self._run_execute_hooks(
+                    validated, usage=usage, wrap_validation_errors=wrap_validation_errors
+                )
         except SkipToolExecution as e:
             _usage_attribution.record_tool_call(usage)
             tool_result = e.result
@@ -1770,6 +1792,9 @@ class ToolManager(Generic[AgentDepsT]):
                 metadata=call_metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
+            if (answered_by := deferred_results.answered_by.get(call.tool_call_id)) is not None:
+                # Carried on the call's context for its `execute_tool` span, as on the graph's batch path.
+                validated = replace(validated, ctx=replace(validated.ctx, _answered_by=answered_by))
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
         if isinstance(tool_call_result, ModelRetry):
             raise ToolRetryError(

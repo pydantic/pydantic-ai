@@ -2,7 +2,8 @@
 
 Every other argument is keyword-only, so 1.0 doesn't freeze the field order (#12986). Until then a call that still
 passes them positionally, in the order the constructor used to take them, builds the same capability with a
-`HarnessDeprecationWarning`.
+`HarnessDeprecationWarning`, as long as each of those fields still exists. An argument in the slot of a removed
+trigger field (such as `max_messages`) raises a `TypeError` pointing at `CompactionThreshold` instead.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ _MEMORY_STORE = InMemoryMemoryStore()
 _STEP_STORE = InMemoryStepStore()
 _SPEND_STORE = InMemorySpendStore()
 _AGENT = Agent(TestModel())
-_TIERS = [SlidingWindowCompaction(max_tokens=1)]
+_TIERS = [SlidingWindowCompaction()]
 
 
 def _file_key(call: ToolCallPart) -> str | None:
@@ -126,12 +127,6 @@ CASES: tuple[_Case, ...] = (
         ('bands', 'per_tool', 'tool_filter'),
     ),
     _Case(
-        'ClearToolResults',
-        lambda: ClearToolResults(None, 1_000, 5),  # pyright: ignore[reportCallIssue]
-        lambda: ClearToolResults(max_messages=None, max_tokens=1_000, keep_pairs=5),
-        ('max_messages', 'max_tokens', 'keep_pairs'),
-    ),
-    _Case(
         'WarnNearLimits',
         lambda: WarnNearLimits(10, 1_000, 2_000),  # pyright: ignore[reportCallIssue]
         lambda: WarnNearLimits(max_iterations=10, max_context_tokens=1_000, max_total_tokens=2_000),
@@ -139,29 +134,15 @@ CASES: tuple[_Case, ...] = (
     ),
     _Case(
         'DeduplicateFileReads',
-        lambda: DeduplicateFileReads(_file_key, '[superseded]', None, 1_000),  # pyright: ignore[reportCallIssue]
-        lambda: DeduplicateFileReads(
-            file_key=_file_key, placeholder='[superseded]', max_messages=None, max_tokens=1_000
-        ),
-        ('file_key', 'placeholder', 'max_messages', 'max_tokens'),
+        lambda: DeduplicateFileReads(_file_key, '[superseded]'),  # pyright: ignore[reportCallIssue]
+        lambda: DeduplicateFileReads(file_key=_file_key, placeholder='[superseded]'),
+        ('file_key', 'placeholder'),
     ),
     _Case(
         'ClampOversizedMessages',
         lambda: ClampOversizedMessages(1_000, None),  # pyright: ignore[reportCallIssue]
         lambda: ClampOversizedMessages(max_part_tokens=1_000, max_part_chars=None),
         ('max_part_tokens', 'max_part_chars'),
-    ),
-    _Case(
-        'SummarizingCompaction',
-        lambda: SummarizingCompaction('test', None, 1_000, 15),  # pyright: ignore[reportCallIssue]
-        lambda: SummarizingCompaction('test', max_messages=None, max_tokens=1_000, keep_messages=15),
-        ('max_messages', 'max_tokens', 'keep_messages'),
-    ),
-    _Case(
-        'SlidingWindowCompaction',
-        lambda: SlidingWindowCompaction(None, 1_000, 40),  # pyright: ignore[reportCallIssue]
-        lambda: SlidingWindowCompaction(max_messages=None, max_tokens=1_000, keep_messages=40),
-        ('max_messages', 'max_tokens', 'keep_messages'),
     ),
     _Case(
         'TieredCompaction',
@@ -291,9 +272,23 @@ def test_a_positional_argument_cannot_shift_onto_the_next_field(
         assert getattr(construct(), field) == value
 
 
+@pytest.mark.parametrize(
+    'construct',
+    [
+        pytest.param(lambda: ClearToolResults(None), id='ClearToolResults'),  # pyright: ignore[reportCallIssue]
+        pytest.param(lambda: SlidingWindowCompaction(None), id='SlidingWindowCompaction'),  # pyright: ignore[reportCallIssue]
+        pytest.param(lambda: SummarizingCompaction('test', None), id='SummarizingCompaction'),  # pyright: ignore[reportCallIssue]
+    ],
+)
+def test_a_positional_argument_in_a_removed_slot_raises(construct: Callable[[], object]) -> None:
+    """A positional argument in the slot of a removed trigger field raises instead of landing in the next field."""
+    with pytest.raises(TypeError, match='positional argument for `max_messages`, which it no longer takes'):
+        construct()
+
+
 def test_a_positional_and_keyword_value_for_one_argument_raises() -> None:
-    with pytest.raises(TypeError, match="ClearToolResults\\(\\) got multiple values for argument 'max_messages'"):
-        ClearToolResults(10, max_messages=20)  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match="Shell\\(\\) got multiple values for argument 'cwd'"):
+        Shell(None, cwd='.')  # pyright: ignore[reportCallIssue]
 
 
 def test_more_positional_arguments_than_the_old_order_took_raise() -> None:
@@ -315,8 +310,8 @@ def test_the_signature_is_keyword_only_after_the_subject() -> None:
 
 
 def test_replace_and_pickle_keep_working() -> None:
-    capability = ClearToolResults(max_messages=10)
-    assert dataclasses.replace(capability, max_tokens=500).max_tokens == 500
+    capability = ClearToolResults(keep_pairs=10)
+    assert dataclasses.replace(capability, keep_pairs=5).keep_pairs == 5
     assert pickle.loads(pickle.dumps(capability)) == capability
 
 
@@ -324,9 +319,9 @@ def test_spec_loading_passes_the_subject_positionally_and_the_rest_by_keyword() 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         assert FileSystem.from_spec('.') == FileSystem('.')
-        assert ClearToolResults.from_spec(max_messages=4) == ClearToolResults(max_messages=4)
+        assert ClearToolResults.from_spec(keep_pairs=4) == ClearToolResults(keep_pairs=4)
         Agent.from_spec(
-            {'model': 'test', 'capabilities': [{'FileSystem': '.'}, {'ClearToolResults': {'max_messages': 4}}]},
+            {'model': 'test', 'capabilities': [{'FileSystem': '.'}, {'ClearToolResults': {'keep_pairs': 4}}]},
             custom_capability_types=[FileSystem, ClearToolResults],
         )
 

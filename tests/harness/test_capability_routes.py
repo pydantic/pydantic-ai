@@ -34,6 +34,7 @@ from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
 from ..capability_cases import Calls
 from ..conftest import try_import
+from ._contracts import calls_marks
 from .capability_runs import (
     PAYLOAD,
     PROBES,
@@ -186,12 +187,13 @@ async def _through(
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
         first = (await run_through_ui(protocol, agent, 'go')).all_messages()
-        # The client sends the whole conversation back, and the server keeps the history it stored.
-        second = await run_through_ui(protocol, agent, 'next', message_history=first)
-        kept = second.all_messages()
-        # Continuing a history merges adjacent requests, as on any route, so the second prompt can come sooner.
+        # The client sends the whole conversation back, and the server keeps the history it stored, up to the second
+        # prompt's request. Continuing a history merges adjacent requests, as on any route, so that prompt is the
+        # last one in the history, not necessarily at `len(first)`; anything else the server stores before it is
+        # compared.
+        kept = (await run_through_ui(protocol, agent, 'next', message_history=first)).all_messages()
         prompt = max(i for i, message in enumerate(kept) if _has_prompt(message))
-        return RouteRun(kept[: min(len(first), prompt)], tools_ran(calls, observer))
+        return RouteRun(kept[:prompt], tools_ran(calls, observer))
     if route == 'sub_agent':
         child = Agent(script.model, deps_type=type(None), name='child')
         # Shared after the capabilities, as natively, so a hook of theirs that skips a call skips it before
@@ -221,7 +223,7 @@ async def _through(
 def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
     for name, calls in SUBJECTS.items():
         for route in routes:
-            marks: list[pytest.MarkDecorator] = []
+            marks = calls_marks(calls, runs_calls=True)
             if (known := KNOWN.get((name, route))) is not None:
                 reason, raises = known
                 marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
@@ -230,11 +232,6 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
             if route == 'ag_ui':
                 # It loses only what the client sends back; the server-held history this route compares keeps it.
                 marks.append(pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`'))
-            if calls.moves_cache_prefix is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
-            if calls.launches_python is not None:
-                # Conditional: a route that refuses the case may do so before the process starts.
-                marks.append(pytest.mark.subprocess(reason=calls.launches_python, conditional=True))
             if (name, route) in _BRIDGED_BY_CODE_MODE:
                 marks.append(pytest.mark.filterwarnings(_BRIDGE_RETURN_SCHEMAS))
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
@@ -264,15 +261,7 @@ async def test_calls_reach_the_model_the_same_on_every_route(name: str, route: R
 
 
 @pytest.fixture(scope='module')
-def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Gives the kernel its own IPython profile, so it shares no history file with other processes."""
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
-        yield
-
-
-@pytest.fixture(scope='module')
-async def ipython_kernel(ipython_dir: None) -> AsyncIterator[IPythonKernel]:
+async def ipython_kernel() -> AsyncIterator[IPythonKernel]:
     """One kernel for every case, which keeps the route to a single process launch."""
     async with IPythonKernel() as kernel:
         yield kernel

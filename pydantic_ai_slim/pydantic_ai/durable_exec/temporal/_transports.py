@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-from pydantic import ConfigDict, with_config
+from pydantic import ConfigDict, Field, with_config
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import (
@@ -28,6 +29,8 @@ from pydantic_ai.durable_exec._operation import (
     ParameterTransports,
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
+    event_stream_handler_params,
+    handled_events,
 )
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
@@ -281,7 +284,7 @@ class _CompactMessagesParams:
 @dataclass(kw_only=True)
 @with_config(ConfigDict(arbitrary_types_allowed=True))
 class _EventStreamHandlerParams:
-    event: AgentStreamEvent
+    event: AgentStreamEvent | list[AgentStreamEvent]
     serialized_run_context: Any
 
 
@@ -501,9 +504,13 @@ class _EventStreamHandlerTransport(
 
     def dump(self, params: _SemanticEventStreamHandlerParams) -> tuple[_EventStreamHandlerParams, Any]:
         ctx = params.run_context
+        # A one-event unit keeps the single-event wire shape, so per-event dispatch (an unpatched history, or a
+        # burst of one) stays readable by workers that predate batching.
+        events = handled_events(params)
+        event = events[0] if len(events) == 1 else events
         return (
             _EventStreamHandlerParams(
-                event=params.event,
+                event=event,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
             ),
             ctx.deps,
@@ -514,14 +521,19 @@ class _EventStreamHandlerTransport(
     ) -> _SemanticEventStreamHandlerParams:
         params, deps = payload
         ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return _SemanticEventStreamHandlerParams(params.event, run_context=ctx)
+        events = params.event if isinstance(params.event, list) else [params.event]
+        return event_stream_handler_params(events, ctx)
 
 
-@dataclass(kw_only=True)
+# A Pydantic dataclass, unlike the other wires: the payload converter dumps by runtime type, and only a Pydantic
+# dataclass's own schema applies `exclude_if`, which leaves `create_token` out when unset so the input of a call
+# without a token is byte-identical to one recorded before the field existed.
+@pydantic_dataclass(kw_only=True)
 class _WorkspaceCallWire:
     call: WorkspaceCall
     ref: WorkspaceRef | None
     serialized_run_context: Any
+    create_token: Annotated[str | None, Field(exclude_if=lambda token: token is None)] = None
 
 
 class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tuple[_WorkspaceCallWire, Any]]):
@@ -535,13 +547,16 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
         ctx = params.run_context
         serialized_run_context = self._durability.run_context_type.serialize_run_context(ctx)
         return _WorkspaceCallWire(
-            call=params.call, ref=params.ref, serialized_run_context=serialized_run_context
+            call=params.call,
+            ref=params.ref,
+            serialized_run_context=serialized_run_context,
+            create_token=params.create_token,
         ), ctx.deps
 
     def load(self, payload: tuple[_WorkspaceCallWire, Any], *, runtime: object) -> WorkspaceCallParams:
         wire, deps = payload
         ctx = self._durability.deserialize_operation_run_context(wire.serialized_run_context, deps)
-        return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call)
+        return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call, create_token=wire.create_token)
 
 
 class TemporalParameterTransports(ParameterTransports):

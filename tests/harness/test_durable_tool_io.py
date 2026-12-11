@@ -139,7 +139,7 @@ class DBOSEngine:
 class TestDBOS(BuiltInEngineSuite):
     support = engine_table('dbos').support
     recovery = engine_table('dbos').recovery
-    cases = suite_cases(DURABLE_DBOS)
+    cases = suite_cases(DURABLE_DBOS, 'dbos')
     durable_steps = 'dbos'
     model_request_units = ('model.request', 'model.request_stream')
 

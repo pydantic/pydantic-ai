@@ -1,0 +1,64 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepinfra.com/v1/openai/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "105"
+      content-type:
+      - application/json
+      host:
+      - api.deepinfra.com
+    body:
+      type: json
+      content:
+        model: Qwen/Qwen4-Max
+        stream: false
+        messages:
+        - role: user
+          content: Reply with exactly OK.
+  response:
+    status: 200
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        service_tier: default
+        id: chatcmpl-RCv6RFmzGZxTfyQ69lYBUhFu
+        object: chat.completion
+        created: 1796908802
+        model: Qwen/Qwen4-Max
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: OK
+            reasoning_content: The user asks to reply with exactly OK.
+            name: null
+            tool_calls: []
+          finish_reason: stop
+          logprobs: null
+        usage:
+          prompt_tokens: 27
+          total_tokens: 39
+          completion_tokens: 12
+          estimated_cost: 0.00008903100000000001
+          prompt_tokens_details:
+            cached_tokens: 0
+            cache_write_tokens: null
+          completion_tokens_details:
+            reasoning_tokens: 9
+  recorded_at: 2026-12-10T13:20:03.849845+00:00

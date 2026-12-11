@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     OperatorText,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
@@ -138,11 +139,14 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     """What the model sees of each part the calls put in the history, besides the prompt and what each call returned.
 
     `with_content` compares what each capability part says too, for calls whose content doesn't vary between runs.
+    The history is read from the request after the prompt's: a compaction puts its part in a request ahead of the
+    prompt's, which a history sent again stores as one request with it.
     """
     requests = [message for message in messages if isinstance(message, ModelRequest)]
+    prompt = next(i for i, request in enumerate(requests) if any(isinstance(p, UserPromptPart) for p in request.parts))
     return [
         seen_part(part, with_content=with_content)
-        for request in requests[1:]
+        for request in requests[prompt + 1 :]
         for part in request.parts
         if not isinstance(part, CARRIERS)
     ]

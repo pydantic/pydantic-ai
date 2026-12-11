@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -16,6 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
+import anyio
 import pydantic_core
 import pytest
 from griffe import Docstring
@@ -39,6 +41,8 @@ from pydantic_ai import (
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    ConcurrencyLimit,
+    ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
@@ -64,6 +68,7 @@ from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, Includ
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ConcurrencyLimitExceeded,
     EnumDocstringsUnavailableWarning,
     ModelRetry,
     PydanticAIDeprecationWarning,
@@ -75,6 +80,8 @@ from pydantic_ai.messages import (
     DeferredToolResultsEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelMessagesTypeAdapter,
+    ModelRequestPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -94,8 +101,211 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+
+
+@pytest.mark.parametrize(
+    ('execution_mode', 'max_concurrent', 'expected_peak'),
+    [
+        ('parallel', None, 6),
+        ('parallel', 2, 2),
+        ('parallel_ordered_events', 2, 2),
+        ('sequential', 2, 1),
+    ],
+)
+async def test_max_tool_concurrency(
+    execution_mode: Literal['parallel', 'sequential', 'parallel_ordered_events'],
+    max_concurrent: int | None,
+    expected_peak: int,
+) -> None:
+    """The numeric bound caps actual concurrent tool bodies and composes with execution modes.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=max_concurrent)
+
+    @agent.tool_plain
+    async def work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    with agent.parallel_tool_call_execution_mode(execution_mode):
+        await agent.run('run tools')
+
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('shared', [False, True])
+async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
+    """Config values are per-run while explicit limiter instances are shared.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work') for _ in range(3)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    shared_limiter = CountingLimiter(2)
+    agent = Agent(FunctionModel(model), max_tool_concurrency=shared_limiter if shared else 2)
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal active, peak
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        active -= 1
+
+    runs = asyncio.gather(agent.run('first'), agent.run('second'))
+    # Hold every started call until the limits are saturated: with per-run limits both runs run two calls each; with
+    # the shared limiter all six calls have asked it for a slot and two got one, so none can start before release.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with changed:
+            if shared:
+                await changed.wait_for(lambda: attempts == 6 and active == 2)
+            else:
+                await changed.wait_for(lambda: active == 4)
+    release.set()
+    await runs
+
+    assert peak == (2 if shared else 4)
+
+
+@pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
+async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    async def occupy_slot() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    async def finish(value: int) -> int:
+        await occupy_slot()
+        return value
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work'), ToolCallPart('finish', {'value': 1})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy='exhaustive',
+        max_tool_concurrency=max_concurrent,
+    )
+
+    @agent.tool_plain
+    async def work() -> None:
+        await occupy_slot()
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful'])
+async def test_max_tool_concurrency_slot_sources(end_strategy: EndStrategy) -> None:
+    """Output tools take a slot under every end strategy, and a made-up tool name reaches the limiter as `tool:unknown`.
+
+    Not a VCR test: it records what a limiter is asked for, which a recording doesn't exercise.
+    """
+    sources: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            sources.append(source)
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('made_up_tool')])
+        return ModelResponse(parts=[ToolCallPart('finish', {'value': 1})])
+
+    async def finish(value: int) -> int:
+        return value
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy=end_strategy,
+        max_tool_concurrency=RecordingLimiter(1),
+    )
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert sources == ['tool:unknown', 'tool:finish']
+
+
+async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
+
+    Not a VCR test: the queue fills only while running calls hold their slots, which a recording can't arrange.
+    """
+    hold = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=ConcurrencyLimit(2, max_queued=1))
+    started = 0
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal started
+        started += 1
+        await hold.wait()
+
+    with pytest.raises(ConcurrencyLimitExceeded):
+        await agent.run('run tools')
+    # The two running calls hold their slots and the third waits in the queue, so the fourth finds the queue full and
+    # fails the run before any slot frees up.
+    assert started == 2
+
+
+def test_max_tool_concurrency_requires_positive_limit() -> None:
+    """A zero limit is rejected when the agent is built. Not a VCR test: no request is made."""
+    with pytest.raises(UserError, match='max_running must be >= 1'):
+        Agent(TestModel(), max_tool_concurrency=0)
 
 
 def test_tool_no_ctx():
@@ -7035,6 +7245,186 @@ async def test_answered_calls_leave_the_kinds_and_answerers_reach_the_results_ev
     assert [call.tool_call_id for call in result.output.calls] == ['external']
     [results_event] = [event for event in events if isinstance(event, DeferredToolResultsEvent)]
     assert results_event.results.answered_by == {'question': 'alice'}
+
+
+async def test_an_approved_call_that_then_asks_is_attributed_only_by_its_answer() -> None:
+    """An approval's answerer doesn't carry over to a later inline answer of the same call that names nobody."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='call-1')])
+
+    def answer_inline(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        # Declines the first run's approval request, so the run pauses; answers the question the approved call asks.
+        if not any(call.tool_call_id == 'call-1' for call in requests.calls):
+            return None
+        return requests.build_results(calls={'call-1': 'deleted after asking'})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(answer_inline)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise CallDeferred(kind='question')
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': True}, answered_by={'call-1': 'alice'}),
+    )
+
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-1'
+    ]
+    assert part.content == 'deleted after asking'
+    assert part.answered_by is None
+
+
+def answered_by_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose first response calls an approval tool and an external tool; it answers once they return."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete', {}, tool_call_id='approval'),
+                ToolCallPart('look_up', {}, tool_call_id='external'),
+            ]
+        )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = model(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args='{}', tool_call_id=part.tool_call_id)}
+            else:
+                yield 'done'
+
+    agent = Agent(FunctionModel(model, stream_function=stream), output_type=[str, DeferredToolRequests], **kwargs)
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        return 'deleted'
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    return agent
+
+
+def answered_by_of(messages: list[ModelMessage]) -> dict[str, tuple[str, str | None]]:
+    """Each tool return's `(outcome, answered_by)`, keyed by `tool_call_id`."""
+    return {
+        part.tool_call_id: (part.outcome, part.answered_by)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+
+
+async def test_a_resumed_run_records_who_answered_each_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+    assert isinstance(first.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': 'rows'},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', 'alice'), 'external': ('success', 'bob')}
+    )
+
+    streamed: list[ModelRequestPart] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.part async for event in stream if isinstance(event, FunctionToolResultEvent)])
+
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        ),
+        event_stream_handler=record,
+    )
+    assert answered_by_of([ModelRequest(parts=streamed)]).get('approval') == ('success', 'alice')
+    restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+    assert answered_by_of(restored) == answered_by_of(result.all_messages())
+
+
+async def test_a_resumed_run_records_who_denied_or_failed_a_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': ToolDenied('No.')},
+            calls={'external': ToolFailed('Gone.')},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('failed', 'bob')}
+    )
+
+
+async def test_a_resumed_run_records_who_asked_for_a_retry() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': ModelRetry('Again.')},
+            answered_by={'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', None), 'external': ('retried', 'bob')}
+    )
+
+
+async def test_an_in_run_handler_records_who_answered_each_call() -> None:
+    def answer(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(
+            approvals={'approval': False}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        )
+
+    agent = answered_by_agent(capabilities=[HandleDeferredToolCalls(answer)])
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    result = await agent.run('go', event_stream_handler=record)
+
+    assert result.output == 'done'
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('success', None)}
+    )
+    assert answered_by_of([ModelRequest(parts=[e.part for e in events if isinstance(e, FunctionToolResultEvent)])]) == (
+        answered_by_of(result.all_messages())
+    )
 
 
 def test_answerers_for_calls_that_are_not_pending_are_dropped() -> None:

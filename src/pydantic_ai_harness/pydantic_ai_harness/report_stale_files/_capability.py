@@ -18,7 +18,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.file_system import FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._content import bytes_hash
 
@@ -127,7 +126,7 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse durable execution, whose replays and workers don't share this process's records."""
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             raise UserError(
                 '`ReportStaleFiles` cannot run under durable execution: its records of the files the model read are '
                 'in process memory, which a replay or another worker does not have.'
@@ -177,10 +176,13 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
 
     async def _notice(self, workspace: Workspace, changed: list[str], deleted: list[str]) -> StaleFilesPart:
         """A notice naming the files, whose source is the least trusted of their workspace sources."""
-        sources = [await WorkspaceSource.from_workspace(workspace, path) for path in (*changed, *deleted)]
         working_dir = await workspace.working_dir()
         shown_changed = tuple(_shown(path, working_dir, workspace.paths) for path in changed)
         shown_deleted = tuple(_shown(path, working_dir, workspace.paths) for path in deleted)
+        sources = [
+            await WorkspaceSource.from_workspace(workspace, path, label=shown)
+            for path, shown in zip((*changed, *deleted), (*shown_changed, *shown_deleted), strict=True)
+        ]
         return StaleFilesPart(
             content=OperatorText(_render(shown_changed, shown_deleted, self.max_reported_files)),
             source=min(sources, key=lambda source: _AUTHORITY_RANK[source.authority]),
@@ -201,11 +203,17 @@ async def _state(
     now, or its size isn't known or is larger than `budget`.
     """
     try:
+        resolved = await workspace.realpath(path)
+        if resolved != observation.realpath:
+            parent, name = workspace.paths.dirname(path), workspace.paths.basename(path)
+            if resolved != workspace.paths.join(await workspace.realpath(parent), name):
+                return 'dropped', 0
+            # No longer a link: only report `'deleted'` if the entry itself is gone.
+            await workspace.stat(path)
+            return 'dropped', 0
         entry = await workspace.stat(path)
         if entry.is_dir:
             return 'deleted', 0
-        if await workspace.realpath(path) != observation.realpath:
-            return 'dropped', 0
         if entry.size is None or entry.size > budget:
             return 'unknown', 0
         content = await workspace.read_bytes(path)

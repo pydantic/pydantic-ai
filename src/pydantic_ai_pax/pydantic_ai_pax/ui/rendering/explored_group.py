@@ -25,7 +25,7 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
 )
 
 _FILE, _LISTING, _SEARCH = ('file', 'files'), ('listing', 'listings'), ('search', 'searches')
-_NOUNS: dict[str, tuple[str, str]] = {
+GATHERING_NOUNS: dict[str, tuple[str, str]] = {
     'read_file': _FILE,
     'file_info': _FILE,
     'list_directory': _LISTING,
@@ -35,7 +35,7 @@ _NOUNS: dict[str, tuple[str, str]] = {
     'grep': _SEARCH,
 }
 
-GATHERING_TOOLS = frozenset(_NOUNS)
+GATHERING_TOOLS = frozenset(GATHERING_NOUNS)
 """Tools whose consecutive calls share one line: harness `FileSystem`'s `READ_ONLY_TOOL_NAMES`, each with its noun."""
 
 
@@ -51,7 +51,7 @@ def explored_ansi(*, source: str, width: int, colors: ColorSystemName | None, ex
     stream console's colour system; see `render_markdown`.
     """
     calls = [line.partition('\t')[::2] for line in source.splitlines() if line]
-    counts = Counter(_NOUNS[name] for name, _ in calls)
+    counts = Counter(GATHERING_NOUNS[name] for name, _ in calls)
     summary = ', '.join(f'{count} {one if count == 1 else many}' for (one, many), count in counts.items())
     muted, accent = theme.color(theme.MUTED), theme.color(theme.ACCENT)
     output = io.StringIO()

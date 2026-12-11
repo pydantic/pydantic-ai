@@ -21,11 +21,21 @@ pytest.importorskip('absurd_sdk')
 from absurd_sdk import AsyncAbsurd, SuspendTask
 from psycopg import AsyncConnection
 from psycopg.rows import TupleRow
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import CallDeferred, UserError
+from pydantic_ai.messages import (
+    DocumentUrl,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness import AskUser
@@ -255,6 +265,50 @@ async def test_a_replay_gives_each_wait_its_own_event_after_an_earlier_one_timed
     assert result.output == f'{timed_out}, success: deleted b.txt, {timed_out}'
     assert records.asked_about == [['call-a.txt'], ['call-b.txt'], ['call-c.txt']]
     assert records.deleted == ['b.txt']
+
+
+async def test_a_resolved_answer_reaches_the_model_as_it_was_given(absurd: AsyncAbsurd) -> None:
+    """A plain value in the resolution stays data, even with a file record that matches it."""
+    # A tool return as its public dump writes it, with the file record the dump adds for its file.
+    file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
+    plain: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
+    assert plain['content_file_digests']
+    tokens: list[str] = []
+    seen: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
+        seen.append(messages[-1])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+        tokens.append(token)
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='lookups',
+        deps_type=type(None),
+        capabilities=[AbsurdDurability[None](), HandleDeferredToolCalls[None](ask)],
+    )
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    async with running_task_context(absurd) as ctx:
+        with pytest.raises(SuspendTask):
+            await agent.run('look it up')
+    await resolve_external_event(absurd, tokens[0], DeferredToolResults(calls={'call-1': plain}))
+    async with wake_sleeping_task(absurd, ctx.task_id, datetime.now(UTC)):
+        result = await agent.run('look it up')
+
+    assert result.output == 'done'
+    [request] = seen
+    assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+        ('call-1', plain)
+    ]
+    assert not any(isinstance(part, UserPromptPart) for part in request.parts)
 
 
 async def test_an_answer_from_ask_does_not_suspend(absurd: AsyncAbsurd) -> None:

@@ -26,12 +26,14 @@ from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall, skip_unless_installed
-from ..capability_cases import SCENARIO_RUNS, Contract, Scenario
-from ._contracts import CASES, PUBLIC
+from ..capability_cases import SCENARIO_RUNS, Contract, Engine, Scenario
+from ._contracts import CASES, PUBLIC, calls_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
+from .computer_use.display_fakes import ScreenBackend
 
 P = ParamSpec('P')
 T = TypeVar('T')
@@ -78,10 +80,10 @@ class SuiteScenario:
         return list(SCENARIO_RUNS[self.name].build())
 
 
-def suite_cases(contract: Contract) -> dict[str, SuiteCase]:
-    """The public cases `contract` applies to, for the suite to run."""
+def suite_cases(contract: Contract, engine: Engine) -> dict[str, SuiteCase]:
+    """The public cases `contract` applies to, for the suite to run under `engine`."""
     return {
-        name: SuiteCase(name, case.calls.made, case.calls.follow_ups, case.calls.model_profile)
+        name: SuiteCase(name, case.calls.made, case.calls.follow_ups_under(engine), case.calls.model_profile)
         for name, case in CASES.items()
         if name in PUBLIC and contract.applies(name, case) and case.calls is not None
     }
@@ -126,6 +128,10 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
+    # An action on the fake screen is what recovery must not perform again.
+    monkeypatch.setattr(ScreenBackend, 'act', _counted('display.act', ScreenBackend.act))
+    # Each response's spend is accrued to the store once; recovery must not accrue it again.
+    monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 
     original_log_read = InMemoryWorkLogStore.read
 
@@ -186,9 +192,8 @@ class BuiltInEngineSuite(DurableEngineSuite):
         calls = CASES[name].calls if name in CASES else None
         if calls is None:
             return ()
-        marks: list[pytest.MarkDecorator] = []
-        if reason := calls.moves_cache_prefix:
-            marks.append(pytest.mark.moves_cache_prefix(reason=reason))
-        if reason := calls.launches_python:
-            marks.append(pytest.mark.subprocess(reason=reason, conditional=True))
+        marks = calls_marks(calls, runs_calls=True)
+        if self.durable_steps in calls.foreground_under:
+            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+            marks.append(pytest.mark.filterwarnings(r'ignore:.* in the foreground:UserWarning'))
         return marks
