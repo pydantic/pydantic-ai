@@ -24,6 +24,7 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
@@ -40,13 +41,14 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 """How much the agent may do without asking.
 
 - `'full'`: every call runs without asking.
-- `'auto'`: file writes and commands run, except commands matching `Permissions.ask_commands` and changes to
-  `Permissions.protected_paths`.
-- `'read-only'`: every file write and every command asks first.
+- `'auto'`: file writes, commands, and IPython cells run, except commands and cells matching
+  `Permissions.ask_commands` and changes to `Permissions.protected_paths`.
+- `'read-only'`: every file write, command, and IPython cell asks first, and `CodeMode`'s `'read-write'` mounts
+  are read-only.
 """
 
 PermissionAction = Literal['command', 'write']
-"""What a call that asks would do: run a shell command, or write a file."""
+"""What a call that asks would do: run a shell command or an IPython cell, or write a file."""
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write'}
 
@@ -192,7 +194,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`,
     recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
-    `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
+    `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do, and
+    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s
+    `'read-write'` mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
@@ -289,6 +293,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
     def mode_for(self, ctx: RunContext[AgentDepsT]) -> PermissionMode:
         """The permission mode for `ctx`'s run, as it stands now."""
         return self.mode(ctx) if callable(self.mode) else self.mode
+
+    def requires_read_only_mounts(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Downgrade `CodeMode`'s `'read-write'` mounts in `'read-only'` mode, as their writes can't be asked about."""
+        return self.mode_for(ctx) == 'read-only'
 
     async def after_tool_validate(
         self,
@@ -471,16 +479,20 @@ class Permissions(AbstractCapability[AgentDepsT]):
             if mode == 'read-only' and not allowed and isinstance(path, str):
                 return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')
             return None
+        what = 'command'
+        if tool_def.tool_kind == IPYTHON_RUN_CODE_KIND.id and isinstance(code := args.get('code'), str):
+            # A cell can write files and run `!` shell lines, so it asks as a command does.
+            command, what = code, 'IPython cell'
         if command is None:
             return None
         if mode == 'read-only' and not allowed:
-            return _Asked(action='command', subject=command, reason='Read-only mode asks before every command.')
+            return _Asked(action='command', subject=command, reason=f'Read-only mode asks before every {what}.')
         if any(pattern.search(command) for pattern in self._patterns):
             label = 'Auto' if mode == 'auto' else 'Read-only'
             return _Asked(
                 action='command',
                 subject=command,
-                reason=f'{label} mode asks before commands that delete, push, install, or reach the network.',
+                reason=f'{label} mode asks before {what}s that delete, push, install, or reach the network.',
             )
         return None
 

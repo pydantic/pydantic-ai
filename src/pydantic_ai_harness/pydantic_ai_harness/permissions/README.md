@@ -39,11 +39,11 @@ A coding agent's [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/
 
 `Permissions` holds the calls a permission mode asks about and lets the rest run:
 
-| Mode | File writes | Commands |
-|---|---|---|
-| `'full'` (default) | run | run |
-| `'auto'` | run | run, unless they match `ask_commands` |
-| `'read-only'` | ask | ask |
+| Mode | File writes | Commands and IPython cells | `CodeMode` `'read-write'` mounts |
+|---|---|---|---|
+| `'full'` (default) | run | run | writable |
+| `'auto'` | run | run, unless they match `ask_commands` | writable |
+| `'read-only'` | ask | ask | read-only |
 
 A call that asks raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), so it uses the same deferred approval flow as `requires_approval=True`. Without a handler the run ends with the call in its `DeferredToolRequests` output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/) whose handler is `approval_ask` with an approver:
 
@@ -94,6 +94,8 @@ In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overv
 
 - **File writes** are the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run.
 - **Commands** are the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, the argument holding the command, as the `Shell` tools that take a command (`run_command`, `start_command`, and `shell`) do.
+- **IPython cells** are the `run_code` calls of [`IPythonCodeMode`](https://pydantic.dev/docs/ai/harness/ipython-code-mode/), recognized by their tool kind. A cell can write files and run `!` shell lines, so it asks as a command does: `'read-only'` asks before every cell, and `'auto'` before a cell whose code matches `ask_commands`. A rule's `command` and `protected_paths` don't look inside a cell.
+- **[`CodeMode`](https://pydantic.dev/docs/ai/harness/code-mode/) mounts** can't ask before each write, so in `'read-only'` a `'read-write'` mount is read-only for the run's code, as [`PlanMode`](https://pydantic.dev/docs/ai/harness/plan-mode/) makes it, and a write through it fails. `'full'` and `'auto'` leave mounts as configured.
 - **Sub-agents** run only the capabilities that reach them. A delegate does not see a `Permissions` passed to the parent's run, so pass it in [`SubAgents(shared_capabilities=[permissions, handler])`](https://pydantic.dev/docs/ai/harness/subagents/) to check delegates too.
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](https://pydantic.dev/docs/ai/harness/guardrails/), or a [`ToolCallJudge`](https://pydantic.dev/docs/ai/harness/tool-call-judge/).
 
