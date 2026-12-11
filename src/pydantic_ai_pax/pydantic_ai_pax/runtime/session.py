@@ -14,7 +14,7 @@ from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -258,25 +258,30 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
         return await super().before_model_request(ctx, request_context)
 
 
+def _sole_group(capabilities: Sequence[AgentCapability[DepsT]]) -> CombinedCapability[DepsT] | None:
+    """The run's only capability, when it is a `CombinedCapability` subclass that core would flatten under appends (#16708)."""
+    if len(capabilities) != 1:
+        return None
+    sole = capabilities[0]
+    if isinstance(sole, CombinedCapability):
+        group = cast('CombinedCapability[DepsT]', sole)
+        if type(group) is not CombinedCapability and not group.defer_loading:
+            return group
+    return None
+
+
 def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
-    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
-    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
-        return False
-    sole = cast('AbstractCapability[DepsT]', capabilities[0])
-    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
+    return _sole_group(capabilities) is not None
 
 
-def _refuse_override_if_group(base_agent: object, plugins: Sequence[AgentCapability[DepsT]]) -> None:
+def _refuse_override_if_group(base_agent: AbstractAgent[DepsT, Any], plugins: Sequence[AgentCapability[DepsT]]) -> None:
     """Refuse an override turn whose run's only capability is a sole workspace-supplying group.
 
     Evaluated before any turn state is saved. A stock agent binds its plugins into `self.agent`
     and runs with no run-level capabilities, so an override never appends beside the group there.
     """
-    if (
-        isinstance(base_agent, StockAgent)
-        or not _would_flatten_group(plugins)
-        or not _group_supplies(cast('AbstractCapability[DepsT]', plugins[0]))
-    ):
+    group = _sole_group(plugins)
+    if isinstance(base_agent, StockAgent) or group is None or not _group_supplies(group):
         return
     raise UserError(
         "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
@@ -647,13 +652,9 @@ def _merge_settings_over(
     if saved is None:
         return own
 
-    def merged(
-        ctx: RunContext[DepsT],
-        _saved: AgentModelSettings[DepsT] = saved,
-        _own: AgentModelSettings[DepsT] | None = own,
-    ) -> ModelSettings:
-        low = _saved(ctx) if callable(_saved) else _saved
-        high = _own(ctx) if callable(_own) else _own
+    def merged(ctx: RunContext[DepsT]) -> ModelSettings:
+        low = saved(ctx) if callable(saved) else saved
+        high = own(ctx) if callable(own) else own
         return (
             merge_model_settings(
                 ModelSettings(**low) if isinstance(low, dict) else low,
@@ -1824,22 +1825,8 @@ class Session(Generic[DepsT, OutputT]):
         `model_settings` ride over the session's instead of replacing them, so a bare `+EFFORT`
         turn keeps the session model's other saved fields.
         """
-        lookup = turn_model if turn_model is not None else (models[0] if models else None)
-        match (model_settings, override_active, self.saved_model_settings is not None and lookup is not None):
-            case (None, False, _):
-                settings = self.model_settings
-            case (None, True, True):
-                assert self.saved_model_settings is not None and lookup is not None
-                settings = self.saved_model_settings(lookup)
-            case (None, True, False):
-                settings = None
-            case (_, True, True):
-                assert self.saved_model_settings is not None and lookup is not None
-                settings = _merge_settings_over(self.saved_model_settings(lookup), model_settings)
-            case (_, False, _):
-                settings = _merge_settings_over(self.model_settings, model_settings)
-            case _:
-                settings = model_settings
+        base = self._turn_base_settings(models, override_active=override_active, turn_model=turn_model)
+        settings = base if model_settings is None else _merge_settings_over(base, model_settings)
         own = self.agent.model
         names = set(models) or ({own if isinstance(own, str) else own.model_name} if own is not None else set())
         if settings is None or not names:
@@ -1851,6 +1838,17 @@ class Session(Generic[DepsT, OutputT]):
             return settings(ctx) if callable(settings) else settings
 
         return for_own_model
+
+    def _turn_base_settings(
+        self, models: Sequence[str], *, override_active: bool, turn_model: str | None
+    ) -> AgentModelSettings[DepsT] | None:
+        """The saved settings this turn rides on: the target model's own on an override, else the session's."""
+        if not override_active:
+            return self.model_settings
+        lookup = turn_model if turn_model is not None else (models[0] if models else None)
+        if self.saved_model_settings is None or lookup is None:
+            return None
+        return self.saved_model_settings(lookup)
 
     async def _models(self, *, model: str | None = None) -> Sequence[str]:
         """What `model` (default: the selected model) runs on, in order, as `expand_model` lists it."""
@@ -1883,7 +1881,7 @@ class Session(Generic[DepsT, OutputT]):
         run_model = selected
         capabilities = [*self.plugins, *selection]
         if isinstance(self._base_agent, StockAgent):
-            bound_model = self._bind_stock_selection(selection, models, selected)
+            bound_model = self._bind_stock_selection(self._base_agent, selection, models, selected)
             run_model = None if bound_model is not None else run_model
             # Already bound to the stock agent, including delegation and guardrails.
             capabilities = []
@@ -1897,7 +1895,11 @@ class Session(Generic[DepsT, OutputT]):
         ]
 
     def _bind_stock_selection(
-        self, selection: list[AgentCapability[DepsT]], models: Sequence[str], selected: str | None
+        self,
+        stock: StockAgent[DepsT, OutputT],
+        selection: list[AgentCapability[DepsT]],
+        models: Sequence[str],
+        selected: str | None,
     ) -> str | None:
         """Bind the session selection into a stock agent once it changes; return the agent's bound model name."""
         # Pax's default is the agent's own model, so a capability that selects one wins.
@@ -1911,8 +1913,7 @@ class Session(Generic[DepsT, OutputT]):
             or any(new is not old for new, old in zip(self.plugins, self._bound_plugins))
         ):
             instructions = Capability[DepsT](instructions=self._user_instructions)
-            assert isinstance(self._base_agent, StockAgent)
-            self.agent = self._base_agent.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
+            self.agent = stock.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
             self._bound_plugins = tuple(self.plugins)
             self._bound_model = agent_model
             self._bound_selection = bound_selection

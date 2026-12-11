@@ -772,39 +772,33 @@ ValueError.
 `/effort high` saves it for that model; `/effort reset`
 removes the effort override. Custom parameters stay: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. `/effort` and `/fast` run mid-turn and apply to the next request. `$MODEL+EFFORT` or `+EFFORT` overrides that turn only (reference.md, Models and accounts).
+control say so. `/effort` and `/fast` run mid-turn and apply to the active model's next request. `$PROVIDER:MODEL[+EFFORT]` or a bare `+EFFORT` in a prompt applies to that turn only; see [Models and accounts](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-accounts).
 
-`/commit [MESSAGE]` stages and commits every change in the session's directory;
-without MESSAGE the session's model drafts one from the changes. `/push` runs
-`git push -u origin BRANCH`; on the default branch it asks for `/push confirm`.
-`/pr` shows a pull request title and description the model drafts from the
-branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
-and `/pr TITLE` does so with your title instead. The web UI's git chip
-does the same, with a file list and the drafts to edit first. A plugin's own
+`/commit [MESSAGE]` stages and commits every change in the directory;
+without MESSAGE the session's model drafts one. `/push` runs `git push -u origin BRANCH`
+(`/push confirm` on the default branch). `/pr` shows a pull request title and description
+the model drafts; `/pr confirm` pushes and opens exactly that with `gh`,
+`/pr TITLE` with your title. The web UI's git chip does the same, with a file list and the
+drafts to edit first. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
 by them, and Pax says so.
 
 For `openai-codex` models, open `/model settings openai-codex:gpt-6-astra`
-(or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol,
-GPT-6.1 Sol, and GPT-6 Astra, the Codex models that offer
-[Ultrafast](https://developers.openai.com/codex/speed), default to
-**ultrafast**. Choose **fast** for priority processing, or **standard** to turn
-both off. Faster speeds use more ChatGPT credits and depend on your plan. They do
-not lower reasoning effort. Reset restores the model's default. Picking a tier in
-the **Service Tier** row replaces the speed, and a custom `service_tier` body
-parameter takes precedence over both. Older Pax builds see a speed as its nearest
-service tier, `priority` for fast and ultrafast, and a different tier they save picks
-the speed here.
+(or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Sol,
+and GPT-6 Astra default to **ultrafast**, the top speed in
+[Ultrafast](https://developers.openai.com/codex/speed). Choose **fast** for priority
+processing, **standard** to turn both off. Faster speeds use more ChatGPT credits and
+depend on your plan; they do not lower reasoning effort. Reset restores the model's default;
+a tier in the **Service Tier** row replaces the speed, and a custom `service_tier` body
+parameter takes precedence over both. Older Pax builds see a speed as its nearest service
+tier, `priority` for fast and ultrafast, and a different tier they save picks the speed here.
 
-While the active model starts with `openai-codex:`, `/fast` toggles between
-standard and the model's default speed: ultrafast where it is offered, fast
-elsewhere. `/fast on` selects fast, `/fast off` standard, and
-`/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-requests and sessions, without changing reasoning effort or other preferences. It
-is absent from help and Tab completion on other models, and typing it there
-reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
-asks you to remove it first with `/model settings` rather than saving an
-ineffective change.
+While the active model starts with `openai-codex:`, `/fast` toggles between standard
+and the model's default speed: ultrafast where offered, fast elsewhere. `/fast on`
+selects fast, `/fast off` standard, `/fast ultrafast` ultrafast. It saves the active
+model's speed for requests and sessions, without changing reasoning effort or other preferences. It is absent from help and Tab completion on other models;
+typing it there reports an unknown command. A custom `service_tier` parameter makes
+`/fast` ask you to remove it first with `/model settings` rather than saving a no-op.
 
 To extend the built-in picker in a Pax source change, add a source returning
 CatalogModel values in model_catalog.py and merge it in catalog(). Adding a

@@ -2175,12 +2175,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         prepared = await self._prepare_turn(start, session_model=session_model, images=images, automated=automated)
         if isinstance(prepared, TurnEnd):
             return prepared
-        override_model, override_settings, override = prepared
+        override_settings, override = prepared
         if headless:
             return await self._run_headless_turn(
                 start,
                 override,
-                model=override_model,
+                model=override.model,
                 model_settings=override_settings,
                 automated=automated,
                 images=images,
@@ -2188,7 +2188,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return await self._run_interactive_turn(
             start,
             override,
-            model=override_model,
+            model=override.model,
             model_settings=override_settings,
             session_model=session_model,
             images=images,
@@ -2197,7 +2197,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _prepare_turn(
         self, start: TurnStart, *, session_model: str, images: Sequence[BinaryContent], automated: bool
-    ) -> tuple[str | None, ModelSettings | None, PromptOverrides] | TurnEnd:
+    ) -> tuple[ModelSettings | None, PromptOverrides] | TurnEnd:
         """Parse one turn's override words; a `TurnEnd` is already reported as failed or cancelled.
 
         Returns the one-turn model and inline-effort settings for `Session.prompt(model=...,
@@ -2248,30 +2248,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if override.active:
             try:
                 # The turn's target model's saved settings validate now too, before the run starts;
-                # `Session.prompt` looks them up again per request.
+                # `Session.prompt` looks them up again per request, and the inline effort rides over
+                # them as `model_settings`. The session keeps its own model's, so an override turn
+                # leaves between-turn work untouched.
                 from pydantic_ai_pax.models.model_settings import (
                     live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
+                    model_settings_from_json,
                 )
 
                 live_model_overrides(self.context.store, target_model)
             except ValidationError as exc:
                 self._report_invalid_model_settings(target_model, exc)
                 return TurnEnd(text=start.text, outcome='failed', error=exc)
-        if override.active:
-            # `Session.prompt` looks the target model's saved settings up itself; the inline effort
-            # rides over them as `model_settings`. The session keeps its own model's, so an override
-            # turn leaves between-turn work untouched.
-            from pydantic_ai_pax.models.model_settings import (
-                model_settings_from_json,  # Loaded here, not at import time: model_settings is a first-use module.
-            )
-
             extra = override.extra_settings
-            return (
-                override.model,
-                (model_settings_from_json(extra).to_model_settings() if extra is not None else None),
-                override,
-            )
-        return None, None, override
+            return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
+        return None, override
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
