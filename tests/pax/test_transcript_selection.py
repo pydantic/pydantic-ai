@@ -103,6 +103,19 @@ def test_source_span(source: str, selected: str, preceding: str, expected: str |
     assert (None if found is None else source[found[0] : found[1]]) == expected
 
 
+@pytest.mark.parametrize(
+    'source',
+    [
+        'x\n```\nvalue = "[label](target)"\n```\ny target',
+        'x `[label](target)` y target',
+        'x\n~~~\nvalue = "[label](target)"',
+    ],
+)
+def test_link_syntax_inside_code_hides_nothing(source: str) -> None:
+    first = source.index('target')
+    assert source_span(source, selected='target', preceding='') == (first, first + len('target'))
+
+
 def test_source_span_tells_repeats_apart() -> None:
     assert source_span('go on, then go on', selected='go on', preceding='go on, then') == (12, 17)
 
@@ -341,6 +354,7 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
         asked.append('asked')
         return []
 
+    Selections.hosts.clear()
     for plugins in ([], [PluginSettings(id='selections', factory=f'{__name__}:Selections')]):
         shell = create_shell(
             Agent(TestModel()),
@@ -355,6 +369,7 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
             headless=True,
         )
         await shell.loader.load_all()
+        assert all(host.transcript_blocks() == () for host in Selections.hosts), 'a headless shell shows no transcript'
         shell.select(spans)
         await shell.loader.close('exit')
         assert asked == (['asked'] if plugins else [])

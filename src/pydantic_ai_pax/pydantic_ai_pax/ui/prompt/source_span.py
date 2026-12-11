@@ -1,9 +1,11 @@
 """Find the Markdown source behind words selected in its rendering."""
 
 import re
+from bisect import bisect_right
 from collections.abc import Sequence
 
 _WORD = re.compile(r'\w+')
+_INLINE_CODE = re.compile(r'`[^`\n]+`')
 
 
 def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
@@ -17,15 +19,47 @@ def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
     return text
 
 
-def _visible_words(source: str) -> list[re.Match[str]]:
-    """The words of `source` the rendering shows: those outside a link's destination, `](...)`, or label, `][...]`."""
+def _code_ranges(source: str) -> list[range]:
+    """Where `source` holds fenced code or inline code, which the rendering shows as written, in order."""
+    ranges: list[range] = []
+    fence: int | None = None
+    offset = 0
+    for line in source.splitlines(keepends=True):
+        if line.lstrip().startswith(('```', '~~~')):
+            if fence is None:
+                fence = offset
+            else:
+                ranges.append(range(fence, offset + len(line)))
+                fence = None
+        elif fence is None:
+            ranges.extend(range(offset + code.start(), offset + code.end()) for code in _INLINE_CODE.finditer(line))
+        offset += len(line)
+    if fence is not None:
+        ranges.append(range(fence, len(source)))
+    return ranges
+
+
+def _hidden_ranges(source: str) -> list[range]:
+    """Where `source` holds a link's destination, `](...)`, or label, `][...]`, outside code, in order."""
+    code = _code_ranges(source)
+    starts = [found.start for found in code]
     hidden: list[range] = []
     for opener, closer in (('](', ')'), ('][', ']')):
         at = source.find(opener)
         while at != -1 and (close := source.find(closer, at + 2)) != -1:
-            hidden.append(range(at + 2, close))
+            within = bisect_right(starts, at) - 1
+            if within < 0 or at >= code[within].stop:
+                hidden.append(range(at + 2, close))
             at = source.find(opener, close)
-    hidden.sort(key=lambda found: found.start)
+    return sorted(hidden, key=lambda found: found.start)
+
+
+def _visible_words(source: str) -> list[re.Match[str]]:
+    """The words of `source` the rendering shows: those outside a link's destination or label.
+
+    Link syntax inside code is shown as written, so it hides nothing.
+    """
+    hidden = _hidden_ranges(source)
     words: list[re.Match[str]] = []
     pending = iter(hidden)
     current = next(pending, None)
