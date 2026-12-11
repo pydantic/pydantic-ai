@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 HELP = (
     '!COMMAND: Run COMMAND with the system shell (/bin/sh, or cmd.exe on Windows); save command and output for the next prompt.'
-    ' In a /sandbox conversation it runs in the sandbox.'
+    ' In a /workspace conversation it runs in the sandbox.'
     ' On this machine, a full-screen program such as `!vim` gets the terminal, and only its exit status is saved\n'
     '!!COMMAND: Give COMMAND the terminal from the start, for prompts and REPLs; save only its exit status.'
     ' Only on this machine, not in a sandbox'

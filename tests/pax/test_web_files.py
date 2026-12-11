@@ -140,3 +140,7 @@ async def test_list_paths_ignores_core_fsmonitor(tmp_path: Path, isolated_git_co
 
     assert await list_paths(repo) == ('README.md',)
     assert not marker.exists(), f'list_paths triggered core.fsmonitor: {marker.read_text()}'
+
+
+def test_best_ranks_a_path_holding_the_query_across_a_folder() -> None:
+    assert best(('src/reader.py', 'unrelated.py'), 'c/rea') == ['src/reader.py']

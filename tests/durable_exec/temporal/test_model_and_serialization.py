@@ -53,7 +53,7 @@ from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
-from pydantic_ai._run_context import with_tool_name_layer
+from pydantic_ai._run_context import get_current_run_context, with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -1247,6 +1247,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
         '_run_held_toolsets',
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
+        '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
@@ -2832,6 +2833,36 @@ async def test_temporal_model_cancel_suspended_response_accepts_legacy_payload()
 
     infer.assert_called_once_with('runtime-provider:model')
     assert cancelled == [response]
+
+
+async def test_temporal_model_cancel_suspended_response_installs_the_current_run_context() -> None:
+    """The `TemporalAgent` cancel activity makes the rebuilt run context current, and none for a payload without one."""
+    seen: list[str | None] = []
+
+    class ContextRecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            ctx = get_current_run_context()
+            seen.append(None if ctx is None else ctx.run_id)
+
+    temporal_model = TemporalModel(
+        ContextRecordingModel(),
+        activity_name_prefix='test__cancel_run_context',
+        activity_config=BASE_ACTIVITY_CONFIG,
+        deps_type=type(None),
+    )
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='the-run')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['the-run', None]
+    assert get_current_run_context() is None
 
 
 # Module-level so the `@workflow.defn` below can bind to it (mirrors `simple_temporal_agent`). The
@@ -4540,24 +4571,30 @@ def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
 
 
 def test_payload_converter_decodes_journal_entries_written_before_records():
-    """A tool-call result an earlier worker journaled has no file record, and still decodes with every file.
+    """A tool-call result an earlier worker journaled has no file record, and decodes like other such history.
 
-    The application's own worker wrote it, so a workflow in flight across an upgrade keeps its tool results.
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    uploaded file comes back as the mapping it was journaled as.
     """
     files: list[DocumentUrl | ImageUrl | UploadedFile] = [
         UploadedFile('file-1', 'openai'),
         DocumentUrl('s3://bucket/report.pdf'),
         ImageUrl('https://example.com/chart.png', force_download=True),
     ]
-    result = _ToolReturn(result=files)
-    journaled = TypeAdapter[Any](CallToolResult).dump_python(result, mode='json')
+    journaled = TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json')
     del journaled['content_file_digests']
     payload = temporalio.api.common.v1.Payload(
         metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
     )
 
     converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
-    assert converter.from_payload(payload, cast(type, CallToolResult)) == result
+    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
+    assert loaded == [
+        journaled['result'][0],
+        journaled['result'][1],
+        ImageUrl('https://example.com/chart.png', identifier=files[2].identifier),
+    ]
+    assert loaded[2].force_download is False
 
 
 def test_payload_converter_leaves_out_what_a_compaction_replaced():

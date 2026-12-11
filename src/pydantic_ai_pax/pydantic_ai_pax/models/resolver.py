@@ -10,7 +10,9 @@ from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
 from pydantic_ai_pax.plugins import (
     ModelProvider,
@@ -66,8 +68,8 @@ class ModelResolver:
     """Sign-ins registered by loaded plugins, read per `/login` like `plugins`."""
     store: SettingsStore | None = None
     """Where a plugin sign-in saves its models."""
-    pool_accounts: Callable[[], bool] = lambda: False
-    """The `accounts.pool` setting, read per resolution so `/set` applies to the next run."""
+    settings: Callable[[], Settings] = Settings
+    """The session's settings, such as `accounts.pool`, read per resolution so `/set` applies to the next run."""
     select_default: Callable[[str], bool] = lambda model: False
     """Select a model a sign-in prefers when the session has none chosen; whether it did."""
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
@@ -104,6 +106,7 @@ class ModelResolver:
             self.store,
             sign_in=lambda target, dialogs: self.login([target], dialogs),
             plugins=self.logins,
+            listed=self.settings().accounts,
             # Read when an account signs out, on the loop: the menu itself is built in a worker thread.
             forget=lambda account: self.codex_auth().forget(account),
         )
@@ -141,19 +144,25 @@ class ModelResolver:
         return [member.pinned(ref.name) for member in members] if members else [name]
 
     def _chain(self, chain: str) -> list[str]:
-        """The models of a saved chain, in order."""
-        models = self.store.chains().get(chain) if self.store is not None else None
-        if not models:
+        """The models of a saved or configured chain, in order."""
+        from pydantic_ai_pax.models.chains import chains
+
+        if not (models := chains(self.store, self.settings()).get(chain)):
             raise UserError(f'No chain named {chain}. Create one with /model chains.')
         return models
 
     async def _accounts(self, ref: ModelRef) -> 'list[Account]':
-        """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account."""
-        if ref.profile == ALL:
+        """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account.
+
+        A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
+        """
+        settings = self.settings()
+        listed = any(item.provider == ref.provider for item in settings.accounts)
+        if ref.profile == ALL or (ref.profile is None and listed and settings.pool_accounts):
             if not (members := await self._pool(ref.provider)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
             return members
-        if ref.profile is None and ref.provider and self.pool_accounts():
+        if ref.profile is None and ref.provider and settings.pool_accounts:
             members = await self._pool(ref.provider)
             return members if len(members) > 1 else []
         return []
@@ -188,7 +197,7 @@ class ModelResolver:
 
                 limit_retry_after(model=model)
             return model
-        if ref.profile is not None or built:
+        if ref.profile is not None or built or ref.provider in hosted.ENDPOINTS:
             from pydantic_ai_pax.models import key_profiles
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
@@ -224,8 +233,8 @@ class ModelResolver:
         """The provider's signed-in accounts, in `/accounts` order; none without a settings store."""
         from pydantic_ai_pax.models.accounts import pool
 
-        store = self.store
-        return await to_thread.run_sync(lambda: pool(store, provider), abandon_on_cancel=True) if store else []
+        store, listed = self.store, self.settings().accounts
+        return await to_thread.run_sync(lambda: pool(store, provider, listed), abandon_on_cancel=True) if store else []
 
     async def accounts(self, args: list[str]) -> str:
         """`/accounts`: list, add, rename, reorder, and sign out of accounts."""
@@ -242,5 +251,6 @@ class ModelResolver:
             login=self.login,
             plugins=self.logins,
             forget=auth.forget,
+            listed=self.settings().accounts,
             usage=lambda item: usage_fetcher(item, codex=auth.account_provider, plugins=self.logins()),
         )
