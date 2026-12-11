@@ -100,7 +100,7 @@ OpenAI with [`openai_prune_tool_items`](openai.md#pruning-tool-items) set, a `pr
 deletion of answered tool rounds from the server conversation, with the pruned call ids in its `tool_call_ids`
 attribute.
 
-A session has no run span to carry a denied tool call, so it records the
+A session doesn't attach the run context that denial recording checks, so it records the
 [`pydantic_ai.approval.decision` event](../logfire.md#approval-decisions) for approvals only.
 
 You may see runs of `model turn complete (interrupted)` spans with no `chat` span between them.

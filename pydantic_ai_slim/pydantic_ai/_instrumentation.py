@@ -1640,7 +1640,7 @@ def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> 
     that a decision was obtained for the call and what it was. Only the decision is
     recorded, never who made it: `DeferredToolResults.answered_by` is not read.
 
-    Nothing is recorded unless that span is the run's own. The run must be traced (its
+    Nothing is recorded unless the current context belongs to the run. The run must be traced (its
     tracer is not a `NoOpTracer`) and the baggage `Instrumentation.wrap_run` attaches for
     the run's context must name this run, so an uninstrumented run never writes the event onto an
     enclosing span, such as a host application's, and a span that cannot be attributed

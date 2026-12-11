@@ -2210,7 +2210,7 @@ async def test_stalled_utterances_get_a_chat_span_each() -> None:
 
 @pytest.mark.parametrize('approved', [True, False])
 async def test_session_records_approval_decisions_for_approvals_only(approved: bool) -> None:
-    """A session has no run span to carry a denied call, so only an approval is recorded, on its tool span.
+    """A session doesn't attach the run baggage the denial recorder checks, so only an approval is recorded.
 
     Not a VCR test: the event depends on no provider behavior.
     """

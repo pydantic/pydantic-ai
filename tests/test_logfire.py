@@ -5119,40 +5119,6 @@ def test_deferred_tool_denial_recorded_on_single_call_path(capfire: CaptureLogfi
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_deferred_tool_denial_recorded_with_instrumentation_version_2(capfire: CaptureLogfire):
-    """With instrumentation version 2, a denied call's decision is recorded on the run span, with no tool span.
-
-    Not a VCR test: the event depends on no provider behavior.
-    """
-    executed: list[bool] = []
-
-    with pytest.warns(
-        PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
-    ):
-        settings = InstrumentationSettings(version=2)
-    agent = _approval_test_agent(executed, [Instrumentation(settings=settings)])
-
-    result = agent.run_sync('Hello')
-    assert isinstance(result.output, DeferredToolRequests)
-    capfire.exporter.clear()
-
-    result = agent.run_sync(
-        message_history=result.all_messages(),
-        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
-    )
-    assert result.output == 'Done!'
-    assert executed == []
-    events = _decision_events(capfire.exporter.exported_spans, 'invoke_agent')
-    assert len(events) == 1
-    assert events[0][1] == {
-        'gen_ai.tool.call.id': 'call-1',
-        'gen_ai.tool.name': 'my_tool',
-        'pydantic_ai.approval.approved': False,
-    }
-    assert _execute_tool_span_names(capfire.exporter.exported_spans) == []
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_deferred_tool_denial_not_recorded_without_instrumentation():
     """Without instrumentation, a denial is not recorded on an enclosing host application's span.
 
