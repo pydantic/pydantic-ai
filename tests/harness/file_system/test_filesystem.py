@@ -3671,10 +3671,10 @@ def _contains(outer: str, inner: str, platform: str) -> bool:
 def test_combined_roots_resolve_alike_on_posix_and_windows_or_are_refused(
     first: str | None, second: str | None, platform: str
 ) -> None:
-    """Every pair of roots either refuses to combine, or combines to the innermost on both platforms, every wider root
-    still protecting its own `**/.git`.
+    """Every pair of roots either refuses to combine, or combines to the innermost root on both platforms.
 
     Three reviews each found one more spelling the two platforms read apart; this table is where a fourth would fail.
+    `test_combined_roots_keep_every_roots_git_protection` checks that each root's protection survives.
     """
     try:
         merged = _combined_file_system(FileSystem(root_dir=first), FileSystem(root_dir=second))
@@ -3687,12 +3687,47 @@ def test_combined_roots_resolve_alike_on_posix_and_windows_or_are_refused(
     # Roots that both contain the working directory are nested, so the innermost is the longest.
     assert _resolved_as(merged.root_dir, platform) == max(roots, key=len)
     assert '**/.git' in merged.read_only_patterns
-    protected = {_resolved_as(merged.root_dir, platform)} | {
-        _resolved_as(root, platform)
-        for root, patterns in merged._also_within  # pyright: ignore[reportPrivateUsage]
-        if '**/.git' in patterns.read_only
-    }
-    assert set(roots) <= protected
+
+
+@pytest.mark.parametrize('second', _ROOT_SPELLINGS)
+@pytest.mark.parametrize('first', _ROOT_SPELLINGS)
+async def test_combined_roots_keep_every_roots_git_protection(
+    first: str | None, second: str | None, tmp_path: Path
+) -> None:
+    """For each pair that combines, a write inside a `.git` directory right under either root is refused.
+
+    The working directory is put inside that `.git`, so the write is within every root and only the protection that
+    root's `**/.git` gives refuses it. A root above the temporary directory, like `/`, can't be given a `.git` there, so
+    only the roots the table spells relative to the working directory are checked. Windows spellings are checked on a
+    Windows workspace in `tests/harness/coder/test_windows.py`.
+    """
+    try:
+        _combined_file_system(FileSystem(root_dir=first), FileSystem(root_dir=second))
+    except UserError:
+        return
+    cwd = _resolved_as(None, 'posix')
+    roots = [_resolved_as(root, 'posix') for root in (first, second)]
+    if not all(_contains(root, cwd, 'posix') for root in roots):
+        return
+    levels = cwd.strip('/').split('/')
+    for root in roots:
+        depth = len(root.strip('/').split('/')) if root != '/' else 0
+        if depth == 0:
+            continue
+        # The directory right under `root` on the way to the working directory is the `.git`, or, when `root` is the
+        # working directory, one inside it.
+        parts = [*levels[:depth], '.git', *levels[depth + 1 :]] if depth < len(levels) else [*levels]
+        working_dir = tmp_path / root.replace('/', '_') / Path(*parts)
+        path = 'probe.txt' if depth < len(levels) else '.git/probe.txt'
+        (working_dir / path).parent.mkdir(parents=True, exist_ok=True)
+        result = await call_tool(
+            [FileSystem[None](root_dir=first), FileSystem[None](root_dir=second)],
+            'write_file',
+            {'path': path, 'content': 'x'},
+            workspace=LocalWorkspaceBackend(working_dir),
+        )
+        assert 'is protected' in result, (root, result)
+        assert not (working_dir / path).exists()
 
 
 @dataclass
