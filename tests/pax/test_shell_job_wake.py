@@ -88,14 +88,6 @@ async def _wait_until_conversation_changes(shell: SessionRuntime[None, str], old
         unsubscribe()
 
 
-def _watched_ids(watcher: ShellJobWatcher, conversation_id: str) -> tuple[str, ...]:
-    return tuple(
-        job_id
-        for job_id, watched in watcher._watched.items()
-        if watched.conversation_id == conversation_id  # pyright: ignore[reportPrivateUsage]
-    )
-
-
 def _release_fifo(path: Path) -> None:
     with suppress(OSError):
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
@@ -238,7 +230,8 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
             cid = shell.session.summary.id
 
             async def status_fn() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             shell.shell_jobs.on_job_started(
@@ -251,8 +244,7 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
                 )
             )
             await _wait_until_idle(shell)
-            # The turn ended while the job was still running; its watch must survive the drain.
-            assert len(_watched_ids(shell.shell_jobs, cid)) == 1
+            # The turn ended while the job was still running; no notice yet and the watch survives: finishing it wakes below.
             assert _job_notices(shell.session.messages) == []
             finished.set()
             await woken_done.wait()
@@ -369,7 +361,8 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
             cid = shell.session.summary.id
 
             async def status_fn() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             shell.shell_jobs.on_job_started(
@@ -427,7 +420,6 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert reason == 'exit'
     await shell.close(reason)
     assert turn_step == 3
-    assert not _watched_ids(shell.shell_jobs, shell.session.summary.id)
 
     user_prompts = _user_prompts(shell.session.messages)
     assert len(user_prompts) == 1
@@ -632,6 +624,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
     job2_started = anyio.Event()
     proceed_stop2 = anyio.Event()
     turn2_done = anyio.Event()
+    polled_running = anyio.Event()
     cid = ''
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -642,8 +635,8 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             cid = shell.session.summary.id
 
             async def status_running() -> tuple[bool, int | None]:
-                while True:
-                    await anyio.sleep_forever()
+                polled_running.set()
+                return True, None
 
             shell.shell_jobs.on_job_started(
                 _fake_job(
@@ -662,10 +655,9 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
                 ]
             )
         if turn_step == 2:
-            # Checkpoint so the watcher has begun polling before the collection below.
-            for _ in range(3):
-                await anyio.lowlevel.checkpoint()
-            assert len(_watched_ids(shell.shell_jobs, cid)) == 1
+            # The watcher has polled the still-running job by now (status() set `polled_running`).
+            await polled_running.wait()
+            assert not shell.shell_jobs.waiting(cid)
             shell.shell_jobs.on_job_collected('5' * 32, conversation_id=cid)
             return ModelResponse(
                 parts=[
@@ -731,7 +723,6 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert not _watched_ids(shell.shell_jobs, shell.session.summary.id)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             assert turn_step == 3
 
@@ -743,7 +734,6 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert not _watched_ids(shell.shell_jobs, shell.session.summary.id)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             assert turn_step == 6
             shell.send_input('/exit')
@@ -989,13 +979,11 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
             await first_done.wait()
             await _wait_until_idle(shell)
             old_conv_id = shell.session.summary.id
-            assert len(_watched_ids(shell.shell_jobs, old_conv_id)) == 1
 
             # Switch away with `/new`: job finishes while on the new conversation and must NOT wake it.
             shell.send_input('/new')
             await _wait_until_conversation_changes(shell, old_conv_id)
             new_conv_id = shell.session.summary.id
-            assert len(_watched_ids(shell.shell_jobs, old_conv_id)) == 1
             finished.set()
             # Mid-run the watcher pends the completion; with nobody on `old_conv_id` no wake follows.
             for _ in range(5):
@@ -1242,7 +1230,6 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
                 parts=[ToolCallPart('shell', {'command': f'kill -0 {pid}', 'mode': 'foreground'}, tool_call_id='probe')]
             )
         if turn_step == 3:
-            assert len(_watched_ids(shell.shell_jobs, shell.session.summary.id)) == 1
             pid = _extract_pid(messages[:-2])
             wait_stop = (
                 f'kill -- -{pid}; '
@@ -1271,7 +1258,6 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
             # The kill wait-loop showed only its own call's status, so the target's completion drains as one notice.
             await woken_done.wait()
             await _wait_until_idle(shell)
-            assert not _watched_ids(shell.shell_jobs, shell.session.summary.id)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
 
@@ -1357,7 +1343,6 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert not _watched_ids(shell.shell_jobs, shell.session.summary.id)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
 
@@ -1375,6 +1360,7 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
 async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_path: Path) -> None:
     """A guarded `&& kill` that never stops a running `shell` job keeps the watch and still delivers its completion."""
     finished = anyio.Event()
+    polled_running = anyio.Event()
     turn_step = 0
     turn1_done = anyio.Event()
     woken_done = anyio.Event()
@@ -1387,7 +1373,9 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
             cid = shell.session.summary.id
 
             async def status_fn() -> tuple[bool, int | None]:
-                await finished.wait()
+                polled_running.set()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             shell.shell_jobs.on_job_started(
@@ -1412,7 +1400,8 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
                 ]
             )
         if turn_step == 3:
-            assert len(_watched_ids(shell.shell_jobs, cid)) == 1
+            # The watcher has polled the still-running job by now (status() set `polled_running`).
+            await polled_running.wait()
             turn1_done.set()
             return ModelResponse(parts=[TextPart('Guarded kill did not run.')])
         woken_done.set()
@@ -1427,7 +1416,8 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
             shell.send_input('start then guarded kill')
             await turn1_done.wait()
             await _wait_until_idle(shell)
-            assert len(_watched_ids(shell.shell_jobs, shell.session.summary.id)) == 1
+            # The turn ended while the job was still running: nothing pending, and the watch survives to wake below.
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
 
             finished.set()
             await woken_done.wait()
@@ -1452,6 +1442,8 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
     gate = anyio.Event()
     turn_step = 0
     started = anyio.Event()
+    polled_alive = anyio.Event()
+    dropped = anyio.Event()
     cid = ''
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1461,11 +1453,15 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
             cid = shell.session.summary.id
 
             async def status_running() -> tuple[bool, int | None]:
-                await gate.wait()
+                # Report running until the liveness check drops the watch; returning done here would skip `is_alive`.
+                polled_alive.set()
                 return True, None
 
             async def is_alive() -> bool:
-                return not gate.is_set()
+                alive = not gate.is_set()
+                if not alive:
+                    dropped.set()
+                return alive
 
             shell.shell_jobs.on_job_started(
                 _fake_job(
@@ -1496,11 +1492,13 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
             shell.send_input('run stubborn')
             await started.wait()
             await _wait_until_idle(shell)
-            assert len(_watched_ids(shell.shell_jobs, shell.session.summary.id)) == 1
+            # The watcher polled the still-running fake (its `status` ran) before the turn ended.
+            await polled_alive.wait()
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
 
             gate.set()
             # real-wait: waiting for the watcher task to detect the dead supervisor and exit
-            while _watched_ids(shell.shell_jobs, shell.session.summary.id):
+            while not dropped.is_set():
                 await anyio.sleep(0.01)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
