@@ -12,7 +12,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import ParamSpec, cast
+from typing import ParamSpec
 
 import anyio
 import httpx
@@ -36,7 +36,6 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
-    ModelRequestPart,
     ModelResponse,
     NativeToolCallPart,
     TextPart,
@@ -529,44 +528,49 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
 
 
 async def test_write_diff_empty_and_unbound_branches(tmp_path: Path) -> None:
-    """Empty stamp, unbound store, and pruning absent calls all no-op safely."""
-    parts: list[ModelRequestPart] = [
-        cast(ModelRequestPart, ToolCallPart(tool_name='write_file', args={'path': 'a.py'}, tool_call_id='c1')),
-        cast(
-            ModelRequestPart,
-            ToolReturnPart(tool_name='write_file', content='ok', tool_call_id='c1', metadata={}),
-        ),
-    ]
-    msgs: list[ModelMessage] = [ModelRequest(parts=parts)]
-    assert stamped_history(msgs, {}) == msgs
-    assert unstamped_history(msgs) == unstamped_history(msgs)
+    """An unbound recorder stamps nothing, prunes absent calls, and loads empty."""
+    (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
+
+    async def probe(msgs: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in msgs for part in message.parts):
+            yield 'done'
+        else:
+            yield DeltaToolCalls(
+                {
+                    0: DeltaToolCall(
+                        name='write_file',
+                        json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}),
+                        tool_call_id='w1',
+                    )
+                }
+            )
+
     bare = WriteDiffs()
-    bare.commit(list(msgs))  # no announced writes: returns immediately
-    assert bare.load_store() == {}
+    agent = Agent(
+        FunctionModel(stream_function=probe),
+        deps_type=type(None),
+        capabilities=[FileSystem(root_dir=tmp_path), bare],
+    )
+    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    assert (tmp_path / 'a.py').read_text(encoding='utf-8') == 'z\n'
+    bare.commit(list(result.all_messages()))
+    assert 'w1' in bare.committed_entries()
+    bare.commit([])  # empty present set prunes every announced (uncommitted) call
+    assert bare.committed_entries() == {'w1': ('a.py', '--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-b\n+z', False)}
+    assert bare.load_store() == bare.committed_entries()
     bare.sync_store()  # unbound: no-op
-    bare.stamp(list(msgs))  # no committed entries: returns immediately
-    bare.unstamp(list(msgs))
-    assert bare.committed_entries() == {}
-    bare.seed_committed({'c1': ('a.py', 'diff', False)})
-    stamped = stamped_history(list(msgs), bare.committed_entries())
-    stamped_request = stamped[0]
-    assert isinstance(stamped_request, ModelRequest)
-    part = stamped_request.parts[1]
-    assert isinstance(part, ToolReturnPart)
+    bare.stamp(list(result.all_messages()))
+    bare.unstamp(list(result.all_messages()))
+    assert stamped_history(list(result.all_messages()), {}) == list(result.all_messages())
+    assert unstamped_history(list(result.all_messages())) == unstamped_history(list(result.all_messages()))
+    bare.seed_committed({'w1': ('a.py', 'diff', False)})
+    stamped = stamped_history(list(result.all_messages()), bare.committed_entries())
+    part = next(part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart))
     metadata = part.metadata
     assert isinstance(metadata, dict) and WRITE_DIFF in metadata
     bare.unstamp(stamped)
     metadata_after = part.metadata
     assert metadata_after is None or WRITE_DIFF not in metadata_after
-    # pruning a missing announced call against an empty history still drops it
-    event = FileChangeRequestedEvent(
-        path='gone.py', root_dir=str(tmp_path), operation='write', diff='x', truncated=False, tool_call_id='gone'
-    )
-    ctx: RunContext[None] = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    await bare.on_event(ctx, event=event)
-    bare.commit([])
-    assert bare.committed_entries() == {'c1': ('a.py', 'diff', False)}
-    assert 'gone' not in bare.committed_entries()
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:

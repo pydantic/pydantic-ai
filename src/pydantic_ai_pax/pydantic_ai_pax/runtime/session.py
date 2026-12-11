@@ -106,7 +106,13 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     registered_local_workspaces,
     works_in,
 )
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, unstamped_history
+from pydantic_ai_pax.runtime.write_diffs import (
+    WRITE_DIFF,
+    SqliteWriteDiffs,
+    WriteDiffs,
+    unstamp_history,
+    unstamped_history,
+)
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -1605,8 +1611,8 @@ class Session(Generic[DepsT, OutputT]):
         Returns the adopted list; `clean` overrides it when a saved copy was unstamped separately.
         """
         adopted = list(messages) if clean is None else clean
-        unstamped = unstamped_history(adopted)
-        adopted[:] = unstamped
+        if clean is None:
+            unstamp_history(adopted)
         return adopted
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -1633,7 +1639,9 @@ class Session(Generic[DepsT, OutputT]):
             summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
             self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=clean)
             self._unsaved_turn = False
-        self._messages = self._adopt_history(messages, clean=list(messages))
+        adopted = list(messages)
+        unstamp_history(adopted)
+        self._messages = adopted
         if self.write_diffs is not None:
             present = {
                 part.tool_call_id

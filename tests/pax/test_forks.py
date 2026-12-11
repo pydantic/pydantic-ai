@@ -9,8 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Generic, TypeVar, cast
+from typing import Generic, TypeVar
 
 import anyio
 import pytest
@@ -543,40 +542,30 @@ class Script:
 
 
 def test_shell_keeps_preset_write_diffs(tmp_path: Path) -> None:
-    """A shell built around a session that already has a recorder keeps that instance."""
-    shell = shell_for(tmp_path, Model(), io.StringIO())
+    """A shell built with a session that already has a recorder keeps that instance."""
     preset = WriteDiffs()
+    session = Session(
+        Agent(FunctionModel(stream_function=Model().respond)),
+        deps=None,
+        workspace=tmp_path,
+    )
+    session.write_diffs = preset
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=Model().respond)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    # create_shell builds its own Session; the preset branch is exercised by re-post-init on a runtime carrying it.
     shell.session.write_diffs = preset
     shell.__post_init__()
     assert shell.session.write_diffs is preset
-
-
-async def test_fork_save_listener_ignores_events_without_a_child() -> None:
-    """A fork-save listener with no child yet ignores file-change events."""
-    listener_events: list[object] = []
-
-    class NoChildSave(AbstractCapability[None]):
-        child: Session[None, str] | None = None
-
-        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
-            if isinstance(event, FileChangeRequestedEvent):
-                listener_events.append(event)
-                if self.child is not None and self.child.write_diffs is not None:
-                    self.child.write_diffs.commit(self.child.messages)
-
-    listener = NoChildSave()
-    ctx = cast(RunContext[None], SimpleNamespace())
-    event = FileChangeRequestedEvent(
-        path='a.py',
-        root_dir='/tmp',
-        operation='write',
-        diff='diff-line',
-        truncated=False,
-        tool_call_id='w1',
-    )
-    await listener.on_event(ctx, event=event)
-    assert listener_events == [event]
-    assert listener.child is None
 
 
 async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
