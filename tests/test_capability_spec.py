@@ -240,6 +240,7 @@ def test_instrumentation_spec_covers_every_serializable_setting() -> None:
         Instrumentation.from_spec(include_model_request_parameters=False).settings.include_model_request_parameters
         is False
     )
+    assert Instrumentation.from_spec(span_metadata_keys=['tenant']).settings.span_metadata_keys == ('tenant',)
 
 
 def test_instrumentation_spec_will_not_name_the_capability() -> None:
@@ -1689,6 +1690,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -1727,7 +1729,17 @@ def test_model_json_schema_with_capabilities():
                         'size': {
                             'anyOf': [
                                 {
-                                    'enum': ['auto', '1024x1024', '1024x1536', '1536x1024', '512', '1K', '2K', '4K'],
+                                    'enum': [
+                                        'auto',
+                                        '1024x1024',
+                                        '1024x1536',
+                                        '1536x1024',
+                                        '512',
+                                        '1K',
+                                        '2K',
+                                        '4K',
+                                        '8K',
+                                    ],
                                     'type': 'string',
                                 },
                                 {'type': 'null'},
@@ -1900,6 +1912,8 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google-cloud:gemini-4-carbon',
                         'gateway/google-cloud:gemini-4-hydrogen',
                         'gateway/google-cloud:gemini-4-neon',
+                        'gateway/google-cloud:gemini-nano-banana-2.1',
+                        'gateway/google-cloud:gemini-nano-banana-3',
                         'gateway/google:gemini-3-pro-image',
                         'gateway/google:gemini-3.1-flash-image',
                         'gateway/google:gemini-3.1-flash-lite',
@@ -1911,6 +1925,8 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google:gemini-4-carbon',
                         'gateway/google:gemini-4-hydrogen',
                         'gateway/google:gemini-4-neon',
+                        'gateway/google:gemini-nano-banana-2.1',
+                        'gateway/google:gemini-nano-banana-3',
                         'gateway/groq:openai/gpt-oss-120b',
                         'gateway/groq:openai/gpt-oss-20b',
                         'gateway/groq:qwen/qwen3.8-27b',
@@ -1934,6 +1950,8 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-4-carbon',
                         'google-cloud:gemini-4-hydrogen',
                         'google-cloud:gemini-4-neon',
+                        'google-cloud:gemini-nano-banana-2.1',
+                        'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
@@ -1946,6 +1964,8 @@ def test_model_json_schema_with_capabilities():
                         'google-interactions:gemini-4-carbon',
                         'google-interactions:gemini-4-hydrogen',
                         'google-interactions:gemini-4-neon',
+                        'google-interactions:gemini-nano-banana-2.1',
+                        'google-interactions:gemini-nano-banana-3',
                         'google:gemini-3-pro-image',
                         'google:gemini-3.1-flash-image',
                         'google:gemini-3.1-flash-lite',
@@ -1957,6 +1977,8 @@ def test_model_json_schema_with_capabilities():
                         'google:gemini-4-carbon',
                         'google:gemini-4-hydrogen',
                         'google:gemini-4-neon',
+                        'google:gemini-nano-banana-2.1',
+                        'google:gemini-nano-banana-3',
                         'groq:openai/gpt-oss-120b',
                         'groq:openai/gpt-oss-20b',
                         'groq:qwen/qwen3.8-27b',
@@ -1979,6 +2001,7 @@ def test_model_json_schema_with_capabilities():
                         'huggingface:moonshotai/Kimi-K3',
                         'huggingface:openai/gpt-oss-120b',
                         'huggingface:zai-org/GLM-5.3',
+                        'meta:muse-ember-1.1',
                         'meta:muse-spark-1.3',
                         'meta:muse-spark-1.3-contributor',
                         'meta:muse-wonder-1.0',
@@ -2184,6 +2207,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -2942,10 +2966,16 @@ def test_model_json_schema_with_capabilities():
                             'type': 'boolean',
                         },
                         'include_content': {'title': 'Include Content', 'type': 'boolean'},
+                        'include_message_history': {'title': 'Include Message History', 'type': 'boolean'},
                         'version': {'enum': [2, 3, 4, 5, 6], 'title': 'Version', 'type': 'integer'},
                         'use_aggregated_usage_attribute_names': {
                             'title': 'Use Aggregated Usage Attribute Names',
                             'type': 'boolean',
+                        },
+                        'span_metadata_keys': {
+                            'items': {'type': 'string'},
+                            'title': 'Span Metadata Keys',
+                            'type': 'array',
                         },
                     },
                     'title': 'spec_params_Instrumentation',
@@ -3155,6 +3185,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -3184,7 +3215,17 @@ def test_model_json_schema_with_capabilities():
                         'size': {
                             'anyOf': [
                                 {
-                                    'enum': ['auto', '1024x1024', '1024x1536', '1536x1024', '512', '1K', '2K', '4K'],
+                                    'enum': [
+                                        'auto',
+                                        '1024x1024',
+                                        '1024x1536',
+                                        '1536x1024',
+                                        '512',
+                                        '1K',
+                                        '2K',
+                                        '4K',
+                                        '8K',
+                                    ],
                                     'type': 'string',
                                 },
                                 {'type': 'null'},

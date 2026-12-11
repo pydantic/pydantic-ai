@@ -1,7 +1,7 @@
 # Declarative plugins
 
 Design note for the `Plugin` base class in `pydantic_ai_pax.plugins`. `PLUGINS.md`
-is the user contract; this note records why the API has its shape.
+and `docs/writing-plugins.md` are the user contract; this note records why the API has its shape.
 
 ## Before: registration inside `activate(host)`
 
@@ -141,7 +141,10 @@ a plugin once, by the first session that loads it, and joins it to every live se
 - **The host follows the handled session where that is the only sensible answer.**
   `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
   `submit_prompt`, and `interrupt` resolve to `host.live.current()`, else to the
-  loading session, or the oldest live session once that one has closed. `conversation`, `status`, and `console` stay the loading session's;
+  loading session. `conversation`, `status`, and `console` are the loading session's. Once it closes, both
+  move to the oldest live session holding the plugin; while none does, `console`,
+  `conversation`, `status`, and `sessions` are detached (output dropped, an empty `Transcript`, no catalog) and the
+  rest act on the oldest live session, until a session loads the plugin again;
   `host.live` reaches the others. A second, per-session host object would have been an
   alternative, but the existing `PluginHost` attributes already read lazily, so
   following the handled session kept one host and one plugin contract.
@@ -162,7 +165,7 @@ A declaration's `factory` resolves to a plugin class:
 - `module:Class`: that `Plugin` subclass, or a capability class wrapped as above.
 
 A factory that still resolves to an `activate(host)` function fails to load with
-an error pointing at "What a plugin declares" in `PLUGINS.md`, rather than being run
+an error pointing at "What a plugin declares" in `docs/writing-plugins.md`, rather than being run
 through a compatibility shim. `pydantic-ai-pax` is 0.x, whose minor releases may
 change APIs; it has shipped one release with `activate(host)`, every known plugin
 is in this repository and was ported, and a shim would have to keep the whole

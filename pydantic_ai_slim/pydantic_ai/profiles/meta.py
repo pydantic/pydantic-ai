@@ -4,7 +4,7 @@ from ..native_tools import WebSearchTool
 from . import InlineDefsJsonSchemaTransformer, ModelProfile
 from .openai import OpenAIModelProfile
 
-_MUSE_TEXT_MODEL_PREFIXES = ('muse-spark-', 'muse-wonder-')
+_MUSE_TEXT_MODEL_PREFIXES = ('muse-spark-', 'muse-wonder-', 'muse-ember-')
 
 
 def meta_model_profile(model_name: str) -> ModelProfile | None:

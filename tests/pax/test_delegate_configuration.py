@@ -119,7 +119,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         settings=Settings(),
         store=store,
         apply_setting=lambda key, value: None,
-        settings_model=lambda name: settings_model(store, name),
+        settings_model=lambda name: settings_model(store.chains(), name),
     )
     settings: dict[str, JsonValue] = {
         'repo_context': False,

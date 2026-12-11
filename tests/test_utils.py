@@ -37,6 +37,7 @@ from pydantic_ai._utils import (
     has_yaml_structured_suffix,
     is_async_callable,
     is_google_files_api_url,
+    is_provider_file_url,
     is_str_dict,
     merge_json_schema_defs,
     replace_no_init,
@@ -78,6 +79,43 @@ from .realtime.simulation._loop import SimulatedLoop
 def test_is_google_files_api_url(url: str, expected: bool):
     """Pin classification directly: cassette matching alone does not protect prefix edge cases."""
     assert is_google_files_api_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    'url,expected',
+    [
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', True, id='files-v1beta'),
+        pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', True, id='files-v1'),
+        pytest.param('https://GENERATIVELANGUAGE.googleapis.com/v1beta/files/abc123', True, id='files-upper-host'),
+        pytest.param('https://generativelanguage%2Egoogleapis.com/v1beta/files/abc123', True, id='files-encoded-dot'),
+        pytest.param('https://generativelanguage.googleapis.com./files/abc123', True, id='files-trailing-dot'),
+        pytest.param('https://user@generativelanguage.googleapis.com/files/abc123', True, id='files-userinfo'),
+        pytest.param('files/abc123', True, id='bare-files-name'),
+        pytest.param('https://storage.googleapis.com/bucket/key.pdf', True, id='storage'),
+        pytest.param('https://bucket.storage.googleapis.com/key.pdf', True, id='storage-subdomain'),
+        pytest.param('gs://bucket/key.pdf', True, id='gs'),
+        pytest.param('s3://bucket/key.pdf', True, id='s3'),
+        pytest.param('', True, id='empty'),
+        pytest.param('https:///files/abc123', True, id='no-host'),
+        pytest.param('https://example.com\\@generativelanguage.googleapis.com/files/abc123', True, id='backslash'),
+        pytest.param('https://[generativelanguage.googleapis.com/files/abc123', True, id='unparseable'),
+        pytest.param(
+            'https://\uff47enerativelanguage.googleapis.com/v1beta/files/abc123', True, id='files-full-width-letter'
+        ),
+        pytest.param('https://storage.googleapis.com\u3002/bucket/key.pdf', True, id='storage-ideographic-full-stop'),
+        pytest.param('https://a..b/report.pdf', True, id='no-idna-form'),
+        pytest.param('https://' + '.'.join(['a' * 60] * 5) + '/report.pdf', True, id='host-longer-than-a-dns-name'),
+        pytest.param('https://' + '%61' * 2000 + '.example/report.pdf', True, id='encoded-host-longer-than-a-dns-name'),
+        pytest.param('https://b\u00fccher.example/report.pdf', False, id='public-idn'),
+        pytest.param('https://example.com/report.pdf', False, id='public'),
+        pytest.param('http://example.com/report.pdf', False, id='public-http'),
+        pytest.param('https://generativelanguage.googleapis.com.example.com/files/abc123', False, id='lookalike'),
+        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', False, id='youtube'),
+    ],
+)
+def test_is_provider_file_url(url: str, expected: bool):
+    """Pin classification directly: the URL forms here (IDNA hosts, encoded dots, over-long hosts, URLs that fail to parse) reach no recorded request."""
+    assert is_provider_file_url(url) is expected
 
 
 async def test_await_maybe():

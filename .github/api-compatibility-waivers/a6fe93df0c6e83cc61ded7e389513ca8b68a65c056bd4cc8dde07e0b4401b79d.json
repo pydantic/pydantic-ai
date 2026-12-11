@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Pax 0.x, additive: `BINDABLE_KEYS` adds `'ctrl-t'`, `'alt-a'`, `'alt-q'`, `'f2'`, and `'f4'` for configurable question focus and queue actions. Every previously bindable key stays accepted.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16846"
+}

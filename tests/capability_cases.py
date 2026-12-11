@@ -25,9 +25,12 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, TypeGuard
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
 
+from pydantic_ai import CapabilityEvent, CustomEvent, RunContext
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -64,14 +67,16 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
     XSearch,
+    durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import Model, ModelSelectionContext
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.models import Model, ModelRequestContext, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, ToolCall, drain_events
@@ -183,8 +188,8 @@ class DurableSteps:
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
     `DURABLE_TEMPORAL` fail when a case records anything else. The run's own model requests are left out, as
-    every case makes one per call and one to answer. A case whose tools do no I/O through a durable unit records
-    nothing, which is checked too.
+    every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
+    whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -194,6 +199,10 @@ class DurableSteps:
     """Temporal activity names, without the `agent__<agent name>__` prefix: `toolset__<toolset id>__call_tool` for a
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
+    streams: bool = False
+    """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
+    are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
+    unit flips between the two fails."""
     requests: tuple[str, ...] = ()
     """The requests the calls make once each, as the D1 suites count them in `REQUESTS`: a case's stand-in that
     stops making its request then fails `DURABLE_DBOS`, instead of passing with nothing to repeat."""
@@ -210,12 +219,26 @@ class Calls:
     registers a workflow before launch. A toolset it builds has an `id`, which Temporal names its activities by."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    follow_ups: int = 0
+    """How many extra model requests the calls cause in all, one per result that arrives as a follow-up message
+    (`BackgroundTools` delivers each backgrounded call's result in a later request). `journal_breaks` adds it once."""
+    foreground_under: tuple[Engine, ...] = ()
+    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
+    arrive inline, so the calls cause no follow-up there, whatever `follow_ups` says."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
+    launches_python: str | None = None
+    """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
+    the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
+    A contract whose test only builds the case launches nothing, so its test isn't marked."""
     model_profile: ModelProfile | None = None
     """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
     the image media types a model accepts."""
+
+    def follow_ups_under(self, engine: Engine) -> int:
+        """How many follow-up requests the calls cause under `engine`."""
+        return 0 if engine in self.foreground_under else self.follow_ups
 
 
 @dataclass(frozen=True)
@@ -274,6 +297,41 @@ def caused_by_missing_dependency(exc: BaseException) -> bool:
     return False
 
 
+def import_package_modules(
+    packages: Sequence[str], *, optional: Sequence[str] = ()
+) -> list[tuple[str, ModuleType | None]]:
+    """Import every module under `packages` and `optional`, returning each name with its module.
+
+    A module whose optional dependency group is not installed has `None` in place of the module, and
+    a package in `optional` that is not installed at all is left out. Any other import error is raised.
+    """
+    imported: list[tuple[str, ModuleType | None]] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        for package_name in (*packages, *optional):
+            try:
+                package = importlib.import_module(package_name)
+            except ModuleNotFoundError as exc:
+                if package_name not in optional or exc.name != package_name:
+                    raise
+                continue
+            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
+                try:
+                    module = importlib.import_module(module_info.name)
+                except Exception as exc:
+                    if not caused_by_missing_dependency(exc):
+                        # A real failure -- a broken module, a bad constant -- has to surface.
+                        # Swallowing it drops the module's contents from the walk, and a check over them
+                        # then passes because what it should have caught is invisible rather than absent.
+                        # That is not hypothetical: it is how `AWSLambdaDurability` reached this branch
+                        # with no policy entry while the exhaustiveness check was green locally.
+                        raise
+                    imported.append((module_info.name, None))
+                else:
+                    imported.append((module_info.name, module))
+    return imported
+
+
 def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[AbstractCapability[None]]], list[str]]:
     """Every capability class in `packages`, public or not, and the modules the walk skipped.
 
@@ -284,28 +342,15 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
     found: dict[str, type[AbstractCapability[None]]] = {}
     classes: set[type[AbstractCapability[None]]] = set()
     skipped: list[str] = []
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        for package_name in packages:
-            package = importlib.import_module(package_name)
-            owner = f'{package_name.split(".")[0]}.'
-            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
-                try:
-                    module = importlib.import_module(module_info.name)
-                except Exception as exc:
-                    if not caused_by_missing_dependency(exc):
-                        # A real failure -- a broken module, a bad constant -- has to surface.
-                        # Swallowing it drops the capability from `found`, and the exhaustiveness check
-                        # then passes because the capability it should have caught is invisible
-                        # rather than absent. That is not hypothetical: it is how `AWSLambdaDurability`
-                        # reached this branch with no policy entry while that check was green locally.
-                        raise
-                    skipped.append(module_info.name)
-                    continue
-                for obj in vars(module).values():
-                    if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
-                        found[obj.__name__] = obj
-                        classes.add(obj)
+    for module_name, module in import_package_modules(packages):
+        if module is None:
+            skipped.append(module_name)
+            continue
+        owner = f'{module_name.split(".")[0]}.'
+        for obj in vars(module).values():
+            if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
+                found[obj.__name__] = obj
+                classes.add(obj)
     # `CASES` is keyed by name, so two classes sharing one would collapse into a single entry and let
     # whichever lost ship with no case at all -- the exact gap this guards.
     assert len(found) == len(classes), (
@@ -350,6 +395,15 @@ def echo_toolset() -> FunctionToolset[None]:
 def with_echo(build: Callable[[], AbstractCapability[None]]) -> Fixture:
     """The capability beside a toolset with one `echo` tool, for a capability whose hooks run around other tools."""
     return lambda _: [build(), Toolset(echo_toolset())]
+
+
+def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    return requests.build_results(approve_all=True)
+
+
+def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
+    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
+    return [HandleDeferredToolCalls(_approve_all), Toolset(FunctionToolset([echo], id='echo', requires_approval=True))]
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -658,6 +712,7 @@ CASES: dict[str, CapabilityCase] = {
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
+        calls=Calls(ECHO, _approve_echo, durable_steps=ECHO_STEPS),
     ),
     'RequestInput': CapabilityCase(
         Anonymous('deprecated alias of `HandleDeferredToolCalls`, chained the same way'),
@@ -754,9 +809,20 @@ RENAMED = Contract(
             'its documented `file_key` example matches `read_file` by name, so under a prefix it never '
             'deduplicates: https://github.com/pydantic/pydantic-ai/issues/13967'
         ),
+        **dict.fromkeys(
+            ('CodeMode', 'IPythonCodeMode', 'ToolBridge'),
+            Exempt(
+                'its tools come from its wrapper toolset, which `PrefixTools` leaves unprefixed: '
+                'https://github.com/pydantic/pydantic-ai/issues/14537'
+            ),
+        ),
     },
 )
-"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it."""
+"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it.
+
+A tool return that quotes a tool by the name the model sees, such as `BackgroundTools`' acknowledgement, is the same
+reply under a prefix: the comparison reads `'<prefix>_<tool>'` in it as `'<tool>'`, for every case.
+"""
 
 
 def _buildable(_: str, case: CapabilityCase) -> bool:
@@ -778,10 +844,6 @@ _SKILLS_ID = (
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
-_NO_DURABLE_TOOLSET_ID = (
-    'it declares a default id, but its toolset has none; it refuses durable agents, so no durable unit is '
-    f'named after it: {_ISSUES}13968'
-)
 
 UNSET_ID = Contract(
     'unset_id',
@@ -813,7 +875,6 @@ UNSET_ID = Contract(
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
         'BrowserUse': Exempt(_NO_DEFAULT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
 )
@@ -830,7 +891,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
         'PrefixTools': Exempt(_WRAPPED_TOOLSET),
@@ -839,6 +899,29 @@ CUSTOM_ID = Contract(
 )
 """A capability built with a custom `id` gives it to every toolset it builds, so two with distinct ids never
 share a toolset id, which a durable engine names its units after."""
+
+TOOLSET_ID = Contract(
+    'toolset_id',
+    applies=_buildable,
+    exempt={
+        'MCP': Exempt(_USERS_TOOLSET),
+        'Toolset': Exempt(_USERS_TOOLSET),
+        'PrefixTools': Exempt(_WRAPPED_TOOLSET),
+        'Capability': Exempt(
+            "a bundle of the toolsets and tools the user passes it, which take the id the user gives it; it's "
+            'anonymous, since several per agent is the usual shape'
+        ),
+        'DynamicCapability': Exempt(
+            'the capability its function returns builds the toolset, and is a case of its own; one per capability '
+            'function, so it has no id of its own to give its toolset'
+        ),
+    },
+)
+"""Built with its defaults, every leaf toolset a capability builds has an `id` of its own, the capability's by
+default, since a durable engine names its units after it and Temporal refuses an agent with an id-less leaf.
+
+A hostname-derived MCP id doesn't count: Temporal only names activities after an id that was chosen.
+"""
 
 COMBINE_FIXED_POINT = Contract(
     'combine_fixed_point',
@@ -861,11 +944,6 @@ selects before any `for_run`."""
 PENDING_CALLS = 'pending: C0 backfill'
 """How an exemption from `declares_calls` starts when the case can have `calls`, but nobody has written them yet."""
 
-_ROUTE = (
-    "a route other tools' calls take, which `tests/harness/test_capability_routes.py` (C1) runs every case's calls "
-    'through'
-)
-
 DECLARES_CALLS = Contract(
     'declares_calls',
     applies=_buildable,
@@ -883,18 +961,13 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge'), Exempt(_ROUTE)),
         'ToolSearch': Exempt(
             f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
         ),
         **dict.fromkeys(
             (
-                'AskUser',
-                'ComputerUse',
                 'Peers',
-                'Permissions',
                 'Pixeltable',
-                'RepoContext',
                 'RequireVerification',
                 'ToolCallJudge',
                 'ToolOutputLimits',
@@ -921,42 +994,348 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-DURABLE_DBOS = Contract(
-    'durable_dbos',
-    applies=lambda _, case: case.calls is not None,
-    exempt={
-        'BrowserUse': Exempt(
-            f"its browser agent's model requests don't run in DBOS steps, so recovery sends them again: {_ISSUES}14885"
+Engine = Literal[
+    'dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'
+]
+"""A durable execution engine, core or Harness."""
+
+ENGINES: tuple[Engine, ...] = get_args(Engine)
+
+ENGINE_CAPABILITIES: Mapping[Engine, str] = {
+    'dbos': 'DBOSDurability',
+    'temporal': 'TemporalDurability',
+    'prefect': 'PrefectDurability',
+    'aws_lambda': 'AWSLambdaDurability',
+    'absurd': 'AbsurdDurability',
+    'pgtask': 'PGTaskDurability',
+    'azure_durable_task': 'AzureDurableTaskDurability',
+    'render': 'RenderWorkflows',
+    'hatchet': 'HatchetDurability',
+}
+"""The durability capability of each engine: every public `BaseDurabilityCapability` must be one of them."""
+
+SupportLevel = Literal['supported', 'limited', 'refused', 'broken', 'untested']
+
+
+@dataclass(frozen=True)
+class Support:
+    """How a durable engine runs something: a case's calls here, a workspace backend's calls in W1.
+
+    - `supported`: a suite runs it under the engine and checks what the engine records.
+    - `limited`: the same, and `reason` names the limit.
+    - `refused`: the engine raises, matching the `raises` regex, and the suite checks it does.
+    - `broken`: the engine runs it and gets it wrong. `issue` tracks the bug, and the suite checks it still
+      reproduces, so the cell fails once the bug is fixed.
+    - `untested`: no suite runs it under the engine yet; `issue` tracks adding one.
+    """
+
+    level: SupportLevel
+    reason: str = ''
+    raises: str | None = None
+    issue: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.level != 'supported' and not self.reason:
+            raise ValueError(f'a `{self.level}` cell needs a `reason`')
+        if (self.level == 'refused') != (self.raises is not None):
+            raise ValueError('a `refused` cell, and only one, names what the engine raises in `raises`')
+        if self.level in ('broken', 'untested') and self.issue is None:
+            raise ValueError(f'a `{self.level}` cell needs the `issue` that tracks it')
+
+    @property
+    def exempt(self) -> Exempt:
+        """Why a suite exempts the cell from its contract: the engine doesn't run it right."""
+        return Exempt(self.reason if self.issue is None else f'{self.reason}: {_ISSUES}{self.issue}')
+
+
+UNTESTED_ENGINES_ISSUE = 12291
+"""Tracks running the cases under every engine, and enforcing what each cell says."""
+
+SUITE_ENGINES: tuple[Engine, ...] = ('dbos', 'temporal')
+"""The engines a suite runs every case with `calls` under: a cell `ENGINE_SUPPORT` doesn't list is `supported`
+there, and `untested` under the others."""
+
+ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
+    'BrowserUse': {
+        'dbos': Support(
+            'broken',
+            "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
+            issue=14885,
         ),
-        'Timers': Exempt(
-            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
+        'temporal': Support(
+            'refused',
+            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model",
+            raises=r'`BrowserUse` does not support durable execution with',
         ),
     },
+    'IPythonCodeMode': {
+        engine: Support(
+            'refused',
+            "it refuses durable execution, as an engine can't replay a kernel's state",
+            raises='`IPythonCodeMode` does not support durable execution with',
+            issue=14494,
+        )
+        for engine in SUITE_ENGINES
+    },
+    'SubAgents': {
+        'dbos': Support(
+            'broken',
+            "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
+            issue=16919,
+        ),
+    },
+    'Timers': {
+        engine: Support(
+            'refused',
+            'in-process timers cannot survive replay or worker restart',
+            raises=r'`Timers` does not support durable execution with',
+        )
+        for engine in ENGINES
+    },
+}
+"""The cells of the engine x case table that differ from the default `engine_support` gives, by case name."""
+
+
+def engine_support(name: str, engine: Engine) -> Support:
+    """How `engine` runs the calls of the case of `name`."""
+    if (cell := ENGINE_SUPPORT.get(name, {}).get(engine)) is not None:
+        return cell
+    if engine in SUITE_ENGINES:
+        return Support('supported')
+    return Support('untested', f'no suite runs the cases under {engine} yet', issue=UNTESTED_ENGINES_ISSUE)
+
+
+Scenario = Literal[
+    'BackgroundTools.runs_in_background',
+    'BackgroundTools.survives_approval_wait',
+    'RunContext.emit_from_tool',
+    'RunContext.enqueue_from_tool',
+    'RunContext.emit_in_unit',
+    'RunContext.enqueue_in_unit',
+    'RunContext.emit_enqueue_from_hook',
+]
+"""A scenario a capability, or `RunContext`, must handle under every engine, named `<owner>.<scenario>`.
+
+A cell of `ENGINE_SUPPORT` is D1's bar on a case's `calls`, run one per response; a scenario is a run of its own,
+such as a background call kept running across a mid-run approval, which its capability's tests script, or
+`SCENARIO_RUNS` for one the D1 suites run.
+"""
+
+SCENARIOS: tuple[Scenario, ...] = get_args(Scenario)
+
+_FOREGROUND = (
+    'the engine runs tool calls sequentially, so the tool runs in the foreground and returns its result inline'
 )
+_SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is the default"
+_NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
+_WAIT_REFUSED = 'does not support waiting for external events yet'
+_DBOS_NO_IN_FLIGHT = (
+    '`ctx.in_flight` is unavailable under DBOS (#16537), so `BackgroundTools` runs the tool in the foreground, with a '
+    '`UserWarning`, and returns its result inline'
+)
+_HATCHET_UNTESTED = Support('untested', 'no test runs the scenario under Hatchet yet', issue=UNTESTED_ENGINES_ISSUE)
+
+
+def _d1_scenario(*, dbos: Support, temporal: Support, expected: str) -> dict[Engine, Support]:
+    """The cells of a scenario the D1 suites run: DBOS and Temporal, and `untested` with `expected` elsewhere."""
+    untested = Support(
+        'untested',
+        f'no suite runs the scenario under this engine yet; expected: {expected}',
+        issue=UNTESTED_ENGINES_ISSUE,
+    )
+    return {engine: {'dbos': dbos, 'temporal': temporal}.get(engine, untested) for engine in ENGINES}
+
+
+SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
+    'BackgroundTools.runs_in_background': {
+        'temporal': Support('supported'),
+        'dbos': Support('limited', _DBOS_NO_IN_FLIGHT),
+        'prefect': Support('supported'),
+        'aws_lambda': Support('limited', _FOREGROUND),
+        'absurd': Support('limited', _SEQUENTIAL_DEFAULT),
+        'pgtask': Support('limited', _SEQUENTIAL_DEFAULT),
+        'azure_durable_task': Support('supported'),
+        'render': Support('supported'),
+        'hatchet': _HATCHET_UNTESTED,
+    },
+    'BackgroundTools.survives_approval_wait': {
+        'temporal': Support('supported'),
+        'dbos': Support('limited', f'{_DBOS_NO_IN_FLIGHT}, so no call is in flight across the wait'),
+        'prefect': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'aws_lambda': Support('limited', f'{_FOREGROUND}, so no call is in flight across the wait'),
+        'absurd': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
+        'pgtask': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
+        'azure_durable_task': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'render': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'hatchet': _HATCHET_UNTESTED,
+    },
+    'RunContext.emit_from_tool': _d1_scenario(
+        dbos=Support('supported'),
+        temporal=Support('supported'),
+        expected="supported: the event is carried in the unit's recorded result, so a replay emits it again (#15404)",
+    ),
+    'RunContext.enqueue_from_tool': _d1_scenario(
+        dbos=Support('supported'),
+        temporal=Support('supported'),
+        expected="supported: the message is carried in the unit's recorded result, so a replay enqueues it again (#15404)",
+    ),
+    'RunContext.emit_in_unit': _d1_scenario(
+        dbos=Support('supported'),
+        temporal=Support('supported'),
+        expected="supported: the event is carried in the unit's recorded result, so a replay emits it again (#15404)",
+    ),
+    'RunContext.enqueue_in_unit': _d1_scenario(
+        dbos=Support('supported'),
+        temporal=Support('supported'),
+        expected="supported: the message is carried in the unit's recorded result, so a replay enqueues it again (#15404)",
+    ),
+    'RunContext.emit_enqueue_from_hook': _d1_scenario(
+        dbos=Support('supported'),
+        temporal=Support('supported'),
+        expected='supported: a hook runs in workflow code, which every engine re-executes',
+    ),
+}
+"""What each engine does in each scenario: a cell for every engine, which the scenario's tests check.
+
+- `BackgroundTools.runs_in_background`: a tool marked `background` replies that it is running in the background,
+  and its result arrives later as a follow-up message.
+- `BackgroundTools.survives_approval_wait`: while that call is still running, the model calls a tool that needs
+  approval, which a `HandleDeferredToolCalls` handler that takes a resume token answers mid-run. The call keeps
+  running across the wait, without the run suspending, and its result arrives.
+- `RunContext.*`: `ctx.emit` and `ctx.enqueue` from a function tool, from inside a durable unit (a
+  `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
+  messages, must be the same after recovery or replay, each once. `SCENARIO_RUNS` scripts them, and the D1 suites
+  run them.
+
+These never feed D1's exemptions, which come from `ENGINE_SUPPORT` alone.
+"""
+
+
+@dataclass(kw_only=True)
+class ScenarioNote(CustomEvent):
+    """What a scenario's function tool emits: an application event."""
+
+    text: str
+
+
+@dataclass(kw_only=True)
+class ScenarioCapabilityNote(CapabilityEvent, namespace='scenario'):
+    """What a scenario's capability emits, from a hook or a durable unit."""
+
+    text: str
+
+
+def _scenario_tool(*, emit: bool = False, enqueue: bool = False) -> FunctionToolset[None]:
+    """A toolset with one `work` tool, which emits or enqueues from where a function tool runs."""
+    toolset = FunctionToolset[None](id='scenario')
+
+    @toolset.tool
+    async def work(ctx: RunContext[None]) -> str:
+        if emit:
+            await ctx.emit(ScenarioNote(text='tool'))
+        if enqueue:
+            ctx.enqueue('note from the tool')
+        return 'worked'
+
+    return toolset
+
+
+def _after_the_tool(ctx: RunContext[None]) -> bool:
+    """Whether the request about to be made is the one after `work` returned: true once per run, deterministically."""
+    last = ctx.messages[-1] if ctx.messages else None
+    return isinstance(last, ModelRequest) and any(
+        isinstance(part, ToolReturnPart) and part.tool_name == 'work' for part in last.parts
+    )
+
+
+@dataclass
+class _InUnit(AbstractCapability[None]):
+    """Emits or enqueues inside a `@durable_operation`, before the request after `work`."""
+
+    emit: bool = False
+    enqueue: bool = False
+    id: str | None = 'in_unit'
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if _after_the_tool(ctx):
+            await self.act(ctx)
+        return request_context
+
+    @durable_operation('act')
+    async def act(self, ctx: RunContext[None]) -> None:
+        if self.emit:
+            await ctx.emit(ScenarioCapabilityNote(text='unit'))
+        if self.enqueue:
+            ctx.enqueue('note from the unit')
+
+
+@dataclass
+class _FromHook(AbstractCapability[None]):
+    """Emits and enqueues from a hook, in workflow code, before the request after `work`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if _after_the_tool(ctx):
+            await ctx.emit(ScenarioCapabilityNote(text='hook'))
+            ctx.enqueue('note from the hook')
+        return request_context
+
+
+@dataclass(frozen=True)
+class ScenarioRun:
+    """A scenario the D1 suites run under each engine they cover: one `work` call, then an answer."""
+
+    build: Callable[[], Sequence[AbstractCapability[None] | FunctionToolset[None]]]
+    """The toolset and capabilities the scenario's agent has, besides the engine's durability capability."""
+    observed: tuple[str, ...]
+    """What a correct run observes, each once: `event:<text>` per custom or capability event, `enqueued:<text>`
+    per enqueued message's event, and `message:<text>` per enqueued message in the history."""
+
+
+SCENARIO_RUNS: Mapping[Scenario, ScenarioRun] = {
+    'RunContext.emit_from_tool': ScenarioRun(lambda: [_scenario_tool(emit=True)], ('event:tool',)),
+    'RunContext.enqueue_from_tool': ScenarioRun(
+        lambda: [_scenario_tool(enqueue=True)], ('enqueued:note from the tool', 'message:note from the tool')
+    ),
+    'RunContext.emit_in_unit': ScenarioRun(lambda: [_scenario_tool(), _InUnit(emit=True)], ('event:unit',)),
+    'RunContext.enqueue_in_unit': ScenarioRun(
+        lambda: [_scenario_tool(), _InUnit(enqueue=True)], ('enqueued:note from the unit', 'message:note from the unit')
+    ),
+    'RunContext.emit_enqueue_from_hook': ScenarioRun(
+        lambda: [_scenario_tool(), _FromHook()],
+        ('event:hook', 'enqueued:note from the hook', 'message:note from the hook'),
+    ),
+}
+"""The scenarios the D1 suites run, and what each must observe; the others are run by their capability's tests."""
+
+
+def _not_run_right(engine: Engine) -> dict[str, Exempt]:
+    """The cases `engine` refuses or gets wrong, which its suite's contract exempts."""
+    return {
+        name: cell.exempt
+        for name, cells in ENGINE_SUPPORT.items()
+        if (cell := cells.get(engine)) is not None and cell.level in ('refused', 'broken')
+    }
+
+
+DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None, exempt=_not_run_right('dbos'))
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
 
 DBOS runs a function tool in workflow code, so a request the tool makes outside a `durable_operation` or a
-workspace call is made again on every recovery.
+workspace call is made again on every recovery. Its exemptions are the cells `ENGINE_SUPPORT` marks `refused` or
+`broken` under DBOS.
 """
 
 DURABLE_TEMPORAL = Contract(
-    'durable_temporal',
-    applies=lambda _, case: case.calls is not None,
-    exempt={
-        'BrowserUse': Exempt(
-            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model"
-        ),
-        'CompactOnRequest': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
-        ),
-        'Timers': Exempt(
-            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
-        ),
-    },
+    'durable_temporal', applies=lambda _, case: case.calls is not None, exempt=_not_run_right('temporal')
 )
 """D1: in a Temporal workflow, a case's calls schedule the activities its `durable_steps.temporal` lists, and a
-`Replayer` replays the recorded history equal, without a request.
+`Replayer` replays the recorded history equal, without a request. Its exemptions are the cells `ENGINE_SUPPORT`
+marks `refused` or `broken` under Temporal.
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so an agent with an id-less toolset is
 refused, and what replays is the workflow code around it: hooks, instructions and workflow-side tools.
@@ -974,6 +1353,7 @@ CONTRACTS = (
     RENAMED,
     UNSET_ID,
     CUSTOM_ID,
+    TOOLSET_ID,
     COMBINE_FIXED_POINT,
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
