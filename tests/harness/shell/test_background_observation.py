@@ -532,8 +532,9 @@ class TestShellBackgroundEvents:
         assert len(descriptions) == 2
         assert descriptions[0] == descriptions[1]
         assert 'No notification arrives when a background job finishes.' in descriptions[0]
+        assert 'Despite what the `shell` tool description says' in instructions[0]
         assert (
-            'Background shell jobs you start in this session notify you automatically when they finish'
+            'background shell jobs you start in this session notify you automatically when they finish'
             in instructions[0]
         )
         assert 'Jobs started before a restart' in instructions[0]

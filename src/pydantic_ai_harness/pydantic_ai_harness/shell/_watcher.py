@@ -50,9 +50,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 _AUTOMATIC_NOTIFICATION_HINT = (
-    'Background shell jobs you start in this session notify you automatically when they finish; do not poll '
-    'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice. '
-    'Check those yourself.'
+    'Despite what the `shell` tool description says, background shell jobs you start in this session notify you '
+    'automatically when they finish; do not poll in a loop waiting for one. Jobs started before a restart, or '
+    'whose supervisor was killed, give no notice. Check those yourself.'
 )
 
 _DeliverCompletion = Callable[['_CompletedJob', PendingMessagePriority], str | None]
@@ -334,14 +334,16 @@ class ShellJobWatcher:
 
     def _named_jobs(self, conversation_id: str, call: ToolCallPart, content: str) -> list[BackgroundShellJob]:
         """Jobs for `conversation_id` a tool call's arguments (or its finished result) name."""
-        call_args = str(call.args_as_dict())
+        arg_values = tuple(v for v in call.args_as_dict().values() if isinstance(v, str))
         candidates = {w.job.job_id: w.job for w in self._watched.values() if w.conversation_id == conversation_id}
         candidates.update(self._known.get(conversation_id, {}))
         return [
             job
             for job in candidates.values()
             if any(
-                name in call_args or name in content for name in (job.output_path, job.status_path, f'/{job.job_id}/')
+                name in value
+                for name in (job.output_path, job.status_path, f'/{job.job_id}/')
+                for value in (*arg_values, content)
             )
         ]
 

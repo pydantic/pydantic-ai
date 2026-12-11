@@ -58,6 +58,7 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'playwright/_toolset.py::_without_endpoint_credentials': (
         'an alternation of the escaped `cdp_url` credential values',
     ),
+    'shell/_jobs.py::finished_status_pattern': ('the pid of the finished job',),
     'require_verification/_capability.py::RequireVerification.__post_init__': (
         "a `DEFAULT_VERIFICATION_COMMANDS` entry, or the user's `verification_commands`",
         "a `DEFAULT_EDIT_COMMANDS` entry, or the user's `edit_commands`",
