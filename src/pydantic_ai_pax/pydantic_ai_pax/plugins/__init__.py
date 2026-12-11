@@ -992,20 +992,6 @@ class TranscriptSelection:
         return self.block.part.content[self.start : self.end]
 
 
-def transcript_block(part: TextPart, messages: Sequence[ModelMessage]) -> TranscriptBlock | None:
-    """The latest block of `messages` holding `part`, or `None` when none does."""
-    parts = [
-        (response, index, other)
-        for response in reversed(messages)
-        if isinstance(response, ModelResponse)
-        for index, other in enumerate(response.parts)
-    ]
-    # The very part first: two responses can hold equal text.
-    found = [(response, index) for response, index, other in parts if other is part]
-    found = found or [(response, index) for response, index, other in parts if other == part]
-    return TranscriptBlock(response=found[0][0], part_index=found[0][1]) if found else None
-
-
 @dataclass(kw_only=True)
 class SessionEnd:
     """Pax is quitting, or this plugin is being unloaded."""

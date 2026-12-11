@@ -4,6 +4,10 @@ import re
 from bisect import bisect_right
 from collections.abc import Sequence
 
+from pydantic_ai.messages import TextPart
+
+SelectedSpan = tuple[TextPart, int, int]
+"""An assistant text part and the range of its Markdown source that the user selected."""
 _WORD = re.compile(r'\w+')
 _INLINE_CODE = re.compile(r'`[^`\n]+`')
 

@@ -13,7 +13,6 @@ from termflow.ansi.utils import visible_length
 from termflow.live import Rect, ScreenBuffer, render_diff
 from termflow.tui.layout import truncate
 
-from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.config.input_bindings import KeyboardLabels
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.control_hints import ControlHints, scrolled_hint
@@ -32,7 +31,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
     widen,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer, TranscriptDecoder
-from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, flow_rows, source_span
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
@@ -299,7 +298,7 @@ class PromptSurface(io.StringIO):
         self._paint_soon()
         return None
 
-    def selected_spans(self) -> list[tuple[TextPart, int, int]]:
+    def selected_spans(self) -> list[SelectedSpan]:
         """For each assistant text part under the selection, the part and the selected range of its source.
 
         A part whose selected words cannot be found in its source, or that is still streaming, is left out.
@@ -317,7 +316,7 @@ class PromptSurface(io.StringIO):
             frame_rows: dict[int, list[int]] = {}
             for row in range(span.start // width, min((span.stop - 1) // width + 1, len(shown))):
                 frame_rows.setdefault(shown[row][0], []).append(row)
-            spans: list[tuple[TextPart, int, int]] = []
+            spans: list[SelectedSpan] = []
             for item, rows in frame_rows.items():
                 part = self.transcript.part(item)
                 if part is None:

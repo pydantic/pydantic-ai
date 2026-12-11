@@ -26,16 +26,17 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
+    SessionEnd,
     SessionStart,
     Transcript,
     TranscriptBlock,
     TranscriptSelection,
-    transcript_block,
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.transcript_blocks import transcript_block
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
@@ -499,3 +500,48 @@ async def test_a_selection_over_several_answers_reaches_the_plugin_in_order(tmp_
     Selections.expected = 1
     assert [event.text for event in Selections.heard] == ['one', 'two']
     await shell.loader.close('exit')
+
+
+class Holding(Plugin):
+    started: ClassVar[anyio.Event]
+    release: ClassVar[anyio.Event]
+    finished: ClassVar[anyio.Event]
+    ended: ClassVar[list[str]] = []
+
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.started.set()
+        await self.release.wait()
+        self.ended.append('handler done')
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self.ended.append('session end')
+        self.finished.set()
+
+
+async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_path: Path) -> None:
+    Holding.started, Holding.release, Holding.finished = anyio.Event(), anyio.Event(), anyio.Event()
+    Holding.ended.clear()
+    answer = TextPart('words')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='holding', factory=f'{__name__}:Holding')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    shell.select(lambda: [(answer, 0, 3)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Holding.started.wait()
+        await shell.loader.unload('holding')
+        assert Holding.ended == [], 'the plugin does not end while its handler runs'
+        Holding.release.set()
+        await Holding.finished.wait()
+    assert Holding.ended == ['handler done', 'session end']
+    await shell.close('exit')
