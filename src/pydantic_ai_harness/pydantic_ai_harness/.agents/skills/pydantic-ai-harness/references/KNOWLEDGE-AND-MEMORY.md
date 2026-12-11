@@ -11,7 +11,7 @@ integration require extras.
 | Need | Use |
 |---|---|
 | Facts/preferences that persist across runs or sessions | `Memory` |
-| Exact details from earlier turns or past runs of a conversation | `ConversationSearch` + `StepPersistence` |
+| Exact details from earlier turns or past conversations | `ConversationSearch` over a `ConversationStore` (`ConversationStoreHistorySource`); over runs recorded with `StepPersistence`, `SnapshotHistorySource` |
 | Full tool results compaction cleared or `ToolOutputLimits` reduced, including calls inside Code Mode | `WorkLog` (with `ResetCompaction`, see CONTEXT-MANAGEMENT.md) |
 | Specialized instructions the model pulls in only when relevant | `Skills` |
 | Agent that writes Pydantic AI code and needs current docs | `PydanticAIDocs` |
