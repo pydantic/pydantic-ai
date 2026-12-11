@@ -1633,7 +1633,8 @@ def redact_url(url: str, *, keep_digests: bool = False) -> str:
 
     Each query value becomes `REDACTED-` and a short digest of its key and value, so that endpoints that differ
     only in a query value stay distinct. Pass `keep_digests=True` for a URL that may have been redacted before,
-    such as one read back from history, to leave its digests as they are.
+    such as one read back from history: a value already in the `REDACTED-<8 hex>` form is then left as is, so
+    history read back isn't digested twice.
 
     A URL with neither user info nor a query is returned unchanged. One too malformed to split, which may have
     either, becomes `REDACTED`.
