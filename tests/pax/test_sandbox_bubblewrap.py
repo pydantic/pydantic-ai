@@ -8,7 +8,7 @@ from `PATH`, runs as it would.
 import io
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -24,7 +24,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
@@ -297,14 +297,18 @@ async def test_a_run_on_another_system_fails_rather_than_run_unwrapped(
 
 
 def bang_shell(
-    loaded: LoadedPlugin[None], folder: Path, tmp_path: Path, agent: Agent[None, str] | None = None
+    loaded: LoadedPlugin[None],
+    folder: Path,
+    tmp_path: Path,
+    agent: Agent[None, str] | None = None,
+    extra: Sequence[AgentCapability[None]] = (),
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     """A headless shell on `folder` with the plugin's capabilities, for `!` lines."""
     output = io.StringIO()
     shell = create_shell(
         agent or Agent(TestModel(), deps_type=type(None)),
         deps=None,
-        plugins=loaded.capabilities,
+        plugins=[*loaded.capabilities, *extra],
         usage_limits=None,
         console=Console(file=output, force_terminal=False, width=200),
         settings=Settings(model='test'),
@@ -442,10 +446,42 @@ async def test_a_shell_line_never_runs_here_when_the_agents_workspace_is_elsewhe
     assert not (folder / 'ran').exists()
 
 
+async def test_a_run_level_group_that_supplies_the_workspace_refuses_shell_lines(folder: Path, tmp_path: Path) -> None:
+    """A group subclass passed to the run that supplies its own workspace refuses `!` lines, naming it."""
+    shell, output = bang_shell(load(folder), folder, tmp_path, extra=[RemoteGroup([])])
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "This conversation's commands run in RemoteGroup, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
+    assert saved_prompts(shell) == []
+    assert not (folder / 'ran').exists()
+
+
+async def test_a_conversation_workspace_that_supplies_none_runs_shell_lines_here(folder: Path, tmp_path: Path) -> None:
+    """A `ConversationWorkspace` decides where its lines run; one that names no place keeps them on this machine."""
+
+    class Always(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            return True
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Always()])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
+
+
 def test_a_group_that_supplies_the_workspace_is_where_shell_lines_cannot_run() -> None:
-    """A group subclass passed to the run that supplies the workspace itself counts, loaded or not, as for `supplies_workspace`."""
+    """A group counts loaded or not, as for `supplies_workspace`, and only when it's the first supplier."""
     group = RemoteGroup([])
-    assert unreachable_workspace([group], []) is group
     deferred = RemoteGroup([], defer_loading=True)
     assert unreachable_workspace([deferred], []) is deferred
     # A capability function passed to the run is known only once it starts, so the group after it still counts.
