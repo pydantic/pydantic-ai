@@ -60,6 +60,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -1200,6 +1201,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.shell_jobs: ShellJobWatcher | None = None
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -2230,9 +2232,10 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        has as its root. With `shell_jobs`, the watcher's reports capability is added. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising. Both are omitted
+        when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending
+        would make core flatten its overrides (#16708).
         """
         session_models = await self._models()
         override_models = await self._models(model=model) if model is not None else ()
@@ -2259,8 +2262,11 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _would_flatten_group(capabilities):
-            capabilities.append(_FallbackWrapUp[DepsT]())
+        if not _would_flatten_group(capabilities):
+            if self.shell_jobs is not None:
+                capabilities.append(self.shell_jobs.reports())
+            if self.usage_limits is not None:
+                capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
 
     async def prompt(

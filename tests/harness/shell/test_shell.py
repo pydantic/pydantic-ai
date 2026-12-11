@@ -63,6 +63,7 @@ from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool
+from ._context import parse_command_id as _parse_command_id
 
 
 def _env_toolset(
@@ -153,11 +154,6 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
     result = await toolset.call_tool(name, tool_args, ctx, tools[name])
     assert isinstance(result, str)
     return result
-
-
-def _parse_command_id(result: str) -> str:
-    assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
-    return result.split('ID: ')[1].strip()
 
 
 async def _check_until(ts: ShellToolset[None], working_dir: Path, command_id: str, expected: str) -> str:

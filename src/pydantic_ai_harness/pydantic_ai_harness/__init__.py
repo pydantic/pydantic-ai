@@ -126,7 +126,13 @@ if TYPE_CHECKING:
         RequireVerification,
     )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, Shell
+    from .shell import (
+        LLM_API_KEY_ENV_PATTERNS,
+        RUN_SCOPED_TOOL_NAMES,
+        SHELL_TOOL_NAMES,
+        Shell,
+        ShellJobWatcher,
+    )
     from .skills import Skills
     from .slack import Slack
     from .smart_search import SmartSearch
@@ -287,6 +293,7 @@ __all__ = [
     'SSHWorkspaceBackend',
     'SHELL_TOOL_NAMES',
     'Shell',
+    'ShellJobWatcher',
     'Skills',
     'SlidingWindowCompaction',
     'SmartSearch',
@@ -459,6 +466,7 @@ _LAZY_EXPORTS = {
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
+    'ShellJobWatcher': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
     'SmartSearch': 'smart_search',

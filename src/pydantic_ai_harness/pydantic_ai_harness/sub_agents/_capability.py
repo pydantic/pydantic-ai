@@ -22,6 +22,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -41,7 +42,6 @@ from pydantic_ai_harness.sub_agents._tasks import (
     RUN_OWNER,
     DelegationTask,
     DelegationTasks,
-    enqueue_while_open,
     isolated,
     run_owned,
 )

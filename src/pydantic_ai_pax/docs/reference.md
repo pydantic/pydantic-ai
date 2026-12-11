@@ -2169,6 +2169,13 @@ Tool and argument names are pink; argument values and bullet markers are muted g
 Successful file writes and edits also show their diffs, even with `display.tool_output` off.
 A finished shell command always adds one result row under its header, such as
 `⎿ exit 0 · 23 lines`, or `⎿ running in background · log PATH` for a background command.
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model to read the output through
+its normal tools (`check_command` or the job's log file). Watches and pending notices stay
+keyed by conversation across `/new` and `/resume` in the same process; restarting Pax or
+running `/reload` drops in-memory watches, after which the model inspects surviving jobs
+itself.
 A nonzero exit is red. The row shows the path of the command's log when the command keeps
 running or its output was cut. A call of any tool that fails or is refused gets a red row with
 the first line of the reason; a file change you refuse says `refused` and why, and a call whose

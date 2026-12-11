@@ -4,8 +4,9 @@ A command runs as a detached job inside the run's workspace (see `_jobs.py`): a 
 its own session appends the command's combined stdout and stderr to an output log and publishes
 the exit status as JSON. The tool call returns the PID and the log and status paths, which name
 files inside the same workspace the model's other tools act on; the process is not tied to the
-run or the event loop. There is no completion notification: the agent inspects the status file
-itself.
+the run or the event loop. `Shell` does not push completion notifications to the model on its own;
+a host can watch `CommandBackgroundedEvent` (or use `ShellJobWatcher.reports()`) to wake
+a session when a command exits, while the agent inspects the status and output files itself.
 """
 
 from __future__ import annotations
@@ -22,7 +23,13 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell._events import (
+    CommandBackgroundedEvent,
+    CommandFinishedEvent,
+    CommandOutputEvent,
+    CommandStartedEvent,
+    make_background_shell_job,
+)
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
     EXIT_CODE_METADATA_KEY,
@@ -256,32 +263,65 @@ async def run_persistent_command(
         status, exit_code = await job.read_status()
         await output.finish(exit_code=exit_code)
 
-        # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
-        # result, and the PID and paths are what the model must not lose.
-        result = ''
-        if mode == 'foreground':
-            result = await _output_tail(job, secrets)
-            if result and not result.endswith('\n'):
-                result += '\n'
-        result += (
-            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
-            f'Output: {job.output_path}\nStatus: {job.status_path}'
-        )
-        if status is not None:
-            result += f'\n{status}'
+        result = await _command_result(job, mode=mode, secrets=secrets, status=status)
         # Settled from the read above rather than from a poll of its own, so a call makes the same workspace calls
         # whether or not it settles: a durable engine records each one. It also sees a job that exited during the
         # wait's last sleep.
         if job.exited:
             settle_job(ctx, command_id)
+        # Emit while still covered: a failure or cancellation here cannot return the handles either.
+        if output.ctx is not None and (mode == 'background' or exit_code is None):
+            await output.ctx.emit(
+                CommandBackgroundedEvent(
+                    tool_call_id=ctx.tool_call_id,
+                    job_id=command_id,
+                    command=command,
+                    pid=job.pid,
+                    launch_tool='shell',
+                    output_path=job.output_path,
+                    status_path=job.status_path,
+                    job=make_background_shell_job(
+                        job_id=command_id,
+                        command=command,
+                        pid=job.pid,
+                        launch_tool='shell',
+                        tool_call_id=ctx.tool_call_id,
+                        conversation_id=ctx.conversation_id,
+                        output_path=job.output_path,
+                        status_path=job.status_path,
+                        status=job.status,
+                        is_alive=job.is_alive,
+                    ),
+                )
+            )
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
         if not unit_abandoned(ctx):
-            await _stop_failed_call(job, error)
+            await stop_failed_call(job, error)
             settle_job(ctx, command_id)
         raise
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
+
+
+async def _command_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes], status: str | None) -> str:
+    """The tool result for one call: the output tail in foreground, then the handles last.
+
+    `ShellToolset.call_tool` keeps the tail of an over-long result, and the PID and paths are what
+    the model must not lose.
+    """
+    result = ''
+    if mode == 'foreground':
+        result = await _output_tail(job, secrets)
+        if result and not result.endswith('\n'):
+            result += '\n'
+    result += (
+        f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+        f'Output: {job.output_path}\nStatus: {job.status_path}'
+    )
+    if status is not None:
+        result += f'\n{status}'
+    return result
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
@@ -319,7 +359,7 @@ async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: 
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
 
 
-async def _stop_failed_call(job: Job, error: BaseException) -> None:
+async def stop_failed_call(job: Job, error: BaseException) -> None:
     """Stop and remove the job of a call that is raising `error`.
 
     A stop or removal that fails too is noted on `error` rather than replacing it; a failed stop leaves the job's

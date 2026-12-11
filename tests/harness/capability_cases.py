@@ -142,6 +142,7 @@ from pydantic_ai_harness.plan_mode import (
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
+from pydantic_ai_harness.shell import ShellJobReports, ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.spend_limits import Budget
@@ -701,6 +702,30 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
+_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('first')
+)
+_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
+)
+_SHELL_JOB_WATCHER_WAKES: list[str] = []
+
+
+def _check_shell_job_reports(merged: ShellJobReports) -> None:
+    # Two reports for one conversation are one delivery surface stated twice; the last watcher wins.
+    # Both fixtures share conversation 'c1', so the merge is the same-configuration case the reason
+    # states. Observable effect: a completion recorded on the first watcher does not wake through the
+    # merged surface, while one on the second does. (Two watchers for DIFFERENT conversations merging
+    # to one surface is a host misconfiguration the capability contract does not bless: each host
+    # attaches one watcher per conversation; cross-conversation pairing is not a supported shape.)
+    assert merged.watcher is _SHELL_JOB_WATCHER_SECOND
+    _SHELL_JOB_WATCHER_WAKES.clear()
+    _SHELL_JOB_WATCHER_FIRST._record_completion_for_test('c1', 'job-first')
+    assert _SHELL_JOB_WATCHER_WAKES == []
+    _SHELL_JOB_WATCHER_SECOND._record_completion_for_test('c1', 'job-second')
+    assert _SHELL_JOB_WATCHER_WAKES == ['second']
+
+
 CASES: dict[str, CapabilityCase] = {
     # -- One per agent: a default `id`, and `combine` says what two of them mean. --
     'Skills': CapabilityCase(
@@ -1221,8 +1246,20 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
     ),
     'DelegationReports': CapabilityCase(
-        Anonymous('one per task owner and conversation; each delivers only its own reports, so several coexist'),
-        build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+        Anonymous('one per task owner and conversation; each delivers only its own reports'),
+        build=lambda tmp_path: DelegationReports(
+            owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
+        ),
+    ),
+    'ShellJobReports': CapabilityCase(
+        Combines(
+            'two for one conversation are one delivery surface stated twice; the last watcher wins',
+            make=lambda: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
+            check=_check_shell_job_reports,
+        ),
+        build=lambda _: ShellJobWatcher(
+            conversation_id=lambda: 'c', can_wake=lambda: False, wake=lambda: None
+        ).reports(),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
     'LocalTaskLink': CapabilityCase(

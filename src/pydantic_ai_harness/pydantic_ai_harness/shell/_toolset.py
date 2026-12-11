@@ -19,15 +19,21 @@ from typing import Any, NoReturn
 import anyio
 
 from pydantic_ai import RunContext
-from pydantic_ai.exceptions import ModelRetry, ToolFailed
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
+from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
+from pydantic_ai_harness.shell._events import (
+    CommandBackgroundedEvent,
+    CommandCollectedEvent,
+    make_background_shell_job,
+)
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans, settle_job, track_job
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
@@ -37,8 +43,14 @@ from pydantic_ai_harness.shell._limits import (
     validate_byte_limit,
     validate_file_limit,
 )
-from pydantic_ai_harness.shell._persistent import MAX_FOREGROUND_WAIT, CommandMode, run_persistent_command
+from pydantic_ai_harness.shell._persistent import (
+    MAX_FOREGROUND_WAIT,
+    CommandMode,
+    run_persistent_command,
+    stop_failed_call,
+)
 from pydantic_ai_harness.shell._policy import is_interactive_command, recoverable, run_model_command
+from pydantic_ai_harness.shell._temporal import unit_abandoned
 
 RUN_SCOPED_TOOL_NAMES: tuple[str, ...] = ('run_command', 'start_command', 'check_command', 'stop_command')
 """The default tools. Background commands keep running until they exit, `stop_command` stops them, or the workspace ends."""
@@ -128,6 +140,9 @@ _WINDOWS_JOB_HINT = (
     'stop command the result names. Commands run in PowerShell, not `sh`.'
 )
 """`_POSIX_JOB_HINT` for a `'windows'` workspace."""
+
+NO_JOB_NOTIFICATION_HINT = 'No notification arrives when a background job finishes.'
+"""What the `shell` description says about finished jobs; a watcher replaces it when it notifies automatically."""
 
 
 class ShellToolset(FunctionToolset[AgentDepsT]):
@@ -269,9 +284,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if ctx.workspace.platform == 'windows':
             # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
-            if (shell := tools.get('shell')) is not None and shell.tool_def.description is not None:
+            if (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None and shell.tool_def.description is not None:
                 description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
-                tools['shell'] = replace(shell, tool_def=replace(shell.tool_def, description=description))
+                tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
         return tools
 
     async def call_tool(
@@ -630,6 +645,37 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         )
         command_id = ctx.workspace.paths.basename(job.directory)
         track_job(ctx, command_id, command)
+        try:
+            await _emit_best_effort(
+                ctx,
+                CommandBackgroundedEvent(
+                    tool_call_id=ctx.tool_call_id,
+                    job_id=command_id,
+                    command=command,
+                    pid=job.pid,
+                    launch_tool='start_command',
+                    output_path=job.output_path,
+                    status_path=job.status_path,
+                    job=make_background_shell_job(
+                        job_id=command_id,
+                        command=command,
+                        pid=job.pid,
+                        launch_tool='start_command',
+                        tool_call_id=ctx.tool_call_id,
+                        conversation_id=ctx.conversation_id,
+                        output_path=job.output_path,
+                        status_path=job.status_path,
+                        status=job.status,
+                        is_alive=job.is_alive,
+                    ),
+                ),
+            )
+        except BaseException as error:
+            # No ID can be returned, so the launch must not outlive the call (mirrors `run_persistent_command`).
+            if not unit_abandoned(ctx):
+                await stop_failed_call(job, error)
+                settle_job(ctx, command_id)
+            raise
         return f'Started background command: {command!r}\nID: {command_id}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
@@ -665,6 +711,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ]
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
+        if not running:
+            await _emit_best_effort(ctx, CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
 
     @recoverable
@@ -704,7 +752,26 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
+        await _emit_best_effort(ctx, CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
+
+
+async def _emit_best_effort(
+    ctx: RunContext[AgentDepsT], event: CommandBackgroundedEvent | CommandCollectedEvent
+) -> None:
+    """Emit a shell lifecycle event when it can reach the run's event stream.
+
+    Best-effort: a bare `ShellToolset`, a durable unit whose events can't reach the stream now, or a
+    hand-built `RunContext` with no stream skips silently instead of failing the tool call. Core's
+    `emit` raises `UserError` when there's no stream to emit into, so catch that rather than probing
+    core's private buffer.
+    """
+    try:
+        gated = event_ctx(ctx, 'Shell')
+        if gated is not None:
+            await gated.emit(event)
+    except UserError:
+        return
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

@@ -24,6 +24,7 @@ def literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+# The status line written here must stay in sync with `finished_status_pattern` in `_jobs.py`.
 _PUBLISH = """function Publish($code, $owner = $PID) {
   $tmp = Join-Path $dir 'status.tmp'
   [IO.File]::WriteAllText($tmp, ('{"pid": ' + $owner + ', "exit_code": ' + $code + '}'))
@@ -193,6 +194,17 @@ try {{
   }}
 }} finally {{ $file.Dispose() }}
 [Console]::Out.Write([Convert]::ToBase64String($buffer, 0, $read))"""
+
+
+def liveness_script(pid: int, started: int | None) -> str:
+    """PowerShell that exits 0 only while the process with `pid` still has the start time `started`."""
+    if started is None:
+        return f'if (Get-Process -Id {pid} -ErrorAction Ignore) {{ exit 0 }} else {{ exit 1 }}'
+    return (
+        f'$started = {started}\n'
+        f'try {{ $current = "$((Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc())" }} catch {{ exit 1 }}\n'
+        'if ($current -eq "$started") { exit 0 } else { exit 1 }'
+    )
 
 
 def stop_script(directory: str) -> str:

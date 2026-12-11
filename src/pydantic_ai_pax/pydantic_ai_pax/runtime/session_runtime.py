@@ -43,6 +43,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
@@ -826,12 +827,14 @@ def create_shell(
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
+        shell.shell_jobs.wake_if_waiting()
         await shell.speculation.close()
 
     footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
+        shell.shell_jobs.clear(conversation_id=event.conversation_id)
         await loader.fire(event)
 
     session.on_delete = on_delete
@@ -1066,6 +1069,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    shell_jobs: ShellJobWatcher = field(init=False)
+    """Per-session watcher for background shell jobs launched by this conversation's runs."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1289,6 +1294,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
+        )
+
+        def wake() -> None:  # the watcher schedules only; `can_wake` above is the gate
+            self.wake()
+
+        self.shell_jobs = ShellJobWatcher(
+            conversation_id=lambda: self.session.summary.id,
+            can_wake=lambda: self.can_wake,
+            wake=wake,
         )
         self.status.subagent = self.tasks.focused
 
@@ -1656,9 +1670,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner:
+                async with self.process.tasks.opened(view=self.tasks) as owner, self.shell_jobs.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
+                    self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
                     if self.editor is not None and self.tasks.waiting(self.session.summary.id):
                         self.editor.wake()
@@ -1670,6 +1685,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     return reason
         finally:
             self.session.delegations = None
+            self.session.shell_jobs = None
             await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
@@ -1727,7 +1743,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Input a plugin entered while the editor read for another session, or did not exist yet.
         for entry in self._inbox.take():
             editor.submit(entry)
-        if self._inbox.take_wake() or self._wake_requested or self.tasks.waiting(self.session.summary.id):
+        if (
+            self._inbox.take_wake()
+            or self._wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             editor.wake()
 
     async def show_live(self, conversation_id: str) -> str | None:
@@ -1916,10 +1937,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 return reason
 
     async def _automated_turn(self) -> SessionEndReason | None:
-        """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""
+        """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
-        if not wake_requested and not self.tasks.waiting(self.session.summary.id):
+        if not (
+            wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             return None
         with self._handling_input():
             async with self.forks.busy():

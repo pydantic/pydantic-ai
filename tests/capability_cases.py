@@ -946,6 +946,10 @@ DECLARES_CALLS = Contract(
         'Hooks': Exempt(
             "runs the user's hook functions and registers none by default; `tests/test_capability_hooks.py` covers each"
         ),
+        'ShellJobReports': Exempt(
+            'a delivery capability: it registers no tools of its own; its `after_tool_execute` hook only '
+            'settles jobs whose finished status a tool result already showed, and `wrap_run` only delivers'
+        ),
         'AzureDurableTaskDurability': Exempt(
             'a durable engine: its wrapper toolset runs tools only inside a Durable Task worker'
         ),

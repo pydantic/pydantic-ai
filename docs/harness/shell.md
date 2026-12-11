@@ -330,6 +330,62 @@ file: there is no tool to write to a running command's input.
 
 Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
 
+### Watching background jobs from a host
+
+`Shell` does not wake an agent on its own when a background command exits. Instead, `Shell` emits `CommandBackgroundedEvent` (carrying an in-process `BackgroundShellJob` handle, excluded from serialization) whenever `start_command` or `shell` (in background mode or after a foreground timeout) leaves a job running, and `CommandCollectedEvent` when `check_command` collects a finished job or `stop_command` stops one.
+
+A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pydantic_ai_harness.shell` (also exported from `pydantic_ai_harness`) and its `ShellJobWatcher.reports()` delivery capability:
+
+| Export | Role |
+|---|---|
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (`job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path`, and in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one (`job_id`). |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`, and settles a job whose own finished status (`{"pid": N, "exit_code": C}`) a tool result in the run already showed the model. |
+
+`wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
+
+```python {test="skip - illustrative host loop: this page is not run by tests/test_examples.py, and the scripted model cannot start a background job that finishes"}
+import anyio
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness.shell import Shell, ShellJobWatcher
+
+conversation_id = 'task-1'
+woken = anyio.Event()
+
+
+def wake() -> None:
+    woken.set()
+
+
+watcher = ShellJobWatcher(
+    conversation_id=lambda: conversation_id,
+    can_wake=lambda: True,
+    wake=wake,
+)
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[LocalWorkspace('.'), Shell(), watcher.reports()],
+)
+
+
+async def main() -> None:
+    async with watcher.opened():
+        first = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        await woken.wait()  # the watcher woke us when the job finished
+        await agent.run('Check on the tests.', conversation_id=conversation_id, message_history=first.all_messages())
+
+
+anyio.run(main)
+```
+
+
 ## Persistent commands
 
 Name `shell` in `tools` to register the persistent tool instead of the four
@@ -359,9 +415,9 @@ stall the conversation: the model gets the handles back, does other work, and
 polls the status file.
 
 The command outlives the agent run and the event loop, so a server the model
-starts keeps serving for as long as the workspace does. Nothing wakes the agent
-when the command finishes; the model polls, or uses `run_command` with
-`BackgroundTools` (above). Cancelling a foreground call kills the command. Logs
+starts keeps serving for as long as the workspace does. `Shell` does not wake the agent
+when the command finishes on its own; the model polls, uses `run_command` with
+`BackgroundTools`, or relies on a host using `ShellJobWatcher.reports()` (above). Cancelling a foreground call kills the command. Logs
 that were handed back are never deleted: clean them up yourself, and keep
 verbose commands' output bounded.
 
@@ -379,6 +435,8 @@ show output as it arrives without parsing the tool result:
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
+| `CommandBackgroundedEvent` | stream | `job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path` (plus in-process `job` handle) |
+| `CommandCollectedEvent` | stream | `job_id` |
 
 Output events are emitted only while a foreground call waits, and cover the
 start of the log; a background call emits only the started and finished events.

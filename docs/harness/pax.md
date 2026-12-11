@@ -266,6 +266,13 @@ visible above the final reply on multi-step turns, `/set display.transcript comp
 thinking, intermediate text, tool calls, and file diffs into a bounded process summary that
 <kbd>Ctrl</kbd>+<kbd>O</kbd> expands in full.
 
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model so it can read the output
+through its normal tools. Switching away with `/new` and returning with `/resume` in the same
+process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
+in-memory watches, after which the model inspects surviving jobs itself.
+
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick

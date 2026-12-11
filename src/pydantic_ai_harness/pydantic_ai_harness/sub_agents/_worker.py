@@ -18,6 +18,7 @@ from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import ModelMessage, UserPromptPart
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness._sub_agent_output import (
     ServingModelRecorder,
     cancel_pending_output,
@@ -43,7 +44,7 @@ from pydantic_ai_harness.sub_agents._events import (
     agent_mailbox,
     task_mailbox,
 )
-from pydantic_ai_harness.sub_agents._tasks import CANCELLED_ANSWER, enqueue_while_open
+from pydantic_ai_harness.sub_agents._tasks import CANCELLED_ANSWER
 from pydantic_ai_harness.sub_agents._toolset import delegation_level
 from pydantic_ai_harness.sub_agents._transport import SubAgentTransport
 

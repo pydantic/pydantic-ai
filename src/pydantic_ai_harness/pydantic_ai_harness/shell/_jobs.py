@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import re
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -97,6 +98,16 @@ step. Windows refuses an open that does not share delete while it does, and `os.
 reports that refusal and an access denial alike, so a refusal that outlasts these attempts is raised. They match the
 retry `_powershell`'s `Publish` gives its replace. Counted rather than timed, so a durable engine replays the reads.
 """
+
+
+def finished_status_pattern(pid: int) -> re.Pattern[str]:
+    """Pattern matching job `pid`'s finished `status.json` line as the wrappers publish it.
+
+    `_WRAPPER`'s `publish` below and `_powershell.Publish` write `{"pid": N, "exit_code": C}`; the watcher
+    settles a job only when a tool result carries this line with a numeric `C`, so keep all three in sync.
+    """
+    return re.compile(rf'"pid": {pid}, "exit_code": -?\d')
+
 
 _WRAPPER = f"""{LIMIT_FUNCTION}
 dir=$1
@@ -225,6 +236,17 @@ Without `setsid` the wrapper is left to `launchd` once the launcher exits, so be
 the job's group holds only zombies. A group `ps` no longer lists was reaped after the signal. Linux signals a group of
 zombies, so elsewhere this exits 1 and the refusal stands.
 """
+
+_ALIVE_SCRIPT = """kill -0 -- "$1" 2> /dev/null || exit 1
+if [ -r "/proc/$1/stat" ]; then
+  IFS= read -r stat < "/proc/$1/stat" 2> /dev/null || exit 1
+  case ${stat##*') '} in Z*) exit 1 ;; esac
+elif command -v ps > /dev/null 2>&1; then
+  state=$(ps -o stat= -p "$1" 2> /dev/null) || exit 1
+  case ${state#"${state%%[! ]*}"} in ""|Z*) exit 1 ;; esac
+fi
+"""
+"""Exit 0 while process `$1` is alive and not a zombie (containers without an orphan reaper leave killed wrappers as Z)."""
 
 _REQUIRED_TOOLS = ('mv', 'base64')
 """Executables the job files need: the wrapper publishes its status with `mv`, and logs are read back through `base64`."""
@@ -501,6 +523,29 @@ class Job:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
         _, exit_code = await self.read_status()
         return exit_code is None, exit_code
+
+    async def is_alive(self) -> bool:
+        """Whether the job's supervisor process is still alive in the workspace."""
+        if self.workspace.platform == 'windows':
+            # Windows reuses PIDs soon, so identity is the start time the launcher recorded in
+            # `wrapper.started` (as `Job.kill`'s stop script compares): a reused PID is not the supervisor.
+            try:
+                started: int | None = int(
+                    (await self.workspace.read_bytes(self.workspace.paths.join(self.directory, 'wrapper.started')))
+                    .decode()
+                    .strip()
+                )
+            except (FileNotFoundError, UnicodeDecodeError, ValueError):
+                # Unparsable `wrapper.started` (a command rewrote it): fall back to bare PID existence.
+                started = None
+            script = _powershell.liveness_script(self.pid, started)
+            result = await self.workspace.run(script, shell=True, timeout=CONTROL_TIMEOUT)
+            return result.exit_code == 0
+        result = await self.workspace.run(
+            ['sh', '-c', _ALIVE_SCRIPT, 'sh', str(self.pid)],
+            timeout=CONTROL_TIMEOUT,
+        )
+        return result.exit_code == 0
 
     async def size(self, path: str) -> int:
         try:
