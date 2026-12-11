@@ -206,7 +206,7 @@ What a frontend sends back is decided by its client library, not by our types: `
 Bugs cluster in these classes, and some of those listed are still open. A PR in the area says which ones it could touch.
 
 - **A round trip that loses or changes what the model sees**, the largest class: custom file identifiers (#14186, #14284), image type (#15215), tool return text (#10101), tool outcome (#13390), `canonical_system` (#11801, #13212), signatures (#15355, #14481, #14483), merged text (#14482), message boundaries (#7713), response state (#15817).
-- **The stream and the dump disagree**: one encoder gains a field and the other doesn't (#14471, #7508, #14472).
+- **The stream and the dump disagree**: one encoder gains a field and the other doesn't (#7713, #7508, #14472).
 - **Malformed client input that fails late**: a 500, or an exception from a model adapter, where a 422 or a dropped field was due (#12885, #10538, #15216, #15375, #17453, #15351, #15939).
 - **A client answer taken at face value**: conflicting approvals (#15850, #15362), a stale approval (#5154), an invalid payload read as a denial (#6923).
 - **The same content sent to the model twice**: stored history plus the client's copy (#11372), a regenerate that doesn't match its stored turn (#12691).
