@@ -512,6 +512,16 @@ value from code.
 - `model` is a model string in `provider:model` form -- pydantic-ai's own, with its provider ids.
   It's a first-class field, not a setting: pydantic-ai keeps the model id separate from
   `ModelSettings` (which has no `model` key), so there's no collision putting them side by side.
+  A published model runs on the deployment's credentials for its provider, so which names it may
+  select is the operator's to list, with `AgentControl(allowed_models=[...])`: exact model names, or
+  `'<provider>:*'` for every model of one provider (never matching a name containing `://`, so a
+  model that carries an endpoint, like `huggingface:https://...`, has to be listed exactly). Without
+  `allowed_models`, a published model is accepted only with the same provider prefix as the code
+  model (its `system`) and no `://`; a model-less `Agent(None, ...)` needs `allowed_models` to select
+  any. Whoever can edit the variable can pick any model that admits, using the app's credentials. A
+  model outside it is refused before its provider is built: the run keeps the code model, a warning
+  is logged to the variable's Logfire project on every such run, and the refusal is reported under
+  `on_unmatched`.
 - `settings` keys are the canonical, cross-framework ones -- the settings every framework has a knob
   for, under the names `pydantic_ai.settings.ModelSettings` gives them: `max_tokens`, `temperature`,
   `top_p`, `top_k`, `seed`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`, `timeout`,

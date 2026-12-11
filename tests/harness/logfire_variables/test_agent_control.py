@@ -4,8 +4,9 @@ import json
 import sys
 import warnings
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
+import httpx
 import logfire
 import pytest
 from inline_snapshot import snapshot
@@ -589,7 +590,8 @@ async def test_an_unknown_managed_model_cannot_crash_a_run_under_an_error_filter
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         result = await Agent(
-            FunctionModel(capture_model), capabilities=[AgentControl('unknownmodel', label='production')]
+            FunctionModel(capture_model),
+            capabilities=[AgentControl('unknownmodel', label='production', allowed_models=['nonesuch:*'])],
         ).run('hello')
 
     assert result.output == 'done'
@@ -619,7 +621,8 @@ async def test_a_managed_model_whose_provider_is_not_installed_keeps_the_code_mo
     publish('uninstalledprovider', {'model': 'openai:gpt-5.2', 'settings': {'max_tokens': 128}})
     with pytest.warns(UserWarning, match="selects model 'openai:gpt-5.2', which this deployment cannot use"):
         result = await Agent(
-            FunctionModel(capture_model), capabilities=[AgentControl('uninstalledprovider', label='production')]
+            FunctionModel(capture_model),
+            capabilities=[AgentControl('uninstalledprovider', label='production', allowed_models=['openai:*'])],
         ).run('hello')
 
     assert result.output == 'done'
@@ -709,7 +712,7 @@ async def test_managed_values_beat_another_capability(control_first: bool, publi
 
     # The managed `test` model answers, so the other capability's model never ran.
     publish('contested_model', AgentConfig(model='test'))
-    model_control: AgentControl[object] = AgentControl('contested_model', label='production')
+    model_control: AgentControl[object] = AgentControl('contested_model', label='production', allowed_models=['test'])
     result = await Agent(None, capabilities=order(model_control)).run('hello')
     assert result.output.startswith('success')
 
@@ -1145,7 +1148,7 @@ async def test_schema_without_properties_is_tolerated(publish: Publish) -> None:
 
 async def test_managed_model_runs_model_less_agent_and_run_model_wins(publish: Publish) -> None:
     publish('managed_model', AgentConfig(model='test'))
-    managed = AgentControl('managed_model', label='production')
+    managed = AgentControl('managed_model', label='production', allowed_models=['test'])
     assert (await Agent(None, capabilities=[managed]).run('hello')).output.startswith('success')
 
     def call_site(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -1162,7 +1165,10 @@ async def test_unknown_managed_model_keeps_code_model(publish: Publish) -> None:
     # run, so a warning per run would bury the signal under its own repetition.
     publish('unknown_model', AgentConfig(model='not-a-provider:not-a-model'))
     with pytest.warns(UserWarning, match='which this deployment cannot use') as caught:
-        agent = Agent(TestModel(), capabilities=[AgentControl('unknown_model', label='production')])
+        agent = Agent(
+            TestModel(),
+            capabilities=[AgentControl('unknown_model', label='production', allowed_models=['not-a-provider:*'])],
+        )
         result = await agent.run('hello')
         await agent.run('again')
     assert len(caught) == 1
@@ -1171,16 +1177,153 @@ async def test_unknown_managed_model_keeps_code_model(publish: Publish) -> None:
 
 async def test_unusable_managed_model_follows_on_unmatched(publish: Publish) -> None:
     publish('unusable_model', AgentConfig(model='not-a-provider:not-a-model'))
-    strict = Agent(TestModel(), capabilities=[AgentControl('unusable_model', label='production', on_unmatched='error')])
+    unusable = ['not-a-provider:not-a-model']
+    strict = Agent(
+        TestModel(),
+        capabilities=[
+            AgentControl('unusable_model', label='production', on_unmatched='error', allowed_models=unusable)
+        ],
+    )
     with pytest.raises(UserError, match="selects model 'not-a-provider:not-a-model'"):
         await strict.run('hello')
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         quiet = Agent(
-            TestModel(), capabilities=[AgentControl('unusable_model', label='production', on_unmatched='ignore')]
+            TestModel(),
+            capabilities=[
+                AgentControl('unusable_model', label='production', on_unmatched='ignore', allowed_models=unusable)
+            ],
         )
         assert (await quiet.run('hello')).output.startswith('success')
+
+
+class _HuggingFaceCodeModel(FunctionModel):
+    """A code model that answers locally but reports Hugging Face as its provider."""
+
+    @property
+    def system(self) -> str:
+        return 'huggingface'
+
+
+def _refuse_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test if any HTTP request is sent: the Hugging Face client sends through `httpx`."""
+
+    async def send(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError('a request left the process')
+
+    monkeypatch.setattr(httpx.AsyncClient, 'send', send)
+
+
+def refusal_logs(capfire: CaptureLogfire) -> list[dict[str, Any]]:
+    return [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['name'] == 'Agent Control refused managed model {model}'
+    ]
+
+
+@pytest.mark.parametrize('allowed_models', [None, ['huggingface:*']], ids=['default-rule', 'provider-pattern'])
+async def test_a_url_valued_managed_model_is_refused_before_any_request(
+    allowed_models: list[str] | None, publish: Publish, capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A published model name carrying an endpoint never reaches a provider.
+
+    Built, `huggingface:https://example.com/x` is a Hugging Face client that sends this deployment's
+    `HF_TOKEN` to `example.com`. Neither the default rule -- the code model's own provider -- nor a
+    `'huggingface:*'` pattern admits a name with `://` in it, so the run keeps the code model and no
+    request leaves the process.
+    """
+    monkeypatch.setenv('HF_TOKEN', 'hf_not_a_real_token')
+    _refuse_requests(monkeypatch)
+
+    def code(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('code model')])
+
+    publish('url_model', {'model': 'huggingface:https://example.com/x'})
+    control = AgentControl('url_model', label='production', allowed_models=allowed_models)
+    with pytest.warns(UserWarning, match="selects model 'huggingface:https://example.com/x', which"):
+        result = await Agent(_HuggingFaceCodeModel(code), capabilities=[control]).run('hello')
+    assert result.output == 'code model'
+    assert [log['model'] for log in refusal_logs(capfire)] == ['huggingface:https://example.com/x']
+
+
+@pytest.mark.parametrize(
+    ('allowed_models', 'published', 'outcome'),
+    [
+        # Admitted: the model reaches `infer_model`, which has no `nonesuch` provider to build.
+        (['nonesuch:x'], 'nonesuch:x', 'which this deployment cannot use'),
+        (['nonesuch:*'], 'nonesuch:x', 'which this deployment cannot use'),
+        (['nonesuch:https://example.com/x'], 'nonesuch:https://example.com/x', 'which this deployment cannot use'),
+        (None, 'test:x', 'which this deployment cannot use'),
+        # Refused before anything is built.
+        (['nonesuch:x'], 'nonesuch:y', 'which `allowed_models` does not list'),
+        (['openai:*'], 'nonesuch:x', 'which `allowed_models` does not list'),
+        (['nonesuch:*'], 'nonesuch:https://example.com/x', 'which `allowed_models` does not list'),
+        ([], 'nonesuch:x', 'which `allowed_models` does not list'),
+        (None, 'nonesuch:x', "which does not use the code model's provider 'test'"),
+        (None, 'test:https://example.com/x', r'which names an endpoint \(`://`\)'),
+    ],
+)
+async def test_allowed_models_decides_which_managed_models_are_built(
+    allowed_models: list[str] | None, published: str, outcome: str, publish: Publish
+) -> None:
+    publish('allowlisted', {'model': published})
+    control = AgentControl('allowlisted', label='production', on_unmatched='error', allowed_models=allowed_models)
+    with pytest.raises(UserError, match=f'selects model {published!r}, {outcome}'):
+        await Agent(TestModel(), capabilities=[control]).run('hello')
+
+
+async def test_an_allowlisted_managed_model_is_applied(publish: Publish) -> None:
+    def code(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('code model')])  # pragma: no cover
+
+    publish('listed_model', {'model': 'test'})
+    control = AgentControl('listed_model', label='production', allowed_models=['openai:*', 'test'])
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await Agent(FunctionModel(code), capabilities=[control]).run('hello')
+    assert result.output.startswith('success')
+
+
+async def test_a_model_less_agent_needs_allowed_models(publish: Publish) -> None:
+    # With no code model there is no provider for the default rule to compare with, so it refuses.
+    publish('model_less', {'model': 'test'})
+    agent = Agent(None, capabilities=[AgentControl('model_less', label='production', on_unmatched='error')])
+    with pytest.raises(UserError, match="selects model 'test', which only `allowed_models` can allow"):
+        await agent.run('hello')
+
+
+async def test_a_refused_managed_model_is_reported_under_on_unmatched(
+    publish: Publish, capfire: CaptureLogfire
+) -> None:
+    """A refusal warns once per process, like any other drop, and is logged to Logfire on every run."""
+    publish('refused_model', {'model': 'nonesuch:x'})
+    agent = Agent(TestModel(), capabilities=[AgentControl('refused_model', label='production')])
+    with pytest.warns(UserWarning, match="which does not use the code model's provider 'test'") as caught:
+        await agent.run('hello')
+        await agent.run('again')
+    assert len(caught) == 1
+    # The warning is deduplicated; the log is per run, so the project sees every run that kept the code model.
+    reason = "which does not use the code model's provider 'test'; list it in `allowed_models` to allow it"
+    assert [(log['model'], log['reason'], log['logfire.level_num']) for log in refusal_logs(capfire)] == [
+        ('nonesuch:x', reason, 13),
+        ('nonesuch:x', reason, 13),
+    ]
+
+    # `'ignore'` keeps the code model and says nothing, on either channel.
+    quiet = Agent(TestModel(), capabilities=[AgentControl('refused_model', label='production', on_unmatched='ignore')])
+    capfire.exporter.clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert (await quiet.run('hello')).output.startswith('success')
+    assert refusal_logs(capfire) == []
+
+
+@pytest.mark.parametrize('allowed_models', ['openai:*', ['*'], ['openai:gpt-*'], [':*'], ['open*:*']])
+def test_allowed_models_refuses_entries_it_would_misread(allowed_models: Any) -> None:
+    with pytest.raises(UserError, match='`allowed_models`'):
+        AgentControl('misread', allowed_models=allowed_models)
 
 
 async def test_nameless_model_selector_resolves_once_per_run(publish: Publish) -> None:
@@ -1196,7 +1339,7 @@ async def test_nameless_model_selector_resolves_once_per_run(publish: Publish) -
         return 'ok'
 
     publish('multi_step', AgentConfig(model='test'))
-    capability = AgentControl(label='production', targeting_key=targeting)
+    capability = AgentControl(label='production', targeting_key=targeting, allowed_models=['test'])
     # A model-less agent with one tool: `TestModel` calls the tool (step 1) then answers (step 2).
     await Agent(None, name='multi_step', tools=[a_tool], capabilities=[capability]).run('hello')
     assert prompts == ['hello']
@@ -1211,7 +1354,9 @@ async def test_callable_targeting_resolution_is_reused_for_run(publish: Publish)
         return f'key-{calls}'
 
     publish('callable_targeting', AgentConfig(model='test'))
-    capability = AgentControl('callable_targeting', label='production', targeting_key=targeting)
+    capability = AgentControl(
+        'callable_targeting', label='production', targeting_key=targeting, allowed_models=['test']
+    )
     result = await Agent(TestModel(), capabilities=[capability]).run('hello')
     assert result.output.startswith('success')
     assert calls == 1
@@ -1237,7 +1382,9 @@ async def test_a_call_site_model_run_resolves_its_own_targeting(publish: Publish
         return {'tenant': ctx.deps}
 
     publish('per_tenant', AgentConfig(model='test'))
-    capability = AgentControl[str]('per_tenant', label='production', targeting_key=targeting, attributes=attributes)
+    capability = AgentControl[str](
+        'per_tenant', label='production', targeting_key=targeting, attributes=attributes, allowed_models=['test']
+    )
     agent = Agent(TestModel(), deps_type=str, capabilities=[capability])
     await agent.run('hello', deps='tenant-a')
     await agent.run('hello', deps='tenant-b', model=TestModel())
@@ -1258,7 +1405,11 @@ async def test_a_resolved_config_reports_one_snapshot_per_process(capfire: Captu
     # once-per-process guard, not the config having resolved. Two runs of an agent that calls a tool
     # is four model requests, and one snapshot.
     with variables_provider(capfire, published_value('agent__known', {'model': 'test'})):
-        agent = Agent(TestModel(), tools=[get_weather], capabilities=[AgentControl('known', label='production')])
+        agent = Agent(
+            TestModel(),
+            tools=[get_weather],
+            capabilities=[AgentControl('known', label='production', allowed_models=['test'])],
+        )
         await agent.run('hello')
         await agent.run('again')
     spans = capfire.exporter.exported_spans_as_dict()
@@ -1416,7 +1567,8 @@ async def test_a_nameless_control_sources_the_model_for_a_model_less_agent(publi
     # There is no agent at construction, so the model comes from a selector Pydantic AI evaluates once
     # it has a `ModelSelectionContext`; it derives `agent__solo` from the agent's name.
     publish('solo', {'model': 'test'})
-    result = await Agent(None, name='solo', capabilities=[AgentControl(label='production')]).run('hello')
+    control = AgentControl(label='production', allowed_models=['test'])
+    result = await Agent(None, name='solo', capabilities=[control]).run('hello')
     assert result.output.startswith('success')
 
 

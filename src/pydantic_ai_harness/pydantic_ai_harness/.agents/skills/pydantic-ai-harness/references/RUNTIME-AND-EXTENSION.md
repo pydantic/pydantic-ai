@@ -544,6 +544,12 @@ instruction blocks, tool overrides, or settings this deployment could not apply;
 stop instead or `'ignore'` to suppress the report. `targeting_key`, `attributes`, and
 `logfire_instance` have the same meaning as on other Logfire managed variables.
 
+A published model runs on the deployment's provider credentials, so `allowed_models` lists the names
+it may select: exact model names, or `'<provider>:*'` (which never matches a name containing `://`).
+Without it, only a model with the code model's provider prefix and no `://` is accepted, and a
+model-less `Agent(None, ...)` accepts none. A refused model is never built: the run keeps the code
+model, logs a warning to Logfire, and reports the refusal under `on_unmatched`.
+
 Instructions are addressed by block id. Static agent text is `agent`; named parts append their name
 (`agent:refunds`); toolset and capability blocks use `toolset:<id>` and `capability:<id>`. Dynamic
 instruction functions are reported without their rendered text and cannot be edited. A tool override

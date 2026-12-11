@@ -53,7 +53,7 @@ from pydantic_ai.messages import (
     ToolsetInstructionSource,
     UserContent,
 )
-from pydantic_ai.models import Model, ModelRequestContext, infer_model
+from pydantic_ai.models import Model, ModelRequestContext, infer_model, parse_model_id
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import ToolsetTool
@@ -243,23 +243,97 @@ def _report(policy: OnUnmatched, issues: Sequence[ApplyIssue]) -> None:
         raise UserError(str(exc)) from exc
 
 
-def _usable_model(model: str | None, policy: OnUnmatched) -> Model | None:
-    """The published model if this deployment can run it, else `None`, reported under `policy`.
+def _check_allowed_models(allowed_models: Sequence[str] | None) -> frozenset[str] | None:
+    """`allowed_models` as a set, refusing an entry that would not mean what it looks like.
 
-    Returns the inferred `Model` so core does not build it a second time.
+    A bare string is refused rather than read as a sequence of one-character names, and a `*`
+    anywhere but a trailing `'<provider>:*'` is refused rather than matched literally, which would
+    admit nothing and say nothing about it.
+    """
+    if allowed_models is None:
+        return None
+    if isinstance(allowed_models, str):
+        raise UserError(f'`allowed_models` takes a sequence of model names, not the single string {allowed_models!r}.')
+    for entry in allowed_models:
+        provider, _, name = entry.partition(':')
+        if '*' in entry and not (provider and '*' not in provider and name == '*'):
+            raise UserError(
+                f'`allowed_models` entry {entry!r} is not a model name or a `<provider>:*` pattern; '
+                '`*` is only allowed as the whole model name after a provider prefix.'
+            )
+    return frozenset(allowed_models)
+
+
+def _model_refusal(model: str, allowed_models: frozenset[str] | None, code_model: Model | None) -> str | None:
+    """Why a managed `model` may not be selected, or `None` when it may.
+
+    Decided on the name alone, before anything is built from it: inferring a model constructs its
+    provider, and a provider given a name that carries an endpoint sends the credential this
+    deployment holds for that provider to it. Whoever can publish the variable is not necessarily
+    whoever was trusted with those credentials, so the names it may select are the operator's to list,
+    and a name nobody listed is refused rather than tried.
+    """
+    provider, _ = parse_model_id(model)
+    if allowed_models is not None:
+        if model in allowed_models:
+            return None
+        # A provider pattern admits that provider's model names, never one that carries an endpoint:
+        # a URL-valued name has to be listed exactly.
+        if provider is not None and '://' not in model and f'{provider}:*' in allowed_models:
+            return None
+        return 'which `allowed_models` does not list'
+    # Without a list, the interim default: the code model's provider, and no endpoint in the name.
+    if code_model is None:
+        return 'which only `allowed_models` can allow: the agent has no code model whose provider it could share'
+    if '://' in model:
+        return 'which names an endpoint (`://`); list it in `allowed_models` to allow it'
+    if provider != code_model.system:
+        return (
+            f"which does not use the code model's provider {code_model.system!r}; "
+            'list it in `allowed_models` to allow it'
+        )
+    return None
+
+
+def _drop_model(message: str, policy: OnUnmatched, error: Exception | None = None) -> None:
+    """Report a managed model the run will not use under `policy`; the run keeps the code model."""
+    if policy == 'error':
+        raise UserError(f'{message}.') from error
+    if policy == 'warn':
+        _warn_dropped(f'{message}; keeping the code model.')
+
+
+def _usable_model(
+    model: str | None,
+    policy: OnUnmatched,
+    *,
+    allowed_models: frozenset[str] | None,
+    code_model: Model | None,
+    logfire_instance: Logfire,
+) -> Model | None:
+    """The published model if it is allowed and this deployment can run it, else `None`, reported under `policy`.
+
+    Returns the inferred `Model` so core does not build it a second time. A refused model is also
+    logged on the variable's Logfire instance, on every run rather than once per process, so the
+    project whose variable selected it sees each run that kept the code model instead.
     """
     if model is None:
+        return None
+    refusal = _model_refusal(model, allowed_models, code_model)
+    if refusal is not None:
+        message = f'Managed agent config selects model {model!r}, {refusal}'
+        if policy != 'ignore':
+            logfire_instance.warn('Agent Control refused managed model {model}', model=model, reason=refusal)
+        _drop_model(message, policy)
         return None
     try:
         return infer_model(model)
     # `ImportError` is a model whose provider's extra this deployment does not install: resolving the
     # provider imports its SDK. `UserError` also covers a provider with no credentials configured.
     except (UserError, ValueError, ImportError) as error:
-        message = f'Managed agent config selects model {model!r}, which this deployment cannot use ({error})'
-        if policy == 'error':
-            raise UserError(f'{message}.') from error
-        if policy == 'warn':
-            _warn_dropped(f'{message}; keeping the code model.')
+        _drop_model(
+            f'Managed agent config selects model {model!r}, which this deployment cannot use ({error})', policy, error
+        )
         return None
 
 
@@ -720,7 +794,9 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     agent's and every other capability's; settings passed to `run()` still win.
     Static or callable targeting inputs participate in model selection, and the resulting variable
     resolution is reused for the rest of the run so the selected model and applied config cannot
-    diverge. A managed model this deployment cannot use is reported under `on_unmatched`.
+    diverge. A managed model is checked against
+    [`allowed_models`][pydantic_ai_harness.logfire.AgentControl.allowed_models] before it is built, and
+    one it does not admit, or that this deployment cannot use, is reported under `on_unmatched`.
 
     Tool overrides change only the definitions shown to the model. Only the model sees a renamed
     tool's managed name: its calls are mapped back to the code-side name before anything acts on them,
@@ -806,9 +882,9 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     tool override whose `name` (and `toolset`, when set) matches no tool a toolset advertises; a
     rename another advertised tool already answers to; a parameter patch naming a parameter the tool
     does not have; a `settings` key this version of the contract has no field for; a top-level key it
-    has no section for at all; and a `model` this deployment cannot use, which with `'warn'` or
-    `'ignore'` keeps the code model. Each is a place where Logfire shows one thing and the agent
-    does another.
+    has no section for at all; and a `model` that `allowed_models` refuses or this deployment cannot
+    use, which with `'warn'` or `'ignore'` keeps the code model. Each is a place where Logfire shows
+    one thing and the agent does another.
 
     - `'warn'` (the default) emits a `UserWarning` once per process per message.
     - `'error'` raises [`UserError`][pydantic_ai.exceptions.UserError] naming every entry this
@@ -859,6 +935,27 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     """Attributes for condition-based targeting rules, or a callable given a
     [`TargetingContext`][pydantic_ai_harness.logfire.TargetingContext] that derives them."""
 
+    allowed_models: Sequence[str] | None = field(default=None, kw_only=True)
+    """The model names a published `model` may select, checked before the model is built.
+
+    Each entry is a model name as `Agent` takes it, such as `'openai:gpt-5.2'`, or `'<provider>:*'` to
+    allow every model of one provider, such as `'anthropic:*'`. A provider pattern does not match a name
+    containing `://`, so a model name that carries an endpoint has to be listed exactly. An empty
+    sequence refuses every published model.
+
+    A published model runs on this deployment's credentials for its provider, and the people who can
+    publish the variable are not necessarily the people trusted with those credentials, so the
+    operator lists what they may pick. A model outside the list is refused before its provider is
+    built: the run keeps the code model, a warning is logged on the variable's Logfire instance, and
+    the refusal is reported under `on_unmatched` like any other published value this deployment does
+    not apply.
+
+    When `None` (the default), a published model is allowed only if it has the same provider prefix
+    as the code model (its [`system`][pydantic_ai.models.Model.system], such as `'openai'`) and
+    contains no `://`. An agent with no code model of its own -- `Agent(None, ...)` driven entirely
+    from Logfire -- has no provider to compare with, so it needs `allowed_models` to select any.
+    """
+
     logfire_instance: Logfire | None = field(default=None, kw_only=True)
     """Logfire instance to resolve the variable on. When `None`, the global default instance is
     used. Ignored when `name` is a `Variable`."""
@@ -868,6 +965,9 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     # capabilities that collide. Declared in the class body rather than assigned in `__post_init__`,
     # which is where the framework reads it from.
     id: str | None = field(default=_AGENT_CONTROL_ID, kw_only=True)
+
+    _allowed_models: frozenset[str] | None = field(init=False, repr=False, compare=False)
+    """`allowed_models`, checked once at construction."""
 
     _variable: Variable[AgentConfig] | None = field(init=False, repr=False, compare=False)
     """The variable an explicit `name` declared; `None` when it is derived from each agent's name."""
@@ -927,6 +1027,7 @@ class AgentControl(AbstractCapability[AgentDepsT]):
         self._code_tools = ContextVar('agent_control_code_tools', default=None)
         self._planned_issues = ContextVar('agent_control_planned_issues', default={})
         self._resolved = ContextVar('agent_control_resolved', default=None)
+        self._allowed_models = _check_allowed_models(self.allowed_models)
         if isinstance(self.name, str):
             self._variable = _build_variable(self.name, self.logfire_instance)
             return
@@ -1020,17 +1121,24 @@ class AgentControl(AbstractCapability[AgentDepsT]):
             if not selected:
                 code_model = ctx.model
                 self._code_model.set(code_model.model_id if code_model is not None else None)
-                resolved = self._get(self._variable_for(ctx.agent), ctx)
-                model = _usable_model(resolved.value.model, self.on_unmatched)
+                variable = self._variable_for(ctx.agent)
+                resolved = self._get(variable, ctx)
+                model = _usable_model(
+                    resolved.value.model,
+                    self.on_unmatched,
+                    allowed_models=self._allowed_models,
+                    code_model=code_model,
+                    logfire_instance=variable.logfire_instance,
+                )
                 if model is not None:
                     selected.append(model)
                 elif ctx.model is not None:
                     selected.append(ctx.model)
                 else:
                     raise UserError(
-                        '`AgentControl` has no model to run: the agent '
-                        'defines no model and none is published in Logfire yet. Give the agent a model, '
-                        'pass one to `run(model=...)`, or publish a `model` in the managed config.'
+                        '`AgentControl` has no model to run: the agent defines no model and Logfire '
+                        'publishes none it may use. Give the agent a model, pass one to `run(model=...)`, '
+                        'or publish a `model` in the managed config that `allowed_models` lists.'
                     )
                 # Handed off only once selection has succeeded. `wrap_run` is what consumes this, and a
                 # selection that raises never reaches it -- so setting it earlier would leave this run's
@@ -1466,7 +1574,8 @@ class _AgentControlOverrides(AbstractCapability[AgentDepsT]):
         with the config and telemetry used by the run even when a targeting callable is stateful. The
         selector does not enter the resolution as a context manager; `wrap_run` remains the owner of
         its baggage. A fully model-less agent can be driven from Logfire, and a call-site
-        `run(model=...)` still wins. A managed model this deployment cannot use is reported under `on_unmatched`.
+        `run(model=...)` still wins. A managed model `allowed_models` refuses, or this deployment cannot
+        use, is reported under `on_unmatched`.
         """
         return self.control._model_selector()  # pyright: ignore[reportPrivateUsage]
 

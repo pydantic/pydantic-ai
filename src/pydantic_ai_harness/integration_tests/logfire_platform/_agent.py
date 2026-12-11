@@ -302,7 +302,11 @@ def build_agent(
             reads its hint span back out of the platform passes a name of its own, so the span it
             queries for is one no other test in the run could have emitted.
     """
-    control = AgentControl[SupportDeps](label=label, on_unmatched=on_unmatched)
+    # The published model is another provider's, which the default rule (the code model's provider
+    # only) would refuse, so the operator lists both.
+    control = AgentControl[SupportDeps](
+        label=label, on_unmatched=on_unmatched, allowed_models=[CODE_MODEL, MANAGED_MODEL]
+    )
     tool_calls: list[ToolCall] = []
     tool_hooks: list[Callable[[ToolCall], None]] = []
     rendered_dynamic: list[str] = []

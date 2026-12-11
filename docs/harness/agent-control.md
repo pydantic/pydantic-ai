@@ -145,6 +145,32 @@ published value for that one run, and the published value overrides what the age
 with. Nothing in between changes it: another capability contributing a model or settings of its own
 does not outrank the config the Logfire UI is showing you.
 
+## Which models Logfire can pick
+
+A published model runs on your deployment's credentials for its provider. The people who can edit the
+variable in Logfire are not necessarily the people you'd hand those credentials to, and a model name
+can carry an endpoint: `huggingface:https://example.com/x` would send your `HF_TOKEN` to `example.com`.
+So the model names a published `model` may select are yours to list, with `allowed_models`:
+
+```python {test="skip - a fragment of the setup above"}
+AgentControl(label='production', allowed_models=['anthropic:*', 'openai:gpt-5.2'])
+```
+
+Each entry is a model name as `Agent` takes it, or `'<provider>:*'` for every model of one provider. A
+provider pattern never matches a name containing `://`: a model that carries an endpoint has to be
+listed exactly. `allowed_models=[]` refuses every published model.
+
+Without `allowed_models`, a published model is accepted only if it has the same provider prefix as the
+model in your code (its [`system`][pydantic_ai.models.Model.system], such as `anthropic`) and contains
+no `://`. An agent with no model of its own, `Agent(None, ...)`, has no provider to compare with, so it
+needs `allowed_models` to be driven from Logfire at all.
+
+Either way, whoever can edit the variable can pick any model the list (or that default) admits, and
+it runs with your credentials. A model outside it is refused before anything is built from it: the
+run keeps the code model, a warning is logged to the variable's Logfire project on every such run, and
+the refusal is reported under [`on_unmatched`](#when-something-doesnt-apply) like anything else this
+deployment does not apply.
+
 ## Which parts of the prompt are editable
 
 Everything else is one value, but instructions are assembled from many places -- your agent's text,
@@ -225,7 +251,7 @@ If Logfire is unreachable, has nothing published, or has something this SDK is t
 the agent runs exactly as written: under the default `on_unmatched`, a published config cannot crash a
 run. There are two exceptions. `on_unmatched='error'` raises on anything published that this deployment
 cannot apply, which is what it is for. And an agent with no model of its own, `Agent(None, ...)`, has
-nothing to fall back to, so it raises rather than guessing. Keep a model in code if you want a Logfire outage to be a non-event.
+nothing to fall back to, so it raises rather than guessing when no model it may use is published. Keep a model in code if you want a Logfire outage to be a non-event.
 
 Nothing this SDK can't act on costs more than the piece that contains it. A setting it doesn't
 recognize drops that setting; a malformed tool entry drops that tool; a block it can't apply drops
@@ -239,7 +265,8 @@ the block keeps its code-defined text, rather than taking the prompt with it.
 A published change can also be perfectly valid and still reach nothing *here*: an instruction block
 this deployment never assembles (or only computes per request), a tool no toolset advertises, a
 parameter a patched tool does not have, a rename another tool already answers to, a setting the
-contract has no field for, a whole section it has none for, a `timeout` no request could be given.
+contract has no field for, a whole section it has none for, a `timeout` no request could be given, a model
+[`allowed_models`](#which-models-logfire-can-pick) does not admit.
 `on_unmatched` decides what that costs:
 
 ```python {test="skip - a fragment of the setup above"}
