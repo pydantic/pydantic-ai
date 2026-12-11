@@ -1291,6 +1291,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._override_root_capability: ContextVar[
             _utils.Option[tuple[CombinedCapability[AgentDepsT], frozenset[int]]]
         ] = ContextVar('_override_root_capability', default=None)
+        self._override_active: ContextVar[bool] = ContextVar('_override_active', default=False)
         self._entered_count = 0
         self._exit_stack = None
         self._entered_model_ids: set[int] = set()
@@ -3079,9 +3080,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._set_override(self._override_tool_retries, override_tool_retries),
             self._set_override(self._override_root_capability, root_capability),
         )
+        active = self._override_active.set(True)
         try:
             yield
         finally:
+            self._override_active.reset(active)
             for reset in resets:
                 reset()
 
@@ -4552,6 +4555,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """The root capability of the agent, containing all registered capabilities."""
         return self._root_capability
 
+    def _overridden(self) -> bool:
+        return self._override_active.get()
+
     @property
     def toolsets(self) -> Sequence[AbstractToolset[AgentDepsT]]:
         """All toolsets registered on the agent, including a function toolset holding tools that were registered on the agent directly.
@@ -4823,7 +4829,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     lifecycle_state,
                     result_state,
                     run_context,
-                    message_history=message_history,
                     run_id=run_id,
                     conversation_id=conversation_id,
                 )
@@ -4866,6 +4871,44 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         yielded = True
                     return
             await session_stack.enter_async_context(toolset)
+            # Seeded history is taken to carry its own system prompts, with the dynamic ones re-evaluated.
+            # Seeded from the run's own history, as `iter` is, so what `for_run` and `before_run` hooks change in
+            # `ctx.messages` is what the session is seeded with.
+            seeded_history = list(run_context.messages)
+            if seeded_history:
+                await _system_prompt.reevaluate_dynamic_system_prompts(
+                    seeded_history, self._system_prompt_dynamic_functions, run_context, append=False
+                )
+
+            # As before a standard run's request, the history processors (`process_history` hooks) run over the
+            # history the session is seeded with: once, after `before_run` and the re-evaluated system prompts, and
+            # before the session's tools and instructions are resolved and the history is replayed to the provider.
+            # What they leave is the session's seed: what the provider is seeded with, what the session records as its
+            # history's start, and what a reconnect replays. The state loaded above, from the raw seed, is what a
+            # deferred processor the seed loaded runs on.
+            seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
+            # The agent's system prompts open a fresh conversation. This is decided on the processed seed, so one the
+            # processors emptied counts as fresh too (a standard run raises there instead). The model sends this
+            # standing prompt as instructions, and the session records it.
+            system_prompt_parts: list[_messages.SystemPromptPart] = []
+            if not seeded_history:
+                system_prompt_parts = await _system_prompt.resolve_system_prompts(
+                    self._system_prompts, self._system_prompt_functions, run_context
+                )
+            # What the model has loaded and had revealed follows the processed seed, as a standard run refreshes it
+            # after its `before_run` and history processing: a processor that drops the turn which loaded a capability
+            # drops its tools, hooks and instructions too. KEEP IN SYNC with `_refresh_loaded_capability_ids` and
+            # `_refresh_discovered_tool_names`.
+            run_context.loaded_capability_ids.clear()
+            run_context.loaded_capability_ids.update(
+                registered_loaded_capability_ids(seeded_history, run_context.capabilities.keys())
+            )
+            run_context.discovered_tool_names.clear()
+            run_context.discovered_tool_names.update(parse_discovered_tools(seeded_history))
+            # Re-checked against what the processed seed loads: a model that keeps its opening tools can't be given
+            # those of a capability the processors unloaded.
+            deferred_capability_ids = _realtime_deferred_capability_ids(run_context, model)
+
             tool_manager = await ToolManager[AgentDepsT](
                 toolset,
                 root_capability=run_capability,
@@ -4880,34 +4923,18 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             sourced_instructions = self._get_instructions(
                 additional_instructions=instructions, cap_instructions=resolved_caps.instructions
             )
+
             # A standard run states a loaded deferred capability's instructions in history, after its load return,
             # which seeding skips: a session has no channel for them. They join the session's own instructions
             # instead, after the rest, resolved as the graph resolves them before each request, unless they're below
             # operator authority, which must never reach a session as instructions.
             # KEEP IN SYNC with the graph's `_get_loaded_instructions`.
-            loaded_capability_ids = _session_loaded_capability_ids(message_history, run_context, run_capability)
+            loaded_capability_ids = _session_loaded_capability_ids(seeded_history, run_context, run_capability)
+
             resolve_instruction_parts = functools.partial(
                 _resolve_session_instruction_parts, sourced_instructions, loaded_capability_ids
             )
             instruction_parts = await resolve_instruction_parts(run_context, tool_manager.toolset)
-            resolved_instructions = _messages.InstructionPart.join(instruction_parts)
-            # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation,
-            # while seeded history is taken to carry its own, with its dynamic system prompts re-evaluated.
-            # The model sends this standing prompt as instructions, and the session records it.
-            seeded_history = list(message_history or ())
-            system_prompt_parts: list[_messages.SystemPromptPart] = []
-            if seeded_history:
-                await _system_prompt.reevaluate_dynamic_system_prompts(
-                    seeded_history, self._system_prompt_dynamic_functions, run_context, append=False
-                )
-            else:
-                system_prompt_parts = await _system_prompt.resolve_system_prompts(
-                    self._system_prompts, self._system_prompt_functions, run_context
-                )
-            request_messages: list[_messages.ModelMessage] = [
-                *seeded_history,
-                _messages.ModelRequest(parts=[*system_prompt_parts], instructions=resolved_instructions or None),
-            ]
             model_request_parameters = models.ModelRequestParameters(
                 function_tools=tool_defs,
                 native_tools=native_tools,
@@ -4939,6 +4966,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 model_request_parameters,
                 function_tools=model_request_parameters.declared_function_tools,
             )
+
+            resolved_instructions = _messages.InstructionPart.join(instruction_parts)
+            request_messages: list[_messages.ModelMessage] = [
+                *seeded_history,
+                _messages.ModelRequest(parts=[*system_prompt_parts], instructions=resolved_instructions or None),
+            ]
 
             resolution = _RealtimeSessionResolution(
                 model=model,
@@ -5080,7 +5113,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     tool_manager=resolved.tool_manager,
                     usage=resolved.run_context.usage,
                     usage_limits=usage_limits,
-                    message_history=message_history,
+                    # The run's own history, as `_run_cancelled` hands back: the processed seed once the history
+                    # processors have run, so a recovery after them never returns what they removed.
+                    message_history=list(resolved.run_context.messages),
                     conversation_id=resolved.conversation_id,
                     run_id=resolved.run_id,
                     metadata=resolved.run_context.metadata,
@@ -5101,7 +5136,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     yielded = True
                 return
 
-            if message_history and not resolved.model_profile.get('supports_session_seeding', False):
+            if resolved.message_history and not resolved.model_profile.get('supports_session_seeding', False):
                 raise exceptions.UserError(
                     f'The {resolved.model.model_name!r} realtime model does not support seeding a session with '
                     '`message_history`.'
@@ -5809,7 +5844,6 @@ class _RealtimeRunEdge:
     lifecycle_state: _RealtimeSessionLifecycle
     result_state: _agent_graph.GraphAgentState
     run_context: RunContext[Any]
-    message_history: Sequence[_messages.ModelMessage] | None
     run_id: str
     conversation_id: str
 
@@ -5827,10 +5861,14 @@ class _RealtimeRunEdge:
 
     def _run_cancelled(self, message: str) -> exceptions.RunCancelled:
         session = self.lifecycle_state.session
+        # Before the session opens, the run's history is the seed, which the history processors change in place
+        # before `connect()`: a cancellation during the handshake hands back the processed seed, as a run would.
+        messages = session.all_messages() if session is not None else list(self.run_context.messages)
         return exceptions.RunCancelled(
             message,
-            messages=session.all_messages() if session is not None else self.message_history or (),
-            new_message_index=len(self.message_history or ()),
+            messages=messages,
+            # A session's history starts from its processed seed, which can differ from `message_history`.
+            new_message_index=len(messages) - len(session.new_messages()) if session is not None else len(messages),
             usage=self.run_context.usage,
             metadata=self.run_context.metadata,
             run_id=self.run_id,
@@ -5853,6 +5891,24 @@ class _RealtimeRunEdge:
             raise
         finally:
             self.cancellation.release_issued()
+
+
+async def _process_realtime_seed(
+    run_capability: AbstractCapability[Any], run_context: RunContext[Any], seeded_history: list[_messages.ModelMessage]
+) -> list[_messages.ModelMessage]:
+    """Run the `process_history` hooks over a realtime session's seed, and return what they leave.
+
+    With nothing to seed, there's nothing to process. As in a standard run, the result is written back to the run's
+    history.
+    """
+    if not seeded_history:
+        return seeded_history
+    # The seed's dynamic system prompts were re-evaluated into a copy, so `ctx.messages` is brought up to date first,
+    # as a standard run's is before its processors run.
+    run_context.messages[:] = seeded_history
+    processed = await run_capability.process_history(run_context, list(seeded_history))
+    run_context.messages[:] = processed
+    return list(processed)
 
 
 def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: RealtimeModel) -> set[str]:

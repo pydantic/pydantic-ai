@@ -5,6 +5,7 @@ import re
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, gpt_defaults
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 
@@ -30,7 +31,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         options.pop('seed')
         options['thinking'] = ()
         # Azure runs on Chat Completions, so it gets rows for the family defaults it sends.
-        if provider in ('openrouter', 'vllm') or (provider == 'azure' and family_defaults):
+        if provider in ('openrouter', 'vllm', *hosted.ENDPOINTS) or (provider == 'azure' and family_defaults):
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
     options['cache'] = ()
     options['context_window'] = ()

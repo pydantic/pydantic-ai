@@ -28,9 +28,11 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
+    DynamicCapability,
     Instrumentation,
     LocalWorkspace,
     SetToolMetadata,
+    Toolset,
     durable_operation,
 )
 from pydantic_ai.durable_exec import (
@@ -878,6 +880,45 @@ class TestAzureDurableTaskDurability:
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
         assert observed == ['called']
         assert 'dynamic--agent__dynamic_toolset__dynamic.get_tools' in durable_worker.activity_calls
+
+    def test_dynamic_capability_tools_are_not_repeated_on_a_new_worker(self, durable_worker: InMemoryWorker) -> None:
+        # The capability's tools reach the run through the `DynamicToolset` it contributes, so their calls are activities.
+        calls: list[str] = []
+
+        def tools(ctx: RunContext[object]) -> Toolset[object]:
+            toolset = FunctionToolset[object]()
+
+            @toolset.tool_plain
+            def write() -> str:
+                calls.append('written')
+                return 'ok'
+
+            return Toolset(toolset)
+
+        def make_agent() -> Agent[object, str]:
+            return Agent(
+                TestModel(custom_output_text='done'),
+                name='replay',
+                capabilities=[DynamicCapability(tools, id='writer'), AzureDurableTaskDurability()],
+            )
+
+        durable = make_agent()
+        with registered_agent(durable_worker, durable):
+            handle = schedule_agent(durable_worker, durable, 'Hi', deps=None)
+            while not calls:
+                assert durable_worker.step()
+        assert 'replay__dynamic_toolset__writer.call_tool' in durable_worker.activity_calls
+        replacement = InMemoryWorker()
+        replacement.instances = durable_worker.instances
+        replacement.activity_queue = durable_worker.activity_queue
+        new_durable = make_agent()
+        replacement.add_orchestrator(agent_orchestrator(new_durable, deps=None))
+        with registered_agent(replacement, new_durable):
+            state = replacement.wait(handle)
+        state.raise_if_failed()
+        assert calls == ['written']
+        # Only the run's remaining work: listing the tools for the final request, and the request.
+        assert replacement.activity_calls == ['replay__dynamic_toolset__writer.get_tools', 'replay__model.request']
 
     @pytest.mark.parametrize('resolver', [False, True])
     @pytest.mark.parametrize('kind', ['dynamic', 'mcp-tools', 'mcp-instructions'])
