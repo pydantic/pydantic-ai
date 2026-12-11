@@ -173,6 +173,12 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 - Inside a task, passing function, MCP, or dynamic toolsets to a single run with
   `run(toolsets=...)` raises a `UserError`. Add them to the agent instead. `ExternalToolset` is
   fine, and so is a `FunctionToolset` whose tools are all async and set `durable=False`.
+- Inside a task, a capability passed to `run(capabilities=[...])` or added by
+  `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation (same class, or a subclass
+  that doesn't override them) dispatches through that capability's operations.
 - Streaming inside a task isn't live: the whole model response is received and saved first, and
   then its events are sent to you.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are

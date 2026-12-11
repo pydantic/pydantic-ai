@@ -387,6 +387,12 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
   the handler on every invocation, so keep them deterministic given the run's `deps` and leave their
   I/O to the steps.
+- **Per-run capabilities need bound operations.** Inside a durable execution, a capability passed to
+  `run(capabilities=[...])` or added by `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation (same class, or a subclass
+  that doesn't override them) dispatches through that capability's operations.
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.

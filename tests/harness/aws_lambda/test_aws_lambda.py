@@ -270,6 +270,19 @@ class TestDurableAgentHandler:
 
 
 class TestCapabilityOperation:
+    def test_per_run_operation_the_agent_did_not_bind_is_refused(self) -> None:
+        class Recorder(AbstractCapability[Any]):
+            id = 'recorder'
+
+            @durable_operation('record')
+            async def record(self, ctx: RunContext[Any]) -> None:  # pragma: no cover
+                pass
+
+        agent = Agent(TestModel(), name='a', capabilities=[AWSLambdaDurability()])
+
+        with pytest.raises(UserError, match=r'not supported when .* not bind: Recorder'):
+            run_durable(lambda: agent.run('go', capabilities=[Recorder()]), context=FakeDurableContext())
+
     def test_operation_is_journaled_and_replayed_without_rerunning_handler(self) -> None:
         class Contributor(AbstractCapability[Any]):
             id = 'contributor'

@@ -639,6 +639,20 @@ class TestCapabilityOperation:
 
         assert calls == ['started']
 
+    async def test_per_run_operation_the_agent_did_not_bind_is_refused(self, absurd: AsyncAbsurd) -> None:
+        class Recorder(AbstractCapability[object]):
+            id = 'recorder'
+
+            @durable_operation('record')
+            async def record(self, ctx: RunContext[object]) -> None:  # pragma: no cover
+                pass
+
+        agent = Agent(_make_model(), name='cap', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd):
+            with pytest.raises(UserError, match=r'Absurd task are not supported when .* not bind: Recorder'):
+                await agent.run('hi', capabilities=[Recorder()])
+
 
 class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:

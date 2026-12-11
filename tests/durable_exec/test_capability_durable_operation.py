@@ -1844,8 +1844,8 @@ def _load_group(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 @dataclass(frozen=True)
 class SameIdCase:
     id: str
-    place: Callable[[RegisteredEcho, HoldsEcho], tuple[list[AbstractCapability[Any]], list[AbstractCapability[Any]]]]
-    """The agent's capabilities and the run's, given the registered capability and its holder."""
+    place: Callable[[RegisteredEcho, HoldsEcho], list[AbstractCapability[Any]]]
+    """The agent's capabilities, given the registered capability and its holder."""
     expected_holder_seen: list[tuple[str, str]]
     expected_units: list[str]
     model: Callable[[], Model] = TestModel
@@ -1854,7 +1854,7 @@ class SameIdCase:
 SAME_ID_CASES = [
     SameIdCase(
         id='wrapped',
-        place=lambda registered, holder: ([WrapperCapability(wrapped=CombinedCapability([registered])), holder], []),
+        place=lambda registered, holder: [WrapperCapability(wrapped=CombinedCapability([registered])), holder],
         expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
         expected_units=snapshot(
             ['same_id__capability__echo.describe', 'same_id__capability__holds_echo.describe_echo']
@@ -1862,10 +1862,10 @@ SAME_ID_CASES = [
     ),
     SameIdCase(
         id='deferred_group',
-        place=lambda registered, holder: (
-            [CombinedCapability([registered], id='group', description='Group.', defer_loading=True), holder],
-            [],
-        ),
+        place=lambda registered, holder: [
+            CombinedCapability([registered], id='group', description='Group.', defer_loading=True),
+            holder,
+        ],
         model=lambda: FunctionModel(_load_group),
         # The group's hooks run once it is loaded, from the second request on.
         expected_holder_seen=snapshot(
@@ -1879,29 +1879,21 @@ SAME_ID_CASES = [
             ]
         ),
     ),
-    SameIdCase(
-        id='run_capabilities',
-        place=lambda registered, holder: ([registered], [holder]),
-        expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
-        # A capability added for one run isn't bound to the agent, so the holder's own operation runs inline too.
-        expected_units=snapshot(['same_id__capability__echo.describe']),
-    ),
 ]
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SAME_ID_CASES])
 async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(case: SameIdCase) -> None:
-    """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`.
+    """The registered capability still dispatches when the run reaches it through a wrapper or a group.
 
     Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
     in-process `RecordingDurability` exposes, and no model API is involved.
     """
     registered = RegisteredEcho('registered')
     holder = HoldsEcho(Echo('nested'))
-    capabilities, run_capabilities = case.place(registered, holder)
-    agent = Agent(case.model(), name='same_id', capabilities=[*capabilities, RecordingDurability()])
+    agent = Agent(case.model(), name='same_id', capabilities=[*case.place(registered, holder), RecordingDurability()])
 
-    await agent.run('test', capabilities=run_capabilities)
+    await agent.run('test')
 
     assert registered.seen == ['registered']
     assert holder.seen == case.expected_holder_seen

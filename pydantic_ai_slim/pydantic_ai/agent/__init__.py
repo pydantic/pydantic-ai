@@ -4349,13 +4349,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `DynamicCapability` resolved to. The agent's own were checked when its durability capability bound.
         if (spec := durable_container_spec(resolved_layers)) is not None:
             reject_durable_unsupported(resolved_layers, spec, where='run')
-        base_capability._validate_runtime_capabilities(  # pyright: ignore[reportPrivateUsage]
-            ctx,
-            [
-                *self._override_added_capabilities(),
-                *(capability for extra in resolved_extras for capability in leaf_capabilities(extra)),
-            ],
-        )
+        runtime_capabilities = [
+            *self._override_added_capabilities(),
+            *(capability for extra in resolved_extras for capability in leaf_capabilities(extra)),
+        ]
+        # A durability capability the run adds bound only the agent's own capabilities, so it validates the run's.
+        for validator in (base_capability, *resolved_extras):
+            validator._validate_runtime_capabilities(ctx, runtime_capabilities)  # pyright: ignore[reportPrivateUsage]
         # Two capabilities under one `id` name the same thing, so the tree is resolved down to one
         # each before anything reads it. Duplicates *within* a layer are one configuration stated
         # twice and `combine` settles them; they are combined here, exactly once, and the merged
