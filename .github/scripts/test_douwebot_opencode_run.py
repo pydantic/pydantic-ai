@@ -1214,6 +1214,14 @@ def test_only_the_refuseless_link_declares_its_provider() -> None:
         }
 
 
+def test_refuseless_declares_the_key_variable_its_link_reads() -> None:
+    """The declared `env` follows the link's `key_variable`, the variable the run is given its key in."""
+    link = replace(REFUSELESS, key_variable='REFUSELESS_KEY_2')
+    config = read_only_config(agent='reviewer', provider=link)
+    providers = TypeAdapter(dict[str, dict[str, object]]).validate_python(config['providers'])
+    assert providers['refuseless']['env'] == ['REFUSELESS_KEY_2']
+
+
 @pytest.mark.parametrize(
     ('events', 'kind', 'status'),
     [
