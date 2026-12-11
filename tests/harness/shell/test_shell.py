@@ -353,8 +353,9 @@ class TestCommandValidation:
         )
         ts._check_command('echo hello')  # pyright: ignore[reportPrivateUsage]
 
-    async def test_unparseable_command_allowed(self, toolset: ShellToolset[None]) -> None:
-        toolset._check_command("echo 'unterminated")  # pyright: ignore[reportPrivateUsage]
+    async def test_unparseable_command_refused(self, toolset: ShellToolset[None]) -> None:
+        with pytest.raises(PermissionError, match='could not be parsed'):
+            toolset._check_command("echo 'unterminated")  # pyright: ignore[reportPrivateUsage]
 
     async def test_empty_command_allowed(self, toolset: ShellToolset[None]) -> None:
         toolset._check_command('')  # pyright: ignore[reportPrivateUsage]
@@ -372,10 +373,26 @@ class TestCommandValidation:
         with pytest.raises(PermissionError, match="'>>' is not allowed"):
             ts._check_command('echo hello >> file.txt')  # pyright: ignore[reportPrivateUsage]
 
-    async def test_shlex_error_returns_early(self, shell_dir: Path) -> None:
+    async def test_unparsable_command_is_refused_with_a_command_filter(self, shell_dir: Path) -> None:
+        for kwargs in (
+            {'allowed_commands': ['ls'], 'denied_commands': []},
+            {'allowed_commands': [], 'denied_commands': ['rm']},
+        ):
+            ts = ShellToolset(
+                **kwargs,
+                denied_operators=[],
+                default_timeout=10.0,
+                max_output_chars=50_000,
+                persist_cwd=False,
+                allow_interactive=False,
+            )
+            with pytest.raises(PermissionError, match='could not be parsed'):
+                ts._check_command("ls #'")  # pyright: ignore[reportPrivateUsage]
+
+    async def test_unparsable_command_passes_without_a_command_filter(self, shell_dir: Path) -> None:
         ts = ShellToolset(
             allowed_commands=[],
-            denied_commands=['rm'],
+            denied_commands=[],
             denied_operators=[],
             default_timeout=10.0,
             max_output_chars=50_000,
