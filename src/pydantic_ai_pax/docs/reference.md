@@ -1040,6 +1040,23 @@ that override effort with `/model settings` first. Models without an effort
 control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
 model's next request.
 
+To override the model or effort for one turn without changing the session model or saved
+settings, include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare
+`+EFFORT` in a prompt sent as its own turn (interactive or headless; prompts steered into a
+running turn do not take overrides); a bare `+EFFORT` counts only as the first or last word
+of the prompt unless a `$MODEL` word is also present. At most one model word and one effort
+word apply per prompt; the matched words are stripped from the text sent to the model, and
+in interactive mode a muted line notes which model and effort the turn ran on (headless
+turns print no notice). A word is treated as an override only when the model resolves
+through Pax's resolver and any effort is one of the target model's supported values; words
+inside code spans are ignored, and a prompt made only of override words (with no image) is
+refused. A `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or
+whose account is signed out fails the turn instead of passing through. Everything else (such
+as `$PATH`, `$5`, `+1`, or extra override words) stays untouched in the prompt. Headless
+prompts need single quotes: `pax -p '$anthropic:claude-opus-4-6 explain'`; double quotes let
+the shell expand `$anthropic` to an empty string, so the turn silently runs on the session
+model with `:claude-opus-4-6 explain` as the prompt.
+
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
 `git push -u origin BRANCH`; on the default branch it asks for `/push confirm`.
@@ -2928,6 +2945,7 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
   chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
+  With `strategy` `reset`, which calls no model, it doesn't run.
 
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
 model's server. `/set run.decision_model null` turns all three off.
@@ -2954,7 +2972,8 @@ present-tense label when it has one), `◻` pending, `✗` cancelled, and `!` bl
 
 The built-in `compaction` plugin is on by default, with or without `coder`.
 It uses harness's `FallbackCompaction` with
-`SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback.
+`SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback
+(the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
 still empties tool results older than its last three tool calls. `ModelAPIError`,
@@ -3019,10 +3038,10 @@ You can also redeclare the plugin with your own settings;
 
 | Key | Default | Does |
 |---|---|---|
-| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages |
+| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
-| `protected_tokens` | `50000` | tokens of the most recent messages never compacted |
+| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
@@ -3045,6 +3064,32 @@ than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value
 `/compact` does not override that protection. Run `/compact` to retry the chain,
 or `/new` to clear the history. The figure and colour
 refresh with the next request; `/compact` alone does not change them.
+
+#### Resetting the conversation
+
+With `strategy` set to `reset` (in `/plugins configure compaction`), compaction writes no summary and calls no
+model. Once a request passes the trigger, harness
+[`ResetCompaction`](../../../docs/harness/compaction.md#resetcompaction-clear-the-context-keep-the-work-log)
+clears the conversation down to your first request, what you wrote in later turns, and the last two messages, and
+adds a notice saying it was cleared. The same plugin also binds harness
+[`WorkLog`](../../../docs/harness/work-log.md), which records every tool call with its full result, and the model's
+replies, as the conversation goes. The notice names that log and its `search_work_log` and `read_work_log` tools, so
+the model can look up its earlier work instead of doing it again. The two tools are part of every request while the
+strategy is `reset`, and stay in a conversation a reset cleared after you choose another strategy, since its notice
+still names them. With `compaction` off, neither is offered.
+
+Each conversation has its own log, a file in `work-logs/` beside `sessions.db` named after a hash of the
+conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
+logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
+it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
+while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
+in memory.
+`/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
+`protected_tokens`, `summarization_model`, `background_compaction` and `run.decision_model` don't apply to
+`reset`. A Pax build without `reset` ignores a saved `reset` and summarizes. The search of saved steps
+[below](#searching-what-compaction-dropped) is available with `reset` too, and still finds the messages a reset
+cleared, beside the work log's tool calls.
 
 #### Searching what compaction dropped
 
@@ -5298,11 +5343,14 @@ asyncio.run(chat(agent, deps=None))
 `Session(agent, deps=..., plugins=..., on_stream_event=...)` is the noninteractive
 API. Call `await session.prompt(text)` for each turn, or
 `await session.prompt(text, images=[BinaryContent(data=png_bytes, media_type="image/png")])`
-for image input (`BinaryContent` comes from `pydantic_ai.messages`). Native `agent.run` drives the
-loop through tools to completion. Successful turns retain `result.all_messages()`;
-cancelled turns retain the prompt and messages captured by Pydantic AI, including
-interrupted responses and tool results. Failed turns leave the previous history
-intact. External tool side effects may already have occurred. History is in memory
+for image input (`BinaryContent` comes from `pydantic_ai.messages`).
+`await session.prompt(text, model='openai:gpt-5')` runs one turn on another model, chain,
+pool or group, with fallback through its members, sending that model's own saved settings;
+`model_settings=` merges over those for that turn (over the session's settings on a plain
+turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
+`result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
+including interrupted responses and tool results. Failed turns leave the previous history intact.
+External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 
 ## Working on Pax
