@@ -5,7 +5,7 @@ closed. There is no provider exchange to record here: the model resolver and set
 store are fakes, so the claim is about which model/settings Pax builds for one turn.
 """
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from io import StringIO
 from pathlib import Path
 from typing import Self
@@ -1454,11 +1454,11 @@ async def test_resolver_failure_outside_user_error_fails_turn_for_both_kinds(tmp
     shell, _buf, calls, _built = _recording_shell(tmp_path, session_model='openai:gpt-5')
     builtin = shell.session.resolve_model
 
-    def exploding(name: str) -> Model | str:
+    async def exploding(name: str) -> Model | str:
         if name == 'anthropic:claude-opus-4-6':
             raise RuntimeError('plugin resolver boom')
         resolved = builtin(name)
-        return resolved  # pyright: ignore[reportReturnType] -- the shell's resolver is sync here.
+        return await resolved if isinstance(resolved, Awaitable) else resolved
 
     shell.session.resolve_model = exploding
     try:

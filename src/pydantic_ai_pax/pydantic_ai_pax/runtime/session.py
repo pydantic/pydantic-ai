@@ -14,7 +14,7 @@ from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -274,14 +274,14 @@ def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool
     return _sole_group(capabilities) is not None
 
 
-def _refuse_override_if_group(base_agent: AbstractAgent[DepsT, Any], plugins: Sequence[AgentCapability[DepsT]]) -> None:
+def _refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stock: bool) -> None:
     """Refuse an override turn whose run's only capability is a sole workspace-supplying group.
 
     Evaluated before any turn state is saved. A stock agent binds its plugins into `self.agent`
     and runs with no run-level capabilities, so an override never appends beside the group there.
     """
     group = _sole_group(plugins)
-    if isinstance(base_agent, StockAgent) or group is None or not _group_supplies(group):
+    if stock or group is None or not _group_supplies(group):
         return
     raise UserError(
         "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
@@ -2286,7 +2286,7 @@ class Session(Generic[DepsT, OutputT]):
         self._running = self._in_turn = True
         try:
             if model is not None:
-                _refuse_override_if_group(self._base_agent, self.plugins)
+                _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
             content = self._prompt_content(text, images)
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
             self._accepting_steering = True

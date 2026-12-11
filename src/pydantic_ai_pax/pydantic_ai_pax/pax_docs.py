@@ -105,7 +105,7 @@ _HARNESS_DOCS = (
 
 _DOC_IDS = (*_PAX_DOCS, *(f'harness/{name}' for name in _HARNESS_DOCS))
 
-_READ_LIMIT = 50_000
+_READ_LIMIT = 50_500
 """Characters `read_pax_docs` returns before it answers with an outline instead."""
 
 _SEARCH_RESULTS = 10
