@@ -37,6 +37,38 @@ def is_lock_error(exc: sqlite3.OperationalError) -> bool:
     return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
+class SessionsDb:
+    """Short-lived `sessions.db` connection with lazy table creation, shared by the per-conversation stores."""
+
+    def __init__(self, database: Path, *, create: bool) -> None:
+        self.database = database
+        self.create = create
+
+    @contextmanager
+    def connection(self, create_table: str) -> Generator[sqlite3.Connection | None]:
+        if not self.create and not self.database.exists():
+            yield None
+            return
+        if self.create:
+            ensure_private_file(self.database)
+        conn = sqlite3.connect(self.database, timeout=10)
+        try:
+            if self.create:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute(create_table)
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def has_table(conn: sqlite3.Connection, name: str) -> bool:
+        return (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+            is not None
+        )
+
+
 @dataclass(kw_only=True)
 class AuxiliaryUsage:
     """Aggregated usage of auxiliary model requests from one `source` (such as `compaction` or `naming`)."""
@@ -99,32 +131,12 @@ class AuxiliaryUsageStore:
 
     @contextmanager
     def _connection(self, *, create: bool) -> Generator[sqlite3.Connection | None]:
-        if not create and not self.database.exists():
-            yield None
-            return
-        if create:
-            ensure_private_file(self.database)
-        conn = sqlite3.connect(self.database, timeout=10)
-        try:
-            if create:
-                conn.execute('PRAGMA journal_mode=WAL')
-                conn.execute(
-                    'CREATE TABLE IF NOT EXISTS auxiliary_usage ('
-                    'conversation_id TEXT NOT NULL, source TEXT NOT NULL, sort_order INTEGER NOT NULL, '
-                    'usage_json TEXT NOT NULL, unpriced_json TEXT NOT NULL, '
-                    'PRIMARY KEY (conversation_id, source))'
-                )
-            with conn:
-                yield conn
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _has_table(conn: sqlite3.Connection, name: str) -> bool:
-        return (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
-            is not None
-        )
+        with SessionsDb(self.database, create=create).connection(
+            'CREATE TABLE IF NOT EXISTS auxiliary_usage (conversation_id TEXT NOT NULL, source TEXT NOT NULL, '
+            'sort_order INTEGER NOT NULL, usage_json TEXT NOT NULL, unpriced_json TEXT NOT NULL, '
+            'PRIMARY KEY (conversation_id, source))'
+        ) as conn:
+            yield conn
 
     async def get(self, conversation_id: str) -> tuple[AuxiliaryUsage, ...]:
         """Return persisted auxiliary usage for `conversation_id`, in first-recorded source order."""
@@ -132,7 +144,7 @@ class AuxiliaryUsageStore:
 
     def _get(self, conversation_id: str) -> tuple[AuxiliaryUsage, ...]:
         with self._connection(create=False) as conn:
-            if conn is None or not self._has_table(conn, 'auxiliary_usage'):
+            if conn is None or not SessionsDb.has_table(conn, 'auxiliary_usage'):
                 return ()
             rows = conn.execute(
                 'SELECT source, usage_json, unpriced_json FROM auxiliary_usage '
@@ -179,7 +191,7 @@ class AuxiliaryUsageStore:
                 assert conn is not None
                 conn.execute('BEGIN IMMEDIATE')
                 if only_if_saved and (
-                    not self._has_table(conn, 'conversations')
+                    not SessionsDb.has_table(conn, 'conversations')
                     or conn.execute('SELECT 1 FROM conversations WHERE id = ?', (conversation_id,)).fetchone() is None
                 ):
                     return None
@@ -227,6 +239,6 @@ class AuxiliaryUsageStore:
 
     def _delete(self, conversation_id: str) -> None:
         with self._connection(create=False) as conn:
-            if conn is None or not self._has_table(conn, 'auxiliary_usage'):
+            if conn is None or not SessionsDb.has_table(conn, 'auxiliary_usage'):
                 return
             conn.execute('DELETE FROM auxiliary_usage WHERE conversation_id = ?', (conversation_id,))

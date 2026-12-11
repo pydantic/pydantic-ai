@@ -1617,7 +1617,9 @@ hold a parent's `RunContext` or call its event emitter after that run has ended;
 background reports go through the task owner's currently attached parent queue.
 When a direct background child finishes while the interactive stock CLI is idle,
 the shell starts an automated continuation with no user message. Its `turn_start`
-and `turn_end` hooks receive empty text. The editor preserves drafts and gives
+and `turn_end` hooks receive empty text. Resuming a session that stopped at a
+pending approval or question likewise re-asks it in a no-prompt turn, so that
+turn also reports `automated=True` with empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see

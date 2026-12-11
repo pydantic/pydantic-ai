@@ -3861,12 +3861,19 @@ your next prompt, before switching conversations, or when the session closes.
 A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 
-An interrupted session is marked `!`. If a process died mid-run, resume loads its
-newest available step checkpoint and warns you to inspect external effects. A
-completed tool in a partially completed parallel batch may still have no saved
-result. An older settled checkpoint does not undo later file writes or commands.
-There is no automatic tool replay, side-effect deduplication, workspace rollback,
-or restoration of arbitrary plugin state.
+An interrupted session is marked `!`. If a process stopped while waiting on a
+permission approval or `ask_user_question` prompt and every call in the paused
+batch was still pending, resuming it (`/resume`, `--resume`, `--continue`, or
+reopening in the web UI) re-asks the pending call through the session's normal
+approval or question handler; unattended resumes with a new prompt (such as
+headless `--resume`) fail unanswered calls closed. In a mixed batch where a
+sibling tool already ran, no checkpoint is saved and resume instead loads the
+newest available step checkpoint as an interrupted turn, warning you to
+inspect external effects. A completed tool in a partially completed parallel
+batch may still have no saved result. An older settled checkpoint does not
+undo later file writes or commands. There is no automatic tool replay,
+side-effect deduplication, workspace rollback, or restoration of arbitrary
+plugin state.
 
 Deletion removes the conversation and associated run records in the same SQLite
 transaction. Shared content-addressed media is retained; deletion is not secure
