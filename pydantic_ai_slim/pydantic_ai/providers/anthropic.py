@@ -5,7 +5,7 @@ import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TypeAlias, overload
 
@@ -28,7 +28,7 @@ from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
-from .._json_schema_keywords import Subschema, iter_subschemas
+from .._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas
 from .._utils import is_str_dict
 from ..exceptions import UserError
 
@@ -327,14 +327,11 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage]
 
 
-_SCHEMA_NAME_MAP_KEYWORDS = frozenset({'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'})
-"""JSON Schema keywords whose value maps names to schemas, rather than holding schema keywords itself."""
-
-
 def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name_map: bool = False) -> set[str]:
     """The schema keywords whose information `after` lost from `before`.
 
-    `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like `properties`.
+    `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
+    `properties`.
     """
     if isinstance(before, dict):
         return {keyword} if not isinstance(after, dict) else _removed_dict_keywords(before, after, keyword, name_map)
@@ -357,7 +354,7 @@ def _removed_dict_keywords(
             continue
         child_keyword = keyword if name_map else key
         if key in after:
-            child_name_map = not name_map and key in _SCHEMA_NAME_MAP_KEYWORDS
+            child_name_map = not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
             removed |= _removed_keywords(value, after[key], child_keyword, name_map=child_name_map)
         else:
             removed.add(child_keyword)
@@ -368,8 +365,8 @@ def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyw
     if len(before) > len(after):
         return {keyword}
     removed: set[str] = set()
-    # `transform_schema()` keeps list order, so each item is compared with the one at its own position first,
-    # keeping the check linear; only an item that changed there is searched for in the rest of the list.
+    # `transform_schema()` keeps list order, so each item is compared with the one at its own position first;
+    # only an item that changed there is searched for in the rest of the list, which is quadratic in the worst case.
     for index, before_item in enumerate(before):
         changed = _removed_keywords(before_item, after[index], keyword)
         if changed and all(_removed_keywords(before_item, after_item, keyword) for after_item in after):
@@ -405,7 +402,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes title and $schema fields
     """
 
-    removed_keywords: tuple[str, ...] = ()
+    removed_keywords: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
     """The schema keywords whose information `transform_schema()` removed in the last `strict=True` walk, sorted."""
 
     def walk(self) -> JsonSchema:

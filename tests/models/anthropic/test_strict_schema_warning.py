@@ -4,16 +4,16 @@ from __future__ import annotations as _annotations
 
 import json
 import warnings
-from typing import Annotated
 
 import httpx2
 import pytest
-from pydantic import Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue
 
-from pydantic_ai import Agent, Tool
+from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, ModelProfile, ToolOutput
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.output import OutputObjectDefinition
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.tools import ToolDefinition
 
 from ...conftest import try_import
@@ -49,57 +49,114 @@ def _lookup(name: str, strict: bool | None, schema: JsonSchema = _ORDER_SCHEMA) 
     return ToolDefinition(name=name, description='Look up an order', parameters_json_schema=schema, strict=strict)
 
 
-async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constraints(allow_model_requests: None):
+_INVOICE_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'invoice_id': {'type': 'string', 'pattern': '^INV-[0-9]{6}$', 'minLength': 10}},
+    'required': ['invoice_id'],
+}
+_PLAIN_SCHEMA: JsonSchema = {'type': 'object', 'properties': {'plain_id': {'type': 'string'}}, 'required': ['plain_id']}
+
+_MESSAGE: dict[str, JsonValue] = {
+    'id': 'msg_test',
+    'type': 'message',
+    'role': 'assistant',
+    'model': 'claude-sonnet-5-5',
+    'content': [{'type': 'text', 'text': 'done'}],
+    'stop_reason': 'end_turn',
+    'stop_sequence': None,
+    'usage': {'input_tokens': 1, 'output_tokens': 1},
+}
+
+
+def _sse(event: str, data: dict[str, JsonValue]) -> str:
+    return f'event: {event}\ndata: {json.dumps(data)}\n\n'
+
+
+_STREAM = ''.join(
+    [
+        _sse('message_start', {'type': 'message_start', 'message': {**_MESSAGE, 'content': [], 'stop_reason': None}}),
+        _sse(
+            'content_block_start',
+            {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
+        ),
+        _sse(
+            'content_block_delta',
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'done'}},
+        ),
+        _sse('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+        _sse(
+            'message_delta',
+            {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 1}},
+        ),
+        _sse('message_stop', {'type': 'message_stop'}),
+    ]
+).encode()
+
+
+def _http_client(bodies: list[dict[str, JsonValue]], message: dict[str, JsonValue] = _MESSAGE) -> httpx2.AsyncClient:
+    """A client that records each request body and answers with `message`, or with `_STREAM` when streaming."""
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body.get('stream'):
+            return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=_STREAM)
+        return httpx2.Response(200, json=message)
+
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+
+
+def _agent(
+    http_client: httpx2.AsyncClient, *tools: ToolDefinition, profile: ModelProfile | None = None
+) -> Agent[None, str | DeferredToolRequests]:
+    model = AnthropicModel(
+        'claude-sonnet-5-5',
+        provider=AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+        profile=profile,
+    )
+    # An explicit `max_tokens` keeps the request from being streamed behind the scenes.
+    return Agent(
+        model,
+        toolsets=[ExternalToolset(list(tools))],
+        output_type=[str, DeferredToolRequests],
+        model_settings={'max_tokens': 256},
+    )
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constraints(
+    allow_model_requests: None, streamed: bool
+):
     """Every strict tool that lost a keyword warns by name with what was removed; the request keeps the transform.
 
     `lookup_invoice` loses two keywords, so the sorted, comma-joined list in the message is pinned. `lookup_plain`
-    has nothing to lose and stays silent: it is here to show that `strict=True` alone does not warn.
+    has nothing to lose and stays silent: it is here to show that `strict=True` alone does not warn. Streaming goes
+    through the same request preparation, and each tool still warns once, so the schema-limit probe is silent.
 
     A mock transport rather than a recording: the claim is what goes out on the wire, and the response is a stub.
-    An explicit `max_tokens` keeps the request from being streamed behind the scenes.
+    `request_capture` can't answer with a stub response.
     """
     bodies: list[dict[str, JsonValue]] = []
-
-    def handle(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(json.loads(request.content))
-        return httpx2.Response(
-            200,
-            json={
-                'id': 'msg_test',
-                'type': 'message',
-                'role': 'assistant',
-                'model': 'claude-sonnet-5-5',
-                'content': [{'type': 'text', 'text': 'done'}],
-                'stop_reason': 'end_turn',
-                'stop_sequence': None,
-                'usage': {'input_tokens': 1, 'output_tokens': 1},
-            },
-        )
-
-    def lookup_order(order_id: Annotated[str, Field(pattern='^ORD-[0-9]{6}$')]) -> str:
-        return order_id  # pragma: no cover
-
-    def lookup_invoice(invoice_id: Annotated[str, Field(pattern='^INV-[0-9]{6}$', min_length=11)]) -> str:
-        return invoice_id  # pragma: no cover
-
-    def lookup_plain(plain_id: str) -> str:
-        return plain_id  # pragma: no cover
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
-        client = AsyncAnthropic(api_key='x', http_client=http_client)
-        agent = Agent(
-            AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client)),
-            tools=[Tool(lookup_order, strict=True), Tool(lookup_invoice, strict=True), Tool(lookup_plain, strict=True)],
+    async with _http_client(bodies) as http_client:
+        agent = _agent(
+            http_client,
+            _lookup('lookup_order', True),
+            _lookup('lookup_invoice', True, _INVOICE_SCHEMA),
+            _lookup('lookup_plain', True, _PLAIN_SCHEMA),
         )
         with pytest.warns(UserWarning) as record:
-            result = await agent.run('Reply briefly.', model_settings={'max_tokens': 256})
+            if streamed:
+                async with agent.run_stream('Reply briefly.') as result:
+                    output = await result.get_output()
+            else:
+                output = (await agent.run('Reply briefly.')).output
 
-    assert result.output == 'done'
+    assert output == 'done'
     assert [str(w.message) for w in record] == [
         "Tool 'lookup_order': the schema keywords `pattern` were removed or moved into the description by "
         "Anthropic's strict-schema transformation, so the model may not enforce them.",
-        "Tool 'lookup_invoice': the schema keywords `minLength`, `pattern` were removed or moved into the description by "
-        "Anthropic's strict-schema transformation, so the model may not enforce them.",
+        "Tool 'lookup_invoice': the schema keywords `minLength`, `pattern` were removed or moved into the "
+        "description by Anthropic's strict-schema transformation, so the model may not enforce them.",
     ]
     [body] = bodies
     tools = body['tools']
@@ -115,6 +172,82 @@ async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constrain
     assert isinstance(order_id, dict)
     assert 'pattern' not in order_id
     assert '^ORD-[0-9]{6}$' in str(order_id['description'])
+
+
+class _Invoice(BaseModel):
+    invoice_id: str = Field(pattern='^INV-[0-9]{6}$', min_length=10)
+
+
+async def test_strict_output_tool_warns_in_a_run(allow_model_requests: None):
+    """An output tool sent with `strict=True` warns in a run, like a function tool does.
+
+    A mock transport rather than a recording: the claim is the warning and the output, and the response is a stub.
+    """
+    message: dict[str, JsonValue] = {
+        **_MESSAGE,
+        'content': [
+            {'type': 'tool_use', 'id': 'toolu_1', 'name': 'final_result', 'input': {'invoice_id': 'INV-123456'}}
+        ],
+        'stop_reason': 'tool_use',
+    }
+    async with _http_client([], message) as http_client:
+        model = AnthropicModel(
+            'claude-sonnet-5-5',
+            provider=AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+        )
+        agent = Agent(model, output_type=ToolOutput(_Invoice, strict=True), model_settings={'max_tokens': 256})
+        with pytest.warns(UserWarning, match="Tool 'final_result': .*`minLength`, `pattern`"):
+            result = await agent.run('Reply briefly.')
+
+    assert result.output == _Invoice(invoice_id='INV-123456')
+
+
+async def test_default_output_mode_probe_does_not_repeat_the_warning(allow_model_requests: None):
+    """Choosing the default structured output mode counts the request's strict schemas, and that pass is silent.
+
+    A mock transport rather than a recording: the claim is how many warnings the run raises, and the response is a stub.
+    """
+    message: dict[str, JsonValue] = {
+        **_MESSAGE,
+        'content': [{'type': 'text', 'text': '{"invoice_id": "INV-123456"}'}],
+    }
+    async with _http_client([], message) as http_client:
+        model = AnthropicModel(
+            'claude-sonnet-5-5',
+            provider=AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+        )
+        agent = Agent(
+            model,
+            toolsets=[ExternalToolset([_lookup('lookup_order', True)])],
+            output_type=_Invoice,
+            model_settings={'max_tokens': 256},
+        )
+        with pytest.warns(UserWarning) as record:
+            result = await agent.run('Reply briefly.')
+
+    assert result.output == _Invoice(invoice_id='INV-123456')
+    assert [str(w.message).split(':')[0] for w in record] == ["Tool 'lookup_order'"]
+
+
+@pytest.mark.parametrize('transformer', [None, InlineDefsJsonSchemaTransformer], ids=['none', 'not-anthropic'])
+async def test_no_warning_when_the_profile_has_no_anthropic_transformer(
+    allow_model_requests: None, transformer: type[InlineDefsJsonSchemaTransformer] | None
+):
+    """A profile whose `json_schema_transformer` isn't an Anthropic one transforms nothing, so nothing is reported.
+
+    A mock transport rather than a recording: what matters is that the request goes out without a warning.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+    async with _http_client(bodies) as http_client:
+        agent = _agent(
+            http_client, _lookup('lookup_order', True), profile=ModelProfile(json_schema_transformer=transformer)
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            result = await agent.run('Reply briefly.')
+
+    assert result.output == 'done'
+    assert len(bodies) == 1
 
 
 def test_warning_names_a_strict_output_tool():
@@ -152,13 +285,17 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
 
 
 @pytest.mark.parametrize(
-    ('properties', 'warns'),
+    ('properties', 'expected_warning'),
     [
-        pytest.param({'default': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}}, True, id='argument-named-default'),
-        pytest.param({'limit': {'type': 'integer', 'default': 10}}, False, id='default-value'),
+        pytest.param(
+            {'default': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}},
+            "Tool 'lookup': .*`pattern`",
+            id='argument-named-default',
+        ),
+        pytest.param({'limit': {'type': 'integer', 'default': 10}}, None, id='default-value'),
     ],
 )
-def test_default_value_is_not_a_constraint(properties: dict[str, JsonSchema], warns: bool):
+def test_default_value_is_not_a_constraint(properties: dict[str, JsonSchema], expected_warning: str | None):
     """A `default` value isn't a constraint, but an argument named `default` keeps its constraints checked.
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
@@ -166,10 +303,13 @@ def test_default_value_is_not_a_constraint(properties: dict[str, JsonSchema], wa
     parameters = ModelRequestParameters(
         function_tools=[_lookup('lookup', True, {'type': 'object', 'properties': properties})]
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        _model().customize_request_parameters(parameters)
-    assert bool(caught) is warns
+    if expected_warning is None:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            _model().customize_request_parameters(parameters)
+    else:
+        with pytest.warns(UserWarning, match=expected_warning):
+            _model().customize_request_parameters(parameters)
 
 
 def test_transformer_records_the_keywords_it_removed():
@@ -215,7 +355,7 @@ def test_warning_escapes_control_characters_in_keywords():
     """
     schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x\nforged': 1}}}
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(UserWarning, match=r'`x\\nforged`') as record:
         _model().customize_request_parameters(parameters)
     assert all('\n' not in str(w.message) for w in record)
 
