@@ -837,7 +837,7 @@ def _read_part(part: ModelRequestPart, sent: _Sent) -> None:
         sent.streams.add(('capability_parts', part.source.source_kind, effective_authority(part)))
     elif isinstance(part, (InstructionDeltaPart, InstructionBaselinePart)):
         sent.streams.add(('instructions', 'operator', effective_authority(part)))
-    elif getattr(part, 'tool_name', None) == echo.__name__:
+    elif isinstance(part, ToolReturnPart) and part.tool_name == echo.__name__:
         return
     elif isinstance(part, ModelSettingsDeltaPart):
         # The framework's record of a settings change, such as the `thinking` effort: no text a capability wrote.

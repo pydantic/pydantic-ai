@@ -993,22 +993,22 @@ _PENDING_STREAMS = tuple(
     """
     Advisor AnnounceCurrentTime AnnounceWorkingDirectory AnthropicCompaction ApprovalReviewer AskUser
     AzureDurableTaskDurability BackgroundTools BenchmarkInstructions BoxLiteSandbox BoxdSandbox BrowserUse
-    BubblewrappedWorkspace Caching Capability CapabilityCreation Citations ClampOversizedMessages
-    ClearToolResults CodeMode Coder CombinedCapability CompactOnRequest CompactionThreshold ComputerUse ConversationSearch ConvertFiles DayAI
-    DaytonaSandbox DeduplicateFileReads DelegationReports DenyUnanswered DetectLoops DockerContainer
-    DynamicCapability DynamicOutput E2BSandbox ExaAgent ExaSearch FallbackCompaction FileSystem FileUnderstanding GitHub
-    Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration InContextCompaction InputGuardrail KeenableSearch
-    KubernetesSandbox LabelCrossModelHistory Linear LocalStack LocalWorkspace LogfireMCP MCP Macroscope
-    ManagedPrompt ModalSandbox ModelFallback ModelInstructions NativeCompaction NativeTool Notion OpenAICompaction OpenSandbox
-    Ordinal OutputGuardrail Peers Permissions Pixeltable PlanMode PlanModeGuard PlaywrightBrowser PostHog PrefixTools
-    PrepareOutputTools PrepareTools ProcessEventStream ProcessHistory PromptInjectionDefender
-    PruneToolResults PydanticAIDocs Pylon RaiseContentFilterError ReinjectSystemPrompt RelevanceCompaction
-    RenderSandbox RepairToolArguments RepoContext ReportContextUsage ReportStaleFiles ReportToolErrors
-    RequireVerification Researcher ResetCompaction ResolveModelId RetryOnModelErrors SelectModel Shell
-    Skills Slack SlidingWindowCompaction SmartSearch SmolSandbox SpendLimits SpritesSandbox StackOne
-    StepPersistence StreamGuardrail SubAgents SummarizingCompaction Thinking TieredCompaction ToolBridge
-    Timers ToolBudgets ToolCallJudge ToolGuardrail ToolOutputLimits ToolSearch Toolset TrajectoryJudge
-    UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch WebSearch WorkLog WrapUpAtLimits
+    BubblewrappedWorkspace Caching Capability CapabilityCreation Citations ClampOversizedMessages ClearToolResults
+    CodeMode Coder CombinedCapability CompactOnRequest CompactionThreshold ComputerUse ConversationSearch
+    ConvertFiles DayAI DaytonaSandbox DeduplicateFileReads DelegationReports DenyUnanswered DetectLoops
+    DockerContainer DynamicCapability DynamicOutput E2BSandbox ExaAgent ExaSearch FallbackCompaction FileSystem
+    FileUnderstanding GitHub Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration
+    InContextCompaction InputGuardrail KeenableSearch KubernetesSandbox LabelCrossModelHistory Linear LocalStack
+    LocalWorkspace LogfireMCP MCP Macroscope ManagedPrompt ModalSandbox ModelFallback ModelInstructions
+    NativeCompaction NativeTool Notion OpenAICompaction OpenSandbox Ordinal OutputGuardrail Peers Permissions
+    Pixeltable PlanMode PlanModeGuard PlaywrightBrowser PostHog PrefixTools PrepareOutputTools PrepareTools
+    ProcessEventStream ProcessHistory PromptInjectionDefender PruneToolResults PydanticAIDocs Pylon
+    RaiseContentFilterError ReinjectSystemPrompt RelevanceCompaction RenderSandbox RepairToolArguments RepoContext
+    ReportContextUsage ReportStaleFiles ReportToolErrors RequireVerification Researcher ResetCompaction
+    ResolveModelId RetryOnModelErrors SelectModel Shell Skills Slack SlidingWindowCompaction SmartSearch SmolSandbox
+    SpendLimits SpritesSandbox StackOne StepPersistence StreamGuardrail SubAgents SummarizingCompaction Thinking
+    TieredCompaction ToolBridge Timers ToolBudgets ToolCallJudge ToolGuardrail ToolOutputLimits ToolSearch Toolset
+    TrajectoryJudge UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch WebSearch WorkLog WrapUpAtLimits
     WrapperCapability XSearch YouResearch YouSearch
     """.split()
 )
