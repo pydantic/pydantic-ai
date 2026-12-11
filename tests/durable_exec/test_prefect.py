@@ -4370,7 +4370,10 @@ async def test_runs_in_one_flow_differing_in_metadata_do_not_share_results() -> 
 
 
 def test_cache_key_ignores_span_references():
-    """Span ids differ on every attempt and replay, so a key that held them would never hit the cache on a retry."""
+    """Span ids differ on every attempt and replay, so a key that held them would never hit the cache on a retry.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='lookup')
     traced = replace(
         ctx,

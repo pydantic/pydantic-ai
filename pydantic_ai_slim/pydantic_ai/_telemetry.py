@@ -119,11 +119,13 @@ _bound_run_span: ContextVar[_BoundRunSpan | None] = ContextVar('pydantic_ai.boun
 def bind_run_span(span: Span, *, run_id: str | None) -> Generator[None]:
     """Make `span` the run span that the run's contexts reference, for the span's lifetime."""
     reference = SpanReference.of(span)
-    token = _bound_run_span.set(None if reference is None else _BoundRunSpan(reference, run_id))
+    previous = _bound_run_span.get()
+    _bound_run_span.set(None if reference is None else _BoundRunSpan(reference, run_id))
     try:
         yield
     finally:
-        _bound_run_span.reset(token)
+        # A plain `set`, not `reset(token)`: a durable engine can close a workflow's run in another `Context`.
+        _bound_run_span.set(previous)
 
 
 def current_run_span(run_id: str | None) -> SpanReference | None:
@@ -162,11 +164,13 @@ def bind_tool_call_span(span: Span, *, run_id: str | None, tool_call_id: str | N
 
     The binding lasts for the span's lifetime.
     """
-    token = _bound_tool_call.set(_BoundToolCall(span, run_id, tool_call_id, SpanReference.of(span)))
+    previous = _bound_tool_call.get()
+    _bound_tool_call.set(_BoundToolCall(span, run_id, tool_call_id, SpanReference.of(span)))
     try:
         yield
     finally:
-        _bound_tool_call.reset(token)
+        # A plain `set`, not `reset(token)`: a durable engine can close a workflow's run in another `Context`.
+        _bound_tool_call.set(previous)
 
 
 @contextmanager

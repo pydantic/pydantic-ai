@@ -7,8 +7,9 @@ These are unit tests, not VCR tests: what they check is span attributes and the 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
-from contextlib import contextmanager
+import contextvars
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -30,6 +31,7 @@ from opentelemetry.trace import (
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -528,7 +530,10 @@ async def test_a_span_without_a_parent_starts_a_new_trace(instrumented: Instrume
 
 
 async def test_parent_run_falls_back_to_the_current_span_when_the_run_span_is_unknown(instrumented: Instrumented):
-    """A context built outside the run's contexts, as by hand here, has no run span stored."""
+    """A context built outside the run's contexts, as by hand here, has no run span stored.
+
+    A unit test: a run always stores its span, so only a hand-built context reaches the fallback.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -548,6 +553,7 @@ async def test_parent_run_falls_back_to_the_current_span_when_the_run_span_is_un
 
 
 def test_an_untraced_run_has_no_span_references():
+    """A unit test: whether a run is traced is the tracer's choice, which a recording doesn't change."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
         TraceBeforeRun()
     )
@@ -584,7 +590,20 @@ async def test_is_recording_tool_call_only_while_the_call_span_is_bound(instrume
     assert recording == [('before_run', False), ('tool', True)]
 
 
+@pytest.mark.parametrize('bind', [bind_run_span, bind_tool_call_span])
+def test_a_span_binding_can_end_in_another_context(bind: Callable[..., AbstractContextManager[None]]):
+    """A durable engine can close a workflow's run in another `Context`, e.g. on eviction: the binding mustn't raise.
+
+    A unit test: a workflow eviction can't be recorded, so the bindings are closed in another `Context` directly.
+    """
+    span = TracerProvider().get_tracer('test').start_span('span')
+    binding = bind(span, run_id='run')
+    contextvars.copy_context().run(binding.__enter__)
+    contextvars.copy_context().run(binding.__exit__, None, None, None)
+
+
 def test_span_reference_round_trips_a_span_context():
+    """A unit test: the reference is plain data, which no run is needed to round-trip, `trace_state` included."""
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
