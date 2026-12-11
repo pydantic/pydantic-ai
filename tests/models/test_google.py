@@ -4608,6 +4608,23 @@ def _web_search_call(*queries: str) -> dict[str, Any]:
             id='grounding-metadata-without-queries-wins',
         ),
         pytest.param('gemini-3.8-flash', [([_web_search_call(' '), {'text': 'a'}], None)], None, id='no-queries'),
+        *(
+            pytest.param(
+                'gemini-3.8-flash',
+                [
+                    (
+                        [
+                            {'tool_call': {'tool_type': 'GOOGLE_SEARCH_WEB', 'args': {'queries': queries}}},
+                            {'text': 'a'},
+                        ],
+                        None,
+                    )
+                ],
+                None,
+                id=f'queries-not-a-list-{queries}',
+            )
+            for queries in (None, 'q1')
+        ),
         pytest.param(
             'gemini-2.5-flash', [([_web_search_call('q1'), {'text': 'a'}], None)], None, id='gemini-2.5-unchanged'
         ),

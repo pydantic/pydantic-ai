@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RequestUsage
 from pydantic_ai.capabilities import ImageGeneration, NativeTool
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -33,7 +33,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import NativeOutput, ToolOutput
-from pydantic_ai.usage import RequestUsage
 
 from ..._inline_snapshot import snapshot
 from ...conftest import IsDatetime, IsList, IsStr, RequestCapture, try_import
@@ -943,6 +942,17 @@ async def test_tool_output_with_builtin_tools_stream_web_search_usage(
     assert queries
     assert response.usage.details['web_search_requests'] == len(queries)
     assert getattr(result.usage, 'web_searches', None) == len(queries)
+    assert response.usage == snapshot(
+        RequestUsage(
+            details={'thoughts_tokens': 336, 'text_prompt_tokens': 326, 'web_search_requests': 1},
+            input_tokens=326,
+            input_text_tokens=326,
+            output_tokens=359,
+            output_reasoning_tokens=336,
+            web_searches=1,
+            cost=Decimal('0.01559075'),
+        )
+    )
 
 
 async def test_tool_output_with_builtin_tools(allow_model_requests: None, google_model: GoogleModelFactory):
