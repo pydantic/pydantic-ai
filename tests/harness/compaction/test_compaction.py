@@ -5014,6 +5014,7 @@ class TestPinning:
         reset = ResetCompaction(work_log=work_log, keep_messages=1)
         reset_result = await Agent(
             FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('ok')])),
+            deps_type=type(None),
             capabilities=[work_log, CompactPastMessages[None](4), reset],
         ).run('next', message_history=[loaded[0], _assistant('a'), _user('b'), _assistant('c')])
         assert _pinned_texts(reset_result.all_messages()) == ['tool-fact', 'model-fact']
