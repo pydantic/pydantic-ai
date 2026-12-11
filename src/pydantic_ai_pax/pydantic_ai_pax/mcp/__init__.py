@@ -87,24 +87,29 @@ AUTHORITY_FEATURE = 'mcp-authority'
 """The feature saved plugin-settings servers need when they set `authority`."""
 
 
+def _requires(settings: MCPSettings) -> dict[str, list[str]]:
+    """Tag servers saved with the on-demand keys: a build without them drops the servers instead of failing.
+
+    `host.save_settings` writes `defer_loading`, `description` and `authority` for every server, so a non-empty
+    save is tagged with both features and only an empty `servers` stays untagged.
+    """
+    features = [
+        feature
+        for feature, keys in (
+            (DEFER_LOADING_FEATURE, {'defer_loading', 'description'}),
+            (AUTHORITY_FEATURE, {'authority'}),
+        )
+        if any(keys & server.model_fields_set for server in settings.servers.values())
+    ]
+    return {'servers': features} if features else {}
+
+
 class MCPPlugin(Plugin[MCPSettings]):
     """Offer enabled servers to every run; nothing connects until a run, a load, or `/mcp start`."""
 
     @classmethod
     def from_host(cls, host: PluginHost[None]) -> Self:
-        # Tags servers saved with the on-demand keys: a build without them drops the servers instead of failing.
-        settings = host.settings(MCPSettings)
-        features = [
-            feature
-            for feature, keys in (
-                (DEFER_LOADING_FEATURE, {'defer_loading', 'description'}),
-                (AUTHORITY_FEATURE, {'authority'}),
-            )
-            if any(keys & server.model_fields_set for server in settings.servers.values())
-        ]
-        if features:
-            settings = host.settings(MCPSettings, requires={'servers': features})
-        return cls(host, settings)
+        return cls(host, host.settings(MCPSettings, requires=_requires))
 
     def __init__(self, host: PluginHost[None], settings: MCPSettings, *, store: MCPStore | None = None) -> None:
         """`store` defaults to the user's `mcp.json`, with the session's project files; tests pass their own."""

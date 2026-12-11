@@ -405,6 +405,10 @@ The sandbox stands in for the launch directory for that conversation, and `/work
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
+Some hosted sandboxes have a lifetime. Modal and Render sandboxes are terminated, with their files,
+24 hours after they start. An E2B sandbox pauses after an hour, the longest E2B's Hobby plan allows:
+a turn still running then fails, and the next turn resumes the sandbox with its files.
+
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
 its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
