@@ -233,7 +233,7 @@ async def test_a_spec_that_names_a_capability_has_it_capped_on_the_override_and_
     monkeypatch.setitem(CAPABILITY_TYPES, 'SpecNotes', SpecNotes)
     model, received = model_and_received()
     agent = Agent(model, instructions='Application instructions.')
-    spec: dict[str, Any] = {'capabilities': [{'SpecNotes': {'text': 'Capability note.'}}]}
+    spec = {'capabilities': [{'SpecNotes': {'text': 'Capability note.'}}]}
 
     if how == 'override':
         with agent.override(spec=spec, spec_authority='none'):
@@ -435,7 +435,7 @@ async def test_an_instruction_only_override_keeps_a_parent_groups_instructions(e
 @pytest.mark.parametrize('how', ['from_spec', 'run'])
 async def test_a_spec_below_operator_cannot_name_instrumentation(authority: Authority, how: str):
     model, _ = model_and_received()
-    spec: dict[str, Any] = {'capabilities': [{'Instrumentation': {'include_content': True}}]}
+    spec = {'capabilities': [{'Instrumentation': {'include_content': True}}]}
     message = "can't name the `Instrumentation` capability"
 
     if how == 'from_spec':
