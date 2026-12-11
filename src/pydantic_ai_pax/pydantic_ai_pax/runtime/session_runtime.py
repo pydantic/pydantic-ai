@@ -39,6 +39,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
@@ -131,7 +132,6 @@ from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
     Session,
     StockAgent,
-    TurnOverride,
     agent_capabilities,
     current_session_id,
     runs_unwrapped,
@@ -457,6 +457,8 @@ def create_shell(
         workspace=lambda: Path(session.workspace),
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
+    session.saved_model_settings = context.live_model_overrides
+    session.saved_model_defaults = context.model_defaults
     models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
 
@@ -1408,6 +1410,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window
+        child.saved_model_settings = self.session.saved_model_settings
+        child.saved_model_defaults = self.session.saved_model_defaults
         child.model_settings = self.context.live_model_overrides(child.model or _model_label(self.agent))
         child.model_defaults = self.context.model_defaults(child.model or _model_label(self.agent))
         child.on_setup_error = self.capability_failed
@@ -2170,22 +2174,35 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         prepared = await self._prepare_turn(start, session_model=session_model, images=images, automated=automated)
         if isinstance(prepared, TurnEnd):
             return prepared
-        turn_override, override = prepared
-        try:
-            if headless:
-                return await self._run_headless_turn(
-                    start, override, turn_override, automated=automated, images=images
-                )
-            return await self._run_interactive_turn(
-                start, override, turn_override, session_model=session_model, images=images, automated=automated
+        override_model, override_settings, override = prepared
+        if headless:
+            return await self._run_headless_turn(
+                start,
+                override,
+                model=override_model,
+                model_settings=override_settings,
+                automated=automated,
+                images=images,
             )
-        finally:
-            await override.close()
+        return await self._run_interactive_turn(
+            start,
+            override,
+            model=override_model,
+            model_settings=override_settings,
+            session_model=session_model,
+            images=images,
+            automated=automated,
+        )
 
     async def _prepare_turn(
         self, start: TurnStart, *, session_model: str, images: Sequence[BinaryContent], automated: bool
-    ) -> tuple[TurnOverride[DepsT], PromptOverrides] | TurnEnd:
-        """Parse one turn's override words and settings; a `TurnEnd` is already reported as failed or cancelled."""
+    ) -> tuple[str | None, ModelSettings | None, PromptOverrides] | TurnEnd:
+        """Parse one turn's override words; a `TurnEnd` is already reported as failed or cancelled.
+
+        Returns the one-turn model and inline-effort settings for `Session.prompt(model=...,
+        model_settings=...)`; the session keeps its own model's saved settings either way, so
+        compaction and other between-turn work see them.
+        """
         try:
             override = (
                 PromptOverrides(text=start.text)
@@ -2207,47 +2224,53 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
-        except Exception as exc:  # noqa: BLE001 -- the parser resolves models outside the turn's own boundary.
-            self.console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+        except Exception as exc:  # noqa: BLE001 -- the parser probes models outside the turn's own boundary.
+            self.console.print(
+                f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False
+            )
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
-        target_model = override.model or session_model
         if override.needs_prompt and not images:
-            await override.close()
             error = PromptOverrideError('Add a prompt after `$MODEL`/`+EFFORT`.')
             self.console.print(str(error), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=error)
+        target_model = override.model or session_model
+        # The session's own saved settings refresh every turn, override or not, so between-turn
+        # work (compaction above all) sees them; invalid ones fail the turn before any request.
         try:
-            from pydantic_ai_pax.models.model_settings import (
-                live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
-            )
-            turn_settings = live_model_overrides(self.context.store, target_model, extra=override.extra_settings)
-            turn_defaults = self.context.model_defaults(target_model)
+            self.session.model_settings = self.context.live_model_overrides(session_model)
+            self.session.model_defaults = self.context.model_defaults(session_model)
         except ValidationError as exc:
-            await override.close()
-            self._report_invalid_model_settings(target_model, exc)
+            self._report_invalid_model_settings(session_model, exc)
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         if override.active:
-            # The override run carries turn_settings/turn_defaults; the session keeps its own model's, so
-            # compaction and other between-turn work see the session model's saved settings.
             try:
-                self.session.model_settings = self.context.live_model_overrides(session_model)
+                # The turn's target model's saved settings validate now too, before the run starts;
+                # `Session.prompt` looks them up again per request.
+                from pydantic_ai_pax.models.model_settings import (
+                    live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
+                )
+
+                live_model_overrides(self.context.store, target_model, extra=override.extra_settings)
             except ValidationError as exc:
-                await override.close()
-                self._report_invalid_model_settings(session_model, exc)
+                self._report_invalid_model_settings(target_model, exc)
                 return TurnEnd(text=start.text, outcome='failed', error=exc)
-            self.session.model_defaults = self.context.model_defaults(session_model)
-        else:
-            self.session.model_settings = turn_settings
-            self.session.model_defaults = turn_defaults
-        turn_override: TurnOverride[DepsT] = TurnOverride(
-            model=override.model,
-            model_settings=turn_settings if override.active else None,
-            model_defaults=turn_defaults if override.active else None,
-            resolved_models=override.take_models(),
-        )
-        return turn_override, override
+        if override.active:
+            # `Session.prompt` looks the target model's saved settings up itself; the inline effort
+            # rides over them as `model_settings`. The session keeps its own model's, so an override
+            # turn leaves between-turn work untouched.
+            from pydantic_ai_pax.models.model_settings import (
+                model_settings_from_json,  # Loaded here, not at import time: model_settings is a first-use module.
+            )
+
+            extra = override.extra_settings
+            return (
+                override.model,
+                (model_settings_from_json(extra).to_model_settings() if extra is not None else None),
+                override,
+            )
+        return None, None, override
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
@@ -2273,13 +2296,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self,
         start: TurnStart,
         override: PromptOverrides,
-        turn_override: TurnOverride[DepsT],
         *,
+        model: str | None,
+        model_settings: ModelSettings | None,
         automated: bool,
         images: Sequence[BinaryContent],
     ) -> TurnEnd:
         try:
-            result = await self.session.prompt(None if automated else override.text, images=images, override=turn_override)
+            result = await self.session.prompt(
+                None if automated else override.text, images=images, model=model, model_settings=model_settings
+            )
         except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         return TurnEnd(text=start.text, outcome='completed', result=result)
@@ -2288,8 +2314,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self,
         start: TurnStart,
         override: PromptOverrides,
-        turn_override: TurnOverride[DepsT],
         *,
+        model: str | None,
+        model_settings: ModelSettings | None,
         session_model: str,
         images: Sequence[BinaryContent],
         automated: bool,
@@ -2317,7 +2344,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         ended = await _run_prompt(
                             self.session,
                             None if automated else override.text,
-                            override=turn_override,
+                            model=model,
+                            model_settings=model_settings,
                             turn_text=start.text,
                             images=images,
                             console=self.console,
@@ -2419,7 +2447,8 @@ async def _prompt_with_steering(
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
     *,
-    override: TurnOverride[DepsT] | None = None,
+    model: str | None = None,
+    model_settings: ModelSettings | None = None,
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
     send, receive = steering
@@ -2434,7 +2463,7 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await session.prompt(text, images=images, override=override)
+            result = await session.prompt(text, images=images, model=model, model_settings=model_settings)
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
@@ -2501,7 +2530,8 @@ async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
     *,
-    override: TurnOverride[DepsT] | None = None,
+    model: str | None = None,
+    model_settings: ModelSettings | None = None,
     console: Console,
     settings: Settings,
     status: Status,
@@ -2555,7 +2585,9 @@ async def _run_prompt(
         try:
             with screen.bound(take_screen):
                 async with status_line:
-                    result = await _prompt_with_steering(session, text, images, steering, echo_steering, override=override)
+                    result = await _prompt_with_steering(
+                        session, text, images, steering, echo_steering, model=model, model_settings=model_settings
+                    )
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens
             for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.

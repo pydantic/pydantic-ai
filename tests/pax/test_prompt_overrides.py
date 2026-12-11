@@ -52,7 +52,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
     PromptOverrideError,
     parse_prompt_overrides,
 )
-from pydantic_ai_pax.runtime.session import Session, TurnOverride
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 
@@ -235,7 +235,6 @@ async def test_parse_prompt_overrides(
         assert parsed.model == expected_model
         assert parsed.effort == expected_effort
         assert parsed.text == expected_text
-        await parsed.close()
     finally:
         await shell.close('exit')
 
@@ -267,8 +266,6 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
         assert probed.model == 'openai:gpt-5'
         assert probed.effort == 'high'
         assert probed.text == 'hello'
-        assert probed.resolved_models == {}
-        await probed.close()
 
         # Saved model whose literal name contains `+`.
         plus_model = _TrackedFunctionModel(_noop_stream, model_name='vllm:model+v2')
@@ -283,7 +280,6 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
         assert literal.model == 'vllm:model+v2'
         assert literal.effort is None
         assert literal.text == 'run'
-        await literal.close()
         assert plus_model.enters == 1 and plus_model.exits == 1
 
         # Empty expansion, invalid expanded member, duplicate member, partial chain failure, and cancellation.
@@ -313,8 +309,7 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
             resolve_model=lambda name: first if name == 'p:1' else name,
             settings_model=lambda name: name,
         )
-        assert dup.model == 'chain:dup' and list(dup.resolved_models) == ['p:1']
-        await dup.close()
+        assert dup.model == 'chain:dup'
         assert first.enters == 1 and first.exits == 1
 
         partial_first = _TrackedFunctionModel(_noop_stream, model_name='p:1')
@@ -383,7 +378,6 @@ async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
                 known_models=shell.context.models(),
             )
             assert parsed.model is None and parsed.text == raw, raw
-            await parsed.close()
         # Chain whose expanded member is URL-shaped is rejected whole: the prompt word itself is
         # resolvable, so only the expansion guard (`any(_is_url_shaped(member, ...))`) can reject it.
         chained = await parse_prompt_overrides(
@@ -406,7 +400,6 @@ async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
             known_models=(known_url,),
         )
         assert ok.model == known_url
-        await ok.close()
         assert saved.enters == 1 and saved.exits == 1
     finally:
         await shell.close('exit')
@@ -1055,7 +1048,6 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
         )
         assert parsed.model is None and parsed.effort is None
         assert parsed.text == prompt and not parsed.needs_prompt
-        await parsed.close()
 
         inline = await parse_prompt_overrides(
             'what does `+high` do?',
@@ -1066,7 +1058,6 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
             known_models=shell.context.models(),
         )
         assert inline.effort is None and inline.text == 'what does `+high` do?'
-        await inline.close()
 
         # Adjacent to a code span with no whitespace boundary: not a standalone word.
         adjacent = await parse_prompt_overrides(
@@ -1078,7 +1069,6 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
             known_models=shell.context.models(),
         )
         assert adjacent.effort is None and adjacent.text == '+high`code` done'
-        await adjacent.close()
 
         # A real override outside the fence still applies, fence intact.
         mixed = await parse_prompt_overrides(
@@ -1091,7 +1081,6 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
         )
         assert mixed.effort == 'high'
         assert '+low' in mixed.text
-        await mixed.close()
 
         # Discriminating: a $MODEL word on its own line inside a fence, or a bare +EFFORT
         # first inside a space-padded inline span, stays text only because masking blanks it —
@@ -1105,7 +1094,6 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
             known_models=shell.context.models(),
         )
         assert fenced_model.model is None and fenced_model.text == 'look:\n```\n$openai:gpt-5\n```'
-        await fenced_model.close()
 
         inline_effort = await parse_prompt_overrides(
             '` +high ` explain',
@@ -1116,7 +1104,6 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
             known_models=shell.context.models(),
         )
         assert inline_effort.effort is None and inline_effort.text == '` +high ` explain'
-        await inline_effort.close()
     finally:
         await shell.close('exit')
 
@@ -1335,25 +1322,10 @@ async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path)
     assert session.messages == []
 
 
-async def test_prompt_model_and_override_are_mutually_exclusive(tmp_path: Path) -> None:
-    # No VCR test applies: the refusal happens before any run; the claim is the guard itself.
-    # `model=` with `override=` raises `UserError` and closes the handoff's models unentered.
-    session = Session(
-        Agent(TestModel(custom_output_text='answer'), deps_type=type(None)), deps=None, workspace=tmp_path
-    )
-    refused_model = _TrackedFunctionModel(_noop_stream, model_name='other')
-    override: TurnOverride[None] = TurnOverride(model='other', resolved_models={'other': refused_model})
-    with pytest.raises(UserError, match='not both'):
-        await session.prompt('go', model='openai:gpt-5', override=override)
-    assert refused_model.enters == 1 and refused_model.exits == 1
-    assert session.messages == []
-
-
 async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path) -> None:
     # No VCR test applies: the fakes fail/complete before any request leaves the process.
-    # A second `prompt()` during a running turn raises without touching the running turn's models:
-    # the refused caller still owns its own pre-resolved models and closes them itself, and the
-    # running turn still completes on its resolved model.
+    # A second `prompt()` during a running turn raises without touching the running turn's models,
+    # and the running turn still completes on its resolved model.
     started = anyio.Event()
     release = anyio.Event()
 
@@ -1368,7 +1340,6 @@ async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path
     )
     session.resolve_model = lambda name: running_model
     session.model = 'test'
-    refused_model = _TrackedFunctionModel(_noop_stream, model_name='other')
     async with anyio.create_task_group() as tg:
 
         async def run_first() -> None:
@@ -1377,10 +1348,7 @@ async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path
         tg.start_soon(run_first)
         await started.wait()
         with pytest.raises(RuntimeError, match='one prompt at a time'):
-            await session.prompt(
-                'second', override=TurnOverride(model='other', resolved_models={'other': refused_model})
-            )
-        assert refused_model.enters == 1 and refused_model.exits == 1
+            await session.prompt('second', model='other')
         assert running_model.enters == 1 and running_model.exits == 0
         release.set()
     assert running_model.exits == 1
@@ -1433,9 +1401,7 @@ async def test_resolver_failure_outside_user_error_fails_turn_for_both_kinds(tmp
         interactive = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 review this'))
         assert interactive.outcome == 'failed', interactive.error
         assert isinstance(interactive.error, RuntimeError), interactive.error
-        headless_end = await shell.run_turn(
-            TurnStart(text='$anthropic:claude-opus-4-6 review this'), headless=True
-        )
+        headless_end = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 review this'), headless=True)
         assert headless_end.outcome == 'failed', headless_end.error
         assert isinstance(headless_end.error, RuntimeError), headless_end.error
         assert calls == []
@@ -1564,7 +1530,6 @@ async def test_mask_code_spans_leaves_unclosed_inline_run_live() -> None:
         settings_model=identity,
     )
     assert unclosed.model == 'openai:gpt-5'
-    await unclosed.close()
     closed = await parse_prompt_overrides(
         'a ` $openai:gpt-5 ` b',
         session_model='test',
@@ -1623,6 +1588,35 @@ class _MergedSettingsCapture(AbstractCapability[None]):
             return ModelSettings()
 
         return resolve
+
+
+async def test_override_turn_does_not_forward_session_model_auth_headers(tmp_path: Path) -> None:
+    # Veria (#17124): `prompt(model=...)` without its own settings must not reuse the session model's
+    # settings scoped to the replacement model — a gateway credential in `extra_headers` saved for
+    # the session model would otherwise go to another provider.
+    capture = _SettingsCapturingRun()
+    session = Session(
+        create_stock_agent(TestModel(custom_output_text='unused')),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[capture],
+    )
+    session.model = 'a:first'
+    session.model_settings = ModelSettings(extra_headers={'Authorization': 'Bearer session-secret'})
+    session.resolve_model = lambda name: _TrackedFunctionModel(_noop_stream, model_name=name)
+    try:
+        await session.prompt('plain turn')
+        assert any(
+            (seen or ModelSettings()).get('extra_headers') == {'Authorization': 'Bearer session-secret'}
+            for seen in capture.seen_settings
+        )
+        capture.seen_settings.clear()
+        await session.prompt('override turn', model='other')
+        assert capture.seen_settings and all(
+            'extra_headers' not in (seen or ModelSettings()) for seen in capture.seen_settings
+        )
+    finally:
+        await session.close_models()
 
 
 async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_path: Path) -> None:
@@ -1710,7 +1704,7 @@ async def test_compact_after_refused_override_keeps_session_settings(tmp_path: P
 
 async def test_prompt_model_arg_never_gets_session_model_settings(tmp_path: Path) -> None:
     # No VCR test applies: the fakes answer locally; the claim is which settings the run sends with.
-    # An embedder's `prompt(model=other)` (no `override=` handoff) must not receive the session model's
+    # An embedder's `prompt(model=other)` must not receive the session model's
     # settings, while a plain `prompt` on the session model still does.
     capture = _SettingsCapturingRun()
     session = Session(

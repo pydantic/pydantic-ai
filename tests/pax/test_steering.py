@@ -16,10 +16,11 @@ from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime.session import Session, TurnOverride
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
@@ -906,7 +907,7 @@ async def test_turn_drains_accepted_steering_before_finishing(
         *,
         images: Sequence[BinaryContent] = (),
         model: str | None = None,
-        override: TurnOverride[None] | None = None,
+        model_settings: ModelSettings | None = None,
     ) -> AgentRunResult[str]:
         tool_started.set()
         await model_release.wait()

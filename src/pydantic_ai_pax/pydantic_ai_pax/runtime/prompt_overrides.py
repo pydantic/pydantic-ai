@@ -2,26 +2,23 @@
 
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass
 from json import dumps
 
-from anyio import move_on_after, to_thread
+from anyio import to_thread
 from pydantic import JsonValue, ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.runtime.session import (
-    ModelNameResolver,
-    close_unentered_models,
-    resolve_model_name,
-)
+from pydantic_ai_pax.runtime.session import ModelNameResolver, resolve_model_name
 
 _TOKEN = re.compile(r'\S+')
 _URL_NAME = re.compile(r'[a-z][a-z0-9+.-]*://', re.IGNORECASE)
 _Span = tuple[int, int]
 _Token = tuple[int, int, str]
-_ModelMatch = tuple[str, str | None, str | None, dict[str, Model], _Span]
+_ModelMatch = tuple[str, str | None, str | None, _Span]
 
 
 def _effort_control(model: str) -> tuple[str, tuple[str, ...]] | None:
@@ -45,14 +42,17 @@ class InlineEffortError(PromptOverrideError):
 
 @dataclass(kw_only=True)
 class PromptOverrides:
-    """One-turn model and reasoning-effort overrides extracted from a prompt."""
+    """One-turn model and reasoning-effort overrides extracted from a prompt.
+
+    The models a `$MODEL` word names are only probed while parsing (built and closed inline, like
+    `_probe_member`'s core probe); the turn builds them again through `Session._session_model`.
+    """
 
     text: str
     model: str | None = None
     effort_key: str | None = None
     effort: str | None = None
     needs_prompt: bool = False
-    resolved_models: dict[str, Model] = field(default_factory=dict[str, Model])
 
     @property
     def active(self) -> bool:
@@ -72,23 +72,6 @@ class PromptOverrides:
         if self.effort is not None:
             return f'Using {target} (effort: {self.effort}) for this turn.'
         return f'Using {target} for this turn.'
-
-    def take_models(self) -> dict[str, Model] | None:
-        """Hand the pre-resolved models to a run, giving up ownership of them."""
-        if not self.resolved_models:
-            return None
-        models = self.resolved_models
-        self.resolved_models = {}
-        return models
-
-    async def close(self) -> None:
-        """Close any pre-resolved models that were not handed off to a run."""
-        if not self.resolved_models:
-            return
-        models = list(self.resolved_models.values())
-        self.resolved_models.clear()
-        with move_on_after(5, shield=True):
-            await close_unentered_models(models)
 
 
 def _prompt_tokens(text: str) -> list[_Token]:
@@ -117,8 +100,10 @@ async def parse_prompt_overrides(
 
     With `saved_settings`, an effort that `validate_model_options` would refuse against the
     target model's saved settings, or that saved `custom_params` already override, raises
-    `InlineEffortError` instead of returning a mismatched override. A word that reads as a known
-    provider's model but will not build for want of its credentials raises `ModelBuildError`.
+    `InlineEffortError` instead of returning a mismatched override. The caller passes the inline
+    effort on as `extra_settings` over that model's saved settings in `Session.prompt`. A word
+    that reads as a known provider's model but will not build for want of its credentials raises
+    `ModelBuildError`.
     """
     if '$' not in text and '+' not in text:
         return PromptOverrides(text=text)
@@ -127,7 +112,6 @@ async def parse_prompt_overrides(
     model: str | None = None
     effort_key: str | None = None
     effort: str | None = None
-    resolved_models: dict[str, Model] = {}
     removed: list[_Span] = []
     if (
         found := await _find_model_override(
@@ -138,7 +122,7 @@ async def parse_prompt_overrides(
             known_models=known,
         )
     ) is not None:
-        model, effort_key, effort, resolved_models, span = found
+        model, effort_key, effort, span = found
         removed.append(span)
     if (
         effort is None
@@ -158,16 +142,12 @@ async def parse_prompt_overrides(
     if not removed:
         return PromptOverrides(text=text)
     if saved_settings is not None:
-        try:
-            _check_effort_override(
-                settings_model(model or session_model),
-                effort_key=effort_key,
-                effort=effort,
-                saved_settings=saved_settings(model or session_model),
-            )
-        except PromptOverrideError:
-            await close_unentered_models(resolved_models.values())
-            raise
+        _check_effort_override(
+            settings_model(model or session_model),
+            effort_key=effort_key,
+            effort=effort,
+            saved_settings=saved_settings(model or session_model),
+        )
     stripped = _strip_spans(text, removed)
     return PromptOverrides(
         text=stripped,
@@ -175,7 +155,6 @@ async def parse_prompt_overrides(
         effort_key=effort_key,
         effort=effort,
         needs_prompt=not stripped.strip(),
-        resolved_models=resolved_models,
     )
 
 
@@ -270,7 +249,7 @@ async def _match_model_word(
     resolve_model: ModelNameResolver,
     settings_model: Callable[[str], str],
     known_models: Collection[str],
-) -> tuple[str, str | None, str | None, dict[str, Model]] | None:
+) -> tuple[str, str | None, str | None] | None:
     raw = word[1:]
     if ':' not in raw or not raw.isprintable() or _is_url_shaped(raw, known_models):
         return None
@@ -281,14 +260,16 @@ async def _match_model_word(
         control = _effort_control(settings_model(model_part))
         if control is None or effort_part not in control[1]:
             return None
-        resolved = await _try_resolve_model(
+        if not await _try_resolve_model(
             model_part, expand_model=expand_model, resolve_model=resolve_model, known_models=known_models
-        )
-        return None if resolved is None else (model_part, control[0], effort_part, resolved)
-    resolved = await _try_resolve_model(
+        ):
+            return None
+        return model_part, control[0], effort_part
+    if not await _try_resolve_model(
         raw, expand_model=expand_model, resolve_model=resolve_model, known_models=known_models
-    )
-    return None if resolved is None else (raw, None, None, resolved)
+    ):
+        return None
+    return raw, None, None
 
 
 class ModelBuildError(PromptOverrideError):
@@ -360,40 +341,42 @@ async def _probe_member(member: str, *, resolve_model: ModelNameResolver) -> Mod
     return None
 
 
+async def _probe_and_close(member: str, *, resolve_model: ModelNameResolver) -> Model | None:
+    """Build `member` through the resolver and close it unentered, as the core probe does."""
+    built = await _probe_member(member, resolve_model=resolve_model)
+    if built is not None:
+        with suppress(Exception):
+            async with built:
+                pass
+    return built
+
+
 async def _try_resolve_model(
     candidate: str,
     *,
     expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]],
     resolve_model: ModelNameResolver,
     known_models: Collection[str] = (),
-) -> dict[str, Model] | None:
+) -> bool:
+    """Whether `candidate` expands to members that all build (probed and closed inline)."""
     expanded = await _expand_candidate(candidate, expand_model=expand_model)
     if expanded is None or any(_is_url_shaped(member, known_models) for member in expanded):
-        return None
-    resolved: dict[str, Model] = {}
+        return False
     try:
         for member in dict.fromkeys(expanded):
-            if (built := await _probe_member(member, resolve_model=resolve_model)) is not None:
-                resolved[member] = built
+            await _probe_and_close(member, resolve_model=resolve_model)
     except ModelBuildError:
-        await close_unentered_models(resolved.values())
         raise
     except UserError as exc:
-        await close_unentered_models(resolved.values())
         # The core probe raises for a missing credential on a known provider; surface it as a build
         # failure rather than quietly leaving the word as text. Unknown-provider misses stay misses.
         member_ref = parse_model(candidate)
         if member_ref.provider and _known_provider(member_ref.provider):
             raise ModelBuildError(str(exc)) from exc
-        return None
+        return False
     except (ValueError, ImportError):
-        await close_unentered_models(resolved.values())
-        return None
-    except BaseException:
-        with move_on_after(5, shield=True):
-            await close_unentered_models(resolved.values())
-        raise
-    return resolved
+        return False
+    return True
 
 
 def _strip_spans(text: str, spans: Sequence[_Span]) -> str:
