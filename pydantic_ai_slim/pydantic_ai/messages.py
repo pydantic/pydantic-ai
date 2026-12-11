@@ -2926,6 +2926,19 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     the provider's prompt cache.
     """
 
+    answered_by: str | None = None
+    """Who answered the deferred call this return belongs to: an approval, a denial, a question, an external result, a failure or a retry.
+
+    Copied from [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by], so a
+    run resumed from stored history, or audited later, can still tell who answered. `None` when the call wasn't
+    deferred or nobody was named. Pydantic AI doesn't check the value, so authorize whoever answers before you
+    rely on it.
+
+    Metadata for your code only: it is never sent to the model, so it doesn't change the request or
+    the provider's prompt cache. It is only kept in server-held history: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    resets it on history a client sent.
+    """
+
     part_kind: Literal['tool-return'] = 'tool-return'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -3867,7 +3880,9 @@ class ToolAvailabilityDeltaPart:
         call something is unreadable without them.
         """
         changes = ', '.join(f'+{name}' for name in self.tools_added)
-        return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3902,7 +3917,9 @@ class CapabilityLoadDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
         changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
-        return [_otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3937,7 +3954,7 @@ class ModelSettingsDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: it's configuration rather than user content, so it's always recorded."""
         changes = ', '.join(f'{key}={value!r}' for key, value in self.settings.items())
-        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}')]
+        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}', kind=self.part_kind)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -4320,6 +4337,20 @@ trusted to retain the standing prompt; anything else — an externally supplied 
 or an item produced by a provider-initiated compaction of an ordinary request window — gets the
 standing prompt re-inserted."""
 
+_LEGACY_ENCRYPTED_CONTENT_KEY = 'encrypted_content'
+"""The `CompactionPart.provider_details` key the payload was stored under before `encrypted_content` was a field."""
+
+
+CompactionKind = TypeAliasType('CompactionKind', Literal['summary', 'truncation', 'opaque'])
+"""What a [`CompactionPart`][pydantic_ai.messages.CompactionPart] puts in place of the history it replaced.
+
+- `'summary'`: a readable summary in `content`, possibly alongside a provider's `encrypted_content`. A part with
+  neither, like a failed provider compaction, is an empty summary, which replaces nothing.
+- `'truncation'`: the history was dropped on purpose, and `content` is a note saying so. It's sent with the same
+  frame as a summary for now.
+- `'opaque'`: only a provider's `encrypted_content`, which only a model that accepts it can read.
+"""
+
 
 @dataclass(repr=False)
 class CompactionPart:
@@ -4329,8 +4360,9 @@ class CompactionPart:
     produced by provider-specific compaction mechanisms. They must be round-tripped
     back to the same provider in subsequent requests.
 
-    For Anthropic, `content` contains a readable text summary.
-    For OpenAI, `content` is `None` and the encrypted data is stored in `provider_details`.
+    For Anthropic, `content` contains a readable text summary, and a part from threshold compaction can also
+    carry `encrypted_content`.
+    For OpenAI, `content` is `None` and the compacted history is in `encrypted_content`.
 
     A provider's compaction part lives in a [`ModelResponse`][pydantic_ai.messages.ModelResponse], in
     that provider's own role.
@@ -4348,7 +4380,9 @@ class CompactionPart:
     """The compaction summary text, if available.
 
     For Anthropic: a readable text summary of compacted messages.
-    For OpenAI: `None` (the compacted content is encrypted and stored in `provider_details`).
+    For OpenAI: `None` (the compacted history is in `encrypted_content`).
+    For a `'truncation'`: a note saying what history was dropped. It's required, since a truncation without one
+    replaces nothing.
     """
 
     _: KW_ONLY
@@ -4359,18 +4393,46 @@ class CompactionPart:
     When this field is set, `provider_name` is required to identify the provider that generated this data.
     """
 
+    encrypted_content: str | None = None
+    """The provider's opaque compacted history, which only a model that accepts it can read.
+
+    Supported by:
+
+    * OpenAI Responses (corresponds to the compaction item's `encrypted_content` field)
+    * Anthropic (corresponds to the compaction block's `encrypted_content` field, from threshold compaction)
+
+    When this field is set, `provider_name` is required to identify the provider that generated this data.
+
+    `provider_details` keeps a deprecated copy under the `'encrypted_content'` key, which a part constructed
+    without this field reads it back from, so `replace(part, encrypted_content=None)` alone keeps the payload: to
+    clear it, also drop that key from `provider_details`.
+    """
+
+    kind: CompactionKind = 'summary'
+    """What the part puts in place of the history it replaced; see [`CompactionKind`][pydantic_ai.messages.CompactionKind].
+
+    A part with only `encrypted_content` is `'opaque'`, even when constructed or loaded without a `kind`, as
+    histories stored by earlier versions are. It's only ever derived from `'summary'`, never back, so
+    `replace(opaque_part, content=...)` keeps `'opaque'`: pass `kind='summary'` too. Set `'truncation'` yourself on a part that
+    marks history dropped without a summary, with a note saying so in `content`, like a sliding window's.
+    """
+
     provider_name: str | None = None
     """The name of the provider that generated the compaction.
 
     Compaction data is only sent back to the same provider.
-    Required to be set when `provider_details` or `id` is set.
+    Required to be set when `provider_details`, `id` or `encrypted_content` is set.
     """
 
     provider_details: dict[str, Any] | None = None
     """Additional data returned by the provider that can't be mapped to standard fields.
 
-    For OpenAI: contains `encrypted_content` and other fields from `ResponseCompactionItem`.
+    For OpenAI: the other fields from `ResponseCompactionItem`.
+    For Anthropic: the `signature` of a part from an on-demand compaction request.
     When this field is set, `provider_name` is required to identify the provider that generated this data.
+
+    It also holds a copy of `encrypted_content` under the `'encrypted_content'` key, which is deprecated: read
+    `encrypted_content` instead. A part constructed or loaded with only that key gets `encrypted_content` from it.
     """
 
     metadata: dict[str, Any] | None = None
@@ -4381,6 +4443,29 @@ class CompactionPart:
 
     part_kind: Literal['compaction'] = 'compaction'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    def __post_init__(self) -> None:
+        # Runs on construction, `replace()` and deserialization, so a history stored before `encrypted_content` was
+        # a field, with the payload in `provider_details`, loads into it. The field wins when both are set.
+        # TODO(v3): stop mirroring the payload into `provider_details`, which stores each encrypted blob twice in
+        # serialized histories, UI payloads and durable-execution payloads; only read the legacy key.
+        legacy = self.provider_details.get(_LEGACY_ENCRYPTED_CONTENT_KEY) if self.provider_details else None
+        if self.encrypted_content is None:
+            if isinstance(legacy, str):
+                self.encrypted_content = legacy
+        elif legacy != self.encrypted_content:
+            self.provider_details = {
+                **(self.provider_details or {}),
+                _LEGACY_ENCRYPTED_CONTENT_KEY: self.encrypted_content,
+            }
+        if self.kind == 'summary' and self.encrypted_content and not self.content:
+            self.kind = 'opaque'
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
+        # `encrypted_content` and `kind` were fields.
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        self.__post_init__()
 
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
@@ -4892,14 +4977,23 @@ def _check_speech_part(part: SpeechPart, speaker: Literal['user', 'assistant']) 
         raise ValueError(f'`SpeechPart` in `{owner}.parts` must have `speaker={speaker!r}`, got {part.speaker!r}')
 
 
+def _is_request_compaction_part(part: CompactionPart) -> bool:
+    """Whether `part` can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
+    return (
+        part.provider_name is None
+        and part.id is None
+        and part.provider_details is None
+        and part.encrypted_content is None
+        and part.kind != 'opaque'
+    )
+
+
 def _check_compaction_part(part: CompactionPart, speaker: Literal['user', 'assistant']) -> None:
-    if speaker == 'user' and (
-        part.provider_name is not None or part.id is not None or part.provider_details is not None
-    ):
+    if speaker == 'user' and not _is_request_compaction_part(part):
         raise ValueError(
             'A `CompactionPart` in `ModelRequest.parts` is a summary no provider produced, so it must not '
-            "set `provider_name`, `id` or `provider_details`; a provider's own compaction part belongs "
-            'in `ModelResponse.parts`.'
+            "set `provider_name`, `id`, `encrypted_content` or `provider_details`, or be `'opaque'`; a provider's "
+            'own compaction part belongs in `ModelResponse.parts`.'
         )
 
 
@@ -6513,41 +6607,23 @@ _StatelessArtifactPredicate: TypeAlias = Callable[[ModelResponse, ModelResponseP
 
 
 def _compaction_part_is_wire_boundary(
-    response: ModelResponse,
-    part: CompactionPart,
-    accepts: _StatelessArtifactPredicate,
-    *,
-    requires_encrypted_content: bool = False,
+    response: ModelResponse, part: CompactionPart, accepts: _StatelessArtifactPredicate
 ) -> bool:
     """Whether a model that `accepts` the part would honor `part` in `response` as a compaction boundary on the wire.
 
     A part is only ever a boundary for a model that can send its compaction data back — its own
     provider, or another with the same canonical system (see
     [`Model.accepts_stateless_artifacts`][pydantic_ai.models.Model.accepts_stateless_artifacts]), the same
-    predicate the adapter renders the part by — and only while it still carries the payload that provider
-    renders. A part carrying neither payload (no encrypted content, and no summary or an empty one) is a failed
-    compaction, a documented no-op, and a boundary for nobody.
+    predicate the adapter renders the part by — and only while it carries a payload. A part carrying neither
+    payload (no encrypted content, and no summary or an empty one) is a failed compaction, a documented no-op,
+    and a boundary for nobody.
 
-    `requires_encrypted_content` is the caller's own render condition, not something derivable from
-    history: the OpenAI Responses adapter sends only the encrypted item, so a part holding just a
-    plaintext summary is unrenderable *for it* even though the same part is perfectly renderable for
-    a text-mode provider. Adapters pass it because they alone know what they will emit; trimming at
-    a part the request then declines to send would drop the history with no summary standing in for
-    it. It is a parameter rather than a lookup on `provider_name` because one adapter serves many
-    provider names — an Azure-backed `OpenAIResponsesModel` reports `'azure'` — so a name table
-    would silently mistreat every alias.
-
-    The default is the history-only reading used by the execution-availability gate, which has no
-    adapter to ask: any payload at all counts. The two can disagree for a part stamped with an
-    encrypted-mode provider that carries only plaintext, where the gate treats it as a boundary the
-    adapter would skip. That errs toward refusing a call rather than toward admitting an unseen
-    tool, and unifying the two properly wants a declared per-model compaction mode (see #7255).
+    The trim, the tool-dispatch gate and the adapters' renderers all read it this way. An adapter that can't send
+    the payload an accepted part carries raises rather than skipping it: the OpenAI Responses API takes only
+    `encrypted_content`, and a part from its own provider that lost it isn't a state to route around, while
+    skipping it after the trim cut at it would drop the history with nothing standing in for it.
     """
-    if not accepts(response, part):
-        return False
-    if part.provider_details and 'encrypted_content' in part.provider_details:
-        return True
-    return not requires_encrypted_content and part.has_content()
+    return accepts(response, part) and (bool(part.encrypted_content) or part.has_content())
 
 
 def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunction]
@@ -7180,6 +7256,9 @@ def sanitize_messages(
       resetting it to `None`. It decides what a [UI adapter](../ui/overview.md#tool-visibility) sends a client of a
       tool's result, so only the server sets it: a call from this history that the run executes, such as one the
       user approved, is stamped again from its tool's definition before it runs.
+    - [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by], resetting it to `None`.
+      It says who answered a deferred tool call, so only the server records it: a client could otherwise name
+      itself or anyone else as the approver of a call.
     - The framework-reserved `__pydantic_ai__` key from
       [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
       [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
@@ -7781,7 +7860,7 @@ def _sanitize_tool_return_part(
     dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
-    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
+    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility` and `answered_by`.
 
     See `_sanitize_tool_return_content` for the content. Typed parts are sanitized too: neither a
     client-claimed `tool_kind` nor a declared content shape guarantees the content is free of file
@@ -7800,6 +7879,9 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
+    # Only a server records who answered a deferred call, so a client's claim is dropped.
+    if isinstance(part, ToolReturnPart) and part.answered_by is not None:
+        part = replace(part, answered_by=None)
     if type(part) is base:
         return replace(part, content=content, ui_visibility=None)
     if content == part.content:
@@ -8947,6 +9029,72 @@ class DeferredToolResultsEvent:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitStartEvent:
+    """Deferred tool calls are waiting inside the run for an answer that will arrive through a resume token.
+
+    Emitted when a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that
+    takes a resume token has handed the token on by returning `None`, right before the run starts waiting.
+    It reaches stream consumers while the run waits, so a frontend can show the pending calls and offer to
+    answer them. It isn't emitted when the handler answers in place, or when the token was already resolved
+    by the time the handler returned. A
+    [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] with the same
+    `name` and the same tool call IDs follows once the wait ends, unless the run is cancelled while it waits.
+
+    The event deliberately carries no resume token. Events reach every `event_stream_handler`, `iter()` and
+    `run_stream_events()` consumer, and, on Temporal, the Workflow Stream topic, and an app that forwards raw
+    events to a client would hand over the token, which lets whoever holds it decide the calls. The handler
+    receives the token, so your server keeps it with a record of the pending request under an ID of its own,
+    since tool call IDs can repeat across runs, and the client answers by that ID once your server has
+    authorized it.
+
+    In a durable run, the engine must support it: currently the default in-process wait and Temporal
+    with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
+    support waiting, the run waits without this event.
+
+    See [Showing the wait in a stream](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream).
+    """
+
+    requests: DeferredToolRequests
+    """The calls the answer will resolve: those still pending when the handler was called."""
+
+    name: str
+    """The wait's name, [`HandleDeferredToolCalls.name`][pydantic_ai.capabilities.HandleDeferredToolCalls.name]."""
+
+    event_kind: Literal['deferred_tool_calls_wait_start'] = 'deferred_tool_calls_wait_start'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitEndEvent:
+    """A wait a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] announced has ended.
+
+    The token was resolved, failed, or the wait timed out. It's emitted before the answer is checked, so a
+    frontend can clear the pending calls even when the answer turns out to be invalid and the run fails.
+    The run then goes on as it does after any handler: a
+    [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] for the whole handler chain,
+    and a [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for each resolved call.
+
+    Like the start event, it carries no resume token: correlate the two by `name` and the tool call IDs.
+    """
+
+    name: str
+    """The wait's name, as on its start event."""
+
+    tool_call_ids: list[str]
+    """The IDs of the calls the wait was for, in the order of its start event's `requests` (approvals first)."""
+
+    error: str | None = None
+    """Why no answer arrived, when the wait timed out or the token was failed; `None` when it was resolved."""
+
+    event_kind: Literal['deferred_tool_calls_wait_end'] = 'deferred_tool_calls_wait_end'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 @dataclass(repr=False)
 class RealtimeTurnCompleteEvent:
     """The model exchange is over: what `RealtimeSession.wait_for_reply()` waits for has come.
@@ -9169,6 +9317,8 @@ HandleResponseEvent = Annotated[
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]
