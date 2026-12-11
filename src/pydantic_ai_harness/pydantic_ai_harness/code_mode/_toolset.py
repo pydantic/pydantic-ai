@@ -6,7 +6,7 @@ import inspect
 import keyword
 import re
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -738,20 +738,40 @@ def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool, host_mo
     return f'{_RUN_CODE_DESCRIPTION_HEAD}\n{restriction}\n{_RUN_CODE_DESCRIPTION_TAIL}'
 
 
-_FUNCTIONS_HEADER = (
-    '\nThe following functions are available inside the sandbox. These functions are already defined'
-    ' in the sandbox; call them by name without redefining or importing them.'
-    ' All parameters are keyword-only.'
-    ' All tool functions are async: invoke them with `await`,'
-    ' e.g. `await tool_name(arg=value)`.'
-    ' Calling without `await` returns an unresolved future, not the value.'
-    # A separate paragraph that leads with the import: next to "without importing them",
-    # models drop `import asyncio` and the first snippet fails the type check.
-    '\n\nTo run calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
-    ' with positional awaitables.'
-    ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
-    ' and wait APIs.'
-)
+def _functions_header(*, has_sync: bool, has_async: bool) -> str:
+    """Build the functions-header paragraph for the `run_code` tool description."""
+    if has_sync and not has_async:
+        return (
+            '\nThe following functions are available inside the sandbox. Call them directly '
+            '(do **not** redefine or import them). All parameters are keyword-only.'
+            ' All tool functions are synchronous: call them directly, e.g. `tool_name(arg=value)`.'
+        )
+    base = (
+        '\nThe following functions are available inside the sandbox. These functions are already defined'
+        ' in the sandbox; call them by name without redefining or importing them.'
+        ' All parameters are keyword-only.'
+    )
+    if has_async and not has_sync:
+        return base + (
+            ' All tool functions are async: invoke them with `await`,'
+            ' e.g. `await tool_name(arg=value)`.'
+            ' Calling without `await` returns an unresolved future, not the value.'
+            # A separate paragraph that leads with the import: next to "without importing them",
+            # models drop `import asyncio` and the first snippet fails the type check.
+            '\n\nTo run calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
+            ' with positional awaitables.'
+            ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
+            ' and wait APIs.'
+        )
+    return base + (
+        ' Async functions (`async def`) must be invoked with `await`,'
+        ' e.g. `await tool_name(arg=value)`.'
+        ' Sync functions (`def`) are called directly, e.g. `tool_name(arg=value)`.'
+        '\n\nTo run async calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
+        ' with positional awaitables.'
+        ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
+        ' and wait APIs.'
+    )
 
 
 _OUTPUT_FUNCTION_NOTE = (
@@ -1376,10 +1396,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             description = _base_description(
                 has_os=has_os, has_mount=has_mount, has_clock=has_clock, host_modules=self._host_modules_note
             )
-            self._last_catalog = self._render_catalog(callable_defs)
+            self._last_catalog = self._render_catalog(callable_defs, output_names)
         else:
             description = self._build_description(
                 callable_defs,
+                output_names,
                 has_os=has_os,
                 has_mount=has_mount,
                 has_clock=has_clock,
@@ -1434,7 +1455,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     def _add_output_functions(ctx: RunContext[AgentDepsT], callable_defs: dict[str, ToolDefinition]) -> dict[str, str]:
         """Add a sandbox function per output the run can submit, returning their sandbox names mapped to the output's.
 
-        They're rendered as `def`, so a call completes before the next statement, and declared to
+        They're rendered as `def` and resolved inline, so a call completes before the next statement, and declared to
         return `None`, since a call stops the snippet instead of returning.
         """
         output_names: dict[str, str] = {}
@@ -1450,7 +1471,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 name=safe_name,
                 description=f'{tool_def.description or ""}\n\n{_OUTPUT_FUNCTION_NOTE}'.strip(),
                 return_schema={'type': 'null'},
-                sequential=True,
             )
             output_names[safe_name] = tool_def.name
         return output_names
@@ -1767,7 +1787,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # Type-check only the first executed snippet. Monty's checker can reject valid later
         # snippets that reuse imports or pass a runtime-validated dict to a TypedDict parameter.
         type_check = fresh_repl and bool(callable_defs or self.external_modules)
-        type_check_stubs = self._build_type_check_stubs(callable_defs) if type_check else None
+        type_check_stubs = self._build_type_check_stubs(callable_defs, tool.output_names) if type_check else None
 
         # One collector is reused across eager feeds. This keeps the same output cap and error
         # behavior as a normal call while presenting one combined result to the model.
@@ -1792,6 +1812,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
             sequential_names=sequential_tools,
+            inline_names=set(tool.output_names),
             global_sequential=global_sequential,
             # The configured limit, kept under durable execution too: Monty's elapsed-time
             # check is dropped where the engine replays, but sleeps are charged what they request.
@@ -2032,17 +2053,23 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     @staticmethod
     def _build_description(
-        callable_defs: dict[str, ToolDefinition], *, has_os: bool, has_mount: bool, has_clock: bool, host_modules: str
+        callable_defs: dict[str, ToolDefinition],
+        output_functions: Container[str],
+        *,
+        has_os: bool,
+        has_mount: bool,
+        has_clock: bool,
+        host_modules: str,
     ) -> str:
         """Render the `run_code` description: base prose + TypedDicts + function signatures."""
         base = _base_description(has_os=has_os, has_mount=has_mount, has_clock=has_clock, host_modules=host_modules)
-        catalog = CodeModeToolset._render_catalog(callable_defs)
+        catalog = CodeModeToolset._render_catalog(callable_defs, output_functions)
         if not catalog:
             return base
         return base + '\n\n' + catalog
 
     @staticmethod
-    def _render_catalog(callable_defs: dict[str, ToolDefinition]) -> str:
+    def _render_catalog(callable_defs: dict[str, ToolDefinition], output_functions: Container[str]) -> str:
         """Render the functions-header + TypedDict + function-signature blocks, or `''` if no defs.
 
         Excludes the `run_code` base prose; the catalog is the discovery-driven portion that's
@@ -2056,25 +2083,29 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         sigs, conflicting = signatures_and_conflicts(callable_defs)
         type_blocks = FunctionSignature.render_type_definitions(sigs, conflicting)
         function_blocks = [
-            td.render_signature('...', is_async=True, conflicting_type_names=conflicting)
-            for td in callable_defs.values()
+            td.render_signature('...', is_async=name not in output_functions, conflicting_type_names=conflicting)
+            for name, td in callable_defs.items()
         ]
 
-        sections = [_FUNCTIONS_HEADER]
+        has_sync = any(name in output_functions for name in callable_defs)
+        has_async = any(name not in output_functions for name in callable_defs)
+        sections = [_functions_header(has_sync=has_sync, has_async=has_async)]
         if type_blocks:
             sections.append('```python\n' + '\n\n'.join(type_blocks) + '\n```')
         sections.append('```python\n' + '\n\n'.join(function_blocks) + '\n```')
         return '\n\n'.join(sections)
 
     @staticmethod
-    def _build_type_check_stubs(callable_defs: dict[str, ToolDefinition]) -> str:
+    def _build_type_check_stubs(callable_defs: dict[str, ToolDefinition], output_functions: Container[str]) -> str:
         """Build Python stubs for Monty's static type checker."""
         sigs, conflicting = signatures_and_conflicts(callable_defs)
         parts = ['import asyncio\nfrom typing import Any, TypedDict, NotRequired, Literal']
         type_blocks = FunctionSignature.render_type_definitions(sigs, conflicting)
         parts.extend(type_blocks)
         parts.extend(
-            td.render_signature('raise NotImplementedError()', is_async=True, conflicting_type_names=conflicting)
-            for td in callable_defs.values()
+            td.render_signature(
+                'raise NotImplementedError()', is_async=name not in output_functions, conflicting_type_names=conflicting
+            )
+            for name, td in callable_defs.items()
         )
         return '\n\n'.join(parts)

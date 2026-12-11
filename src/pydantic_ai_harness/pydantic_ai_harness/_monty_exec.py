@@ -668,6 +668,8 @@ class MontyExecutor:
 
     - **Parallel** (`async def`): deferred via `resume({'future': ...})` and eagerly
       scheduled as `asyncio.Task`s. Resolved at `FutureSnapshot` via `asyncio.gather`.
+    - **Inline** (`def`, a sync module function or name in `inline_names`): resolved at `FunctionSnapshot`
+      after the pending parallel tasks finish (barrier).
     - **Per-call sequential** (`async def`, name in `sequential_names`): run to completion at
       `FunctionSnapshot`, after the pending parallel tasks finish (barrier) and before any later call
       starts. The sandbox gets a future whose result is already settled, so `await` works like for
@@ -680,6 +682,8 @@ class MontyExecutor:
     valid_names: Container[str]
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
+    # Functions resolved inline like sync module functions: a call returns at once instead of a future.
+    inline_names: set[str] = field(default_factory=set[str])
     # Set inside a Temporal workflow; see `call_monty`.
     portal: BlockingPortal | None = None
     # Total seconds the code may sleep, or `None` for no cap. Sleep time does not count toward
@@ -795,7 +799,7 @@ class MontyExecutor:
                     snapshot, TypeError(f'{name}() does not accept positional arguments; use keyword arguments')
                 )
             start = partial(self.dispatch, name, snapshot.kwargs)
-            inline = False
+            inline = name in self.inline_names
 
         if inline or name in self.sequential_names:
             return await self._settle_now(snapshot, start, inline=inline)

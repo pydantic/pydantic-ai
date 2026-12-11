@@ -4036,7 +4036,7 @@ class TestCodeMode:
 
     async def test_sequential_tool_rendered_as_async_and_awaited(self) -> None:
         """A tool with `sequential=True` is rendered as `async def` like any other, and `await` returns
-        its value (#17251). It runs once, when called, rather than at the await."""
+        its value (#17251)."""
 
         class _SeqToolset(AbstractToolset[object]):
             """Marks add as sequential; greet stays parallel."""
@@ -4136,7 +4136,7 @@ class TestCodeMode:
         )
         assert result.return_value == [3, 'Hello, World!']
 
-        # Both calls recorded in metadata -- greet resolved at barrier, add resolved inline.
+        # Both calls recorded in metadata -- greet resolved at barrier, add settled at its call.
         assert result.metadata['code_mode'] is True
         calls = result.metadata['tool_calls']
         returns = result.metadata['tool_returns']
@@ -4149,42 +4149,31 @@ class TestCodeMode:
         for tc_id in calls:
             assert returns[tc_id].content in (3, 'Hello, World!')
 
-    async def test_sequential_tool_runs_at_its_call_and_delivers_at_the_await(self) -> None:
-        """A sequential tool finishes before the next call starts, but its result and error arrive at the `await`."""
-        log: list[str] = []
+    async def test_sequential_tool_result_and_error_arrive_at_the_await(self) -> None:
+        """A sequential tool's result and error are delivered at the `await`, not at the call.
+
+        That it finishes at its call, before the next call starts, is pinned by the Temporal activity order
+        in `test_remote_turns_resume_calls_in_place`.
+        """
 
         async def first() -> str:
-            """Runs alone."""
-            log.append('first:start')
-            await asyncio.sleep(0)
-            log.append('first:end')
+            """Returns a value."""
             return 'one'
-
-        async def second() -> str:
-            """Starts after `first` finished."""
-            log.append('second:start')
-            return 'two'
 
         async def broken() -> str:
             """Fails."""
             raise ValueError('boom')
 
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(
-            FunctionToolset[object](tools=[Tool(first, sequential=True), Tool(second), Tool(broken, sequential=True)])
+            FunctionToolset[object](tools=[Tool(first, sequential=True), Tool(broken, sequential=True)])
         )
         assert isinstance(wrapper, CodeModeToolset)
         ctx = await build_ctx(None, wrapper)
         run_code = (await wrapper.get_tools(ctx))['run_code']
 
-        result = await wrapper.call_tool(
-            'run_code',
-            {'code': 'pending = first()\nother = await second()\n[await pending, other]'},
-            ctx,
-            run_code,
-        )
+        result = await wrapper.call_tool('run_code', {'code': 'pending = first()\nawait pending'}, ctx, run_code)
 
-        assert result.return_value == ['one', 'two']
-        assert log == ['first:start', 'first:end', 'second:start']
+        assert result.return_value == 'one'
 
         result = await wrapper.call_tool(
             'run_code',
