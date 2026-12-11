@@ -204,6 +204,43 @@ Turning it on widens the reviewer's own prompt-injection surface, because the tr
 
 Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the reviewer to a provider you already trust with that data.
 
+## Learning from the person's decisions
+
+A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, or a function that loads them, called for each review. The most recent `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one, and the reviewer is told to answer as that person would.
+
+Start in shadow mode: with `shadow=True` the reviewer reviews every selected call but approves none of them, and each review's `decision` is its prediction. Record the prediction next to the person's answer, and compare them before you let the reviewer act:
+
+```python
+from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
+from pydantic_ai_harness.approval_reviewer import ApprovalDecision, ApprovalReview, ApprovalReviewer
+
+decisions: list[ApprovalDecision] = []
+predictions: dict[str, ApprovalReview] = {}
+
+reviewer = ApprovalReviewer(
+    'anthropic:claude-haiku-5-5',
+    tools=['run_shell'],
+    question='Would this person refuse to run this command?',
+    past_decisions=decisions,
+    shadow=True,
+    on_review=lambda review: predictions.update({review.tool_call_id: review}),
+)
+
+
+def record(tool_name: str, call_id: str, args: dict[str, str], results: DeferredToolResults) -> bool | None:
+    """Store the person's answer as an example, and return whether the reviewer predicted it."""
+    result = results.approvals[call_id]
+    approved = result is True or isinstance(result, ToolApproved)
+    reason = result.message if isinstance(result, ToolDenied) else None
+    decisions.append(ApprovalDecision(tool_name=tool_name, args=args, approved=approved, reason=reason))
+    prediction = predictions.pop(call_id, None)
+    return None if prediction is None else (prediction.decision == 'approve') == approved
+```
+
+Most answers are approvals, so a reviewer that always predicts `approve` agrees often. Judge it by how many of the person's denials it predicted, and how often it predicted a denial the person did not give.
+
+Record only decisions the person made. Outside shadow mode, a call the reviewer approved never reaches the person, so it is not one of their decisions, and feeding it back would teach the reviewer its own answers. Matching is by tool name only, and the decisions shown are the most recent ones, not the most similar. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
+
 ## Risk tiers
 
 Like `ToolCallJudge`, `ApprovalReviewer` asks one question and takes one answer rather than grading risk on a scale against a threshold: a model's self-reported severity is not calibrated across models, prompts, or days, so a threshold on it would not mean what it says.
@@ -322,7 +359,8 @@ Every review opens a `review tool approval` span on the run's tracer:
 | `approval_reviewer.tool` | tool name |
 | `approval_reviewer.tool_call_id` | call identifier |
 | `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
-| `approval_reviewer.decision` | `approve` or `ask` |
+| `approval_reviewer.decision` | `approve` or `ask`; in shadow mode, the prediction |
+| `approval_reviewer.shadow` | `true` when the reviewer ran in shadow mode and decided nothing |
 | `approval_reviewer.confidence` | answer confidence from provider metadata, when reported |
 | `approval_reviewer.error.type` | exception type when the review failed |
 | `approval_reviewer.arguments` | the call's arguments, only when `trace_include_content` is on |
@@ -351,4 +389,4 @@ An approval a model gives is a model's decision, on input the agent partly contr
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `examples`, `shadow`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.

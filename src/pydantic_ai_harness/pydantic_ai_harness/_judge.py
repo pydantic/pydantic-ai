@@ -42,13 +42,15 @@ JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str, Any]
 """The `ToolSelector` forms an agent spec can express. A predicate is code-only."""
 
-# The `<` of every opening or closing `tool_call` or `conversation` tag, the two blocks this prompt is
-# built from. Pydantic AI's own framing tags (`<system>` and the rest) are neutralized by
+# The `<` of every opening or closing `tool_call`, `conversation` or `past_decisions` tag, the blocks these
+# prompts are built from. Pydantic AI's own framing tags (`<system>` and the rest) are neutralized by
 # `pydantic_ai._framing.neutralize_tags`, which doesn't know these two. Backslashes before the slash count,
 # since the arguments are JSON, where `\/` is a standard escape for `/`. For the same reason a tag name
 # followed by `"` or `\` counts as cut off: in JSON that is the end of the string or the start of an
 # escape such as `\n`, either of which a reader may take as the tag's end.
-_BLOCK_TAG_OPENER = re.compile(r'<(?=\s*(?:\\*/\s*)?(?:tool_call|conversation)(?=[\s/>"\\]|$))', re.IGNORECASE)
+_BLOCK_TAG_OPENER = re.compile(
+    r'<(?=\s*(?:\\*/\s*)?(?:tool_call|conversation|past_decisions)(?=[\s/>"\\]|$))', re.IGNORECASE
+)
 
 # Every way a reader may take text to start a new line: `str.splitlines`' separators, `\r\n` as one.
 _LINE_BREAK = re.compile(r'\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]')
@@ -93,12 +95,12 @@ def tool_call_prompt(
     block early nor forge another block or the framework's voice.
     """
     payload = json.dumps({'tool_name': tool_name, 'arguments': args}, default=str, ensure_ascii=False)
-    tool_call = f'<tool_call>\n{_neutralize_tags(payload)}\n</tool_call>'
+    tool_call = f'<tool_call>\n{neutralize_block_tags(payload)}\n</tool_call>'
     if not include_conversation:
         return tool_call
     # Neutralize before clamping, so escaping can't push the transcript past its window. A cut that
     # lands inside an escaped `&lt;` leaves no `<` behind, so it can't make a closing tag either.
-    transcript = _neutralize_tags(_render_transcript(messages))
+    transcript = neutralize_block_tags(_render_transcript(messages))
     transcript = _clamp_transcript(transcript, conversation_window * CHARS_PER_TOKEN)
     return f'<conversation>\n{transcript}\n</conversation>\n\n{tool_call}'
 
@@ -120,10 +122,10 @@ def _clamp_transcript(transcript: str, max_chars: int) -> str:
     return ' ' * len(partial) + kept[len(partial) :]
 
 
-def _neutralize_tags(text: str) -> str:
+def neutralize_block_tags(text: str) -> str:
     r"""Escape the `<` of every opening or closing framework tag as `&lt;`, and leave everything else.
 
-    That covers `tool_call` and `conversation`, including a closer with backslashes before its slash
+    That covers `tool_call`, `conversation` and `past_decisions`, including a closer with backslashes before its slash
     (`<\/tool_call>`), and every Pydantic AI framing tag.
     """
     return _BLOCK_TAG_OPENER.sub('&lt;', neutralize_tags(text))
