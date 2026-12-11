@@ -14,7 +14,6 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.compaction._background import BackgroundCompaction
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._handler import kept_tail_start, traced_compaction, trigger_fields_removed
@@ -283,7 +282,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Reject background compaction inside a durable workflow or flow, before any request."""
-        if self.background_start is not None and in_durable_context(ctx):
+        if self.background_start is not None and ctx.durability.active:
             raise UserError(
                 '`FallbackCompaction(background_start=...)` cannot be used inside a durable workflow or flow: '
                 'the background compaction outlives the step that starts it, so it is not recorded and would '

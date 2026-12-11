@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import base64
 import copy
 import json
 import warnings
@@ -20,6 +21,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import (
     Agent,
     AgentRunResult,
+    BinaryContent,
     MessageHistoryMutatedWarning,
     ModelMessage,
     ModelRequest,
@@ -587,6 +589,132 @@ def test_logfire_metadata_override(get_logfire_summary: Callable[[], LogfireSumm
 
     summary = get_logfire_summary()
     assert summary.attributes[0]['metadata'] == '{"env":"override"}'
+
+
+def _run_with_span_metadata_keys(
+    capfire: CaptureLogfire, settings: InstrumentationSettings, metadata: dict[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    def final_output(x: int) -> int:
+        return x
+
+    agent = Agent(
+        model=TestModel(),
+        output_type=final_output,
+        capabilities=[Instrumentation(settings=settings)],
+        metadata=metadata,
+    )
+
+    @agent.tool_plain
+    def get_number() -> int:
+        return 1
+
+    agent.run_sync('Hello')
+
+    by_operation: dict[str, list[dict[str, Any]]] = {}
+    for span in capfire.exporter.exported_spans_as_dict():
+        by_operation.setdefault(span['attributes']['gen_ai.operation.name'], []).append(span['attributes'])
+    return by_operation
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> None:
+    """Named run metadata keys are recorded on the run, model request and tool spans, with or without content.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    settings = InstrumentationSettings(
+        include_content=include_content, span_metadata_keys=['tenant', 'attempts', 'tags', 'missing', 'unset']
+    )
+    by_operation = _run_with_span_metadata_keys(
+        capfire, settings, {'tenant': 'acme', 'attempts': 3, 'tags': ['a', 'b'], 'unset': None, 'unlisted': 'x'}
+    )
+
+    # `invoke_agent`, `chat`, `execute_tool` for the plain tool and for the output tool
+    assert {op: len(spans) for op, spans in by_operation.items()} == {'invoke_agent': 1, 'chat': 2, 'execute_tool': 2}
+    for spans in by_operation.values():
+        for attrs in spans:
+            assert attrs['pydantic_ai.run.metadata.tenant'] == 'acme'
+            assert attrs['pydantic_ai.run.metadata.attempts'] == 3
+            assert attrs['pydantic_ai.run.metadata.tags'] == '["a","b"]'
+            assert 'pydantic_ai.run.metadata.missing' not in attrs
+            assert 'pydantic_ai.run.metadata.unset' not in attrs
+            assert 'pydantic_ai.run.metadata.unlisted' not in attrs
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_binary_content', [True, False])
+def test_span_metadata_keys_honor_include_binary_content(capfire: CaptureLogfire, include_binary_content: bool) -> None:
+    """A metadata value holding binary content follows `include_binary_content`.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    settings = InstrumentationSettings(include_binary_content=include_binary_content, span_metadata_keys=['files'])
+    image = BinaryContent(data=b'secret-bytes', media_type='image/png')
+    by_operation = _run_with_span_metadata_keys(capfire, settings, {'files': [image]})
+
+    encoded = base64.b64encode(b'secret-bytes').decode()
+    for spans in by_operation.values():
+        for attrs in spans:
+            value = attrs['pydantic_ai.run.metadata.files']
+            assert 'image/png' in value
+            assert (encoded in value) is include_binary_content
+
+
+def test_span_metadata_keys_rejects_a_single_string() -> None:
+    """A string is a sequence of characters, so it would silently record nothing: it raises instead.
+
+    This is not a VCR test: it checks the settings' constructor, which makes no request.
+    """
+    with pytest.raises(TypeError, match=r"not a single string: use `\('tenant',\)`"):
+        InstrumentationSettings(span_metadata_keys='tenant')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_span_metadata_keys_default_records_nothing(capfire: CaptureLogfire) -> None:
+    """Without `span_metadata_keys`, no span records run metadata attributes.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    by_operation = _run_with_span_metadata_keys(capfire, InstrumentationSettings(), {'tenant': 'acme'})
+
+    assert {op: len(spans) for op, spans in by_operation.items()} == {'invoke_agent': 1, 'chat': 2, 'execute_tool': 2}
+    for spans in by_operation.values():
+        for attrs in spans:
+            assert not any(key.startswith('pydantic_ai.run.metadata.') for key in attrs)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_span_metadata_keys_tool_validation_error_span(capfire: CaptureLogfire) -> None:
+    """A tool call that fails validation still records the named keys on its span.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    agent = Agent(
+        model=TestModel(),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(span_metadata_keys=['tenant']))],
+        metadata={'tenant': 'acme'},
+    )
+
+    @agent.tool_plain
+    def get_number(x: int) -> int:
+        return x  # pragma: no cover
+
+    def call_with_bad_args(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('get_number', {'x': 'not-an-int'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    with agent.override(model=FunctionModel(call_with_bad_args)):
+        agent.run_sync('Hello')
+
+    tool_spans = [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    assert tool_spans
+    assert all(attrs['pydantic_ai.run.metadata.tenant'] == 'acme' for attrs in tool_spans)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

@@ -868,6 +868,9 @@ so tools with external effects need their own idempotency or reconciliation.
   the caller's job.
 - No garbage collection of externalized media: pruning leaves content-addressed
   blobs that other snapshots and runs may share.
-- No OpenTelemetry spans: Pydantic AI's `Instrumentation` capability already
-  spans `agent run` / `chat` / `running tool` and sets `gen_ai.agent.name`,
-  `gen_ai.agent.call.id`, and `gen_ai.conversation.id` via baggage.
+
+## Telemetry
+
+`StepPersistence` emits no spans of its own: core's `agent run`, `chat`, and tool spans cover the run and carry `gen_ai.agent.name`, `gen_ai.agent.call.id`, and `gen_ai.conversation.id` through baggage. Writes to the step store are not traced separately.
+
+After each checkpoint write it emits a `SnapshotSavedEvent` in the `step_persistence` namespace (see [Failure recovery](#failure-recovery)). It runs no models and makes no network calls of its own. Snapshots or files that cannot be parsed are skipped with a warning logged through `logging`.

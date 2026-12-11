@@ -32,7 +32,7 @@ from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
-from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 if TYPE_CHECKING:
@@ -51,7 +51,7 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     id: str | None = None
 
     def get_toolset(self) -> None:
-        """Coder uses bounded truncation, so no spill-retrieval tool is needed."""
+        """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
 
 
@@ -126,7 +126,7 @@ after the full-size upload.
 """
 
 MAX_OUTPUT_CHARS = 64000
-"""Characters kept from any tool result."""
+"""Characters of a tool result over which it is spilled to the workspace, and kept if the spill can't be written."""
 
 MAX_FILE_TOOL_RETRIES = 5
 """Consecutive retries each file tool allows before its execution errors come back as plain failures.
@@ -397,7 +397,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',
-                bands=[Band(over=MAX_OUTPUT_CHARS, action=Truncate(max_chars=MAX_OUTPUT_CHARS))],
+                bands=[
+                    Band(over=MAX_OUTPUT_CHARS, action=Spill(then=Truncate(max_chars=MAX_OUTPUT_CHARS))),
+                ],
             ),
             RepairToolArguments[AgentDepsT](),
             _ReportExhaustedRetries[AgentDepsT](),

@@ -291,3 +291,7 @@ def test_base_url_is_a_model_setting_that_no_request_carries(tmp_path: Path) -> 
     assert FieldMenu(ModelSettingsSource(store, 'chain:both', settings_as='openai:gpt-5')).row_for('base_url') is None
     assert FieldMenu(ModelSettingsSource(store, 'single:x')).row_for('base_url') is None
     assert FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('base_url') is not None
+
+
+def test_no_base_url_is_valid() -> None:
+    assert ModelSettingsForm(base_url=None).base_url is None
