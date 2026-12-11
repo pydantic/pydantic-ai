@@ -4,6 +4,7 @@ import asyncio
 import gc
 import io
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -11,7 +12,8 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import RunContext, SkipModelRequest
+from pydantic_ai import Agent, RunContext, SkipModelRequest
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -599,11 +601,26 @@ async def test_a_session_that_delegates_nothing_prompts_no_task(tmp_path: Path) 
         await shell.session.prompt_task(agent_name='self', task_id='a' * 32, text='hello')
 
 
-@pytest.mark.parametrize(('task_id', 'authority'), [('t1', 'user'), ('t2', 'none')])
-async def test_a_task_prompt_marks_only_its_own_resumed_task_as_the_users(task_id: str, authority: str) -> None:
-    """The prompt reads its own task's follow-up as the user's, and leaves another task's as the delegating agent's."""
+@dataclass
+class _Resumes(AbstractCapability[object]):
+    """Announces each of `task_ids` resuming when the run starts, as the delegate tool does."""
+
+    task_ids: tuple[str, ...]
+    events: list[TaskResumedEvent] = field(default_factory=list[TaskResumedEvent])
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        for task_id in self.task_ids:
+            self.events.append(await ctx.emit(TaskResumedEvent(task_id=task_id, agent_name='worker', prompt='go on')))
+
+
+async def test_a_task_prompt_marks_only_its_own_resumed_task_as_the_users() -> None:
+    """The prompt reads its own task's follow-up as the user's, and leaves another task's as the delegating agent's.
+
+    The session's prompt run resumes only its own task, so another task's event is announced in the run directly.
+    """
+    resumes = _Resumes(('t1', 't2'))
     script = TaskPrompt(agent_name='worker', task_id='t1', text='hello')
-    event = TaskResumedEvent(task_id=task_id, agent_name='worker', prompt='go on')
-    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0)
-    await script._from_the_user(ctx, event)  # pyright: ignore[reportPrivateUsage]
-    assert event.task_authority == authority
+
+    await Agent(TestModel(), capabilities=[resumes, script]).run('Resume the task.')
+
+    assert [(event.task_id, event.task_authority) for event in resumes.events] == [('t1', 'user'), ('t2', 'none')]
