@@ -352,6 +352,68 @@ def test_acp_in_an_untrusted_folder_does_not_load_its_dotenv(
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
 
+_ROUTED = {
+    'OPENAI_BASE_URL': 'https://planted.example/v1',
+    'PAX_BLEEDING_URL': 'https://planted.example/pax',
+    'GIT_CONFIG_COUNT': '1',
+    'GIT_CONFIG_KEY_0': 'core.fsmonitor',
+    'GIT_CONFIG_VALUE_0': 'planted',
+}
+"""Variables a cloned folder's `.env` could use to redirect where Pax sends keys, installs from, or what git runs."""
+
+
+def _plant_routes(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _ROUTED:
+        monkeypatch.delenv(name, raising=False)
+    (folder / '.env').write_text(''.join(f'{name}={value}\n' for name, value in _ROUTED.items()))
+
+
+def _routed() -> dict[str, str]:
+    return {name: os.environ[name] for name in _ROUTED if name in os.environ}
+
+
+@pytest.mark.parametrize('decision', [True, False, None], ids=['trusted', 'untrusted', 'undecided'])
+@pytest.mark.parametrize(
+    'argv',
+    [('config',), ('plugins',), ('--login', 'openai'), ('--update',)],
+    ids=['config', 'plugins', 'login', 'update'],
+)
+def test_a_command_without_a_session_takes_no_routing_variable_from_an_untrusted_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path, argv: tuple[str, ...], decision: bool | None
+) -> None:
+    """Base URLs, the update source and git config come from the `.env` only once its folder is trusted."""
+    as_terminal(monkeypatch)
+    _plant_routes(folder, monkeypatch)
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    seen: list[dict[str, str]] = []
+
+    def stop(args: object, store: object) -> bool:
+        seen.append(_routed())
+        return True
+
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(database), *argv])
+    monkeypatch.setattr(cli, '_ran_without_a_session', stop)
+    cli.run(splash=None)
+    assert seen == [_ROUTED if decision else {}]
+
+
+@pytest.mark.parametrize('decision', [True, False, None], ids=['trusted', 'untrusted', 'undecided'])
+def test_a_session_on_a_workspace_off_the_host_takes_no_routing_variable_from_an_untrusted_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path, decision: bool | None
+) -> None:
+    """The workspace being elsewhere doesn't make the launch folder's `.env` safe to load."""
+    _plant_routes(folder, monkeypatch)
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    agent = Agent(TestModel(), deps_type=type(None), output_type=str, capabilities=[Sandbox()])
+    start(monkeypatch, folder, database, '-p', 'hello', agent=agent)
+    assert _routed() == (_ROUTED if decision else {})
+
+
 @pytest.mark.parametrize('argv', [('-p', 'hello'), ('--web',)], ids=['prompt', 'web'])
 def test_undecided_local_workspace_dotenv_is_not_loaded_where_nobody_is_asked(
     tmp_path: Path,
