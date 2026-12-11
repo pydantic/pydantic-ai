@@ -562,8 +562,8 @@ The next link runs the whole run again from scratch, as its own `Attempt`. Each 
 first step, and a `provider.quota` after a step fails the job. Refuseless, the last link there, never restarts
 a run. The chain leaves out a link without its key.
 
-OpenCode 2.2.5 types any HTTP 402 `provider.quota`. It types a 429 `provider.rate-limit` and retries it within the run;
-see `classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
+OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
+`provider.quota`. It types any other 429 `provider.rate-limit` and retries it within the run; see `classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
 
 Every other failure fails the job, including a rejected key, a provider outage, a time-budget stop, a timeout and an
 invalid answer that no case above hands on, and a refusal or rate limit on the last link. A fallback run, a restart
@@ -681,7 +681,7 @@ the `PR Review Checks` cases included:
   it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
   mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
   `REFUSELESS_API_KEY`, so it leaves a Refuseless link out, and its default chain is OpenCode Go alone. A Refuseless run sends Refuseless the same content a Go run
-  sends Go, and Refuseless's [docs](https://docs.refuseless.com) state no data retention or training terms.
+  sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any

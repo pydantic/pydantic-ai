@@ -328,6 +328,7 @@ jobs:
           python3 .github/scripts/category_classify_opencode.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Serve the classification on Refuseless when OpenCode Go refuses it before its first step.
           REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
@@ -876,6 +877,7 @@ jobs:
           python3 .github/scripts/douwebot_opencode_run.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Serve the review on Refuseless when OpenCode Go refuses it before its first step.
           REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}

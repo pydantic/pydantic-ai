@@ -67,8 +67,8 @@ class Provider:
 
 
 # OpenCode 2.2.5 types a spent OpenCode Go usage window `provider.go-limit`, and a quota it cannot name
-# `provider.quota`. It also types any 402 `provider.quota`. It retries a 429 and types one that outlasts its retries
-# `provider.rate-limit`: `classify` in
+# `provider.quota`. It also types any 402, and a 429 whose message names a quota, balance, usage or budget limit,
+# `provider.quota`. It retries any other 429 and types one that outlasts its retries `provider.rate-limit`: `classify` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts
 OPENCODE_GO = Provider(
     'opencode-go',
