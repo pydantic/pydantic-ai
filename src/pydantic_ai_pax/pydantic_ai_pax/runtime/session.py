@@ -288,6 +288,15 @@ def _refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stoc
     )
 
 
+def refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stock: bool) -> None:
+    """Refuse a per-prompt model override when appending beside the plugins would flatten a group.
+
+    `Session.prompt` calls this for embedders; the shell calls it in `_prepare_turn`, before any
+    notice or state change, so a refused turn reports only the refusal.
+    """
+    _refuse_override_if_group(plugins, stock=stock)
+
+
 def _group_supplies(capability: AbstractCapability[DepsT]) -> bool:
     """Whether `capability` is a `CombinedCapability` subclass that supplies the workspace itself."""
     return (
@@ -2286,7 +2295,7 @@ class Session(Generic[DepsT, OutputT]):
         self._running = self._in_turn = True
         try:
             if model is not None:
-                _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
+                refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
             content = self._prompt_content(text, images)
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
             self._accepting_steering = True
