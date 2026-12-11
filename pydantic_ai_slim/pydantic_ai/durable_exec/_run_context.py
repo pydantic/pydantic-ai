@@ -15,7 +15,7 @@ from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomE
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, SpanReference
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
@@ -59,6 +59,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
     ('_deferred_capability_ids', list, _str_set_ta),
     ('_anchored_evidence', dict, TypeAdapter(AnchoredEvidence)),
     ('_tool_name_path', list, TypeAdapter(ToolNamePath)),
+    ('_run_span', dict, TypeAdapter(SpanReference)),
+    ('_tool_call_span', dict, TypeAdapter(SpanReference)),
     # Not a `RunContext` field: the ref rides alongside so the unit can rebuild `workspace`.
     ('workspace_ref', dict, TypeAdapter(WorkspaceRef)),
 )
@@ -107,12 +109,16 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
+# `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
+# has: a payload without them, also from a worker that predates them, opens its spans as before.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
     ('user_id', None),
     ('trace_include_content', False),
+    ('_run_span', None),
+    ('_tool_call_span', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -365,6 +371,12 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
+        # them, and nothing else may, as their ids differ on every attempt and replay.
+        if (run_span := ctx.instrumentation.run_span) is not None:
+            serialized['_run_span'] = run_span
+        if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
+            serialized['_tool_call_span'] = tool_call_span
         # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
         # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
         if (

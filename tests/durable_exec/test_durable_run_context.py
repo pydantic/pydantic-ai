@@ -35,6 +35,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
@@ -1287,3 +1288,11 @@ async def test_arguments_without_json_or_secrets_reach_a_third_party_transport_a
 
     assert result.output == 'success: hi Ada'
     assert _wires(durability) == [{'name': 'Ada'}]
+
+
+def test_a_denial_in_a_unit_that_carried_no_tracer_is_not_recorded() -> None:
+    """A rebuilt context without a tracer records nothing rather than raising.
+
+    Not a VCR test: no provider request is involved.
+    """
+    record_denied_tool_call(DurableRunContext(None, run_id='run'), ToolCallPart('t', {}, tool_call_id='call-1'))

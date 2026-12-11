@@ -8,7 +8,7 @@ import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -123,7 +123,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import SpanReference, ToolDefinition
 
 from ..._inline_snapshot import snapshot
 from ...model_lifecycle_utils import LifecycleTrackingModel
@@ -1252,6 +1252,8 @@ def test_temporal_run_context_serialization_is_exhaustive():
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
+        '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
+        '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))
@@ -1304,6 +1306,34 @@ async def test_temporal_run_context_carries_tool_name_path():
 
     assert seen == [1, 0]
     assert '_tool_name_path' not in TemporalRunContext.serialize_run_context(ctx)
+
+
+def test_temporal_run_context_carries_span_references():
+    """A unit parents and links its spans to the run's and the tool call's, which ran in another process.
+
+    The references cross as JSON and come back as `SpanReference`s. An untraced run's payload doesn't grow, and a
+    payload without them, from a worker that predates them, loads with none.
+
+    A unit test, not a workflow test: a workflow run shows the spans, not the payload that crossed the boundary or
+    whether an older payload still loads.
+    """
+    run_span = SpanReference(trace_id='a' * 32, span_id='b' * 16, trace_flags=1, trace_state='vendor=state')
+    tool_call_span = SpanReference(trace_id='a' * 32, span_id='c' * 16, trace_flags=1)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='lookup')
+    traced = replace(ctx, _run_span=run_span, _tool_call_span=tool_call_span)
+
+    wire = to_jsonable_python(TemporalRunContext.serialize_run_context(traced))
+    assert (wire['_run_span'], wire['_tool_call_span']) == (
+        {'trace_id': 'a' * 32, 'span_id': 'b' * 16, 'trace_flags': 1, 'trace_state': 'vendor=state'},
+        {'trace_id': 'a' * 32, 'span_id': 'c' * 16, 'trace_flags': 1, 'trace_state': ''},
+    )
+    restored = TemporalRunContext.deserialize_run_context(wire, deps=None)
+    assert (restored.instrumentation.run_span, restored.instrumentation.tool_call_span) == (run_span, tool_call_span)
+
+    older_wire = {key: value for key, value in wire.items() if key not in ('_run_span', '_tool_call_span')}
+    older = TemporalRunContext.deserialize_run_context(older_wire, deps=None)
+    assert (older.instrumentation.run_span, older.instrumentation.tool_call_span) == (None, None)
+    assert TemporalRunContext.serialize_run_context(ctx).keys() == older_wire.keys()
 
 
 @dataclass
