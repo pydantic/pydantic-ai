@@ -73,14 +73,6 @@ EOF
 
 5. **Report** the issue URL. **Do not expand the current PR** — that's the whole point.
 
-## Create-time checks
-
-Every issue that a maintainer, a maintainer's agent or pydanty files needs all three:
-
-- The `area:` labels that the PR skill's [label rules](../pushing-commits-to-the-repo/SKILL.md#keep-labels-current-with-the-title-and-body) give its subject. They give some subjects none.
-- A milestone, or a sentence in the body that says why it has none.
-- An assignee, or the `pool` label.
-
 ## Maintainer routing mechanics
 
 For issues filed on a maintainer's behalf, honor their chosen route; otherwise ask which route they want.
@@ -98,6 +90,14 @@ Confirm labels against the [checked-in catalog](../pushing-commits-to-the-repo/l
 
 Do not apply these maintainer routes for an external contributor. External contributors cannot
 apply repository labels, so leave their issues in normal triage.
+
+### Create-time checks
+
+Every issue that a maintainer, a maintainer's agent or pydanty files needs all three:
+
+- The `area:` labels that the PR skill's [label rules](../pushing-commits-to-the-repo/SKILL.md#keep-labels-current-with-the-title-and-body) give its subject, or none when they give none.
+- A milestone, or a sentence in the body that says why it has none.
+- An assignee, or the `pool` label.
 
 ## Issue body template
 

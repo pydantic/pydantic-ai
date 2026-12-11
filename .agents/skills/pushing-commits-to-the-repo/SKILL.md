@@ -157,7 +157,7 @@ Check its assignee before you do.
 Work on it only when one of these holds:
 
 - The assignee is your human, the person you work for.
-- It is an unassigned `pool` item at your tier. `pool` marks work with no owner yet; claim it by assigning yourself.
+- It is a `pool` item at your tier with no assignee other than yourself. `pool` marks work with no owner yet; claim it by assigning yourself.
   Your tier is either pydanty or maintainers and their agents.
   A `pool` item with `pydanty:skip` is at the maintainers' tier only. A `pool` item without it is at both tiers.
 - It is an external contributor's PR that you are taking over, and no other team member is assigned to it.
