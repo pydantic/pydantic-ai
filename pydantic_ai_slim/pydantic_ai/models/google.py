@@ -591,7 +591,8 @@ def _request_http_options(client: Client, model_settings: ModelSettings, headers
         http_options['api_version'] = api_version
     if (timeout := model_settings.get('timeout')) is not None:
         if isinstance(timeout, int | float):
-            http_options['timeout'] = int(1000 * timeout)
+            # google-genai reads `0` as no timeout, so a timeout under 1 ms must not truncate to it.
+            http_options['timeout'] = int(1000 * timeout) or 1
         else:
             raise UserError('Google does not support setting ModelSettings.timeout to a httpx.Timeout')
     if (max_retries := model_settings.get('max_retries')) is not None:
@@ -1415,14 +1416,17 @@ class GoogleModel(Model[Client]):
             parts = candidate.content.parts or []
 
         usage = _metadata_as_usage(response, provider=self._provider.name, provider_url=self._provider.base_url)
-        web_search_queries, returned_web_source = _grounding_searches(response)
-        _set_web_search_usage(
-            usage,
-            web_search_queries,
-            returned_web_source,
-            billed_per_prompt=self.profile.get('google_web_search_billed_per_prompt', False),
-        )
         grounding_metadata = candidate.grounding_metadata if candidate else None
+        web_search_queries, returned_web_source = _grounding_searches(response)
+        billed_per_prompt = self.profile.get('google_web_search_billed_per_prompt', False)
+        # A Gemini 3 response that searches and then calls a function carries `web_search` tool-call parts but no
+        # grounding metadata (https://github.com/pydantic/pydantic-ai/issues/15148, live on `gemini-3.8-flash`).
+        # Per-prompt billing (Gemini 2.5 and older) is excluded: it charges only when a web source came back, which
+        # these parts can't show, and `GoogleModel` doesn't send those models `include_server_side_tool_invocations`,
+        # without which live `gemini-2.5-flash` returned none (2026-12-11). See `_set_web_search_usage` for pricing.
+        if grounding_metadata is None and not billed_per_prompt:
+            web_search_queries = _tool_call_search_queries(response)
+        _set_web_search_usage(usage, web_search_queries, returned_web_source, billed_per_prompt=billed_per_prompt)
         url_context_metadata = candidate.url_context_metadata if candidate else None
 
         model_response = _process_response_from_parts(
@@ -1816,6 +1820,8 @@ class GeminiStreamedResponse(StreamedResponse):
     )
     _pending_web_search_return: NativeToolReturnPart | None = field(default=None, init=False)
     _grounding_metadata: GroundingMetadata | None = field(default=None, init=False)
+    # Counted when the stream ends without grounding metadata; any chunk can carry a search.
+    _stream_search_queries: set[str] = field(default_factory=set[str], init=False)
     # google-genai streams a long decode's continuation requests as one stream, each request's chunks under its own
     # `response_id`. The first text or thinking of a new request starts a new part, as in the unary response, which
     # the SDK merges from each request's parts.
@@ -1840,6 +1846,9 @@ class GeminiStreamedResponse(StreamedResponse):
                     yield event
             for event in self._map_trailing_grounding():
                 yield event
+            # Same fallback and exclusion as in `GoogleModel._process_response`.
+            if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
+                _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
         except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
@@ -1894,6 +1903,7 @@ class GeminiStreamedResponse(StreamedResponse):
         )
         if (initial_input_tokens := _initial_input_tokens(chunk)) is not None:
             mark_context_input_tokens(self, initial_input_tokens)
+        self._stream_search_queries.update(_tool_call_search_queries(chunk))
         # Grounding is counted from each chunk alone, and `web_searches` isn't carried forward like the token
         # fields in `_usage_metadata_as_usage`: Gemini sends all grounding metadata once, on the final chunk,
         # with the last `usage_metadata`. Seen in every grounded stream cassette and in live streams on
@@ -2971,6 +2981,26 @@ def _grounding_searches(response: GenerateContentResponse) -> tuple[set[str], bo
     queries = {query for g in grounding for query in g.web_search_queries or [] if query.strip()}
     returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
     return queries, returned_web_source
+
+
+def _tool_call_search_queries(response: GenerateContentResponse) -> set[str]:
+    """Return the unique non-empty queries of the `web_search` tool-call parts.
+
+    A Gemini 3 response that searches and then calls a function has these parts but no grounding metadata.
+    """
+    return {
+        query
+        for candidate in response.candidates or []
+        if candidate.content
+        for part in candidate.content.parts or []
+        if part.tool_call and part.tool_call.tool_type == ToolType.GOOGLE_SEARCH_WEB
+        # `args` is untyped provider JSON, so `queries` may be missing, null or not a list.
+        # Pyright can't type the list's items; `isinstance(query, str)` checks each one.
+        for queries in [(part.tool_call.args or {}).get('queries')]
+        if isinstance(queries, list)
+        for query in queries  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(query, str) and query.strip()
+    }
 
 
 def _set_web_search_usage(

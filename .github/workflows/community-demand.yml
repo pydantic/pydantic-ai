@@ -1,0 +1,140 @@
+# description: Read old but active unassigned issues and mark genuine community demand with the community-backed label.
+name: Pydantic AI Community Demand
+
+on:
+  schedule:
+    # Weekly, offset from the Monday stale-issues finder.
+    - cron: '40 9 * * 3'
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: community-demand
+  cancel-in-progress: false
+
+jobs:
+  classify:
+    name: Classify community demand
+    if: github.repository == 'pydantic/pydantic-ai'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      has_candidates: ${{ steps.snapshot.outputs.has_candidates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install the typed-boundary dependency
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+
+      - name: Build bounded community demand snapshot
+        id: snapshot
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          snapshot="$RUNNER_TEMP/community-candidates.json"
+          python3 .github/scripts/community_demand.py snapshot --snapshot-path "$snapshot"
+          count=$(jq '.candidates | length' "$snapshot")
+          echo "has_candidates=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Preserve exact candidate allowlist
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # No run_attempt suffix: "Re-run failed jobs" re-evaluates the attempt number
+          # while only the original upload exists.
+          name: community-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/community-candidates.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Set up OpenCode and review tools
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        uses: ./.github/actions/setup-douwebot-tools
+        with:
+          # A chain that names a Mistral link runs it on Mistral's Vibe CLI.
+          vibe: ${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '"mistral/') }}
+
+      - name: Classify community demand with model chain
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        run: |
+          export PATH="$RUNNER_TEMP/douwebot-tools/bin:$RUNNER_TEMP/douwebot-tools/opencode/node_modules/.bin:$PATH"
+          # A cancelled job signals only the step's entry process; `exec` makes that the runner, so it exports its span.
+          exec python3 .github/scripts/run_triage_chain.py community-demand \
+            --snapshot "$RUNNER_TEMP/community-candidates.json" \
+            --output "$RUNNER_TEMP/community-verdicts.json"
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }} # zizmor: ignore[secrets-outside-env] -- the default-branch runner hands OpenCode only the key of the provider it runs on, and the Logfire token
+          OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }} # zizmor: ignore[secrets-outside-env] -- used only by the second OpenCode Go link of the provider chain
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by a Mistral link of the provider chain
+          MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }} # zizmor: ignore[secrets-outside-env] -- used only by the second Mistral link of the provider chain
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by the Refuseless link of the provider chain
+          PR_REVIEW_MODEL_CHAIN: ${{ vars.PR_REVIEW_MODEL_CHAIN }}
+          LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }} # zizmor: ignore[secrets-outside-env] -- a write-only ingest token; OpenCode exports with it, and has no tool that reads its environment
+          LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
+          PYTHONPATH: ${{ runner.temp }}/douwebot-tools/python
+
+      - name: Upload validated verdicts
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: community-verdicts-${{ github.run_id }}
+          path: ${{ runner.temp }}/community-verdicts.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  apply:
+    name: Apply validated community verdicts
+    needs: [classify]
+    if: needs.classify.outputs.has_candidates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/community_demand.py
+            .github/scripts/issue_pr_attention_monitor.py
+            .github/scripts/triage_models.py
+            .github/scripts/requirements.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Install the typed-boundary dependency
+        # Pinned exactly: this job holds a write-scoped token, so a compromised new release must never reach it.
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+
+      - name: Restore exact candidate allowlist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: community-candidates-${{ github.run_id }}
+          path: ${{ github.workspace }}
+
+      - name: Restore validated verdicts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: community-verdicts-${{ github.run_id }}
+          path: ${{ github.workspace }}
+
+      - name: Apply validated community verdicts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 .github/scripts/community_demand.py apply
+          --snapshot-path community-candidates.json
+          --agent-output community-verdicts.json
