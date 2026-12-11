@@ -36,6 +36,7 @@ from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
+from pydantic_ai._model_request_attempts import response_end_event, response_start_event
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
@@ -63,6 +64,8 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseEndStatus,
     ModelResponseOrigin,
     ModelResponseStreamEvent,
 )
@@ -424,6 +427,51 @@ def _framework_metadata(request: ModelRequest) -> dict[str, Any]:
     """The `__pydantic_ai__` metadata on `request`, which only the framework writes."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return namespace if is_str_dict(namespace) else {}
+
+
+async def _response_boundary_events(
+    stream: StreamedResponse,
+    origin: ModelResponseOrigin | None,
+    run_context: RunContext[Any],
+    response_model_id: str | None = None,
+) -> AsyncIterator[ModelResponseStreamEvent]:
+    """A model unit's stream events stamped with `origin`, opened and closed by its response's start and end events.
+
+    Without an `origin`, as outside an agent run, the stream's events pass through as they are.
+
+    The start comes before the first event, so it carries the model and provider names the stream knows by then, as
+    the agent stream's does. An engine's re-execution of the same attempt first closes the previous execution's
+    response as `'superseded'`, as only the new execution knows the previous one won't send its own end.
+    """
+    if origin is None:
+        async for event in stream:
+            yield event
+        return
+    if origin.execution_attempt > 1:
+        yield ModelResponseEndEvent(
+            origin=replace(origin, execution_attempt=origin.execution_attempt - 1), status='superseded', response=None
+        )
+
+    def end(status: ModelResponseEndStatus, error: Exception | None = None) -> ModelResponseEndEvent:
+        return response_end_event(origin, status, stream.get(), run_context, error=error, model_id=response_model_id)
+
+    started = False
+    events = aiter(stream)
+    while True:
+        try:
+            event = await anext(events)
+        except StopAsyncIteration:
+            break
+        except Exception as error:
+            if started:
+                yield end('failed', error)
+            raise
+        if not started:
+            started = True
+            yield response_start_event(origin, stream.get())
+        yield replace(event, origin=origin)
+    if started:
+        yield end('interrupted' if stream.get().state == 'interrupted' else 'complete')
 
 
 def _resolved_output_mode(
@@ -2493,6 +2541,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
                     attempt=request.attempt,
+                    response_model_id=request_context.model_id or request.model.model_id,
                 )
             )
 
@@ -2645,23 +2694,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         produced_output = False
         start = AttemptStart()
 
-        run_id = params.run_context.run_id
-        origin = (
-            None
-            if run_id is None
-            else ModelResponseOrigin(
-                run_id=run_id,
-                run_step=params.run_context.run_step,
-                attempt=params.attempt,
-                execution_attempt=self.get_durable_operation_backend().execution_attempt(),
-            )
-        )
+        origin = self._stream_unit_origin(params)
 
         async def events(stream: StreamedResponse) -> AsyncIterator[ModelResponseStreamEvent]:
             nonlocal produced_output
-            async for event in stream:
-                produced_output = True
-                yield event if origin is None else replace(event, origin=origin)
+            async for event in _response_boundary_events(stream, origin, params.run_context, params.response_model_id):
+                # Only a superseded predecessor's end comes before the stream's first event.
+                produced_output = produced_output or not isinstance(event, ModelResponseEndEvent)
+                yield event
 
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (
@@ -2718,6 +2758,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 output_mode=_resolved_output_mode(params, model, streamed),
             )
         return _with_resolved_output_mode(params, model, streamed, response)
+
+    def _stream_unit_origin(self, params: ModelRequestParams) -> ModelResponseOrigin | None:
+        """The origin of the response a streamed model unit produces, or `None` outside an agent run."""
+        run_id = params.run_context.run_id
+        if run_id is None:
+            return None
+        return ModelResponseOrigin(
+            run_id=run_id,
+            run_step=params.run_context.run_step,
+            attempt=params.attempt,
+            execution_attempt=self.get_durable_operation_backend().execution_attempt(),
+        )
 
     def _settle_streamed_failure(
         self,

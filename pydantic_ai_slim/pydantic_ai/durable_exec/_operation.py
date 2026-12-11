@@ -62,6 +62,11 @@ class ModelRequestParams:
 
     A streamed request's events record it in their [`origin`][pydantic_ai.messages.ModelResponseOrigin].
     """
+    response_model_id: str | None = None
+    """The `model_id` the run records on the response, for a streamed request's end event to carry the same one.
+
+    Not part of the request, so it isn't part of any cache key. `None` for inputs recorded before it existed.
+    """
 
 
 @dataclass(frozen=True)

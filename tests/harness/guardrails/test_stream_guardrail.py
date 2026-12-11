@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -15,7 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import BaseModel, field_validator
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelResponseRejectedEvent, ModelRetry, NativeOutput
-from pydantic_ai.capabilities import CapabilityOrdering, Instrumentation, ProcessEventStream
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, ProcessEventStream
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -23,6 +23,9 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestAttempt,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseOrigin,
+    ModelResponseStartEvent,
     NativeToolCallPart,
     PartDeltaEvent,
     PartEndEvent,
@@ -160,6 +163,7 @@ class TestStreamGuardrail:
 
         assert log == snapshot(
             [
+                'ModelResponseStartEvent',
                 'guard thinking',
                 "PartStartEvent 0 thinking 'look '",
                 'PartDeltaEvent 0',
@@ -172,12 +176,15 @@ class TestStreamGuardrail:
                 'guard tool-call',
                 'PartStartEvent 2 tool-call \'{"city": "Paris"}\'',
                 'PartEndEvent 2 tool-call \'{"city": "Paris"}\'',
+                'ModelResponseEndEvent',
                 'FunctionToolCallEvent',
                 'FunctionToolResultEvent',
+                'ModelResponseStartEvent',
                 'guard text',
                 "PartStartEvent 0 text 'Sunny'",
                 'FinalResultEvent',
                 "PartEndEvent 0 text 'Sunny'",
+                'ModelResponseEndEvent',
                 'AgentRunResultEvent',
             ]
         )
@@ -188,6 +195,7 @@ class TestStreamGuardrail:
 
         assert described == snapshot(
             [
+                'ModelResponseStartEvent',
                 "PartStartEvent 0 thinking 'look '",
                 'PartDeltaEvent 0',
                 "PartEndEvent 0 thinking 'look it up'",
@@ -196,12 +204,31 @@ class TestStreamGuardrail:
                 "PartEndEvent 1 text '[redacted]'",
                 'PartStartEvent 2 tool-call \'{"city": "Paris"}\'',
                 'PartEndEvent 2 tool-call \'{"city": "Paris"}\'',
+                'ModelResponseEndEvent',
                 'FunctionToolCallEvent',
                 'FunctionToolResultEvent',
+                'ModelResponseStartEvent',
                 "PartStartEvent 0 text 'Sunny'",
                 'FinalResultEvent',
                 "PartEndEvent 0 text 'Sunny'",
+                'ModelResponseEndEvent',
                 'AgentRunResultEvent',
+            ]
+        )
+
+    async def test_a_response_end_carries_the_parts_as_screened(self):
+        """The response a `ModelResponseEndEvent` carries doesn't leak what the guard replaced."""
+        async with _agent(StreamGuardrail(guard=_redact_ssn)).run_stream_events('weather?') as events:
+            ends = [event async for event in events if isinstance(event, ModelResponseEndEvent)]
+
+        assert [event.response.parts if event.response else None for event in ends] == snapshot(
+            [
+                [
+                    ThinkingPart(content='look it up'),
+                    TextPart(content='[redacted]'),
+                    ToolCallPart(tool_name='weather', args='{"city": "Paris"}', tool_call_id='call-1'),
+                ],
+                [TextPart(content='Sunny')],
             ]
         )
 
@@ -263,7 +290,12 @@ class TestStreamGuardrail:
                     seen.append(event)
 
         assert [_describe(event) for event in seen] == snapshot(
-            ["PartStartEvent 0 thinking 'look '", 'PartDeltaEvent 0', "PartEndEvent 0 thinking 'look it up'"]
+            [
+                'ModelResponseStartEvent',
+                "PartStartEvent 0 thinking 'look '",
+                'PartDeltaEvent 0',
+                "PartEndEvent 0 thinking 'look it up'",
+            ]
         )
 
     async def test_block_under_run_uses_the_default_message(self):
@@ -363,9 +395,10 @@ class TestStreamGuardrail:
         with pytest.raises(OutputBlocked, match='no SSNs'):
             async with agent.run_stream_events('weather?') as events:
                 async for event in events:
-                    seen.append(event)  # pragma: no cover
+                    seen.append(event)
 
-        assert seen == []
+        # Only the response's start, which carries no content, reached the caller.
+        assert [type(event).__name__ for event in seen] == ['ModelResponseStartEvent']
         assert screened == ['{"city": "SSN 123"}']
 
     async def test_a_closed_part_streamed_again_is_screened_again(self):
@@ -497,13 +530,17 @@ class TestStreamGuardrail:
         assert result.output == 'Sunny'
         assert [_describe(event) for event in events] == snapshot(
             [
+                'ModelResponseStartEvent',
                 "PartStartEvent 0 text '[redacted]'",
                 'FinalResultEvent',
                 "PartEndEvent 0 text '[redacted]'",
+                'ModelResponseEndEvent',
                 'ModelResponseRejectedEvent',
+                'ModelResponseStartEvent',
                 "PartStartEvent 0 text 'Sunny'",
                 'FinalResultEvent',
                 "PartEndEvent 0 text 'Sunny'",
+                'ModelResponseEndEvent',
             ]
         )
         rejected = [event for event in events if isinstance(event, ModelResponseRejectedEvent)]
@@ -678,3 +715,210 @@ class TestStreamGuardrail:
             "PartEndEvent 0 text 'kept'",
         ]
         assert screened == [str(TextPart(content='kept'))]
+
+    async def test_a_held_response_end_keeps_its_own_screened_parts(self):
+        """An interrupted response's end, held behind its tool call, isn't rewritten with the next response's parts."""
+        first = ModelResponseOrigin(run_id='run', run_step=1)
+        second = ModelResponseOrigin(run_id='run', run_step=1, attempt=2)
+        call = ToolCallPart(tool_name='weather', args='{"city": "Paris"}', tool_call_id='call-1')
+        before = TextPart(content='first')
+        text = TextPart(content='replacement')
+        stream: list[AgentStreamEvent] = [
+            ModelResponseStartEvent(origin=first, model_name='a', provider_name=None),
+            PartStartEvent(index=0, part=before),
+            PartEndEvent(index=0, part=before),
+            PartStartEvent(index=1, part=call),
+            PartEndEvent(index=1, part=call),
+            ModelResponseEndEvent(origin=first, status='interrupted', response=ModelResponse(parts=[before, call])),
+            ModelResponseStartEvent(origin=second, model_name='b', provider_name=None, replaces=first.response_id),
+            PartStartEvent(index=0, part=text),
+            PartEndEvent(index=0, part=text),
+            ModelResponseEndEvent(origin=second, status='complete', response=ModelResponse(parts=[text])),
+        ]
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            for event in stream:
+                yield event
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=lambda part: GuardrailResult.allow())
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+
+        ends = [event for event in released if isinstance(event, ModelResponseEndEvent)]
+        assert [(end.status, end.response.parts if end.response else None) for end in ends] == snapshot(
+            [
+                (
+                    'interrupted',
+                    [
+                        TextPart(content='first'),
+                        ToolCallPart(tool_name='weather', args='{"city": "Paris"}', tool_call_id='call-1'),
+                    ],
+                ),
+                ('complete', [TextPart(content='replacement')]),
+            ]
+        )
+
+    async def test_a_failed_response_end_keeps_only_the_error_type(self):
+        """A parts-manager error names the part it couldn't apply a delta to, which the guard may never release."""
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        error = "UnexpectedModelBehavior: Cannot apply a text delta to existing_part=ToolCallPart(args='SSN 123')"
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            yield ModelResponseEndEvent(origin=origin, status='failed', response=ModelResponse(parts=[]), error=error)
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        end = released[-1]
+        assert isinstance(end, ModelResponseEndEvent)
+        assert end.error == 'UnexpectedModelBehavior'
+
+    async def test_a_response_end_keeps_only_the_error_types_of_its_failed_attempts(self):
+        """A failed attempt's error quotes what its message names, like a part the guard never released."""
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        attempts = [
+            ModelRequestAttempt(
+                model_name='a',
+                outcome='error',
+                error="UnexpectedModelBehavior: Cannot apply a text delta to existing_part=ToolCallPart(args='SSN 123')",
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+            ModelRequestAttempt(
+                model_name='b',
+                outcome='rejected',
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+        ]
+        response = ModelResponse(parts=[TextPart('fine')], failed_attempts=attempts)
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseStartEvent(origin=origin, model_name='b', provider_name=None)
+            yield PartStartEvent(index=0, part=response.parts[0])
+            yield PartEndEvent(index=0, part=response.parts[0])
+            yield ModelResponseEndEvent(origin=origin, status='complete', response=response)
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        end = released[-1]
+        assert isinstance(end, ModelResponseEndEvent) and end.response is not None
+        assert [(attempt.error, attempt.outcome) for attempt in end.response.failed_attempts or []] == [
+            ('UnexpectedModelBehavior', 'error'),
+            (None, 'rejected'),
+        ]
+
+    async def test_a_later_response_end_loses_its_digest_once_the_guard_redacted_a_part(self):
+        """A later response's digest covers the earlier parts as sent, so it goes once the guard changed any."""
+        first = ModelResponseOrigin(run_id='run', run_step=1)
+        second = ModelResponseOrigin(run_id='run', run_step=2)
+        secret = TextPart(content='SSN 123')
+        kept = TextPart(content='fine')
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            for origin, part, digest in ((first, secret, 'first'), (second, kept, 'second')):
+                yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+                yield PartStartEvent(index=0, part=part)
+                yield PartEndEvent(index=0, part=part)
+                yield ModelResponseEndEvent(
+                    origin=origin, status='complete', response=ModelResponse(parts=[part], history_digest=digest)
+                )
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        digests = [
+            event.response.history_digest
+            for event in released
+            if isinstance(event, ModelResponseEndEvent) and event.response is not None
+        ]
+        assert digests == [None, None]
+
+    async def test_the_redaction_outlasts_the_tool_round_trip_that_follows_it(self):
+        """Each model request streams as its own node, but the history still holds what the guard redacted.
+
+        So the digest the next request's end event carries, which covers it, goes too.
+        """
+
+        @dataclass
+        class Digest(AbstractCapability[object]):
+            async def wrap_run_event_stream(
+                self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+            ) -> AsyncIterable[AgentStreamEvent]:
+                async for event in stream:
+                    if isinstance(event, ModelResponseEndEvent) and event.response is not None:
+                        event = replace(event, response=replace(event.response, history_digest='digest'))
+                    yield event
+
+        async def ssn_then_tool_then_answer(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls]:
+            if len(messages) == 1:
+                yield 'SSN 123'
+                yield {1: DeltaToolCall(name='weather', json_args='{}', tool_call_id='call-1')}
+            else:
+                yield 'Sunny'
+
+        agent = Agent(
+            FunctionModel(stream_function=ssn_then_tool_then_answer),
+            capabilities=[StreamGuardrail(guard=_redact_ssn), Digest()],
+        )
+
+        @agent.tool_plain
+        def weather() -> str:
+            return 'sunny'
+
+        digests: list[str | None] = []
+        async with agent.run_stream_events('weather?') as events:
+            async for event in events:
+                if isinstance(event, ModelResponseEndEvent) and event.response is not None:
+                    digests.append(event.response.history_digest)
+
+        assert digests == [None, None]
+
+    async def test_a_superseded_response_end_passes_through_without_a_response(self):
+        """A `'superseded'` end carries no response, so there are no parts to screen."""
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        superseded = ModelResponseEndEvent(origin=origin, status='superseded', response=None)
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield superseded
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+
+        assert released == [superseded]
+
+    async def test_a_redacted_response_end_drops_what_can_quote_the_original_parts(self):
+        """A copy with a part replaced keeps neither the digest of the parts as sent nor the provider details.
+
+        The digest would let a reader check a guess at what was redacted, and provider details can quote the parts,
+        like the logprobs of an OpenAI Chat model.
+        """
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        secret = TextPart(content='SSN 123')
+        kept = TextPart(content='fine')
+        details = {'logprobs': [{'token': 'SSN'}]}
+
+        async def events(response: ModelResponse) -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            for index, part in enumerate(response.parts):
+                yield PartStartEvent(index=index, part=part)
+                yield PartEndEvent(index=index, part=part)
+            yield ModelResponseEndEvent(origin=origin, status='complete', response=response)
+
+        async def screened_end(response: ModelResponse) -> ModelResponse:
+            ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+            guardrail = StreamGuardrail(guard=_redact_ssn)
+            released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events(response))]
+            end = released[-1]
+            assert isinstance(end, ModelResponseEndEvent) and end.response is not None
+            return end.response
+
+        redacted = await screened_end(ModelResponse(parts=[secret], history_digest='digest', provider_details=details))
+        assert (redacted.history_digest, redacted.provider_details) == (None, None)
+        untouched = await screened_end(ModelResponse(parts=[kept], history_digest='digest', provider_details=details))
+        assert (untouched.history_digest, untouched.provider_details) == ('digest', details)

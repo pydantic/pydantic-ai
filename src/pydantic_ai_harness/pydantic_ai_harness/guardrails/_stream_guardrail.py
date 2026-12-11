@@ -13,7 +13,10 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Ins
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    ModelRequestAttempt,
+    ModelResponseEndEvent,
     ModelResponseRejectedEvent,
+    ModelResponseStartEvent,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
@@ -94,29 +97,63 @@ def _drop_part(events: list[AgentStreamEvent], index: int) -> list[AgentStreamEv
 _Screen = Callable[[int, StreamGuardrailPart, list[AgentStreamEvent]], Awaitable[list[AgentStreamEvent]]]
 
 
+def _error_types_only(attempts: list[ModelRequestAttempt]) -> list[ModelRequestAttempt]:
+    """`attempts` with each error cut to the exception's type, as its message can quote an unreleased part."""
+    return [replace(a, error=a.error.partition(':')[0]) if a.error is not None else a for a in attempts]
+
+
+@dataclass
+class _Redaction:
+    """Whether the guard has replaced or dropped a part so far in a run, shared by the streams of its model requests."""
+
+    done: bool = False
+
+
 @dataclass
 class _Hold:
     """The events of one model response's stream that wait on a verdict.
 
     Text and thinking parts are screened at their end event. Tool-call parts are screened when the
-    stream ends, as a provider can still stream arguments to a call after another part started.
+    response or the stream ends, as a provider can still stream arguments to a call after another part started.
     A delta for a part already released is dropped, as the guard never saw it.
+
+    The response a `ModelResponseEndEvent` carries is released as screened too: each screened part as the guard
+    left it, and without a part the guard never saw complete. When that changes its parts, it loses its
+    `history_digest`, which covers the parts as the model sent them, and its `provider_details`, which can quote
+    them. Once the guard has replaced or dropped a part, every later response loses its `history_digest` too, as it
+    covers the earlier parts as sent. A `'failed'` end's `error`, and the `error` of each of its response's
+    `failed_attempts`, keep only the exception's type, as the message can quote a part too.
     """
 
     screen: _Screen
+    run: _Redaction = field(default_factory=_Redaction)
     held: list[AgentStreamEvent] = field(default_factory=list[AgentStreamEvent])
     streaming: set[int] = field(default_factory=set[int])
     calls: dict[int, ToolCallPart] = field(default_factory=dict[int, ToolCallPart])
     released: set[int] = field(default_factory=set[int])
+    screened: dict[int, StreamGuardrailPart] = field(default_factory=dict[int, StreamGuardrailPart])
+    """The current response's screened parts by index, as the guard left them."""
+
+    @property
+    def redacted(self) -> bool:
+        """Whether the guard has replaced or dropped a part so far in this run, across its model requests."""
+        return self.run.done
 
     async def feed(self, event: AgentStreamEvent) -> list[AgentStreamEvent]:
         """Take `event` and return the events that can be released now."""
-        if isinstance(event, PartStartEvent):
+        if isinstance(event, ModelResponseEndEvent):
+            # The response is complete, so its held tool calls are too: screen them now, so its end is made of
+            # this response's parts rather than those of a response streamed after it at the same indexes.
+            self.held.append(event)
+            return await self.finish()
+        if isinstance(event, ModelResponseStartEvent):
+            self.screened.clear()
+        elif isinstance(event, PartStartEvent):
             self._start(event)
         elif isinstance(event, PartDeltaEvent) and not self._delta(event):
             return []
         if not (self.streaming or self.calls):
-            return [event]
+            return [self._as_screened(event)]
         self.held.append(event)
         if isinstance(event, PartEndEvent) and event.index in self.streaming and _is_part(event.part):
             self.streaming.discard(event.index)
@@ -127,7 +164,7 @@ class _Hold:
         return self._release()
 
     async def finish(self) -> list[AgentStreamEvent]:
-        """Screen the held tool calls once the stream has ended, and return what can be released."""
+        """Screen the held tool calls once the response or the stream has ended, and return what can be released."""
         for index in self.streaming:
             self.held = _drop_part(self.held, index)
         self.streaming.clear()
@@ -160,12 +197,45 @@ class _Hold:
     async def _screen(self, index: int, part: StreamGuardrailPart) -> None:
         self.held = await self.screen(index, part, self.held)
         self.released.add(index)
+        end = next(event for event in reversed(self.held) if isinstance(event, PartEndEvent) and event.index == index)
+        assert _is_part(end.part)
+        self.screened[index] = end.part
+        self.run.done = self.run.done or end.part != part
 
     def _release(self) -> list[AgentStreamEvent]:
         if self.streaming or self.calls:
             return []
         released, self.held = self.held, []
-        return released
+        return [self._as_screened(event) for event in released]
+
+    def _as_screened(self, event: AgentStreamEvent) -> AgentStreamEvent:
+        """`event`, with the response a `ModelResponseEndEvent` carries made of the parts as screened."""
+        if not isinstance(event, ModelResponseEndEvent):
+            return event
+        if event.error is not None:
+            # The message can quote a part the guard never released, like the one a parts-manager error names, so
+            # only the exception's type is kept. The run still raises the exception itself.
+            event = replace(event, error=event.error.partition(':')[0])
+        if event.response is None:
+            return event
+        response = event.response
+        if response.failed_attempts:
+            response = replace(response, failed_attempts=_error_types_only(response.failed_attempts))
+        parts = [
+            self.screened[index] if _is_part(part) else part
+            for index, part in enumerate(response.parts)
+            if not _is_part(part) or index in self.screened
+        ]
+        if parts != response.parts:
+            self.run.done = True
+            # The digest covers the parts as the model sent them, and would let a reader check a guess at what was
+            # redacted, and provider details can quote them, like the logprobs of an OpenAI Chat model, so a copy
+            # whose parts the guard changed keeps neither.
+            response = replace(response, parts=parts, provider_details=None)
+        if self.redacted:
+            # A later response's digest also covers the earlier parts as sent, so it goes too.
+            response = replace(response, history_digest=None)
+        return replace(event, response=response)
 
 
 @dataclass
@@ -232,10 +302,18 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     In a chain the first `block` ends it, and a `replace` substitutes the part the remaining guards see.
     """
 
+    _redaction: _Redaction = field(default_factory=_Redaction, init=False, repr=False, compare=False)
+
     @classmethod
     def get_serialization_name(cls) -> str | None:
         """Exclude a callable policy from YAML and JSON agent specifications."""
         return None
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> StreamGuardrail[AgentDepsT]:
+        """Give the run its own record of redactions, which its model requests' streams share."""
+        run = replace(self)
+        run._redaction = _Redaction()
+        return run
 
     def get_ordering(self) -> CapabilityOrdering:
         """Sit outermost (inside `Instrumentation`) so the guard screens what every other capability streams."""
@@ -262,7 +340,7 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
         stream: AsyncIterable[AgentStreamEvent],
     ) -> AsyncIterable[AgentStreamEvent]:
         """Hold each screened part's events until the guard has decided on the complete part."""
-        hold = _Hold(partial(self._screen, ctx))
+        hold = _Hold(partial(self._screen, ctx), self._redaction)
         async for event in stream:
             if isinstance(event, ModelResponseRejectedEvent):
                 # The verdicts apply to the part events, so the rejected response's own parts are as the model

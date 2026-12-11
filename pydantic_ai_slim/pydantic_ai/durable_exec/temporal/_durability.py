@@ -65,6 +65,7 @@ from ._event_stream import (
     publish_agent_event_ahead,
     publish_agent_result,
     stream_agent_events,
+    topic_publishes,
     workflow_stream_event_handler,
 )
 from ._external_events import TemporalExternalEventWaiter, ask_activity
@@ -1053,7 +1054,7 @@ def worker_registrations(
 
 def _publishes_from_workflow(topic: WorkflowStreamTopic, event: AgentStreamEvent) -> bool:
     """Whether workflow code publishes `event` to `topic`: model events go out from the activity that produced them."""
-    return not isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES) and (topic.events is None or topic.events(event))
+    return not isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES) and topic_publishes(topic, event)
 
 
 def _undelivered(buffer: Iterable[AgentStreamEvent], delivered: Sequence[AgentStreamEvent]) -> list[AgentStreamEvent]:

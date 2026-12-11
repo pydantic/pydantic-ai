@@ -27,6 +27,7 @@ from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
+from pydantic_ai._model_request_attempts import response_end_event
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
@@ -45,7 +46,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, leaf_capabilities
-from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.durable_exec import DurabilityEngineSpec, ModelRequestParams
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
@@ -71,6 +72,9 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseStartEvent,
+    PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -996,6 +1000,74 @@ async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prep
     durable = await final_result_tool_names_until_failure(agent([RecordingDurability()]))
     assert durable == await final_result_tool_names_until_failure(agent([]))
     assert durable == snapshot(['final_result'])
+
+
+async def test_durable_unit_end_event_response_carries_the_model_id_the_run_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unit builds its end event's response itself, so it carries the `model_id` the run records in history."""
+
+    async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+
+    unit_ends: list[ModelResponseEndEvent] = []
+    build_end = response_end_event
+
+    def capture_end(*args: Any, **kwargs: Any) -> ModelResponseEndEvent:
+        unit_ends.append(end := build_end(*args, **kwargs))
+        return end
+
+    monkeypatch.setattr('pydantic_ai.durable_exec._base.response_end_event', capture_end)
+    agent = Agent(
+        FunctionModel(stream_function=stream_hello), name='durability_end_event', capabilities=[RecordingDurability()]
+    )
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    result = await agent.run('hello', event_stream_handler=handler)
+
+    (unit_end,) = unit_ends
+    assert unit_end.response is not None
+    assert result.response.model_id == 'function:function::stream_hello'
+    assert unit_end.response.model_id == result.response.model_id
+
+
+async def test_durable_stream_unit_outside_an_agent_run_streams_without_boundary_events() -> None:
+    """Without a `run_id` to stamp them with, a unit's events pass through without boundary events of its own."""
+
+    async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+
+    model = FunctionModel(stream_function=stream_hello)
+    agent = Agent(model, name='durability_no_run_id', capabilities=[RecordingDurability()])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    events: list[AgentStreamEvent] = []
+
+    async def record_events(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    durability._event_stream_handler = record_events  # pyright: ignore[reportPrivateUsage]
+    operations = durability._bind_model_operations(  # pyright: ignore[reportPrivateUsage]
+        durability.get_durable_operation_backend(), model_id=None, model_name=model.model_name
+    )
+    result = await operations.request_stream(
+        ModelRequestParams(
+            None,
+            messages=[ModelRequest(parts=[UserPromptPart('hello')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+            run_context=RunContext[None](deps=None, model=model, usage=RunUsage()),
+        )
+    )
+
+    assert isinstance(result, ModelResponse)
+    assert result.parts == [TextPart('hello')]
+    assert events
+    assert not any(isinstance(event, (ModelResponseStartEvent, ModelResponseEndEvent)) for event in events)
+    assert any(isinstance(event, PartStartEvent) for event in events)
 
 
 async def test_durable_model_scope_manages_inferred_models(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3171,7 +3243,8 @@ async def test_durable_model_request_hook_result_recorded_before_history_changes
     durability = durability_type()
     hook = ChangeHistoryBeforeModelRequest('change_last_request_in_place')
     agent = Agent(TestModel(call_tools=[]), name='history_change', capabilities=[hook, durability])
-    await agent.run('hello')
+    async with agent.run_stream('hello') as streamed:
+        await streamed.get_output()
     bound = JournalReplayingDurability.from_agent(agent)
     assert bound is not None
     old_fields = ['messages', 'model_settings', 'model_request_parameters', 'model_id', 'streaming', 'attempt']

@@ -95,6 +95,11 @@ class WorkflowStreamTopic:
             raise UserError('The Workflow Stream batch interval must be greater than zero.')
 
 
+def topic_publishes(topic: WorkflowStreamTopic, event: AgentStreamEvent) -> bool:
+    """Whether `topic` publishes `event`, by its `events` predicate."""
+    return topic.events is None or topic.events(event)
+
+
 def _coerce_workflow_stream_topic(topic: str | WorkflowStreamTopic) -> WorkflowStreamTopic:
     return topic if isinstance(topic, WorkflowStreamTopic) else WorkflowStreamTopic(topic)
 
@@ -339,7 +344,7 @@ async def _publishing(
 ) -> AsyncIterator[AgentStreamEvent]:
     """Yield each event, publishing it first when the topic selects it."""
     async for event in events:
-        if topic.events is None or topic.events(event):
+        if topic_publishes(topic, event):
             if (
                 isinstance(event, PartDeltaEvent)
                 and isinstance(event.delta, ThinkingPartDelta)

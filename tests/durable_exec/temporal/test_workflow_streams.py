@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, Literal, Protocol, cast
+from unittest.mock import ANY
 
 import anyio
 import pytest
@@ -26,10 +27,13 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
     ModelResponseOrigin,
+    ModelResponseStartEvent,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RequestUsage,
     RunContext,
     RunUsage,
     TextPart,
@@ -93,6 +97,8 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
+    # Loads `vcr`, which Temporal doesn't like without passing through the import.
+    from ...conftest import IsDatetime, IsStr
     from ...models.mock_openai import MockOpenAIResponses, response_stream
     from ...rejected_response_utils import ANSWER, announce_then_answer, reject_announcements
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
@@ -202,17 +208,22 @@ async def test_consumer_receives_the_whole_run(client: Client) -> None:
     assert output == 'Streamed response'
 
     # The run in full: the tool call streamed from the first model request, the workflow-side call
-    # and result events, the text streamed from the second, and the terminal event.
+    # and result events, the text streamed from the second, and the terminal event, with each model
+    # response between its start and end events.
     assert _kinds(received) == [
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'FunctionToolCallEvent',
         'FunctionToolResultEvent',
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartDeltaEvent',
         'PartDeltaEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'AgentRunResultEvent',
     ]
 
@@ -256,7 +267,7 @@ async def test_a_late_consumer_still_gets_the_whole_run(client: Client) -> None:
             # Bounded: a workflow that fails never reaches this offset, and an unbounded wait would
             # hang the run rather than report it.
             with anyio.fail_after(30):
-                while await stream_client.get_offset() < 10:
+                while await stream_client.get_offset() < 14:
                     await anyio.sleep(0.05)
         except TimeoutError:  # pragma: no cover
             await handle.result()  # surfaces the workflow's own failure, if that's why we waited
@@ -268,7 +279,7 @@ async def test_a_late_consumer_still_gets_the_whole_run(client: Client) -> None:
         output = await handle.result()
 
     assert output == 'Streamed response'
-    assert len(received) == 10
+    assert len(received) == 14
     assert isinstance(received[-1], AgentRunResultEvent)
 
 
@@ -338,22 +349,42 @@ async def test_a_retried_activity_streams_a_later_execution_of_the_same_response
     run_id = cast(AgentRunResultEvent[str], received.pop()).result.run_id
     first = ModelResponseOrigin(run_id=run_id, run_step=1)
     second = ModelResponseOrigin(run_id=run_id, run_step=1, execution_attempt=2)
-    assert received == [
+    assert _kinds(received) == [
+        'ModelResponseStartEvent',
+        'PartStartEvent',
+        'FinalResultEvent',
+        'ModelResponseEndEvent',
+        'ModelResponseEndEvent',
+        'ModelResponseStartEvent',
+        'PartStartEvent',
+        'FinalResultEvent',
+        'PartEndEvent',
+        'ModelResponseEndEvent',
+    ]
+    assert received[1:3] == [
         PartStartEvent(index=0, part=TextPart(content='Hel')),
         FinalResultEvent(tool_name=None, tool_call_id=None),
+    ]
+    assert received[6:9] == [
         PartStartEvent(index=0, part=TextPart(content='Hello')),
         FinalResultEvent(tool_name=None, tool_call_id=None),
         PartEndEvent(index=0, part=TextPart(content='Hello')),
     ]
+    # The first execution's response ends as it failed, then the second execution closes it as superseded.
+    assert [(event.status, event.error) for event in received if isinstance(event, ModelResponseEndEvent)] == [
+        ('failed', 'RuntimeError: connection lost'),
+        ('superseded', None),
+        ('complete', None),
+    ]
     origins: list[ModelResponseOrigin] = [event.origin for event in received]
-    assert origins == [first, first, second, second, second]
+    assert origins == [first] * 5 + [second] * 5
     assert second.supersedes(first)
     assert second.response_id == first.response_id
 
     # Dropping the events of every origin a later one supersedes leaves the response the run ended with.
     assert [
         event for event, origin in zip(received, origins) if not any(later.supersedes(origin) for later in origins)
-    ] == received[2:]
+    ] == received[5:]
 
 
 async def _stream_failing_before_output(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -411,7 +442,13 @@ async def test_a_fallback_streams_the_next_attempt_from_its_own_activity(client:
         assert await handle.result() == 'Hello'
 
     run_id = cast(AgentRunResultEvent[str], received.pop()).result.run_id
-    assert _kinds(received) == ['PartStartEvent', 'FinalResultEvent', 'PartEndEvent']
+    assert _kinds(received) == [
+        'ModelResponseStartEvent',
+        'PartStartEvent',
+        'FinalResultEvent',
+        'PartEndEvent',
+        'ModelResponseEndEvent',
+    ]
     assert {event.origin for event in received} == {ModelResponseOrigin(run_id=run_id, run_step=1, attempt=2)}
 
 
@@ -719,13 +756,17 @@ async def test_rejection_is_published_with_or_without_the_dispatch_patch(
         assert await handle.result() == ANSWER
 
     assert _kinds(received) == [
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'ModelResponseRejectedEvent',
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'AgentRunResultEvent',
     ]
     assert ('ModelResponseRejectedEvent' in _kinds(_rejection_handler_events)) is patched
@@ -1050,7 +1091,7 @@ async def test_a_consumer_can_resume_at_the_next_offset(client: Client) -> None:
         async with _topic_only_durability.stream_agent_events(
             client, handle, poll_cooldown=timedelta(milliseconds=50)
         ) as first:
-            await anext(first)
+            first_event = await anext(first)
 
         rest = _topic_only_durability.stream_agent_events(
             client, handle, from_offset=first.offset + 1, poll_cooldown=timedelta(milliseconds=50)
@@ -1063,7 +1104,8 @@ async def test_a_consumer_can_resume_at_the_next_offset(client: Client) -> None:
     assert first.offset == 3
     assert rest.offset > first.offset
     assert isinstance(received[-1], AgentRunResultEvent)
-    assert 'PartStartEvent' not in _kinds(received[:1])  # the first event was consumed above
+    assert isinstance(first_event, ModelResponseStartEvent)
+    assert 'ModelResponseStartEvent' not in _kinds(received[:1])  # the first event was consumed above
 
 
 # --- Event kinds from a newer worker --------------------------------------------------------------
@@ -1124,15 +1166,19 @@ async def test_unknown_event_kinds_are_skipped(client: Client) -> None:
     assert _kinds(received) == snapshot(
         [
             'PartStartEvent',
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'FunctionToolCallEvent',
             'FunctionToolResultEvent',
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'FinalResultEvent',
             'PartDeltaEvent',
             'PartDeltaEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'AgentRunResultEvent',
         ]
     )
@@ -1436,16 +1482,20 @@ def _enqueued_prompts(received: list[Any]) -> list[list[Any]]:
 
 
 _CONTINUE_AS_NEW_ENQUEUE_KINDS = [
+    'ModelResponseStartEvent',
     'PartStartEvent',
     'PartEndEvent',
+    'ModelResponseEndEvent',
     'FunctionToolCallEvent',
     'FunctionToolResultEvent',
     'EnqueuedMessagesEvent',
+    'ModelResponseStartEvent',
     'PartStartEvent',
     'FinalResultEvent',
     'PartDeltaEvent',
     'PartDeltaEvent',
     'PartEndEvent',
+    'ModelResponseEndEvent',
     'AgentRunResultEvent',
 ]
 
@@ -2044,3 +2094,189 @@ async def test_a_reattached_ui_replays_the_whole_run(client: Client) -> None:
     assert 'TextDeltaChunk' in _kinds(reattached)
     assert 'ToolOutputAvailableChunk' in _kinds(reattached)
     assert completed == [output]
+
+
+# --- Response boundaries on the topic -----------------------------------------------------------
+
+
+_boundaries_durability = TemporalDurability(
+    activity_config=BASE_ACTIVITY_CONFIG,
+    model_activity_config=ActivityConfig(
+        start_to_close_timeout=timedelta(seconds=60),
+        retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=10)),
+    ),
+    event_stream_topic=TOPIC,
+)
+_boundaries_agent = Agent(
+    FunctionModel(_tool_calling_model, stream_function=_stream_failing_on_the_first_activity_attempt),
+    name='boundaries_stream_agent',
+    capabilities=[_boundaries_durability],
+)
+
+
+@workflow.defn
+class BoundariesStreamWorkflow:
+    @workflow.init
+    def __init__(self, prompt: str) -> None:
+        self.events = AgentEventStream()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        async with self.events:
+            result = await _boundaries_agent.run(prompt)
+        return result.output
+
+
+async def test_a_retried_activity_closes_the_previous_execution_as_superseded(client: Client) -> None:
+    """Each execution's response is opened and closed on the topic.
+
+    The first execution sends its own `'failed'` end before Temporal retries it, and the retry closes it again as
+    `'superseded'` before it starts: a consumer applies the first end of each origin. Replaying the run's history
+    shows the boundaries, which the activity publishes, add no workflow commands.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BoundariesStreamWorkflow],
+        plugins=[AgentPlugin(_boundaries_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            BoundariesStreamWorkflow.run,
+            args=['Hello'],
+            id=f'{BoundariesStreamWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        received = await _collect(
+            _boundaries_durability.stream_agent_events(client, handle, poll_cooldown=timedelta(milliseconds=50))
+        )
+        assert await handle.result() == 'Hello'
+        history = await handle.fetch_history()
+
+    run_id = cast(AgentRunResultEvent[str], received.pop()).result.run_id
+    first = ModelResponseOrigin(run_id=run_id, run_step=1)
+    second = ModelResponseOrigin(run_id=run_id, run_step=1, execution_attempt=2)
+    assert received == snapshot(
+        [
+            ModelResponseStartEvent(
+                origin=ANY,
+                model_name='function:_tool_calling_model:_stream_failing_on_the_first_activity_attempt',
+                provider_name=None,
+            ),
+            PartStartEvent(index=0, part=TextPart(content='Hel')),
+            FinalResultEvent(tool_name=None, tool_call_id=None),
+            ModelResponseEndEvent(
+                origin=ANY,
+                status='failed',
+                response=ModelResponse(
+                    parts=[TextPart(content='Hel')],
+                    usage=RequestUsage(input_tokens=50, output_tokens=1),
+                    model_name='function:_tool_calling_model:_stream_failing_on_the_first_activity_attempt',
+                    model_id='function:function:_tool_calling_model:_stream_failing_on_the_first_activity_attempt',
+                    timestamp=IsDatetime(),
+                    run_id=run_id,
+                    conversation_id=IsStr(),
+                    state='interrupted',
+                ),
+                error='RuntimeError: connection lost',
+            ),
+            ModelResponseEndEvent(origin=ANY, status='superseded', response=None),
+            ModelResponseStartEvent(
+                origin=ANY,
+                model_name='function:_tool_calling_model:_stream_failing_on_the_first_activity_attempt',
+                provider_name=None,
+            ),
+            PartStartEvent(index=0, part=TextPart(content='Hello')),
+            FinalResultEvent(tool_name=None, tool_call_id=None),
+            PartEndEvent(index=0, part=TextPart(content='Hello')),
+            ModelResponseEndEvent(
+                origin=ANY,
+                status='complete',
+                response=ModelResponse(
+                    parts=[TextPart(content='Hello')],
+                    usage=RequestUsage(input_tokens=50, output_tokens=1),
+                    model_name='function:_tool_calling_model:_stream_failing_on_the_first_activity_attempt',
+                    model_id='function:function:_tool_calling_model:_stream_failing_on_the_first_activity_attempt',
+                    timestamp=IsDatetime(),
+                    run_id=run_id,
+                    conversation_id=IsStr(),
+                ),
+            ),
+        ]
+    )
+    assert [event.origin for event in received] == [first] * 5 + [second] * 5
+
+    await Replayer(
+        workflows=[BoundariesStreamWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+
+
+_in_activity_events: list[AgentStreamEvent] = []
+
+
+async def _record_in_activity(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _in_activity_events.append(event)
+
+
+_unbounded_durability = TemporalDurability(
+    activity_config=BASE_ACTIVITY_CONFIG,
+    event_stream_topic=WorkflowStreamTopic(
+        TOPIC, events=lambda event: not isinstance(event, ModelResponseStartEvent | ModelResponseEndEvent)
+    ),
+    event_stream_handler=_record_in_activity,
+)
+_unbounded_agent = Agent(
+    _model,
+    name='unbounded_stream_agent',
+    deps_type=type(None),
+    tools=[get_answer],
+    capabilities=[_unbounded_durability],
+)
+
+
+@workflow.defn
+class UnboundedStreamWorkflow:
+    @workflow.init
+    def __init__(self, prompt: str) -> None:
+        self.events = AgentEventStream()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        async with self.events:
+            result = await _unbounded_agent.run(prompt)
+        return result.output
+
+
+async def test_an_events_filter_keeps_response_boundaries_off_the_topic(client: Client) -> None:
+    """An `events` filter keeps the boundaries from a subscriber on a release before 2.77, which can't decode them.
+
+    The activity's own event stream handler still gets them.
+    """
+    _in_activity_events.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnboundedStreamWorkflow],
+        plugins=[AgentPlugin(_unbounded_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            UnboundedStreamWorkflow.run,
+            args=['Hello'],
+            id=f'{UnboundedStreamWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        received = await _collect(
+            _unbounded_durability.stream_agent_events(client, handle, poll_cooldown=timedelta(milliseconds=50))
+        )
+        await handle.result()
+
+    assert not any(isinstance(event, ModelResponseStartEvent | ModelResponseEndEvent) for event in received)
+    assert [
+        type(event).__name__
+        for event in _in_activity_events
+        if isinstance(event, ModelResponseStartEvent | ModelResponseEndEvent)
+    ] == ['ModelResponseStartEvent', 'ModelResponseEndEvent', 'ModelResponseStartEvent', 'ModelResponseEndEvent']

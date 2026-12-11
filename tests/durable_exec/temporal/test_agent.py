@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import anyio
 import httpx
@@ -38,8 +38,11 @@ from pydantic_ai import (
     FunctionToolset,
     ModelMessage,
     ModelRequest,
+    ModelRequestContext,
     ModelResponse,
+    ModelResponseEndEvent,
     ModelResponseRejectedEvent,
+    ModelResponseStartEvent,
     ModelSettings,
     OutputToolCallEvent,
     OutputToolResultEvent,
@@ -71,6 +74,7 @@ from pydantic_ai.capabilities import (
     ImageGeneration,
     Instrumentation,
     ProcessHistory,
+    WrapModelRequestHandler,
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
@@ -1207,6 +1211,70 @@ async def test_temporal_agent_rejects_model_wrappers(client: Client) -> None:
     )
 
 
+_short_circuit_handled_event_kinds: list[str] = []
+
+
+async def _record_short_circuit_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _short_circuit_handled_event_kinds.append(event.event_kind)
+
+
+async def _short_circuit_model_request(
+    ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('from the hook')])
+
+
+_short_circuit_legacy_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(
+        TestModel(),
+        name='temporal_short_circuit_agent',
+        capabilities=[Hooks(model_request=_short_circuit_model_request)],
+    ),
+    activity_config=BASE_ACTIVITY_CONFIG,
+    event_stream_handler=_record_short_circuit_events,
+)
+
+
+@workflow.defn
+class TemporalAgentShortCircuitWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _short_circuit_legacy_agent.run(prompt)).output
+
+
+async def test_temporal_agent_dispatches_no_response_boundaries(client: Client) -> None:
+    """The deprecated wrapper agent hands its handler no response start or end, so a run recorded before they existed replays.
+
+    A `wrap_model_request` hook that skips the model replays its response's events in the workflow, and the
+    wrapper runs one handler activity per event.
+    """
+    _short_circuit_handled_event_kinds.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalAgentShortCircuitWorkflow],
+        activities=_short_circuit_legacy_agent.temporal_activities,
+    ):
+        handle = await client.start_workflow(
+            TemporalAgentShortCircuitWorkflow.run,
+            args=['hello'],
+            id=f'{TemporalAgentShortCircuitWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'from the hook'
+
+    history = await handle.fetch_history()
+    handler_activities = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and 'event_stream_handler' in event.activity_task_scheduled_event_attributes.activity_type.name
+    ]
+    assert len(handler_activities) == len(_short_circuit_handled_event_kinds)
+    assert _short_circuit_handled_event_kinds == snapshot(['part_start', 'final_result', 'part_end'])
+
+
 _migration_agent: AbstractAgent[None, str] = _legacy_migration_agent
 
 
@@ -2007,6 +2075,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
     )
     assert events == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-4o-2024-08-06', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ToolCallPart(tool_name='get_country', args='', tool_call_id='call_q2UyBRP7eXNTzAoR8lEhjc9Z'),
@@ -2031,6 +2100,44 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                 index=1,
                 part=ToolCallPart(
                     tool_name='get_product_name', args='{}', tool_call_id='call_b51ijcpFkDiTQG1bQzsrmtW5'
+                ),
+            ),
+            ModelResponseEndEvent(
+                origin=ANY,
+                status='complete',
+                response=ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='get_country', args='{}', tool_call_id='call_q2UyBRP7eXNTzAoR8lEhjc9Z'),
+                        ToolCallPart(
+                            tool_name='get_product_name', args='{}', tool_call_id='call_b51ijcpFkDiTQG1bQzsrmtW5'
+                        ),
+                    ],
+                    usage=RequestUsage(
+                        details={
+                            'accepted_prediction_tokens': 0,
+                            'audio_tokens': 0,
+                            'reasoning_tokens': 0,
+                            'rejected_prediction_tokens': 0,
+                        },
+                        input_tokens=364,
+                        output_tokens=40,
+                        cost=Decimal('0.00131'),
+                    ),
+                    model_name='gpt-4o-2024-08-06',
+                    model_id='openai:gpt-4o',
+                    timestamp=IsDatetime(),
+                    provider_name='openai',
+                    provider_url='https://api.openai.com/v1/',
+                    canonical_system='openai',
+                    provider_details={
+                        'timestamp': IsDatetime(),
+                        'service_tier': 'default',
+                        'finish_reason': 'tool_calls',
+                    },
+                    provider_response_id='chatcmpl-C2QD1kGWsTW5OWiqAtOSFEAOfPfQH',
+                    finish_reason='tool_call',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
                 ),
             ),
             FunctionToolCallEvent(
@@ -2059,6 +2166,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     timestamp=IsDatetime(),
                 )
             ),
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-4o-2024-08-06', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ToolCallPart(tool_name='get_weather', args='', tool_call_id='call_LwxJUB9KppVyogRRLQsamRJv'),
@@ -2087,6 +2195,45 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     tool_name='get_weather', args='{"city":"Mexico City"}', tool_call_id='call_LwxJUB9KppVyogRRLQsamRJv'
                 ),
             ),
+            ModelResponseEndEvent(
+                origin=ANY,
+                status='complete',
+                response=ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='get_weather',
+                            args='{"city":"Mexico City"}',
+                            tool_call_id='call_LwxJUB9KppVyogRRLQsamRJv',
+                        )
+                    ],
+                    usage=RequestUsage(
+                        details={
+                            'accepted_prediction_tokens': 0,
+                            'audio_tokens': 0,
+                            'reasoning_tokens': 0,
+                            'rejected_prediction_tokens': 0,
+                        },
+                        input_tokens=423,
+                        output_tokens=15,
+                        cost=Decimal('0.0012075'),
+                    ),
+                    model_name='gpt-4o-2024-08-06',
+                    model_id='openai:gpt-4o',
+                    timestamp=IsDatetime(),
+                    provider_name='openai',
+                    provider_url='https://api.openai.com/v1/',
+                    canonical_system='openai',
+                    provider_details={
+                        'timestamp': IsDatetime(),
+                        'service_tier': 'default',
+                        'finish_reason': 'tool_calls',
+                    },
+                    provider_response_id='chatcmpl-C2QD2NQfRbWW5ww5we2oDjS1mgHtK',
+                    finish_reason='tool_call',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ),
             FunctionToolCallEvent(
                 part=ToolCallPart(
                     tool_name='get_weather', args='{"city":"Mexico City"}', tool_call_id='call_LwxJUB9KppVyogRRLQsamRJv'
@@ -2101,6 +2248,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     timestamp=IsDatetime(),
                 )
             ),
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-4o-2024-08-06', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ToolCallPart(
@@ -2274,6 +2422,46 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                     args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
                     tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
                     tool_kind='output',
+                ),
+            ),
+            ModelResponseEndEvent(
+                origin=ANY,
+                status='complete',
+                response=ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
+                            tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(
+                        details={
+                            'accepted_prediction_tokens': 0,
+                            'audio_tokens': 0,
+                            'reasoning_tokens': 0,
+                            'rejected_prediction_tokens': 0,
+                        },
+                        input_tokens=448,
+                        output_tokens=62,
+                        cost=Decimal('0.00174'),
+                    ),
+                    model_name='gpt-4o-2024-08-06',
+                    model_id='openai:gpt-4o',
+                    timestamp=IsDatetime(),
+                    provider_name='openai',
+                    provider_url='https://api.openai.com/v1/',
+                    canonical_system='openai',
+                    provider_details={
+                        'timestamp': IsDatetime(),
+                        'service_tier': 'default',
+                        'finish_reason': 'tool_calls',
+                    },
+                    provider_response_id='chatcmpl-C2QD4vblfNcSDeoXmULJR4umoKNqY',
+                    finish_reason='tool_call',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
                 ),
             ),
             OutputToolCallEvent(
@@ -2465,6 +2653,7 @@ async def test_temporal_agent_run_stream_events(allow_model_requests: None):
         events = [event async for event in event_stream]
     assert events == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-4o-2024-08-06', provider_name='openai'),
             PartStartEvent(index=0, part=TextPart(content='The')),
             FinalResultEvent(tool_name=None, tool_call_id=None),
             PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=' capital')),
@@ -2475,6 +2664,35 @@ async def test_temporal_agent_run_stream_events(allow_model_requests: None):
             PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=' City')),
             PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='.')),
             PartEndEvent(index=0, part=TextPart(content='The capital of Mexico is Mexico City.')),
+            ModelResponseEndEvent(
+                origin=ANY,
+                status='complete',
+                response=ModelResponse(
+                    parts=[TextPart(content='The capital of Mexico is Mexico City.')],
+                    usage=RequestUsage(
+                        details={
+                            'accepted_prediction_tokens': 0,
+                            'audio_tokens': 0,
+                            'reasoning_tokens': 0,
+                            'rejected_prediction_tokens': 0,
+                        },
+                        input_tokens=14,
+                        output_tokens=8,
+                        cost=Decimal('0.000115'),
+                    ),
+                    model_name='gpt-4o-2024-08-06',
+                    model_id='openai:gpt-4o',
+                    timestamp=IsDatetime(),
+                    provider_name='openai',
+                    provider_url='https://api.openai.com/v1/',
+                    canonical_system='openai',
+                    provider_details={'timestamp': IsDatetime(), 'service_tier': 'default', 'finish_reason': 'stop'},
+                    provider_response_id='chatcmpl-CMidXKdPxbospUp4AUR74aqBOfcdf',
+                    finish_reason='stop',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ),
             AgentRunResultEvent(result=AgentRunResult(output='The capital of Mexico is Mexico City.')),
         ]
     )
@@ -5127,13 +5345,17 @@ async def test_temporal_rejected_streamed_response_is_reported_between_the_attem
     assert all(in_activity for _, in_activity in _durability_handler_events)
     assert [event.event_kind for event, _ in _durability_handler_events] == snapshot(
         [
+            'model_response_start',
             'part_start',
             'final_result',
             'part_end',
+            'model_response_end',
             'model_response_rejected',
+            'model_response_start',
             'part_start',
             'final_result',
             'part_end',
+            'model_response_end',
         ]
     )
     rejected = next(event for event, _ in _durability_handler_events if isinstance(event, ModelResponseRejectedEvent))
