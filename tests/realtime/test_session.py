@@ -13542,9 +13542,11 @@ async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approv
 
 
 # --- the processed history's bookkeeping --------------------------------------------------------------
-# Unit tests: the session reaches these only through timing a recording can't reproduce (a tool's result recorded
-# behind messages already processed, a swap landing while a processor runs, a recorded message taken out). The session
-# tests in `test_capabilities.py` cover the paths a session takes through it on its own.
+# Unit tests: a session reaches each of these orderings only when a processing run, which runs in the background,
+# starts or finishes at a particular point relative to what the session records: a tool's result recorded behind
+# messages a run already processed, a cut or eviction landing while a run is under way, or one landing on a copy that a
+# run before the latest one rebuilt. A session test can't schedule that deterministically. The session tests in
+# `test_capabilities.py` cover the orderings a session can be driven into.
 
 
 def _request(text: str) -> ModelRequest:
@@ -13658,32 +13660,6 @@ def test_processed_history_reruns_when_the_latest_run_rebuilt_what_the_run_befor
     run = history.start_run([seed, cut, second])
     assert run is not None
     assert run.messages == [seed, cut, second]
-
-
-def test_processed_history_reruns_the_session_when_a_message_an_earlier_run_rebuilt_goes() -> None:
-    """A message taken out (an evicted image, a refused input) that an earlier run rebuilt doesn't live on as its copy.
-
-    The processors run over the whole session again, from the processed seed, so the copy and what it holds go.
-    """
-    seed = _request('seed')
-    image = BinaryImage(data=b'image', media_type='image/png')
-    turn = ModelRequest(parts=[UserPromptPart(['look', image])])
-    history = ProcessedHistory([seed])
-    run = history.start_run([seed, turn])
-    assert run is not None
-    history.finish_run(run, [seed, ModelRequest(parts=[UserPromptPart(['LOOK', image])])])
-    reply = _response('reply')
-    run = history.start_run([seed, turn, reply])
-    assert run is not None
-    history.finish_run(run, run.messages)
-
-    assert history.swapped(turn, None) is True
-    run = history.start_run([seed, reply])
-    assert run is not None
-    assert run.messages == [seed, reply]
-    assert history.finish_run(run, run.messages) is False
-    assert history.view([seed, reply]) == [seed, reply]
-    assert history.start_run([seed, reply]) is None
 
 
 def test_processed_history_drops_evicted_audio_from_a_rebuilt_copy() -> None:

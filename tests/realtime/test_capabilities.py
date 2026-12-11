@@ -54,6 +54,7 @@ from pydantic_ai.capabilities.abstract import (
 from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    BinaryImage,
     CapabilityEvent,
     CustomEvent,
     FunctionToolCallEvent,
@@ -1119,6 +1120,39 @@ class _Uncopyable:
     def __deepcopy__(self, memo: dict[int, object]) -> _Uncopyable:
         # The session never copies what a tool returned.
         raise TypeError('cannot copy')  # pragma: no cover
+
+
+async def test_an_image_evicted_from_a_turn_the_processors_rebuilt_goes_from_the_processed_history() -> None:
+    """An image `retain_images_max` evicts goes from the processed history too, even from a copy an earlier run made.
+
+    So the cap still bounds what the session keeps when the processors rebuild the turns that hold images.
+    """
+    first = BinaryImage(data=b'first-frame', media_type='image/png')
+    second = BinaryImage(data=b'second-frame', media_type='image/png')
+
+    def rebuild(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [replace(message, parts=list(message.parts)) for message in messages]
+
+    conn = _Exchanges(_said('One.'), _said('Two.'), _said('Three.'))
+    agent = Agent(capabilities=[ProcessHistory(rebuild)], deps_type=type(None))
+    async with agent.realtime(FakeRealtimeModel(conn)).session(retain_images_max=1) as session:
+        events = aiter(session)
+        await session.send(first, respond=False)
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: _processed(session))
+        # Two more exchanges, so that the run before the latest one rebuilt the image's turn.
+        for release in conn.releases:
+            release.set()
+            await _consume_until(events, _is_turn_complete)
+            await _until(lambda: _processed(session))
+        assert 'first-frame' in str(session.all_messages())
+
+        await session.send(second, respond=False)
+        await _until(lambda: _processed(session) and 'first-frame' not in str(session.all_messages()))
+        assert 'second-frame' in str(session.all_messages())
+
+    assert session.result is not None
+    assert 'first-frame' not in str(session.result.all_messages())
 
 
 async def test_process_history_hands_out_tool_return_values_uncopied() -> None:
