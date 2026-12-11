@@ -413,6 +413,17 @@ class TestSnapshotHistorySource:
         assert history == [prompt, app]
         assert 'PELICAN' in await _search(SnapshotHistorySource(store), 'PELICAN')
 
+    async def test_an_app_authored_truncation_note_stays_out(self) -> None:
+        """Any strategy's note of what it left out is an artifact, an application's included; the turn beside it stays."""
+        store = InMemoryStepStore()
+        prompt, turn = _user('go on'), UserPromptPart('continuing')
+        note = CompactionPart(content='the PELICAN was left out', kind='truncation')
+        await _seed_run(store, 'r1', [prompt, ModelRequest(parts=[note, turn])])
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert [message.parts for message in history] == [prompt.parts, [turn]]
+        assert (await _search(SnapshotHistorySource(store), 'PELICAN')).count('[score:') == 0
+
     async def test_repeated_identical_messages_keep_distinct_positions(self) -> None:
         store = InMemoryStepStore()
         repeated = _user('repeat this exactly')
