@@ -692,7 +692,7 @@ async def test_content_a_tool_queued_is_processed_before_it_reaches_the_model_an
 
 
 async def test_a_capability_without_process_history_leaves_the_history_as_it_is():
-    """A capability that overrides only `before_model_request` changes neither the sent nor the stored history."""
+    """A capability that overrides only `before_model_request` writes nothing back: its note reaches the model but stays out of the stored history."""
     log: list[str] = []
     seen: list[list[ModelMessage]] = []
     capability = WrapperCapability(OnlyBefore('one', log))
