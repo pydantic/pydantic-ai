@@ -508,6 +508,14 @@ The `type` is one of `model_changed`, `system_changed`, `tools_changed`, `messag
 
 Diagnostics are free and don't affect caching, but they're off by default: Anthropic keeps a short-lived fingerprint of each request that asks for them (hashes and token counts, not prompt content), and rejects them for HIPAA-enabled organizations. They're only available on the Claude API, so the setting is ignored on Bedrock, Vertex AI and Microsoft Foundry.
 
+### Deferred tools and the cache prefix {#deferred-tools-and-the-cache-prefix}
+
+Some Anthropic models (the Claude 5.5 family and Opus 4.8, for example) add a one-time deferred-tools preamble to the prompt on the request where a conversation's first deferred tool is declared. That request misses the whole cached prefix, because the preamble sits ahead of the messages. To keep a capability load or a tool added mid-run from being that request, every request of a run that has a deferred capability with tools (a toolset or an MCP server, whose tools may be added later) declares one placeholder deferred tool, `pydantic_ai_deferred_tools`, so the preamble is in the prefix from the first request and the real deferred tools that appear later are read from cache. Measured on Claude Sonnet 5.5 and Opus 4.8, a request that declares deferred tools after the placeholder reads the full prefix from cache, where without it that request misses the whole prefix.
+
+The placeholder is sent only when the model takes standalone `defer_loading`, the run has no native tool search tool (its corpus already declares deferred tools), and the request has a tool that isn't deferred, which `load_capability` always is in these runs. It exists only on the wire: it is not in message history, the tools a run exposes or the tools other providers receive, and the model can't call it or see its name. Token counts include it. The name is reserved, like `load_capability`: a tool with that name raises a `UserError`.
+
+It costs about 93 cached tokens on the newer Claude models, written once and read on every request after, and nothing on older models such as Sonnet 4.6 and Haiku 4.5, which add no preamble. A conversation that never loads anything pays only that. A run without a deferred capability, or whose deferred capabilities only load instructions or settings, declares no placeholder.
+
 ### Cache Point Limits
 
 Anthropic enforces a maximum of 4 cache points per request. Pydantic AI automatically manages this limit to ensure your requests always comply without errors.

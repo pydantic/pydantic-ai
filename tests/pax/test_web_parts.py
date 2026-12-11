@@ -357,6 +357,49 @@ def test_a_reloaded_edit_without_a_diff() -> None:
     assert [item.diffs for item in history_items(messages)] == [[], [], [], [], []]
 
 
+def test_reloaded_shell_exit_code_reads_metadata_only() -> None:
+    """`history_items` reads integer `exit_code` from `ToolReturnPart.metadata` and ignores text or malformed values."""
+    cases: dict[str, tuple[str, object, int | None]] = {
+        'failed': ('out\n{"pid": 1, "exit_code": 3}', {'exit_code': 3}, 3),
+        'ok': ('out\n{"pid": 1, "exit_code": 0}', {'exit_code': 0}, 0),
+        'running': ('out\n{"pid": 1, "exit_code": null}', {'exit_code': None}, None),
+        'user-shell': ('Status: completed\n{"exit_code": 2}', None, None),
+        'bool-true': ('out', {'exit_code': True}, None),
+        'bool-false': ('out', {'exit_code': False}, None),
+        'str-code': ('out', {'exit_code': '3'}, None),
+        'float-code': ('out', {'exit_code': 3.5}, None),
+        'empty-meta': ('out', {}, None),
+        'non-mapping': ('out', 'exit_code=3', None),
+        'list-meta': ('out', ['exit_code', 3], None),
+    }
+    messages = [
+        ModelResponse(parts=[ToolCallPart('shell', {'command': key}, tool_call_id=key) for key in cases]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('shell', content, tool_call_id=key, metadata=metadata)
+                for key, (content, metadata, _) in cases.items()
+            ]
+        ),
+    ]
+    assert [(item.id, item.exit_code) for item in history_items(messages)] == [
+        (key, expected) for key, (_, _, expected) in cases.items()
+    ]
+
+
+def test_live_and_reloaded_non_shell_tool_exit_code_metadata_match() -> None:
+    """Any tool returning integer `exit_code` metadata gets the same `Item.exit_code` live and on reload."""
+    call = ToolCallPart('run_tests', {}, tool_call_id='t1')
+    result = ToolReturnPart('run_tests', '1 failed', tool_call_id='t1', metadata={'exit_code': 2})
+    translator = EventTranslator()
+    log = ItemLog()
+    for event in (FunctionToolCallEvent(part=call), FunctionToolResultEvent(part=result)):
+        for message in translator.translate(event):
+            log.apply(message)
+    [live_item] = log.items.values()
+    [reloaded_item] = history_items([ModelResponse(parts=[call]), ModelRequest(parts=[result])])
+    assert live_item.exit_code == reloaded_item.exit_code == 2
+
+
 def test_history_entries_follow_each_turn_with_its_usage_as_usage_reports_it() -> None:
     """A reloaded transcript shows each saved turn's usage line, as the turn's end showed it live."""
     messages = [
