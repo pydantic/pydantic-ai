@@ -309,6 +309,88 @@ class TestRelevanceCompaction:
 
         assert observed_settings == [ModelSettings(extra_headers={'x-tenant': 'acme'}), run_settings]
 
+    async def test_durable_summarizer_omits_extra_headers_from_recorded_operation_input(self) -> None:
+        """Run-level `extra_headers` must not be recorded in the durable `summarize` operation input."""
+        secret = 'Bearer sk-test-secret-17125'
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=SummarizingCompaction(),
+            target_tokens=1_500,
+            keep_tokens=10,
+        )
+        agent = Agent(
+            FunctionModel(respond),
+            name='relevance_summary_no_secret_input',
+            deps_type=type(None),
+            capabilities=[CompactionThreshold(tokens=1), compaction, SerializedContextDurability(isolated=True)],
+        )
+        run_settings = ModelSettings(extra_headers={'Authorization': secret}, tool_choice='none', temperature=1.0)
+
+        await agent.run(
+            'next please',
+            message_history=_history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')[:-1],
+            model_settings=run_settings,
+        )
+
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        summarize_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.summarize')]
+        assert summarize_inputs
+        assert all(
+            secret not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in summarize_inputs
+        )
+        assert observed_settings[0] is not None
+        assert observed_settings[0].get('tool_choice') == 'none'
+
+    async def test_durable_summarizer_delivers_extra_headers_live_in_process_without_recording(self) -> None:
+        """In-process durable relevance summaries inherit `extra_headers` live without recording them."""
+        secret = 'Bearer sk-test-secret-17125'
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=SummarizingCompaction(),
+            target_tokens=1_500,
+            keep_tokens=10,
+        )
+        agent = Agent(
+            FunctionModel(respond),
+            name='relevance_summary_live_headers',
+            deps_type=type(None),
+            capabilities=[CompactionThreshold(tokens=1), compaction, SerializedContextDurability(isolated=False)],
+        )
+        run_settings = ModelSettings(extra_headers={'Authorization': secret}, tool_choice='none', temperature=1.0)
+
+        await agent.run(
+            'next please',
+            message_history=_history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')[:-1],
+            model_settings=run_settings,
+        )
+
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        summarize_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.summarize')]
+        assert summarize_inputs
+        assert all(
+            secret not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in summarize_inputs
+        )
+        assert observed_settings == [
+            ModelSettings(extra_headers={'Authorization': secret}, tool_choice='none'),
+            run_settings,
+        ]
+
     async def test_summary_input_is_bounded(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(

@@ -41,7 +41,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
+from pydantic_ai_harness._inherited_settings import durable_inherited_run_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
@@ -638,11 +638,18 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         if previous is None and (earlier := _summary_parts(head)):
             # Without an anchor the earlier summary is summarized again, as `SummarizingCompaction` does.
             summarized = [ModelRequest(parts=earlier), *summarized]
-        inherited_settings = inherit_run_model_settings(ctx.model_settings) if summarizer.model is None else None
         try:
-            written = await self._summarize(
-                ctx, summarized, previous, inherited_settings=inherited_settings, focus=focus, judge_usage=judge_usage
-            )
+            with durable_inherited_run_settings(
+                ctx.model_settings if summarizer.model is None else None
+            ) as inherited_settings:
+                written = await self._summarize(
+                    ctx,
+                    summarized,
+                    previous,
+                    inherited_settings=inherited_settings,
+                    focus=focus,
+                    judge_usage=judge_usage,
+                )
         except BaseException:
             if judge_usage is not None:
                 # A failed summary leaves no `CompactionResult` to carry what judging cost.
