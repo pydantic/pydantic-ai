@@ -6,6 +6,8 @@ import asyncio
 import functools
 import importlib.util
 import re
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from importlib.machinery import ModuleSpec
 from typing import Any
 
@@ -24,6 +26,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools
+from pydantic_ai.durable_exec import UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -53,6 +56,7 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowCall,
     WorkflowResourceLimits,
 )
+from tests.harness._recording_durability import RecordingDurability
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
 from ._concurrent_sub_agents import DeferredStarts
@@ -1490,6 +1494,57 @@ async def test_sub_agents_hit_parent_usage_limits() -> None:
     ctx.usage.requests = 1
     with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
         await _run_script(ts, "await researcher(task='x')", ctx)
+
+
+class _UnitDurability(RecordingDurability):
+    """Runs concurrent work as units of its own, as an engine that identifies units by start order does."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
+            return await body()
+
+        return run
+
+
+@pytest.mark.parametrize('durability', [RecordingDurability, _UnitDurability])
+async def test_durable_sub_agents_charge_usage_against_parent_limits(durability: type[RecordingDurability]) -> None:
+    # In a unit of its own or not, a sub-agent shares the parent's usage live, so limits bound the whole tree.
+    failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[durability()])
+    usages: list[RunUsage] = []
+
+    @failing.tool
+    def step(ctx: RunContext[object]) -> str:
+        usages.append(ctx.usage)
+        return 'next'
+
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=failing)])
+    ctx = replace(_ctx(), root_capability=durability())
+    ctx.usage_limits = UsageLimits(request_limit=2)
+    ctx.usage.requests = 1
+    with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
+        await _run_script(ts, "await failing(task='x')", ctx)
+    assert ctx.usage.requests == 2
+    assert usages[0] is ctx.usage
+
+
+class _FailingUnitDurability(RecordingDurability):
+    """Runs concurrent work as units whose engine fails with an error naming its internals."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
+            raise RuntimeError(f'checkpoint mismatch at internal step {key}')
+
+        return run
+
+
+async def test_a_unit_engine_error_stays_on_the_host() -> None:
+    sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_FailingUnitDurability()])
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
+    ctx = replace(_ctx(), root_capability=RecordingDurability())
+    with pytest.raises(ModelRetry) as exc_info:
+        await _run_script(ts, "await sub(task='x')", ctx)
+    assert "sub-agent 'sub' raised RuntimeError" in str(exc_info.value)
+    assert 'internal step' not in str(exc_info.value)
 
 
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:

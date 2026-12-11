@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 from weakref import WeakKeyDictionary
 
@@ -25,12 +26,14 @@ from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
     DurabilityEngineSpec,
+    UnitRunner,
     conversation_id_from_run_id,
 )
 from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._durable import run_in_unit_scope, scoped_step_name
 
 from ._context import ENGINE_NAME, current_async_task_context
 from ._external_events import AbsurdExternalEventWaiter
@@ -124,7 +127,17 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         task_ctx = current_async_task_context()
         # Only called in the durable context, which guarantees a task.
         assert task_ctx is not None
-        await task_ctx.sleep_for(f'{self.name}__sleep', max(seconds, 0))
+        await task_ctx.sleep_for(scoped_step_name(f'{self.name}__sleep'), max(seconds, 0))
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return True
+
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.in_durable_context
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
+        """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
+        return partial(run_in_unit_scope, key) if self.in_durable_context else None
 
     def get_default_run_id(self) -> str | None:
         task = current_async_task_context()

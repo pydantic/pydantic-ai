@@ -3483,6 +3483,7 @@ def test_capture_records_durable_names_workflows_and_cache_keys(
             ('test_capture_durable.py::test_durable_names', 'dbos.DBOS.step', 'dbos_agent__model.request_stream', {}),
             ('test_capture_durable.py::test_durable_names', 'dbos.DBOS.workflow', 'dbos_agent.run', {}),
             ('test_capture_durable.py::test_durable_names', 'dbos.DBOS.workflow', 'dbos_agent.run_sync', {}),
+            ('test_capture_durable.py::test_durable_names', 'dbos.DBOS.workflow', 'dbos_agent__concurrent_unit', {}),
             ('test_capture_durable.py::test_durable_names', 'prefect.task', 'call_tool_task', {}),
             ('test_capture_durable.py::test_durable_names', 'prefect.task', 'cancel_suspended_response_task', {}),
             ('test_capture_durable.py::test_durable_names', 'prefect.task', 'request_stream_task', {}),
@@ -3646,7 +3647,7 @@ To resolve this, you can:
     assert compare(tmp_path, head) == 1
     assert capsys.readouterr().out == snapshot("""\
 nodes: base 5, head 3
-records: base 35, head 21
+records: base 36, head 21
 stream events: head 0
 requests: head 0
 ui records: head 0

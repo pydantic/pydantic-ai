@@ -6,8 +6,10 @@ import gc
 import uuid
 import weakref
 from collections.abc import Generator
+from dataclasses import replace
 from pathlib import Path
 
+import anyio
 import pytest
 
 try:
@@ -34,6 +36,7 @@ from pydantic_ai_harness.guardrails import (
     ToolResultInfo,
 )
 from pydantic_ai_harness.guardrails._exceptions import InputBlocked, ToolBlocked
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 
 pytestmark = pytest.mark.anyio
@@ -165,6 +168,53 @@ async def test_dbos_replays_the_recorded_verdicts(dbos: DBOS) -> None:
     assert await handle.get_result(polling_interval_sec=0.01) == 'value of a (screened)!'
 
     assert _calls == ['input', 'args', 'result', 'output'], 'the replay called the guards again'
+
+
+_parallel_guards: list[str] = []
+
+
+async def _allow(prompt: str) -> GuardrailResult:
+    _parallel_guards.append('allow')
+    return GuardrailResult.allow()
+
+
+async def _refuse(prompt: str) -> GuardrailResult:
+    _parallel_guards.append('refuse')
+    return GuardrailResult.block('not this one')
+
+
+_parallel_guards_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond),
+    name='parallel_input_guards',
+    deps_type=type(None),
+    capabilities=[
+        InputGuardrail(guard=_allow, parallel=True, id='first'),
+        InputGuardrail(guard=_refuse, parallel=True, id='second'),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow(name='parallel_input_guards')
+async def _parallel_guards_workflow() -> str:
+    return (await _parallel_guards_agent.run('go')).output
+
+
+async def test_dbos_parallel_input_guards_each_run_in_a_unit_of_their_own(dbos: DBOS) -> None:
+    """Each parallel guard runs in a workflow of its own, so the second one's block isn't lost to the first one's."""
+    _parallel_guards.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await _parallel_guards_workflow() == 'not this one'
+    assert sorted(_parallel_guards) == ['allow', 'refuse']
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    assert len(units) == 2
+
+    # Recovery replays each guard's recorded verdict without calling it again.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'not this one'
+    assert sorted(_parallel_guards) == ['allow', 'refuse']
 
 
 @pytest.mark.parametrize(
@@ -308,3 +358,43 @@ async def test_a_carried_guard_error_does_not_outlive_its_run() -> None:
     gc.collect()
 
     assert error_ref is not None and error_ref() is None
+
+
+class _StartOrderDurability(RecordingDurability):
+    """Identifies units by start order and can't scope them, as AWS Lambda."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
+
+
+@pytest.mark.parametrize('durability', [RecordingDurability, _StartOrderDurability])
+async def test_a_parallel_input_guard_runs_first_where_units_cant_be_scoped(
+    durability: type[RecordingDurability],
+) -> None:
+    """Without units, a start-order engine runs the guard before the model request instead of racing them."""
+    order: list[str] = []
+    model_started = anyio.Event()
+
+    async def guard(prompt: str) -> GuardrailResult:
+        order.append('guard started')
+        if durability is RecordingDurability:
+            # Racing, the guard waits until the model request has started.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await model_started.wait()
+        order.append('guard finished')
+        return GuardrailResult.allow()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        order.append('model')
+        model_started.set()
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='guarded',
+        capabilities=[InputGuardrail(guard=guard, parallel=True, id='guard'), durability()],
+    )
+    assert (await agent.run('go')).output == 'done'
+    if durability is _StartOrderDurability:
+        assert order == ['guard started', 'guard finished', 'model']
+    else:
+        assert order == ['guard started', 'model', 'guard finished']

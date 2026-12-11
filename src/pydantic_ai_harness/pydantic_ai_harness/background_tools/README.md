@@ -250,14 +250,14 @@ and lose its result. So inside an Absurd or pgtask task with
 tools and one would run in the background: usually before its first model request, or later if a
 background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
 
-With DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so
+With DBOS, `ctx.in_flight` is unavailable until [#16537](https://github.com/pydantic/pydantic-ai/issues/16537), so
 background tools run in the foreground there, with one `UserWarning` per run and no background instructions for the
-model. Put durable work in an explicit DBOS step and call that step from the tool. A DBOS workflow that started on
+model. Put durable work in an explicit DBOS step and call that step from the tool. With a workspace attached, such a
+call runs alongside the response's other tool calls, each in a [workflow of its own](https://ai.pydantic.dev/durable_execution/dbos/#parallel-tool-execution), so recovery
+replays its steps. A DBOS workflow that started on
 `pydantic-ai-harness` 0.80 or earlier, which ran such tools in the background, records its steps in a different
 order, so let it finish on workers still running 0.80 or earlier, for example by deploying the newer version under a
-new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls. DBOS also runs tools
-sequentially when a workspace is attached and no toolset runs in a child workflow, and with child-workflow
-toolsets it marks every other tool `sequential`, which runs those tools in the foreground without the warning.
+new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls.
 
 A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
 recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,

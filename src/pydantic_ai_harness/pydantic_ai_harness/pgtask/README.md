@@ -246,9 +246,15 @@ one model response at the same time, pass `parallel_execution_mode='parallel_ord
 events are sent in the order the model asked for the calls, once all of them finish. Plain
 `'parallel'` isn't supported, because the step numbers have to come out the same after a crash.
 
-Keep the default if another capability's `before_tool_execute` or `wrap_tool_execute` hook waits on
-something before the tool runs. With tools running at the same time, that wait can change which
-call of a tool gets which number, so after a crash a call could get another call's saved result.
+Each call then names its steps after its own unit (`<step>.unit-<hash>`), so
+concurrent calls' steps are numbered apart and replay to their own checkpoints whatever order they
+start in. Changing which tool calls run concurrently changes their step names, so let in-flight tasks
+finish before deploying such a change. Output tools and `durable=False` tools aren't scoped that way,
+so in a task they run one at a time, as do the calls a tool makes itself, such as `CodeMode`'s.
+Only the steps Pydantic AI manages inside the tool call are scoped to it: a step made with the engine's
+SDK directly needs a call-specific name. Stay sequential if another capability's
+`wrap_tool_execute` awaits and records a durable step before it calls `handler`: that step is named
+as usual, so concurrent calls can reach it in a different order on replay.
 
 ## Code Mode
 

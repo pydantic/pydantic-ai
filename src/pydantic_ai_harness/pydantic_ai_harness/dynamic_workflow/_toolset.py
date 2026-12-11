@@ -397,19 +397,47 @@ class _LambdaBranches:
                     branch.future.set_result(result)
 
 
-def _runs_under_dbos(agent: AbstractAgent[Any, object]) -> bool:
-    """Whether the agent runs under `DBOSDurability` in a workflow.
-
-    DBOS numbers steps in the order they start, so the steps of concurrent sub-agents would
-    interleave by timing, and recovery could replay one sub-agent's results into another call.
-    """
+def _unit_durability(
+    ctx: RunContext[Any], agent: AbstractAgent[Any, object]
+) -> tuple[BaseDurabilityCapability[Any], BaseDurabilityCapability[Any] | None] | None:
+    """The durability a sub-agent runs on durably, and the one of the parent run that names its units, if it does."""
     durability = BaseDurabilityCapability.from_agent(agent)
-    # Only an agent with `DBOSDurability` attached has imported it, so other engines import nothing.
-    if durability is None or 'pydantic_ai.durable_exec.dbos' not in sys.modules:
-        return False
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    if durability is None or not durability.in_durable_context:
+        return None
+    parent = BaseDurabilityCapability.from_run_context(ctx)
+    return durability, parent if parent is not None and parent.in_durable_context else None
 
-    return isinstance(durability, DBOSDurability) and durability.in_durable_context
+
+class _SubAgentError(RuntimeError):
+    """A sub-agent's error whose message is safe for the model; the script sees a `RuntimeError`."""
+
+
+def _model_safe_error(
+    agent_name: str, exc: Exception, output_type: type[JsonSchemaValue] | None = None
+) -> RuntimeError:
+    """An error for the script naming the failing sub-agent and the error's type, without host internals.
+
+    File paths, deps and agent reprs and engine diagnostics stay on the host, unless the message is safe for the model.
+    """
+    message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
+    if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
+        message = f'{message}: {exc}'
+    elif output_type is not None and isinstance(exc, UserError) and str(exc) == _OUTPUT_VALIDATOR_CONFLICT:
+        message = f'{message}; it has output validators and cannot take output_schema, so call it without one'
+    return _SubAgentError(message)
+
+
+async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
+    """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results.
+
+    So it is when the parent run isn't durable too: its run ID, which names the units, changes on recovery.
+    """
+    if (found := _unit_durability(ctx, agent)) is None:
+        return False
+    durability, parent = found
+    if not durability.identifies_units_by_start_order:
+        return False
+    return parent is None or not await durability.can_scope_concurrent_units(ctx)
 
 
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
@@ -1115,7 +1143,26 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        return await run()
+        parent = BaseDurabilityCapability.from_run_context(ctx)
+        if parent is None or not parent.in_durable_context:
+            return await run()
+        # A delegate without durability of its own still runs in the parent's container, where tools it calls may
+        # record steps, so it gets a unit of the parent's.
+        found = _unit_durability(ctx, agent)
+        engine = found[0] if found is not None else parent
+        # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
+        # their results; the delegate's name keeps different delegates' units apart. A unit shares the parent's live
+        # usage, so limits see every sibling's spending, as without one.
+        key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
+        try:
+            runner = await engine.dispatch_concurrent_unit(ctx, key)
+            return await (runner(run) if runner is not None else run())
+        except Exception as exc:
+            # The sub-agent's own error, as `_run_sub_agent` raised it, even unpickled from the unit's result, is safe
+            # for the model; the engine's own, such as a checkpoint mismatch naming internal steps, stays on the host.
+            if isinstance(exc, _SubAgentError):
+                raise
+            raise _model_safe_error(agent_name, exc) from exc
 
     async def _run_sub_agent(
         self,
@@ -1157,15 +1204,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             # The script can't check on a request the sub-agent left pending, so it's cancelled.
             await cancel_pending_output(result.output, serving_model)
         except Exception as exc:
-            # Don't leak host internals (file paths, deps/agent reprs) to the model;
-            # surface the failing agent and error type by default.
-            message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
-            if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
-                message = f'{message}: {exc}'
-            elif output_type is not None and isinstance(exc, UserError) and str(exc) == _OUTPUT_VALIDATOR_CONFLICT:
-                message = f'{message}; it has output validators and cannot take output_schema, so call it without one'
-            raise RuntimeError(message) from exc
-        raise RuntimeError(
+            raise _model_safe_error(agent_name, exc, output_type) from exc
+        raise _SubAgentError(
             f'sub-agent {agent_name!r} {reason}; a workflow script cannot resume it, '
             'so do the task another way, or without this sub-agent'
         )
@@ -1246,7 +1286,11 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         in_temporal = in_temporal_workflow()
         bridge = _lambda_bridge()
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
-        sequential = any(_runs_under_dbos(w.agent) for w in self._by_name.values())
+        # Without Lambda's branches, concurrent sub-agents on an engine that can't scope their units, such as a DBOS
+        # workflow recorded before units, run one at a time, as they did when it was recorded.
+        sequential = branches is None and any(
+            [await _cannot_run_concurrently(ctx, w.agent) for w in self._by_name.values()]
+        )
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
         configured = _resolve_resource_limits(self.resource_limits)
         limits = replay_safe_limits(configured, replayed=in_temporal)

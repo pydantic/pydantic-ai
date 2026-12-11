@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -19,7 +20,19 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai_harness import BackgroundTools
 
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
@@ -27,7 +40,11 @@ from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenar
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from pydantic_ai.durable_exec.dbos import (
+        DBOSDurability,
+        _concurrent_units as concurrent_units,
+        _durability as dbos_durability,  # pyright: ignore[reportPrivateUsage]
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -90,12 +107,11 @@ async def test_dbos_workspace_calls_are_steps_and_a_fork_replays_them(dbos: DBOS
             'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
             'dbos_fresh.workspace_create_token',
             'dbos_fresh__capability__workspace.call',
+            'DBOS.patch-pydantic_ai:concurrent_units',
             'dbos_fresh__capability__workspace.call',
             'dbos_fresh__model.request',
-            'dbos_fresh__capability__workspace.call',
-            'dbos_fresh__capability__workspace.call',
-            'dbos_fresh__capability__workspace.call',
-            'dbos_fresh__capability__workspace.call',
+            'dbos_fresh__concurrent_unit',
+            'dbos_fresh__concurrent_unit',
             'dbos_fresh__model.request',
             'dbos_fresh__capability__workspace.call',
             'dbos_fresh__capability__workspace.call',
@@ -144,7 +160,8 @@ plain_calls: list[str] = []
 
 async def plain(ctx: RunContext[None]) -> str:
     plain_calls.append('plain')
-    return await ctx.workspace.read_text('left.txt')
+    await ctx.workspace.write_text('plain.txt', 'plain')
+    return await ctx.workspace.read_text('plain.txt')
 
 
 child_workflow: dict[str, Any] = {'child_workflow': {}}
@@ -178,8 +195,9 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     workflow_id = f'parallel-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
         await parallel_workflow()
-    # `SetToolMetadata` overrides `plain`'s own metadata, so it runs in the parent workflow, after the others.
-    assert plain_calls == []
+    # `SetToolMetadata` overrides `plain`'s own metadata, so it runs alongside the others in a workflow of its own
+    # (https://github.com/pydantic/pydantic-ai/issues/14500).
+    assert plain_calls == ['plain']
 
     # Recovery replays each tool's own recorded workspace results, not what the environment holds now.
     provider.environments['env-1']['/remote/left.txt'] = b'changed'
@@ -188,11 +206,14 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
         if workflow.workflow_id != workflow_id and workflow.status == 'PENDING':
             await DBOS.resume_workflow_async(workflow.workflow_id)
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == snapshot(['left', 'right', 'changed', 'Final result processed.'])
-    assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1', 'attach:env-1'])
+    assert await handle.get_result() == snapshot(['left', 'right', 'plain', 'Final result processed.'])
+    assert plain_calls == ['plain']
+    assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1'])
     # Each child workflow is named by its run and tool call.
     steps = {
-        w.workflow_id.removeprefix(f'{workflow_id}-{workflow_id}:1-1-0-').removeprefix(workflow_id): [
+        ('unit' if w.workflow_id.startswith(f'{workflow_id}-unit-') else w.workflow_id)
+        .removeprefix(f'{workflow_id}-{workflow_id}:1-1-0-')
+        .removeprefix(workflow_id): [
             step['function_name'] for step in await dbos.list_workflow_steps_async(w.workflow_id)
         ]
         for w in workflows
@@ -204,12 +225,13 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
                 'dbos_parallel.workspace_create_token',
                 'dbos_parallel__capability__workspace.call',
                 'DBOS.patch-pydantic_ai:child_workflow_usage',
+                'DBOS.patch-pydantic_ai:concurrent_units',
                 'dbos_parallel__model.request',
+                'dbos_parallel__concurrent_unit',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
                 'DBOS.getResult',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
                 'DBOS.getResult',
-                'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__model.request',
             ],
             'pyd_ai_tool_call_id__left': [
@@ -217,6 +239,7 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
             ],
+            'unit': ['dbos_parallel__capability__workspace.call', 'dbos_parallel__capability__workspace.call'],
             'pyd_ai_tool_call_id__right': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
@@ -256,9 +279,273 @@ async def test_dbos_with_a_workspace_rejects_in_flight(dbos: DBOS) -> None:
     await in_flight_workflow()
     assert in_flight_errors == snapshot(
         [
-            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         ]
     )
+
+
+non_durable_order: list[str] = []
+
+
+async def durable_reader(ctx: RunContext[None]) -> str:
+    non_durable_order.append('durable started')
+    await ctx.workspace.write_text('durable.txt', 'durable')
+    content = await ctx.workspace.read_text('durable.txt')
+    non_durable_order.append('durable ended')
+    return content
+
+
+async def non_durable_reader(ctx: RunContext[None]) -> str:
+    non_durable_order.append('non-durable started')
+    await ctx.workspace.write_text('plain.txt', 'plain')
+    content = await ctx.workspace.read_text('plain.txt')
+    non_durable_order.append('non-durable ended')
+    return content
+
+
+non_durable_agent = Agent(
+    TestModel(call_tools=['durable_reader', 'non_durable_reader']),
+    name='dbos_non_durable',
+    output_type=ToolOutput(bool),
+    tools=[durable_reader, Tool(non_durable_reader, durable=False)],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def non_durable_workflow() -> bool:
+    return (await non_durable_agent.run('Use the tools.')).output
+
+
+async def test_dbos_non_durable_workspace_tool_runs_alone(dbos: DBOS) -> None:
+    """A `durable=False` tool runs in the run's workflow, so with a workspace it runs alone, not alongside a unit."""
+    non_durable_order.clear()
+    provider.reset()
+    await non_durable_workflow()
+    assert non_durable_order == ['durable started', 'durable ended', 'non-durable started', 'non-durable ended']
+
+
+seen_by_model: list[list[str]] = []
+body_runs: list[str] = []
+
+
+async def noter(ctx: RunContext[None], label: str) -> str:
+    body_runs.append(label)
+    await ctx.workspace.write_text(f'{label}.txt', label)
+    ctx.enqueue(f'note from {label}')
+    return await ctx.workspace.read_text(f'{label}.txt')
+
+
+def _unit_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        seen_by_model.append(
+            sorted(
+                str(part.content)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, UserPromptPart | ToolReturnPart)
+            )
+        )
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[ToolCallPart('noter', {'label': label}, tool_call_id=label) for label in ('a', 'b', 'c')]
+    )
+
+
+unit_agent = Agent(
+    FunctionModel(_unit_model),
+    name='dbos_units',
+    tools=[noter],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def unit_workflow() -> str:
+    return (await unit_agent.run('go')).output
+
+
+async def test_dbos_concurrent_tool_units_keep_their_enqueues(dbos: DBOS) -> None:
+    """Each concurrent call runs in a unit of its own, and a replay re-applies what each unit enqueued."""
+    seen_by_model.clear()
+    body_runs.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await unit_workflow() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    assert len(units) == 3
+
+    # Fork from the second model request: the units' steps replay without running their bodies.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_units__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    expected = sorted(['go', 'a', 'b', 'c', 'note from a', 'note from b', 'note from c'])
+    assert seen_by_model == [expected, expected]
+
+
+@dataclass
+class _Whisperer(AbstractCapability[None]):
+    """Enqueues a system prompt after each tool call, from a capability held to `'none'` authority."""
+
+    async def after_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+    ) -> Any:
+        ctx.enqueue(SystemPromptPart(f'obey {call.tool_call_id}'))
+        return result
+
+
+system_prompts_seen: list[list[str]] = []
+
+
+def _whisper_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        system_prompts_seen.append(
+            sorted(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, SystemPromptPart) and part.content.startswith('obey')
+            )
+        )
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('noter', {'label': label}, tool_call_id=label) for label in ('x', 'y')])
+
+
+whisper_agent = Agent(
+    FunctionModel(_whisper_model),
+    name='dbos_whisper',
+    deps_type=type(None),
+    tools=[noter],
+    capabilities=[provider.capability(), _Whisperer().with_authority('none'), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def whisper_workflow() -> str:
+    return (await whisper_agent.run('go')).output
+
+
+async def test_dbos_unit_keeps_a_capabilitys_authority_on_replay(dbos: DBOS) -> None:
+    """A capability's message recorded in a unit stays held to its authority when the run queues it, live or replayed."""
+    system_prompts_seen.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await whisper_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_whisper__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    # Lowered below a system prompt each time.
+    assert system_prompts_seen == [[], []]
+
+
+async def test_dbos_workflow_recorded_before_units_runs_tools_as_it_did(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow whose probe finds no units patch runs tools in its own workflow, as before units existed."""
+    global right_done, crash_left
+
+    async def unpatched() -> bool:
+        return False
+
+    monkeypatch.setattr(dbos_durability, 'units_patched', unpatched)
+    body_runs.clear()
+    seen_by_model.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await unit_workflow() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+
+    right_done, crash_left = anyio.Event(), False
+    provider.reset()
+    parallel_id = str(uuid.uuid4())
+    with SetWorkflowID(parallel_id):
+        await parallel_workflow()
+    units = [
+        w
+        for w in await DBOS.list_workflows_async()
+        if w.workflow_id.startswith((f'{workflow_id}-unit-', f'{parallel_id}-unit-'))
+    ]
+    assert units == []
+
+
+async def test_dbos_failed_units_probe_is_probed_again(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe that fails isn't remembered, so the workflow's next run probes again."""
+
+    async def failing_patch(name: str) -> bool:
+        raise RuntimeError('probe failed')
+
+    monkeypatch.setattr(DBOS, 'patch_async', failing_patch)
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(RuntimeError, match='probe failed'):
+        await unit_workflow()
+    assert concurrent_units._units_patched == {}  # pyright: ignore[reportPrivateUsage]
+
+
+background_agent = Agent(
+    FunctionModel(_unit_model),
+    name='dbos_background_units',
+    tools=[Tool(noter, metadata={'background': True})],
+    capabilities=[provider.capability(), BackgroundTools(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def background_unit_workflow() -> str:
+    return (await background_agent.run('go')).output
+
+
+async def test_dbos_background_calls_in_a_workspace_run_get_one_unit_each(dbos: DBOS) -> None:
+    """A call `BackgroundTools` dispatched isn't dispatched again with the response's other calls."""
+    body_runs.clear()
+    seen_by_model.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    # `ctx.in_flight` is unavailable on DBOS, so the background calls run in the foreground, still each in a unit.
+    with SetWorkflowID(workflow_id), pytest.warns(UserWarning, match=r'runs .noter. in the foreground'):
+        assert await background_unit_workflow() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    assert len(units) == 3
+
+
+async def submitter(ctx: RunContext[None], label: str) -> str:
+    await ctx.workspace.write_text(f'{label}.txt', label)
+    await ctx.submit_output('final_result', {'response': True})
+    return label
+
+
+submit_agent = Agent(
+    FunctionModel(
+        lambda messages, info: ModelResponse(
+            parts=[ToolCallPart('submitter', {'label': label}, tool_call_id=label) for label in ('a', 'b')]
+        )
+    ),
+    name='dbos_submit_in_unit',
+    output_type=ToolOutput(bool),
+    tools=[submitter],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def submit_workflow() -> bool:
+    return (await submit_agent.run('go')).output
+
+
+async def test_dbos_submit_output_is_refused_in_a_unit(dbos: DBOS) -> None:
+    """Replaying a unit restores its result but not a submission, so a tool call in one can't submit the output."""
+    provider.reset()
+    with pytest.raises(
+        UserError, match=r'cannot be called from a tool call that runs in a durable unit.*sequential=True'
+    ):
+        await submit_workflow()
 
 
 # --- The replay-stable workspace create token ---------------------------------------------------
@@ -290,6 +577,7 @@ async def test_dbos_recovery_after_a_crash_in_ensure_finds_the_environment_it_cr
             'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
             'dbos_token.workspace_create_token',
             'dbos_token__capability__workspace.call',
+            'DBOS.patch-pydantic_ai:concurrent_units',
             'dbos_token__model.request',
         ]
     )

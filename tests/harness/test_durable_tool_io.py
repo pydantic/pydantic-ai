@@ -25,6 +25,7 @@ import uuid
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from pydantic_ai_harness.planning import (
 )
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._recording_durability import RecordingDurability
 
 from ..append_only import skip_unless_installed
 from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
@@ -196,7 +198,8 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     assert calls is not None
     breaks = [] if recovered == first_run else [f'recovery made a request again: {first_run} became {recovered}']
     breaks += journal_breaks(
-        steps,
+        # A patch marker is what a workflow recorded before the patch skips, not a name it replays by.
+        [step for step in steps if not step.startswith('DBOS.patch-')],
         prefix=f'{_AGENTS[name].name}__',
         model_requests=('model.request_stream',) if calls.durable_steps.streams else ('model.request',),
         calls=len(calls.made),
@@ -485,3 +488,44 @@ def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) ->
         deps_type=type(None),
         capabilities=[*capabilities, prefect],
     )
+
+
+class _IsolatingDurability(RecordingDurability):
+    """Gives concurrent tool calls units of their own, as an engine that identifies units by start order does."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
+
+    def isolates_tool_calls(self, ctx: RunContext[Any]) -> bool:
+        return self.in_durable_context
+
+
+def _calling(*names: str) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart(name, {}, tool_call_id=name) for name in names])
+
+    return FunctionModel(respond)
+
+
+async def test_nested_calls_run_one_at_a_time_but_not_another_run_s_calls() -> None:
+    """Where a run isolates tool calls, the calls its tools make run one at a time; another run's calls don't."""
+    modes: dict[str, str] = {}
+    inner: Agent[object, str] = Agent(_calling('inner_tool'), name='inner')
+
+    @inner.tool
+    async def inner_tool(ctx: RunContext[object]) -> str:
+        assert ctx.tool_manager is not None
+        modes['inner run'] = ctx.tool_manager.get_parallel_execution_mode()
+        return 'inner'
+
+    outer: Agent[object, str] = Agent(_calling('delegate'), name='outer', capabilities=[_IsolatingDurability()])
+
+    @outer.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        assert ctx.tool_manager is not None
+        modes['nested in outer run'] = ctx.tool_manager.get_parallel_execution_mode()
+        return (await inner.run('go')).output
+
+    assert (await outer.run('go')).output == 'done'
+    assert modes == {'nested in outer run': 'sequential', 'inner run': 'parallel'}

@@ -10,6 +10,8 @@ from typing import TypeVar
 
 from pgtask import JSONValue, Task, get_current_task
 
+from .._durable import scoped_step_name
+
 ENGINE_NAME = 'pgtask'
 
 # pgtask suspends a sleeping task by raising this from `Task.sleep_for`, but neither exports it nor declares it in its
@@ -67,7 +69,7 @@ class TaskSteps:
         return f'{self.task.id}:{agent_name}:{index}'
 
     def _occurrence(self, name: str) -> tuple[str, int]:
-        name = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', name)
+        name = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', scoped_step_name(name))
         occurrence = self.occurrences[name]
         self.occurrences[name] += 1
         return name, occurrence

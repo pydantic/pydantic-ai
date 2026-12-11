@@ -1061,6 +1061,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 in the same response becomes the final result.
             ModelRetry: If a submission from outside a tool call was rejected, carrying the feedback.
         """
+        if self._in_unit() is not self:
+            raise UserError(
+                '`submit_output` cannot be called from a tool call that runs in a durable unit of its own: replaying '
+                'the unit restores its result but not the submission. Mark the tool `sequential=True` or '
+                '`durable=False` to run it in the run itself.'
+            )
         submitter = self._live_output_submitter
         if submitter is None:
             raise UserError(
@@ -1217,7 +1223,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         effects = recorded_unit_side_effects()
         if (
             effects is None
-            or not isinstance(self.pending_messages, EnqueueGuard)
+            or not isinstance(self._in_unit().pending_messages, EnqueueGuard)
             or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate')
         ):
             return False
@@ -1366,10 +1372,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         )
         if pending is None:
             return None
-        if isinstance(self.pending_messages, EnqueueGuard):
+        if isinstance(guard := self._in_unit().pending_messages, EnqueueGuard):
             # Inside a durable unit, where the run's state isn't all available: the guard records the message in
-            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
-            self.pending_messages.append(pending)
+            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't. A
+            # capability's message is held to its authority now, since the container queues it as another caller.
+            if self.__dict__.get('_capability') is not None:  # a context rebuilt in a unit raises for absent fields
+                self._stamp_as_caller(pending)
+            guard.append(pending)
             return pending.enqueue_id
         # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
         # enqueued for a tool call, such as from an `after_tool_execute` hook, queues in call order with what the
@@ -1377,6 +1386,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         call_order = self._tool_call_order() if self.in_durable_context else None
         self._queue_pending(pending, stacklevel=3, call_order=call_order)
         return pending.enqueue_id
+
+    def _in_unit(self) -> RunContext[Any]:
+        """The guarded context of the durable unit this tool call runs in (see `guarding_tool_call`), or `self`."""
+        guarded = _GUARDED_TOOL_CALL.get()
+        if guarded is not None and guarded.run_id == self.run_id and guarded.tool_call_id == self.tool_call_id:
+            return guarded
+        return self
 
     def _tool_call_order(self) -> tuple[int, int] | None:
         """The run step and the position in its model response of the tool call this context is for, or `None`.
@@ -1401,6 +1417,27 @@ class RunContext(Generic[RunContextAgentDepsT]):
         durable run both pass the `call_order` of the tool call the content is for (see
         `PendingMessageQueue.append_in_call_order`).
         """
+        capability_id, hand_built = self._stamp_as_caller(pending)
+        queue = self.pending_messages
+        assert queue is not None
+        if call_order is not None and isinstance(queue, PendingMessageQueue):
+            queue.append_in_call_order(pending, call_order)
+        else:
+            queue.append(pending)
+        if hand_built is not None:
+            warnings.warn(
+                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
+                'says, so the framework renders it in the right voice and your code can find it again by type: '
+                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+
+    def _stamp_as_caller(self, pending: PendingMessage) -> tuple[str | None, str | None]:
+        """Stamp a built message with the calling capability, held to its authority.
+
+        Returns the capability's id, and what it built by hand that the stamping converted, if anything.
+        """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
@@ -1418,20 +1455,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
-        queue = self.pending_messages
-        assert queue is not None
-        if call_order is not None and isinstance(queue, PendingMessageQueue):
-            queue.append_in_call_order(pending, call_order)
-        else:
-            queue.append(pending)
-        if hand_built is not None:
-            warnings.warn(
-                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
-                'says, so the framework renders it in the right voice and your code can find it again by type: '
-                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
-                UserWarning,
-                stacklevel=stacklevel,
-            )
+        return capability_id, hand_built
 
     def request_compaction(
         self,
@@ -1488,7 +1512,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.
-        requests: CompactionRequests | None = self.__dict__.get('_compaction_requests')
+        requests: CompactionRequests | None = self._in_unit().__dict__.get('_compaction_requests')
         if requests is None:
             raise UserError(
                 '`request_compaction` is only available during an agent run (from tools or capability hooks) '
@@ -1552,7 +1576,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return set_pending_priority(queue, enqueue_id, priority)  # a hand-built context's list, which nothing drains
 
     def _changeable_queue(self, method: QueueChangeMethod) -> list[PendingMessage]:
-        queue = self.pending_messages
+        queue = self._in_unit().pending_messages
         if queue is None:
             raise UserError(
                 f'`{method}` is only available during an agent run (from tools, capability hooks, or '
@@ -1601,7 +1625,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import load_capability
 
-        return load_capability(capability, self)
+        # Inside a durable unit, the guarded context refuses it.
+        return load_capability(capability, self._in_unit())
 
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.
@@ -1629,7 +1654,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Read via `__dict__` because `TemporalRunContext.__getattribute__` raises a
         # serialize-it-yourself `UserError` for absent fields, which would be misleading here:
         # the controller holds a live task reference and can never cross an activity boundary.
-        cancellation: RunCancellation | None = self.__dict__.get('_cancellation')
+        cancellation: RunCancellation | None = self._in_unit().__dict__.get('_cancellation')
         if cancellation is None:
             raise UserError(
                 '`cancel` is only available during an agent run (from tools, event stream handlers, '
@@ -1657,7 +1682,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
                 execution unit, where work it starts would be lost on replay, or the run is durable on an engine
                 that identifies each recorded unit by the order it starts in: DBOS, Hatchet, AWS Lambda, Absurd
-                and pgtask, until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
+                and pgtask (see https://github.com/pydantic/pydantic-ai/issues/16537).
         """
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):
@@ -1669,7 +1694,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     f'`ctx.in_flight` is not supported in {engine} runs yet: {engine} identifies each recorded {unit} '
                     f'by the order it starts in, so on recovery work running alongside the run could start its '
                     f'{durability.durable_unit_plural} in a different order and read the recorded result of another '
-                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call '
+                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call '
                     'itself instead.'
                 )
         # Read via `__dict__`, like `_cancellation` in `cancel`: the registry never crosses a durable boundary.
@@ -1811,6 +1836,24 @@ def get_current_run_context() -> RunContext[Any] | None:
         The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
+
+
+_GUARDED_TOOL_CALL: ContextVar[RunContext[Any] | None] = ContextVar('_GUARDED_TOOL_CALL', default=None)
+
+
+@contextmanager
+def guarding_tool_call(guarded: RunContext[Any]) -> Generator[None]:
+    """Give the contexts of `guarded`'s tool call the guards of `guarded` while it runs in a durable unit.
+
+    A tool and the capability hooks around its call each get their own copy of the run's context, so a unit that
+    runs the call can't guard the copy the tool gets; their `enqueue`, `emit`, `cancel` and `request_compaction`
+    use the guards of the context set here instead, when they're for the same run and tool call.
+    """
+    token = _GUARDED_TOOL_CALL.set(guarded)
+    try:
+        yield
+    finally:
+        _GUARDED_TOOL_CALL.reset(token)
 
 
 @contextmanager

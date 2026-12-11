@@ -61,6 +61,20 @@ _parallel_execution_mode_ctx_var: ContextVar[ParallelExecutionMode] = ContextVar
     'parallel_execution_mode', default='parallel'
 )
 
+_sequential_run_ctx_var: ContextVar[str | None] = ContextVar('sequential_run', default=None)
+"""The run ID of a run whose tool calls made here run one at a time, leaving other runs started here alone."""
+
+
+@contextmanager
+def run_tool_calls_sequentially(run_id: str | None) -> Generator[None]:
+    """Run the tool calls the run `run_id` makes in this context one at a time, such as a tool's nested calls."""
+    token = _sequential_run_ctx_var.set(run_id)
+    try:
+        yield
+    finally:
+        _sequential_run_ctx_var.reset(token)
+
+
 InlineDeferredRequestsHandler = Callable[[DeferredToolRequests], Awaitable[None]]
 """Internal callback for observing a deferred call before a capability handler is asked to resolve it."""
 
@@ -593,6 +607,9 @@ class ToolManager(Generic[AgentDepsT]):
         serial (the v1 behavior). Use `parallel_execution_mode('sequential')` to opt the entire
         run into serial execution.
         """
+        sequential_run = _sequential_run_ctx_var.get()
+        if sequential_run is not None and self.ctx is not None and sequential_run == self.ctx.run_id:
+            return 'sequential'
         return _parallel_execution_mode_ctx_var.get()
 
     def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:

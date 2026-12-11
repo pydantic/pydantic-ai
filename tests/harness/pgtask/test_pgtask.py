@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import gc
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator
-from typing import Literal, Self
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -42,13 +42,15 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
+from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
@@ -926,34 +928,57 @@ class TestCapabilityOperation:
         assert ('cap__capability__recorder.record', 0) in await checkpoints(pgtask_db, task_id)
 
 
+class _StartSecondCallFirst(AbstractCapability[Any]):
+    """Starts call `r1` once `r2` returned while `delay` is set, so their steps start in the other order."""
+
+    def __init__(self) -> None:
+        self.delay = True
+        self.second_returned = anyio.Event()
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: Callable[[dict[str, Any]], Awaitable[Any]],
+    ) -> Any:
+        if self.delay and call.tool_call_id == 'r1':
+            await self.second_returned.wait()
+        result = await handler(args)
+        if call.tool_call_id == 'r2':
+            self.second_returned.set()
+        return result
+
+
 class TestParallelExecutionMode:
-    async def test_occurrences_follow_scheduling_order_not_completion(self, pgtask_db: PGTaskDatabase) -> None:
-        # Two concurrent calls of the same tool, where the first-scheduled call completes last. The
-        # occurrence is taken when the step starts, before the tool body runs, so occurrences follow
-        # the model's tool-call order and a replay serves each call its own result.
+    async def test_concurrent_calls_keep_their_own_steps_whatever_order_they_start_in(
+        self, pgtask_db: PGTaskDatabase
+    ) -> None:
+        # The occurrences of a step name are numbered as they start. Here `r2` starts its step first, and on the
+        # retry `r1` does; each call's steps are named after it, so each still gets its own result
+        # (https://github.com/pydantic/pydantic-ai/issues/14500).
         toolset = FunctionToolset[object](id='tools')
-        second_done = anyio.Event()
 
         @toolset.tool_plain
         async def record(marker: str) -> str:
-            if marker == 'first':
-                await second_done.wait()
-            else:
-                second_done.set()
             return marker
 
+        order = _StartSecondCallFirst()
         agent = Agent(
             _tool_calling_model(
                 ToolCallPart('record', {'marker': 'first'}, 'r1'), ToolCallPart('record', {'marker': 'second'}, 'r2')
             ),
             name='par',
             toolsets=[toolset],
-            capabilities=[PGTaskDurability(parallel_execution_mode='parallel_ordered_events')],
+            capabilities=[order, PGTaskDurability(parallel_execution_mode='parallel_ordered_events')],
         )
         returned: list[list[tuple[str, object]]] = []
 
         async def body(attempt: int) -> None:
             messages = (await agent.run('go')).all_messages()
+            order.delay = False
             returned.append(
                 [(p.tool_call_id, p.content) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
             )
@@ -963,9 +988,16 @@ class TestParallelExecutionMode:
         assert returned == [[('r1', 'first'), ('r2', 'second')]] * 2
         step = 'par__function_toolset__tools.call_tool:record'
         stored = await checkpoints(pgtask_db, task_id)
-        assert (stored[(step, 0)], stored[(step, 1)]) == (
-            {'result': 'first', 'kind': 'tool_return'},
-            {'result': 'second', 'kind': 'tool_return'},
+        # Each call's step is named after its own unit, so both are the first occurrence of their name.
+        units = {
+            (name, occurrence): state
+            for (name, occurrence), state in stored.items()
+            if name.startswith(f'{step}.unit-')
+        }
+        assert {occurrence for _, occurrence in units} == {0}
+        assert list(units.values()) in (
+            [{'result': 'first', 'kind': 'tool_return'}, {'result': 'second', 'kind': 'tool_return'}],
+            [{'result': 'second', 'kind': 'tool_return'}, {'result': 'first', 'kind': 'tool_return'}],
         )
 
     async def test_background_tools_are_refused_when_tools_run_concurrently(self, pgtask_db: PGTaskDatabase) -> None:
@@ -1249,6 +1281,48 @@ async def test_in_flight_is_refused(
 
 
 IN_FLIGHT_REFUSALS = {
-    'sequential': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
-    'parallel_ordered_events': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'sequential': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
 }
+
+
+async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(pgtask_db: PGTaskDatabase) -> None:
+    """A parallel input guard's steps are named after its unit, so they're numbered apart from the model request's."""
+
+    async def allow(prompt: str) -> GuardrailResult:
+        return GuardrailResult.allow()
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='guarded',
+        capabilities=[InputGuardrail(guard=allow, parallel=True, id='guard'), PGTaskDurability()],
+    )
+    outputs: list[str] = []
+
+    async def body(attempt: int) -> None:
+        outputs.append((await agent.run('go')).output)
+
+    task_id = await run_in_task(pgtask_db, body)
+    assert outputs == ['done']
+    assert any('.unit-' in name for name, _ in await checkpoints(pgtask_db, task_id))
+
+
+async def test_gathered_sub_agents_keep_their_own_steps_on_retry(pgtask_db: PGTaskDatabase) -> None:
+    """Gathered `DynamicWorkflow` sub-agents name their steps after their units, so a retry replays each its own.
+
+    Each call's steps are numbered within its unit, whatever order the calls' requests start in
+    (https://github.com/pydantic/pydantic-ai/issues/14500).
+    """
+    model_calls: list[str] = []
+    orchestrator = build_orchestrator(PGTaskDurability, summarize_model(model_calls))
+    outputs: list[str] = []
+
+    async def body(attempt: int) -> None:
+        outputs.append((await orchestrator.run('Summarize alpha and beta')).output)
+
+    task_id = await run_in_task(pgtask_db, body, attempts=2)
+    assert outputs == [EXPECTED, EXPECTED]
+    # The retry replayed every sub-agent request.
+    assert sorted(model_calls) == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
+    scopes = {name.split('.unit-')[1] for name, _ in await checkpoints(pgtask_db, task_id) if '.unit-' in name}
+    assert len(scopes) == 2

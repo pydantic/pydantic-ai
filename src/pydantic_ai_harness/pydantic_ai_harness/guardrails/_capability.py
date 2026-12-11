@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, assert_never
 
 import anyio
@@ -44,6 +45,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     durable_operation,
 )
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserContent, UserPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -345,6 +347,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         prompt: str,
         *,
         prompt_parts: int,
+        evaluate: Callable[[], Awaitable[RecordedVerdict]] | None = None,
     ) -> None:
         """Evaluate the guard and act on its verdict.
 
@@ -356,7 +359,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         evaluation happens before anything is rewritten, and the redaction spans
         are recorded once every rewrite has succeeded.
         """
-        verdict, position = await self._screen(ctx, prompt)
+        verdict, position = await self._screen(ctx, prompt, evaluate)
         if verdict.action == 'allow':
             return
         if self.parallel:
@@ -387,12 +390,19 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if own_replacement is not None:
             trace_redaction(ctx, direction='input', replacement=own_replacement)
 
-    async def _screen(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[GuardrailResult, int]:
+    async def _screen(
+        self,
+        ctx: RunContext[AgentDepsT],
+        prompt: str,
+        evaluate: Callable[[], Awaitable[RecordedVerdict]] | None = None,
+    ) -> tuple[GuardrailResult, int]:
         """Run the guard chain on `prompt`, returning an `allow` or `replace` verdict and raising for the others.
 
-        `block` raises `SkipModelRequest`; `retry` and `approve` raise `UserError`.
+        `block` raises `SkipModelRequest`; `retry` and `approve` raise `UserError`. `evaluate` runs the chain in place
+        of `_evaluate`.
         """
-        verdict, position = replay_verdict(await self._evaluate(ctx, prompt), prompt)
+        recorded = await (evaluate() if evaluate is not None else self._evaluate(ctx, prompt))
+        verdict, position = replay_verdict(recorded, prompt)
         match verdict.action:
             case 'allow' | 'replace':
                 return verdict, position
@@ -446,7 +456,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         """Check the prompt before the first model call.
 
         Sequential mode runs the guard then the model. `parallel=True` races
-        the guard against the model call and cancels it on a violation.
+        the guard against the model call and cancels it on a violation. In a durable run, the guard runs in a
+        unit of its own (see `BaseDurabilityCapability.dispatch_concurrent_unit`), or first on an engine without them.
         """
         if ctx.run_step > 1:
             return await handler(request_context)
@@ -460,15 +471,26 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if content is None:
             return await handler(request_context)
         prompt = _prompt_text(content)
-        if not self.parallel:
+        durability = BaseDurabilityCapability.from_run_context(ctx)
+        durability = durability if durability is not None and durability.in_durable_context else None
+        # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
+        if not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units(ctx)):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
         async def run_handler() -> ModelResponse:
             return await handler(request_context)
 
+        # Named before the model request starts, so recovery keeps the guard's recorded steps apart from it. The unit
+        # records the verdict, as data, and the run acts on it.
+        run_unit = (
+            await durability.dispatch_concurrent_unit(ctx, durability.next_concurrent_unit_key(ctx, 'input-guard'))
+            if durability is not None
+            else None
+        )
+        evaluate = partial(run_unit, partial(self._evaluate, ctx, prompt)) if run_unit is not None else None
         guard_task: asyncio.Task[None] = asyncio.create_task(
-            self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
+            self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts, evaluate=evaluate)
         )
         self._parallel_verdict = guard_task
         handler_task: asyncio.Task[ModelResponse] = asyncio.create_task(run_handler())
