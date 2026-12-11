@@ -70,6 +70,10 @@ Each quote is framed as data in a `<quote>` tag. A note in the application's voi
 
 A quote has to occur verbatim in a `TextPart` of a `ModelResponse` in the `history` you pass, or `build_annotation_parts` raises `UserError`. So an annotation can't quote text that isn't in that history as the model's. After compaction, pass a history that still holds the original text. `Annotation.target` is stored for your UI and is never sent or trusted.
 
+## Limits
+
+A reply steers the run like any user message, into any tool that doesn't require approval. A reaction is an instruction to the model, not an enforced check, so it doesn't count as approval. Verification proves that the history you pass says the model wrote the quote. With client-held history, such as through a UI adapter, the client can supply an assistant `TextPart` and then quote it.
+
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/annotations/).
 
 ## Telemetry
