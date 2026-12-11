@@ -1786,6 +1786,63 @@ def test_a_status_failure_is_raised_after_the_retries_it_deserves(
     assert len(sleeps) == attempts - 1
 
 
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node.js is required to execute the workflow JavaScript')
+def test_the_cleanup_marks_only_this_runs_still_pending_gates_as_error():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    script = workflow.jobs['review-statuses'].steps[-1].settings['script']
+    ours, theirs = (f'https://github.com/pydantic/pydantic-ai/actions/runs/{run}' for run in (1, 2))
+    # Newest first, over two pages, as `listCommitStatusesForRef` returns them.
+    pages = [
+        [
+            {'context': 'Gate: clean douwebot approval', 'state': 'pending', 'target_url': ours},
+            {'context': 'Gate: .github changes by a maintainer', 'state': 'success', 'target_url': ours},
+            {'context': 'Gate: review findings dispositioned', 'state': 'pending', 'target_url': theirs},
+        ],
+        [
+            {'context': 'Gate: .github changes by a maintainer', 'state': 'pending', 'target_url': ours},
+            {'context': 'Gate: review findings dispositioned', 'state': 'pending', 'target_url': ours},
+            {'context': 'check', 'state': 'pending', 'target_url': ours},
+        ],
+    ]
+    harness = (
+        """
+const [pages, gateList] = JSON.parse(process.argv[1]);
+process.env.HEAD_SHA = 'head-sha';
+process.env.GATES = JSON.stringify(gateList);
+const context = {serverUrl: 'https://github.com', runId: 1, repo: {owner: 'pydantic', repo: 'pydantic-ai'}};
+const writes = [];
+const github = {
+  rest: {repos: {listCommitStatusesForRef: 'list', createCommitStatus: async value => {writes.push(value);}}},
+  paginate: {iterator: async function* (method, args) {
+    if (method !== 'list' || args.ref !== 'head-sha') throw new Error('Unexpected API');
+    for (const data of pages) yield {data};
+  }}
+};
+"""
+        + script
+        + """
+console.log(JSON.stringify(writes));
+"""
+    )
+    gates = json.loads(GATE_LIST)
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', harness, json.dumps([pages, gates])], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    # Only the gate whose newest status is still this run's `pending`: not a final verdict, not another run's.
+    assert json.loads(result.stdout) == [
+        {
+            'owner': 'pydantic',
+            'repo': 'pydantic-ai',
+            'sha': 'head-sha',
+            'context': 'Gate: clean douwebot approval',
+            'state': 'error',
+            'description': 'The gate run failed before its verdict; re-run PR Review Gates.',
+            'target_url': ours,
+        }
+    ]
+
+
 def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fails():
     workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
     steps = workflow.jobs['review-statuses'].steps
