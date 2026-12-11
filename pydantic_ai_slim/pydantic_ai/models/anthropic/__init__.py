@@ -1515,6 +1515,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
 
     def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
+        """Customize the request parameters, and warn about each tool whose strict schema loses constraints.
+
+        A function or output tool sent with an explicit `strict=True` warns when Anthropic's `transform_schema()`
+        removes or moves into the description a keyword the model could have been constrained by, naming the tool and
+        the keywords. `suppress_warnings()` silences it for requests that are prepared and not sent.
+        """
         customized = super().customize_request_parameters(model_request_parameters)
         # Warn about each tool sent with an explicit `strict=True` whose constraints `transform_schema()` removes. Only
         # tools warn: native output is always sent strict, and strictness the profile chose isn't the user's.
@@ -1526,7 +1532,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             or not issubclass(transformer, AnthropicJsonSchemaTransformer)
         ):
             return customized
-        for tool in (*model_request_parameters.function_tools, *model_request_parameters.output_tools):
+        for tool in model_request_parameters.declared_tool_defs.values():
             if tool.strict is not True:
                 continue
             # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
