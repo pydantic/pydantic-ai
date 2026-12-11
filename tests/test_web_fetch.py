@@ -863,22 +863,20 @@ class TestWebFetchLocalTool:
             ):
                 await tool('https://example.com')
 
-    @pytest.mark.parametrize('charset', ['idna', 'rot_13', 'base64_codec'])
-    async def test_undecodable_charset_raises_model_retry(self, charset: str):
-        """A charset the server picks that can't decode a document is reported as a failed fetch.
+    @pytest.mark.parametrize('charset', ['punycode', 'idna', 'rot_13', 'base64_codec', 'unknown-charset'])
+    async def test_non_text_charset_falls_back_to_utf8(self, charset: str):
+        """A charset that isn't a web text encoding is decoded as UTF-8, not with the codec it names.
 
-        `idna` is a registered codec that rejects the replacement error handler; `rot_13` and
-        `base64_codec` are registered codecs that aren't text encodings at all. An unknown label,
-        by contrast, falls back to UTF-8 and never gets here.
+        `punycode` would decode this body to something else, `idna` rejects the replacement error
+        handler, and `rot_13` and `base64_codec` aren't text encodings at all.
         """
-        with patch(
-            'pydantic_ai.common_tools.web_fetch.safe_download',
-            new_callable=AsyncMock,
-            return_value=_html_response('<p>Content</p>', content_type=f'text/html; charset={charset}'),
-        ):
+        response = httpx2.Response(200, headers={'content-type': f'text/plain; charset={charset}'}, content=b'caf-dma')
+        with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=response):
             tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
-            with pytest.raises(ModelRetry, match='Failed to decode'):
-                await tool('https://example.com')
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == 'caf-dma'
 
     async def test_declared_charset_is_honored(self):
         """The body is decoded with the charset the server declares, with undecodable bytes replaced."""
