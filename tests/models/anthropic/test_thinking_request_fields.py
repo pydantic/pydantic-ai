@@ -7,12 +7,12 @@ canned response.
 from __future__ import annotations as _annotations
 
 import json
-from typing import Any, get_args
+from typing import get_args
 
 import httpx2
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from pydantic_ai import Agent, ToolOutput
 from pydantic_ai.settings import ThinkingEffort
@@ -26,23 +26,43 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
 
+def _tool_names(body: dict[str, JsonValue]) -> list[JsonValue]:
+    tools = body.get('tools', [])
+    assert isinstance(tools, list)
+    return [tool['name'] for tool in tools if isinstance(tool, dict)]
+
+
+def _native_output(body: dict[str, JsonValue]) -> bool:
+    output_config = body.get('output_config', {})
+    assert isinstance(output_config, dict)
+    return 'format' in output_config
+
+
 def _answer(request: httpx2.Request) -> httpx2.Response:
     """Answer down the request's output path: a `final_result` call, native output JSON, or text."""
-    body = json.loads(request.content)
+    body: dict[str, JsonValue] = json.loads(request.content)
     stop_reason = 'end_turn'
-    block: dict[str, Any]
-    if any(tool['name'] == 'final_result' for tool in body.get('tools', [])):
+    text = 'ok'
+    block: dict[str, JsonValue]
+    delta: dict[str, JsonValue]
+    if 'final_result' in _tool_names(body):
         stop_reason = 'tool_use'
         block = {'type': 'tool_use', 'id': 'toolu_1', 'name': 'final_result', 'input': {}}
         delta = {'type': 'input_json_delta', 'partial_json': '{"n": 1}'}
     else:
         block = {'type': 'text', 'text': ''}
-        text = '{"n": 1}' if 'format' in (body.get('output_config') or {}) else 'ok'
+        text = '{"n": 1}' if _native_output(body) else text
         delta = {'type': 'text_delta', 'text': text}
-    usage = {'input_tokens': 1, 'output_tokens': 1}
-    message = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': body['model'], 'usage': usage}
+    usage: dict[str, JsonValue] = {'input_tokens': 1, 'output_tokens': 1}
+    message: dict[str, JsonValue] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'model': body['model'],
+        'usage': usage,
+    }
     if body.get('stream'):
-        events: list[dict[str, Any]] = [
+        events: list[dict[str, JsonValue]] = [
             {'type': 'message_start', 'message': {**message, 'content': [], 'stop_reason': None}},
             {'type': 'content_block_start', 'index': 0, 'content_block': block},
             {'type': 'content_block_delta', 'index': 0, 'delta': delta},
@@ -52,7 +72,7 @@ def _answer(request: httpx2.Request) -> httpx2.Response:
         ]
         stream = ''.join(f'event: {event["type"]}\ndata: {json.dumps(event)}\n\n' for event in events)
         return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=stream.encode())
-    content = {**block, 'input': {'n': 1}} if stop_reason == 'tool_use' else {**block, 'text': delta['text']}
+    content = {**block, 'input': {'n': 1}} if stop_reason == 'tool_use' else {**block, 'text': text}
     return httpx2.Response(200, json={**message, 'content': [content], 'stop_reason': stop_reason})
 
 
@@ -64,7 +84,7 @@ def provider(request_capture: RequestCapture) -> AnthropicProvider:
 
 async def _thinking_fields(
     provider: AnthropicProvider, capture: RequestCapture, model_name: str, settings: AnthropicModelSettings
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     await Agent(AnthropicModel(model_name, provider=provider), model_settings=settings).run('Hello')
     body = capture.body('/v1/messages', index=-1)
     return {key: body[key] for key in ('thinking', 'output_config') if key in body}
@@ -230,15 +250,15 @@ async def test_anthropic_output_mode_when_the_request_thinks(
         'explicit tool output, cannot force': ('claude-fable-5-1', {'thinking': 'high'}, ToolOutput(_Output)),
         'explicit tool output, budget': ('claude-sonnet-4-5', budget, ToolOutput(_Output)),
     }
-    sent: dict[str, dict[str, Any]] = {}
+    sent: dict[str, dict[str, JsonValue]] = {}
     for name, (model_name, settings, output_type) in cases.items():
         agent = Agent(AnthropicModel(model_name, provider=provider), output_type=output_type)
         await agent.run('Hello', model_settings=settings)
-        body: dict[str, Any] = request_capture.body('/v1/messages', index=-1)
+        body = request_capture.body('/v1/messages', index=-1)
         sent[name] = {
-            'tools': [tool['name'] for tool in body.get('tools', [])],
+            'tools': _tool_names(body),
             'tool_choice': body.get('tool_choice'),
-            'native': 'format' in (body.get('output_config') or {}),
+            'native': _native_output(body),
         }
 
     assert sent == snapshot(

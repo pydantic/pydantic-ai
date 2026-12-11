@@ -7,11 +7,11 @@ Not VCR tests: cassettes don't match on the body, so these assert on the request
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import Awaitable, Callable
-from typing import Any, get_args
+from typing import Protocol, get_args
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import JsonValue
 
 from pydantic_ai import Agent
 from pydantic_ai.profiles import ModelProfile
@@ -33,14 +33,17 @@ class _Sent(Exception):
     pass
 
 
-Send = Callable[..., Awaitable[Any]]
+class Send(Protocol):
+    async def __call__(
+        self, model_name: str, settings: BedrockModelSettings, profile: ModelProfile | None = None
+    ) -> JsonValue: ...
 
 
 @pytest.fixture
 def send(allow_model_requests: None) -> Send:
     """Run an agent and return the `additionalModelRequestFields` it sent."""
     provider = BedrockProvider(aws_access_key_id='key', aws_secret_access_key='secret', region_name='us-east-1')
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, JsonValue]] = []
 
     def capture(request: AWSPreparedRequest, **_: object) -> None:
         assert isinstance(request.body, bytes)
@@ -50,7 +53,7 @@ def send(allow_model_requests: None) -> Send:
     for operation in ('Converse', 'ConverseStream'):
         provider.client.meta.events.register_last(f'before-send.bedrock-runtime.{operation}', capture)
 
-    async def send(model_name: str, settings: BedrockModelSettings, profile: ModelProfile | None = None) -> Any:
+    async def send(model_name: str, settings: BedrockModelSettings, profile: ModelProfile | None = None) -> JsonValue:
         model = BedrockConverseModel(model_name, provider=provider, profile=profile)
         with pytest.raises(_Sent):
             await Agent(model).run('Hello', model_settings=settings)
