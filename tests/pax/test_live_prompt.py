@@ -32,6 +32,7 @@ from pydantic_ai import (
     ThinkingPart,
 )
 from pydantic_ai.messages import BinaryContent, ToolCallPart, ToolReturnPart
+from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
@@ -1412,3 +1413,70 @@ async def test_ctrl_o_shows_output_already_printed_to_scrollback_on_the_alternat
         live.feed('ctrl-o')
         assert live.output.full_screen
         assert '    src/util.py' in terminal.lines()
+
+
+async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
+    async with editor() as (live, _, _):
+        assert [live.calibration.input_action(key) for key in ('ctrl-l', 'ctrl-v', 'ctrl-r')] == [
+            'clear transcript',
+            'paste image',
+            'search history',
+        ]
+        assert live.calibration.input_action(live.bindings().key('steer')) == 'no active steering target'
+        live.calibration.unrecognized('\x1b[99~')  # No key test open: nothing to report.
+        live.busy_delivery = lambda: 'next-checkpoint'
+        # Idle (not editing, nothing queued): checkpoint delivery must not consume the draft.
+        assert not live.delivery.checkpoint(
+            'steer me', draft=live.buffer, active_turn=False, editing=False, has_queued=False
+        )
+        assert live.buffer.text == '' and live.queued_prompts() == []
+        live.submit('first')
+        live.submit('second')
+        live.buffer.replace('steer me')
+        assert live.send_route() == 'choose'
+        first, second = live.queued_prompts()
+        live.edit_queue_entry(first)
+        assert live.send_route() == 'choose-save'
+        live.busy_delivery = lambda: 'after-turn'
+        assert live.send_route() == 'save'
+        live.edit_queue_entry(second)  # Editing another ends the first edit.
+        live.stop_editing()
+        # Keys typed before the queue panel arms go to the composer, not to its actions.
+        live.buffer.reset()
+        live.feed('f4')
+        live.feed('x')
+        live.feed('paste', 'y')
+        live.feed('up')
+        assert live.buffer.text == 'xy'
+        await anyio.lowlevel.checkpoint()
+        live.feed('s')  # No turn runs, so nothing steers.
+        assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
+        # A delivery choice ignores keys that are not its own, and holds the draft through a wakeup.
+        live.delivery.choose()
+        await anyio.lowlevel.checkpoint()
+        live.feed('x')
+        live.take_queued()
+        live.wake()
+        with pytest.raises(PromptWakeup):
+            await live.read()
+        assert live.buffer.text == 'xy'
+
+
+async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -> None:
+    async with editor() as (live, _, _):
+        release = anyio.Event()
+        question = Question(
+            header='Pick', question='Which?', options=(QuestionOption(label='A'), QuestionOption(label='B'))
+        )
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.questions.ask, AskUserRequest(id='request', questions=(question,)))
+            await anyio.wait_all_tasks_blocked()
+            assert live.send_route() == 'question'
+            live.questions.submit(None)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.interrupts.run, release.wait())
+            await anyio.wait_all_tasks_blocked()
+            live.busy_delivery = lambda: 'next-checkpoint'
+            live.buffer.replace('steer me')
+            assert live.send_route() == 'next-checkpoint'
+            release.set()

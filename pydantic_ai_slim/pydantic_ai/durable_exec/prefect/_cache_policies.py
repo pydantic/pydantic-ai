@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolReturnPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -287,9 +288,9 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
 
 
 def _unset_newer_fields(obj: object) -> frozenset[str]:
-    """Fields of `obj` left out of its key while unset or empty, so keys stay what they were before each was added.
+    """Fields added after keys were first computed, left out while unset so keys stay what they were before them.
 
-    Each check is independent: one object can have several of these fields unset at once.
+    One independent check per field: an object can have several of them unset at once.
     """
     unset: set[str] = set()
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
@@ -298,12 +299,14 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
         unset.add('unloaded')
     if isinstance(obj, WorkspaceCall) and not obj.destination:
-        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
+        # Only `move` and `copy` set it.
         unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         unset.add('annotations')
+    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
+        unset.add('answered_by')
     return frozenset(unset)
 
 

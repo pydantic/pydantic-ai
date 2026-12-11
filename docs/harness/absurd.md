@@ -284,6 +284,10 @@ re-runs that toolset's steps in tasks in flight. `AbsurdAgent`, `AbsurdModel`,
 records runs so they can be resumed, forked, or replayed later as separate invocations. The two
 compose.
 
+## Telemetry
+
+`AbsurdDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans cover the work, and Absurd records the durable steps it runs (see [What gets checkpointed](#what-gets-checkpointed)).
+
 ## Further reading
 
 - [Pydantic AI capabilities](https://pydantic.dev/docs/ai/capabilities/overview/)
