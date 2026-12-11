@@ -10,10 +10,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, get_args
 
+import publish_douwebot_review
 import pytest
 import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
-from douwebot_opencode_run import OPENCODE_GO, ZAI
+from douwebot_opencode_run import OPENCODE_GO, REFUSELESS
 from publish_douwebot_review import (
     APPROVAL_BODY,
     EARLIER_REVIEW_ATTRIBUTIONS,
@@ -369,7 +370,7 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert '--model claude-opus-5-5[1m]' in claude['with']['claude_args']
     assert 'claude-opus-5-5' in REVIEW_ENGINES['claude']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI):
+    for provider in (OPENCODE_GO, REFUSELESS):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
         assert REVIEW_ENGINES[provider.review_engine] == f'Reviewer: OpenCode ({provider.model})'
 
@@ -403,7 +404,7 @@ def test_category_classify_falls_back_to_opencode_only_on_a_usage_limit() -> Non
     assert opencode['env']['CLASSIFY_PROMPT'] == steps['classify']['with']['prompt']
     assert 'GH_TOKEN' not in opencode['env']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI):
+    for provider in (OPENCODE_GO, REFUSELESS):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
 
     assert apply['needs'] == ['category-classify', 'category-classify-opencode']
@@ -555,6 +556,14 @@ def _douwebot_review(
             False,
             '',
             id='clean-opencode-deepinfra',
+        ),
+        pytest.param(
+            _douwebot_review(
+                17, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-refuseless'
+            ),
+            False,
+            '',
+            id='clean-opencode-refuseless',
         ),
         pytest.param(
             _douwebot_review(
@@ -744,3 +753,12 @@ def test_at_claude_counts_a_gone_head_repository_as_a_fork(tmp_path: Path, repo:
 
     assert result.returncode == 0, result.stderr
     assert output.read_text(encoding='utf-8') == f'is_fork={is_fork}\n'
+
+
+@pytest.mark.parametrize('engine', ['opencode-zai', 'opencode-deepinfra'])
+def test_publisher_publishes_no_new_review_under_a_retired_engine(monkeypatch: pytest.MonkeyPatch, engine: str):
+    """Old receipts still parse, but no run signs a new review with a provider the chain dropped."""
+    monkeypatch.setenv('HEAD_SHA', REVIEWED_HEAD)
+    monkeypatch.setenv('REVIEW_ENGINE', engine)
+    with pytest.raises(ValueError, match='Unknown review engine'):
+        publish_douwebot_review.main()

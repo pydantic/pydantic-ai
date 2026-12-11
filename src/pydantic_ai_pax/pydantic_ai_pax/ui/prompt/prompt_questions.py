@@ -214,14 +214,14 @@ class PromptQuestions:
                 queue()
         return True
 
-    def hint(self, *, send_label: str, newline_label: str, question_label: str) -> str:
+    def hints(self, *, send_label: str, newline_label: str, question_label: str) -> list[str]:
         """Describe what the effective send key does in the current question context."""
         if self.focused:
-            return f'{send_label}: choose - {question_label} composer - {newline_label} newline'
+            return [f'{send_label}: choose', f'{question_label} composer', f'{newline_label} newline']
         if self.routing:
-            return 'a Answer - q Follow-up - r Remember - Esc cancel'
+            return ['a Answer', 'q Follow-up', 'r Remember', 'Esc cancel']
         if self.approval:
-            return f'{send_label}: queue - {question_label} review approval'
+            return [f'{send_label}: queue', f'{question_label} review approval']
         preference = self.preference()
         action = (
             'queue follow-up'
@@ -230,7 +230,7 @@ class PromptQuestions:
             if preference == 'ask' or not self._reviewed
             else 'answer question'
         )
-        return f'{send_label}: {action} - {question_label} choices - {newline_label} newline'
+        return [f'{send_label}: {action}', f'{question_label} choices', f'{newline_label} newline']
 
     def rows(
         self,

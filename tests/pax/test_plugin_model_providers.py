@@ -74,6 +74,7 @@ def test_host_rejects_a_malformed_prefix(prefix: str) -> None:
     'prefix',
     [
         *('anthropic', 'openai', 'openai-codex', 'github-copilot', 'openrouter', 'vllm'),
+        *('deepinfra', 'orcarouter', 'refuseless', 'synthetic'),
         # Aliases `infer_model` accepts that `known_model_names()` has no IDs for.
         *('openai-chat', 'openai-responses', 'azure', 'azure-responses', 'google-cloud', 'deepseek', 'vercel'),
     ],
