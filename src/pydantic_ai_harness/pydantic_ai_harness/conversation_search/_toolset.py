@@ -535,6 +535,28 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             results.append(f'[{label}]\n{excerpt}' if label else excerpt)
         return f"Found {len(results)} match(es) for '{echoed}':\n\n" + '\n\n---\n\n'.join(results)
 
+    def _describe_searched_scope(self, total_messages: int, scanned_messages: int) -> str:
+        """Describe the scored corpus, warning once per toolset when the scan limit cut it."""
+        if scanned_messages >= total_messages:
+            return f'{total_messages} persisted messages'
+        # Say the corpus was cut, so the model never reads "no matches" as "never said".
+        searched = (
+            f'the newest {scanned_messages} of {total_messages} persisted messages; older messages were not searched'
+        )
+        # The model sees the cut in the tool result; the developer who set up a long session does not,
+        # so surface it once per toolset instance rather than on every truncated search.
+        if not self._scan_limit_warned:
+            self._scan_limit_warned = True
+            warnings.warn(
+                f'ConversationSearchToolset scored the newest {scanned_messages} of '
+                f'{total_messages} in-scope messages because max_scanned_messages='
+                f'{self._max_scanned_messages}; older messages were not searched. Raise '
+                'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',
+                UserWarning,
+                stacklevel=3,
+            )
+        return searched
+
     def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:
         # Rank on the untruncated rendering so terms past the display cutoff stay
         # findable, then show excerpts clipped around the query terms. Documents are
@@ -548,25 +570,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
 
         ranked = bm25_rank(query, flat_index_lines, self._params)
         echoed = _echo_query(query)
-        searched = f'{total_messages} persisted messages'
-        if len(flat_index_lines) < total_messages:
-            # Say the corpus was cut, so the model never reads "no matches" as "never said".
-            searched = (
-                f'the newest {len(flat_index_lines)} of {total_messages} persisted messages; '
-                'older messages were not searched'
-            )
-            # The model sees the cut in the tool result; the developer who set up a long session does not,
-            # so surface it once per toolset instance rather than on every truncated search.
-            if not self._scan_limit_warned:
-                self._scan_limit_warned = True
-                warnings.warn(
-                    f'ConversationSearchToolset scored the newest {len(flat_index_lines)} of '
-                    f'{total_messages} in-scope messages because max_scanned_messages='
-                    f'{self._max_scanned_messages}; older messages were not searched. Raise '
-                    'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',
-                    UserWarning,
-                    stacklevel=2,
-                )
+        searched = self._describe_searched_scope(total_messages, len(flat_index_lines))
         if not ranked:
             return f"No matches for '{echoed}' in {searched}."
 
