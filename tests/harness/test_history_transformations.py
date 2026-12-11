@@ -662,7 +662,7 @@ _RUN_LEVEL = (
     'PENDING: run-level, a rerun of the case that `c4_transforms_runlevel.py` registers as `{}` once it lands '
     '(https://github.com/pydantic/pydantic-ai/pull/14596), and until then in `_AWAITING_RUN_LEVEL`'
 )
-_PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet"
+_PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
     # The messages type adapter's validator: points equal `instructions` at one string, changing no content.
