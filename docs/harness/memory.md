@@ -38,12 +38,12 @@ The model gets four tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `write_memory` | Append to a file or replace one unique text fragment. In a file with `\r\n` line endings, an `old_text` with `\n` line endings, as the injected snapshot shows them, matches too. Writes use optimistic concurrency and an idempotency identifier derived from the run, its step, and the tool call. |
+| `write_memory` | Append to a file or replace one unique text fragment. When an exact match is not found, `old_text` is matched after normalizing `\r\n`/`\n` line endings and trailing spaces or tabs before line breaks (still requiring a unique match), keeping the file's line endings. Writes use optimistic concurrency and an idempotency identifier derived from the run, its step, and the tool call. |
 | `read_memory` | Read a bounded prefix of one memory file. Left out when `FileSystem` can read the files ([Reading memory with `FileSystem`](#reading-memory-with-filesystem)). |
 | `delete_memory` | Delete a file. The main notebook is protected. |
 | `search_memory` | Search across notebook files, subject to configured result, character, and file-scan limits. |
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Memory
@@ -136,6 +136,27 @@ Errors in the tools are handled separately:
 - A write or delete that keeps conflicting with concurrent changes asks the model to retry.
 - Any other store error ends the run.
 
+## Changing your instructions between runs
+
+`Memory`'s guidance is fixed text, sent after the agent's own `instructions` and before its instruction functions. On some models, a rule you change between runs of a conversation, such as a new language or a tightened policy, is weakened when it sits in `instructions` ahead of that guidance: the model keeps following the earlier version. Put such a rule in its own instruction function instead, so its current version comes after `Memory`'s guidance. In our measurements, a changed rule in its own instruction function was followed about as reliably as with `Memory` off, and moving `Memory`'s guidance instead did no better. Give it `on_change='append'` too, as [appending instruction changes](../agent.md#appending-instruction-changes) recommends for operator state that changes partway through a conversation: each change is added to the conversation where it happens, instead of rewriting the instructions the earlier replies were given under.
+
+For example:
+
+```python {run_agent="agent"}
+from pydantic_ai import Agent
+from pydantic_ai_harness import Memory
+from pydantic_ai_harness.memory import InMemoryMemoryStore
+
+settings = {'language': 'English'}
+
+agent = Agent('{{ anthropic:large }}', capabilities=[Memory(InMemoryMemoryStore())], defer_model_check=True)
+
+
+@agent.instructions(name='language', on_change='append')
+def language() -> str:
+    return f'Reply only in {settings["language"]}.'
+```
+
 ## Persistence and concurrency
 
 Writes and deletes are compare-and-swap: a mutation based on stale content fails with a conflict instead of overwriting a concurrent edit. A replayed tool call is not applied twice, and reusing its operation identifier with different arguments raises `MemoryOperationConflictError`. Custom stores must make both checks atomic inside `write` and `delete` rather than composing separate read and write calls.
@@ -193,7 +214,7 @@ When the store creates its table, it also creates an index on `path COLLATE "C"`
 
 Use a namespace resolver when one `Agent` serves multiple users. It runs once per run from your typed dependencies, and its result is hidden from the model-facing tool schema.
 
-```python
+```python {run_agent="skip - the memory store reads ctx.deps, which the TestModel run does not supply"}
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
@@ -230,7 +251,7 @@ When the agent is not the only writer, for example when people can also edit wha
 
 The model's files live at `{namespace}/{agent_name}/{file}`, so with the default `agent_name='main'` your UI edits `{user_id}/main/MEMORY.md` to change the notebook the agent reads.
 
-```python
+```python {run_agent="skip - the memory store reads ctx.deps, which the TestModel run does not supply"}
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
@@ -293,7 +314,7 @@ An agent can carry several `Memory` capabilities at once, for example a personal
 - All instances define the same tool names, so wrap every instance but one in `prefix_tools` to keep the tool schemas distinct.
 - Set a distinct `heading` on each instance so the model sees the blocks as separate sections. `agent_name` is a storage key and never appears in the prompt, so it can't label them.
 
-```python
+```python {run_agent="skip - the workspace directory /var/lib/myapp/memory does not exist here"}
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Memory
@@ -412,6 +433,19 @@ With a scanner set:
 The scan runs outside the durable operations `Memory` routes its tools through, so under Temporal, Prefect, or DBOS a refusal fails the tool call rather than an operation the engine would retry.
 
 Files that `FileSystem`'s `read_file` reads in place of `read_memory`, or that other tools open, are not scanned. The scan is pattern matching: it misses paraphrased instructions and can flag a note that quotes an attack, so treat it as one layer next to `inject_memory=False` for less-trusted writers.
+
+## Telemetry
+
+`Memory` records a span for each memory operation, with no memory content in its attributes:
+
+| Span | Covers |
+| --- | --- |
+| `memory.inject` | loading the store's snapshot before a run's first model request |
+| `memory.write`, `memory.read`, `memory.delete`, `memory.search` | the matching tool call, nested under core's tool span |
+
+Every span has `memory.backend` (the store class name), `memory.scope_hash` (a hash of the resolved scope), and `memory.outcome`; a failure adds `memory.exception_type`. Injection also records counts and flags such as `memory.files`, `memory.injected_chars`, and `memory.appended`, and the tool spans record sizes such as `memory.chars` and whether a call was a `memory.replayed` replay.
+
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`, and `FileMemoryStore` warns with a `HarnessDeprecationWarning` when given an absolute path.
 
 ## API reference
 

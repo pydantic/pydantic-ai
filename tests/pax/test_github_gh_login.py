@@ -1,10 +1,15 @@
 """The `github` plugin's GitHub CLI sign-in, driven through a fake `gh` (see `conftest.fake_gh`)."""
 
 import io
+import os
+import queue
+import subprocess
 import time
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Literal, Self
 
 import anyio
 import pytest
@@ -47,7 +52,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=terminal),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(BUILTIN.model_copy(update={'settings': settings or {}}),),
         )
 
@@ -216,6 +221,23 @@ def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert gh_command() == [str(executable)]
 
 
+def test_gh_command_finds_only_gh_exe_outside_the_working_directory_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / 'workspace'
+    batch = tmp_path / 'batch'
+    trusted = tmp_path / 'trusted'
+    for directory in (workspace, batch, trusted):
+        directory.mkdir()
+    for program in (workspace / 'gh.exe', batch / 'gh.cmd', batch / 'gh.bat', trusted / 'gh.exe'):
+        program.touch()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(batch), str(trusted))))
+    assert gh_command(windows=True) == [str(trusted.resolve() / 'gh.exe')]
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(batch))))
+    assert gh_command(windows=True) is None
+
+
 def test_a_stalled_gh_api_fails_instead_of_hanging(monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:
     monkeypatch.setattr('pydantic_ai_pax.gh_cli.TOKEN_TIMEOUT', 0.3)
     fake_gh.sign_in()
@@ -247,6 +269,47 @@ async def test_a_login_that_shows_no_code_gives_up(
 def test_start_login_stops_when_asked(fake_gh: FakeGh) -> None:
     fake_gh.next_login('silent')
     assert start_login('github.com', stopping=lambda: True) is None
+
+
+@pytest.mark.parametrize('failure', ['stopping', 'interrupt'])
+def test_start_login_terminates_child_on_error(
+    monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, failure: Literal['stopping', 'interrupt']
+) -> None:
+    fake_gh.next_login('silent')
+    spawned: list[subprocess.Popen[str]] = []
+
+    class TrackedPopen(subprocess.Popen[str]):
+        def __new__(cls, *args: object, **kwargs: object) -> Self:
+            instance = super().__new__(cls)
+            spawned.append(instance)
+            return instance
+
+    monkeypatch.setattr('pydantic_ai_pax.gh_cli.subprocess.Popen', TrackedPopen)
+    try:
+        if failure == 'stopping':
+
+            def fail() -> bool:
+                raise RuntimeError('stop failed')
+
+            with pytest.raises(RuntimeError, match='stop failed'):
+                start_login('github.com', stopping=fail)
+        else:
+
+            class InterruptingQueue(queue.Queue[str | None]):
+                def get(self, block: bool = True, timeout: float | None = None) -> str | None:
+                    raise KeyboardInterrupt
+
+            monkeypatch.setattr(
+                'pydantic_ai_pax.gh_cli.queue', SimpleNamespace(Queue=InterruptingQueue, Empty=queue.Empty)
+            )
+            with pytest.raises(KeyboardInterrupt):
+                start_login('github.com')
+        assert len(spawned) == 1
+        assert spawned[0].returncode is not None
+    finally:
+        for process in spawned:
+            process.terminate()
+            process.wait()
 
 
 async def cancel_once_gh_starts(shell: Shell, fake_gh: FakeGh) -> None:

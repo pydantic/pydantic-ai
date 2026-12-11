@@ -13,14 +13,13 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, Tool
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
@@ -39,7 +38,7 @@ from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.dialog_script import Finish, ScriptedDialogs
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.function_models import run_command_model, streamed
 
 _REPORT = re.compile(r'\x1b\]7501;([^\x07\x1b]*)(?:\x1b\\|\x07)')
 _PAIR = re.compile(r'[a-z]+=[A-Za-z0-9_.,+/=-]+')
@@ -132,7 +131,7 @@ async def test_no_reports_where_they_would_show_as_text(
 async def test_session_start_and_end() -> None:
     output = _Tty()
     plugin = loaded(output)
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     await plugin.dispatch(SessionEnd(reason='exit'))
     assert reports(output) == [IDLE, CLEAR]
 
@@ -205,14 +204,6 @@ async def test_shown_again_reports_the_state_reached_while_hidden(
     await shell.loader.close('exit')
 
 
-def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Run one shell command, which `/permissions auto` holds for approval, then say what it returned."""
-    returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
-    if returned:
-        return ModelResponse(parts=[TextPart('done')])
-    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
-
-
 async def test_approval_reports_blocked_until_decided() -> None:
     output = _Tty()
     plugin = loaded(output)
@@ -227,7 +218,7 @@ async def test_approval_reports_blocked_until_decided() -> None:
         name='run_command',
         metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
     )
-    agent = Agent(streamed(_run_command), deps_type=type(None), tools=[tool])
+    agent = Agent(streamed(run_command_model), deps_type=type(None), tools=[tool])
     await plugin.dispatch(TurnStart(text='private prompt'))
     capabilities = [*session_permissions(lambda: 'auto'), approval_handler(approve), *plugin.capabilities]
     await agent.run('private prompt', capabilities=capabilities)

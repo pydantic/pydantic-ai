@@ -27,28 +27,25 @@ import httpx
 import httpx2
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.posthog import PostHog
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn, http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    SUBCOMMANDS,
-    run_subcommand,
+    is_signed_in,
     sign_in_now,
+    sign_in_subcommands,
     status as sign_in_status,
     warn_if_signed_out,
 )
-from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 
 KEY_NAME = 'POSTHOG_PERSONAL_API_KEY'
 """The `/keys` label for a new key: harness `PostHog`'s documented variable name, used as a label only."""
@@ -137,19 +134,12 @@ class PostHogSettings(BaseModel):
         return value
 
 
-class _Saved(BaseModel):
-    token: KeyReference
+_KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
 
 
 def saved_key() -> KeyReference | None:
     """The key PostHog connects with, or `None` before one is chosen."""
-    raw = load_codex_credentials(account=ACCOUNT)
-    if raw is None:
-        return None
-    try:
-        return _Saved.model_validate_json(raw).token
-    except ValidationError:
-        raise UserError(f'The saved PostHog key reference is invalid. {SETUP}') from None
+    return _KEY_SLOT.load()
 
 
 # The connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each rejects
@@ -170,14 +160,22 @@ class SavedKeyAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatib
 
 
 def _bearer() -> str:
-    reference = saved_key()
-    if reference is None:
+    token = _KEY_SLOT.resolve()
+    if token is None:
         raise UserError(f'PostHog has no key. {SETUP}')
-    return f'Bearer {resolve_key(token=reference)}'
+    return f'Bearer {token}'
 
 
 class PostHogPlugin(Plugin[PostHogSettings]):
     """`PostHog` from the saved settings, with a settings menu and `/posthog`."""
+
+    def __init__(self, host: PluginHost[None], settings: PostHogSettings) -> None:
+        super().__init__(host, settings)
+        self._oauth_for_run = browser(settings).for_run(
+            lambda mcp_client: PostHog[None](
+                defer_loading=True, client=mcp_client, include_instructions=self.settings.include_instructions
+            )
+        )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         if self.settings.auth == 'browser':
@@ -192,22 +190,24 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
     def get_commands(self) -> Sequence[Command]:
         return (
-            Command(
-                name='posthog',
-                description='Show how PostHog connects, or sign in or out in the browser (/posthog login|logout).',
-                handler=self._command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
+            Command.subcommands(
+                'posthog',
+                'Show how PostHog connects, or sign in or out in the browser (/posthog login|logout).',
+                {
+                    **sign_in_subcommands(lambda: browser(self.current_settings())),
+                    'status': lambda: anyio.to_thread.run_sync(
+                        _status, self.current_settings(), abandon_on_cancel=True
+                    ),
+                },
+                default='status',
+                usage='Usage: /posthog [login | logout | status]; change settings with /plugins configure posthog',
+                during_turn=True,
             ),
         )
 
     async def for_run(self, ctx: RunContext[None]) -> PostHog[None] | None:
         """The browser sign-in's capability, checked per run so signing in applies to the next prompt."""
-        method = browser(self.settings)
-        if not await anyio.to_thread.run_sync(method.signed_in, abandon_on_cancel=True):
-            return None
-        return PostHog[None](
-            defer_loading=True, client=method.client(), include_instructions=self.settings.include_instructions
-        )
+        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = PostHogSource(self.host)
@@ -223,18 +223,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
         usable = _usable_key()
         if isinstance(usable, str):
             # Loading anyway keeps the settings menu available; each run fails closed until a key is chosen.
-            self.host.console.print(usable, style=theme.color(theme.WARNING), markup=False)
-
-    async def _command(self, args: list[str]) -> str:
-        settings = self.host.settings(PostHogSettings)
-        if args in ([], ['status']):
-            return await anyio.to_thread.run_sync(_status, settings, abandon_on_cancel=True)
-        message = await run_subcommand(browser(settings), args)
-        if message is None:
-            raise ValueError(
-                'Usage: /posthog [login | logout | status]; change settings with /plugins configure posthog'
-            )
-        return message
+            self.host.warn(usable)
 
 
 def browser(settings: PostHogSettings) -> OAuthSignIn:
@@ -383,19 +372,14 @@ _ROWS = (
 )
 
 
-class PostHogSource:
+class PostHogSource(ModelFieldSource[PostHogSettings]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'PostHog'
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Every edit goes through `host.save_settings`; the key reference goes to the credential store."""
-        self._host = host
-
-    @property
-    def settings(self) -> PostHogSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(PostHogSettings)
+        super().__init__(host, PostHogSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with the key marked when it needs attention."""
@@ -413,44 +397,20 @@ class PostHogSource:
             return '(none)' if reference is None else reference.name
         if row.key == 'features':
             return ','.join(self.settings.features) if self.settings.features else 'every group'
-        value: object = getattr(self.settings, row.key)
-        if value is None:
-            return '(not set)'
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
+        return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default."""
         if row.key == 'key':
             return 'The API key has no default: choose another one, or delete keys in /keys.'
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self.save(PostHogSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: PostHogSettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
+        return super().reset(row)
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The API key row: pick a saved key or save a new one in `/keys`; only its name is remembered."""
         try:
-            reference = await choose_key(name=KEY_NAME, label=KEY_LABEL, dialogs=dialogs)
+            reference = await _KEY_SLOT.choose(dialogs, label=KEY_LABEL)
             if reference is None:
                 return ['PostHog key unchanged.']
-            await anyio.to_thread.run_sync(_choose, reference, abandon_on_cancel=True)
         except (ValueError, UserError) as exc:
             return [str(exc)]
         return [f'PostHog connects with {reference.name} from /keys.']
@@ -467,7 +427,7 @@ class PostHogSource:
             return []
         saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
         method = browser(self.settings)
-        if picked != 'browser' or await anyio.to_thread.run_sync(method.signed_in, abandon_on_cancel=True):
+        if picked != 'browser' or await is_signed_in(method):
             return [saved]
         return [saved, await sign_in_now(method, dialogs)]
 
@@ -486,14 +446,6 @@ class PostHogSource:
             changed = True
             if group == EVERY_GROUP:
                 return [f'Saved {_FEATURES.label}.']
-
-    def _updated(self, row: FieldRow, raw: str) -> PostHogSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if row.key in ('read_only', 'include_instructions') and raw in ('true', 'false'):
-            value = raw == 'true'
-        data[row.key] = value
-        return PostHogSettings.model_validate(data)
 
 
 DONE = ':done'
@@ -531,8 +483,3 @@ def _toggled(selected: list[str] | None, group: str) -> list[str] | None:
 def _listed(selected: list[str] | None) -> list[str]:
     """The documented groups plus any saved ones PostHog added since, so they can be unchecked."""
     return sorted({*FEATURE_GROUPS, *(selected or ())})
-
-
-def _choose(reference: KeyReference) -> None:
-    """Keep the key's name, never its value, in the credential store."""
-    save_key_connection(account=ACCOUNT, token=reference, value=_Saved(token=reference).model_dump_json())
