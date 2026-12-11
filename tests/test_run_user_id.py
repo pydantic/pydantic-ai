@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -324,13 +324,6 @@ def _openai_responses_stream(request: httpx2.Request) -> httpx2.Response:
     )
 
 
-def _captured_client(
-    capture: RequestCapture, handler: Callable[[httpx2.Request], httpx2.Response]
-) -> httpx2.AsyncClient:
-    """A client that answers in-process, sharing `capture`'s request hook so `capture` records what it sends."""
-    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler), event_hooks=capture.client.event_hooks)
-
-
 def _assert_user_id_not_sent(capture: RequestCapture, path_suffix: str) -> None:
     assert capture.bodies(path_suffix)
     assert all('user-42' not in raw.decode() for raw in capture.raw_bodies)
@@ -345,7 +338,9 @@ async def test_user_id_never_reaches_the_anthropic_request(allow_model_requests:
     response plays no part, so a recording would add a live call and nothing it checks. `request_capture`
     reads the request as sent, and a mock transport answers it in-process.
     """
-    provider = AnthropicProvider(api_key='x', http_client=_captured_client(request_capture, _anthropic_stream))
+    provider = AnthropicProvider(
+        api_key='x', http_client=request_capture.http_client(transport=httpx2.MockTransport(_anthropic_stream))
+    )
 
     async with Agent(AnthropicModel('claude-sonnet-5-5', provider=provider)).run_stream(
         'hi', user_id='user-42'
@@ -364,7 +359,9 @@ async def test_user_id_never_reaches_the_openai_responses_request(
 
     Not a VCR test, for the same reason as `test_user_id_never_reaches_the_anthropic_request`.
     """
-    provider = OpenAIProvider(api_key='x', http_client=_captured_client(request_capture, _openai_responses_stream))
+    provider = OpenAIProvider(
+        api_key='x', http_client=request_capture.http_client(transport=httpx2.MockTransport(_openai_responses_stream))
+    )
 
     async with Agent(OpenAIResponsesModel('gpt-5.6', provider=provider)).run_stream('hi', user_id='user-42') as result:
         assert await result.get_output() == 'done'
