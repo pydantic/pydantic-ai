@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
@@ -35,6 +36,9 @@ _PIN_METADATA = 'pydantic-ai-harness.compaction.pin.v1'
 
 PinSource = Literal['user', 'tool', 'model']
 """Who wrote pinned content: the user, a tool, or the model."""
+
+register_tag('pinned')
+"""Kept registered so a `<pinned>` lookalike in another capability's body is escaped, as core does for every registered tag."""
 
 
 @dataclass(kw_only=True)
