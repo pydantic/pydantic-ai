@@ -385,7 +385,8 @@ def _load_mcp_toolsets_for_cli(config_path: str, console: Console) -> Sequence[A
     # `OSError` rather than `FileNotFoundError`: a path that exists but can't be read as a file
     # (a directory, or one without read permission) raises a sibling `OSError` subclass.
     except (OSError, ValidationError, ValueError) as e:
-        console.print(f'[red]Error: Could not load MCP config from {config_path}:\n{e}[/red]')
+        error = 'Is a directory' if Path(config_path).is_dir() else e
+        console.print(f'[red]Error: Could not load MCP config from {config_path}:\n{error}[/red]')
         return None
 
 
