@@ -1384,11 +1384,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     async def _parents_to_create(self, workspace: WorkspaceBackend, path: str) -> list[str]:
         """The missing parents a write to `path` would create, relative to the root, outermost first.
 
-        None without `create_parents`, and none for a path the tools refuse, which is never probed beyond
-        those checks, so nothing about a path outside the root or the patterns is learned from the answer.
+        Only asked of a toolset with `create_parents` (see `creates_parents`). None for a path the tools refuse,
+        which is never probed beyond those checks, so nothing about a path outside the root or the patterns is
+        learned from the answer.
         """
-        if not self._create_parents:
-            return []
         scope = await self._scope(workspace)
         try:
             resolved = await self._safe_resolve(scope, path, write=True)
