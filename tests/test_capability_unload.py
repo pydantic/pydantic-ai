@@ -856,6 +856,7 @@ async def test_unload_drops_the_native_tools_of_the_capability_from_the_request_
     assert native_tools == [[WebSearchTool()], []]
 
 
+@pytest.mark.moves_cache_prefix(reason="the retry after the unload drops the revoked capability's native tools")
 @pytest.mark.parametrize('with_prepare_hook', [False, True])
 async def test_a_retry_after_an_unload_does_not_declare_the_capabilitys_native_tools(with_prepare_hook: bool) -> None:
     """An unload queued before a retry drops the native tools from the retry, also when each attempt copies them.
