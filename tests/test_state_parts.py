@@ -15,7 +15,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import pytest
 from pydantic import BaseModel, field_serializer
@@ -1046,6 +1046,32 @@ def test_a_state_part_subclass_cannot_declare_attributes():
         @dataclass(kw_only=True)
         class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
             revision: str
+
+
+def test_a_state_part_subclass_cannot_add_fields():
+    """A statement is recorded and compared by its `content`, so a change to only another field would never be recorded."""
+    with pytest.raises(UserError, match=r'`StatePart` subclass .*PriorityPart adds the field\(s\) level\.'):
+
+        @dataclass(kw_only=True)
+        class PriorityPart(StatePart, namespace='shop', name='priority', tag='priority_state'):
+            level: int = 0
+
+    @dataclass(kw_only=True)
+    class Base(StatePart, _register=False):
+        extra: str = ''
+
+    with pytest.raises(UserError, match=r'adds the field\(s\) extra\.'):
+
+        @dataclass(kw_only=True)
+        class Inheriting(Base, namespace='shop', name='inheriting', tag='inheriting_state'):
+            pass
+
+    # A class variable isn't a field.
+    @dataclass(kw_only=True)
+    class Described(StatePart, namespace='shop', name='described', tag='described_state'):
+        label: ClassVar[str] = 'described'
+
+    assert Described(key='k', content='v', source=UserSource()).label == 'described'
 
 
 @pytest.mark.moves_cache_prefix(reason="`on_change='rewrite'` leaves the earlier statements off the request")

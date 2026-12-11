@@ -5738,7 +5738,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
 
     Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
     (`namespace`, `name`, `tag` and `note`, but not `attributes`: the frame carries the `key` alone), for a kind of
-    state with its own frame tag and note. Statements are tracked per kind and key, so two kinds can use the
+    state with its own frame tag and note. It can't add fields: a statement is recorded and compared by its `content`
+    alone, so a change to another field would never be recorded. Statements are tracked per kind and key, so two kinds can use the
     same key, and the recording, changes, withdrawal and restatement work for every kind the same way. A subclass's
     `note` is written in the application's voice and names its frame with `{frame}`, as a data part's does; it's sent
     with a full statement, and the framework's wording describes a change or a withdrawal.
@@ -5761,6 +5762,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
                 f'room for: its frame carries the `key` alone, so a changed attribute would never be recorded. '
                 f'Put the value in `content`, or in the `key`.'
             )
+        if _register:
+            _refuse_added_state_fields(cls)
         super().__init_subclass__(namespace=namespace, name=name, tag=tag, note=note, _register=_register, **kwargs)
 
     key: str
@@ -5843,6 +5846,30 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
 
 def _text_of(content: str | StructuredContent) -> str:
     return content if isinstance(content, str) else content.content
+
+
+def _refuse_added_state_fields(cls: type[StatePart]) -> None:
+    """Refuse a `StatePart` subclass that adds dataclass fields, which no statement would record a change to."""
+    base_fields = {f.name for f in dataclasses.fields(StatePart)}
+    # `cls` isn't a dataclass yet, so its own fields come from its annotations; fields it inherits
+    # from dataclasses between it and `StatePart` are already built.
+    inherited = [
+        f.name
+        for k in cls.__mro__[1:]
+        if k is not StatePart and issubclass(k, StatePart) and dataclasses.is_dataclass(k)
+        for f in dataclasses.fields(k)
+    ]
+    own = [
+        name
+        for name, annotation in _utils.own_annotations(cls).items()
+        if name != '_' and not _utils.is_classvar_annotation(annotation)
+    ]
+    if added := list(dict.fromkeys(name for name in [*inherited, *own] if name not in base_fields)):
+        raise UserError(
+            f'`StatePart` subclass {cls.__qualname__} adds the field(s) {", ".join(added)}. A statement is recorded, '
+            'compared and sent by its `content` alone, so a change to only another field would never be recorded. '
+            'Put the value in `content`.'
+        )
 
 
 @dataclass(repr=False, kw_only=True)
