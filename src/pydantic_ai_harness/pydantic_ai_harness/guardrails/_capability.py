@@ -222,23 +222,33 @@ def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data:
     provenance are skipped for the same reason; their text is not the user's prompt.
     """
     for message in reversed(messages):
-        for part in reversed(message.parts):
-            if isinstance(part, UserPromptPart) and not (
-                skip_harness_data and (is_task_report(part) or is_peer_message(part))
-            ):
-                return [part]
-            # A sub-agent's task and the messages sent to it are stored as the delegating agent's messages, not as user
-            # text, so a run resuming from its history without a prompt screens each of them, as it screened the task
-            # as a prompt before. They're all the user's authority on entering a request, so none is left out for
-            # another being the latest.
-            if isinstance(part, _parent_message_type()):
-                if skip_harness_data:
-                    return _delegated_and_user_messages(messages)
-                # A sub-agent run's task is recorded this way from its first request on, so with a prompt and no user
-                # prompt beside it in that request, it is the task the run started from.
-                if not any(isinstance(other, UserPromptPart) for other in message.parts):
-                    return [part]
+        if (found := _prompt_parts_in(message, messages, skip_harness_data=skip_harness_data)) is not None:
+            return found
     return []
+
+
+def _prompt_parts_in(
+    message: ModelMessage, messages: Sequence[ModelMessage], *, skip_harness_data: bool
+) -> list[_PromptPart] | None:
+    """`_latest_prompt_parts` for one message of `messages`, or `None` if it holds no prompt."""
+    for part in reversed(message.parts):
+        if isinstance(part, UserPromptPart) and not (
+            skip_harness_data and (is_task_report(part) or is_peer_message(part))
+        ):
+            return [part]
+        # A sub-agent's task and the messages sent to it are stored as the delegating agent's messages, not as user
+        # text, so a run resuming from its history without a prompt screens each of them, as it screened the task
+        # as a prompt before. They're all the user's authority on entering a request, so none is left out for
+        # another being the latest.
+        if not isinstance(part, _parent_message_type()):
+            continue
+        if skip_harness_data:
+            return _delegated_and_user_messages(messages)
+        # A sub-agent run's task is recorded this way from its first request on, so with a prompt and no user
+        # prompt beside it in that request, it is the task the run started from.
+        if not any(isinstance(other, UserPromptPart) for other in message.parts):
+            return [part]
+    return None
 
 
 def _delegated_and_user_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
