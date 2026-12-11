@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.ask_user import (
     AskUser,
     AskUserAnswer,
@@ -578,11 +578,13 @@ async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
 async def test_late_clear_retries_delete_and_settle_under_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A lock on the late (post-turn) checkpoint clear defers deletion to the next turn instead of failing it.
+    """A lock on the post-turn checkpoint clear defers deletion to the next turn instead of failing it.
 
-    The gate's pre-execution delete is strict, but the answered-pause cleanup that runs after the turn
-    (`_delete_pending_checkpoint`) and the settle retry for a lock-lost cancel both degrade: the row is
-    retried on the next turn rather than erroring the completed turn.
+    Driven through the shell: cancelling the restored turn settles with a settle that loses to the lock
+    (`False` in the cancel handler, then `None` on the next prompt's begin-turn clear), so the row stays
+    pending behind both; that prompt's post-turn clear retries the settle, succeeds, and deletes the
+    now-cancelled row. A late delete that loses to the lock likewise only logs and keeps the flag, and
+    the same prompt's post-turn clear deletes the row once the lock is gone.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -591,59 +593,118 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
         workspace, tmp_path / 'late_before', tmp_path / 'late_after', _removing_agent(ran)
     )
 
+    entered_before_run = anyio.Event()
+
+    class ParkBeforeRun(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            if entered_before_run.is_set():
+                return
+            entered_before_run.set()
+            await anyio.sleep_forever()
+
+    asked: list[PermissionRequest] = []
+
     async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
         return PermissionDecision(approved=True)
 
-    resumed, _ = _shell(workspace, tmp_path / 'late_after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    resumed, _ = _shell(
+        workspace,
+        tmp_path / 'late_after',
+        _removing_agent(ran),
+        plugins=(approval_handler(approve), ParkBeforeRun()),
+    )
     await resumed.sessions.resume(conversation_id)
     assert resumed.session.pending_deferred is not None
     store = resumed.session.pending_deferred_store
     assert store is not None
     real_settle = store.settle
-    settle_attempts = 0
+    settle_attempts: list[str] = []
 
-    async def locked_settle(target: str) -> bool:
-        nonlocal settle_attempts
-        settle_attempts += 1
-        if settle_attempts == 1:
+    async def locked_settle(target: str) -> bool | None:
+        settle_attempts.append(target)
+        if len(settle_attempts) == 1:
             return False
+        if len(settle_attempts) == 2:
+            return None
         return await real_settle(target)
 
     monkeypatch.setattr(store, 'settle', locked_settle)
+    # Cancel the resumed turn: the cancel handler's settle loses to the lock (`False`), so the row stays
+    # pending and the flag stays set. The queued prompt's begin-turn clear then loses again (`None`);
+    # its post-turn clear retries the settle, succeeds, and deletes the now-cancelled row.
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(resumed.run)
+        await entered_before_run.wait()
+        resumed.interrupts.cancel(exit_on_repeat=False)
+        resumed.send_input('continue')
+        resumed.send_input('/exit')
+    await resumed.close('exit')
+    assert len(settle_attempts) == 3
+    assert await store.get(conversation_id) is None
+    assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    # The cancelled call was never re-asked or run: the queued prompt only reports the interruption.
+    assert asked == []
+    assert ran == []
 
-    # A `None` settle (store locked before the row loaded) also keeps the flag set.
-    async def none_settle(target: str) -> bool | None:
-        return None
+    # A late delete that loses to the lock only logs and keeps the flag; the post-turn clear retries it.
+    settled_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'del_before', tmp_path / 'del_after', _removing_agent(ran)
+    )
+    entered2 = anyio.Event()
 
-    monkeypatch.setattr(store, 'settle', none_settle)
-    await resumed.session._settle_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
-    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(store, 'settle', locked_settle)
-    # The cancel-settle loses to the lock once: `_settle_pending_checkpoint` keeps the flag set.
-    await resumed.session._settle_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
-    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    # First late clear: `settle` now succeeds, but the delete hits the lock and only logs; the flag stays.
-    real_delete = store.delete
+    class ParkBeforeRun2(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            entered2.set()
+            await anyio.sleep_forever()
+
+    settler, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran), plugins=(ParkBeforeRun2(),))
+    await settler.sessions.resume(settled_id)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(settler.run)
+        await entered2.wait()
+        settler.interrupts.cancel(exit_on_repeat=False)
+        settler.send_input('/exit')
+    await settler.close('exit')
+    settled_store = settler.session.pending_deferred_store
+    assert settled_store is not None
+    settled_row = await settled_store.get(settled_id)
+    assert settled_row is not None and settled_row.cancelled
+
+    asked2: list[PermissionRequest] = []
+
+    async def approve2(held: PermissionRequest) -> PermissionDecision:
+        asked2.append(held)
+        return PermissionDecision(approved=True)
+
+    deleter, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran), plugins=(approval_handler(approve2),))
+    await deleter.sessions.resume(settled_id)
+    assert deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    deleter_store = deleter.session.pending_deferred_store
+    assert deleter_store is not None
+    real_delete = deleter_store.delete
+    delete_attempts: list[str] = []
 
     async def locked_delete(target: str) -> None:
-        err = sqlite3.OperationalError('database is locked')
-        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
-        raise err
+        delete_attempts.append(target)
+        if len(delete_attempts) == 1:
+            err = sqlite3.OperationalError('database is locked')
+            err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise err
+        await real_delete(target)
 
-    monkeypatch.setattr(store, 'delete', locked_delete)
+    monkeypatch.setattr(deleter_store, 'delete', locked_delete)
     with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
-        await resumed.session._delete_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
+        deleter.send_input('continue')
+        deleter.send_input('/exit')
+        assert await deleter.run() == 'exit'
     assert 'Could not delete the answered pending pause yet' in caplog.text
-    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    # Retry with the lock gone: the row is deleted and the flag clears.
-    monkeypatch.setattr(store, 'delete', real_delete)
-    # A second settle attempt now goes through to the real store (the lock is gone).
-    await resumed.session._settle_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
-    await resumed.session._delete_pending_checkpoint()  # pyright: ignore[reportPrivateUsage]
-    assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    assert await store.get(conversation_id) is None
+    await deleter.close('exit')
+    assert len(delete_attempts) == 2
+    assert await deleter_store.get(settled_id) is None
+    assert not deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    assert asked2 == []
     assert ran == []
-    await resumed.close('exit')
 
 
 async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None:
@@ -1413,22 +1474,54 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     assert order == ['delete', 'group-before', 'handler', 'group-after']
 
 
-async def test_shell_helper_without_step_store_still_attaches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`_shell` on a shell with no step store just skips the StepPersistence attach (helper branch coverage)."""
+async def test_shell_without_step_store_skips_step_persistence_attach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shell whose session has no step store gets no `StepPersistence` attach, and prompts still run."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
     real_create_shell = create_shell
 
-    def storeless_create_shell(*args: object, **kwargs: object) -> SessionRuntime[None, str]:
-        shell = real_create_shell(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+    def storeless_create_shell(
+        agent: Agent[None, str],
+        *,
+        deps: None,
+        plugins: Sequence[AgentCapability[None]],
+        usage_limits: UsageLimits | None,
+        console: Console,
+        settings: Settings | None,
+        store: SettingsStore | None,
+        builtin_plugins: Sequence[PluginSettings],
+        project: ProjectSettings,
+        headless: bool,
+        workspace: Path | None,
+        process: ClaiProcess[None] | None,
+        signals: bool,
+    ) -> SessionRuntime[None, str]:
+        shell = real_create_shell(
+            agent,
+            deps=deps,
+            plugins=plugins,
+            usage_limits=usage_limits,
+            console=console,
+            settings=settings,
+            store=store,
+            builtin_plugins=builtin_plugins,
+            project=project,
+            headless=headless,
+            workspace=workspace,
+            process=process,
+            signals=signals,
+        )
         shell.session.step_store = None
         return shell
 
     monkeypatch.setattr('tests.pax.test_resume_pending_approvals.create_shell', storeless_create_shell)
     shell, _ = _shell(workspace, tmp_path / 'nostore', _removing_agent(ran))
-    assert shell.session.summary.id
-    # Drive one prompt so the conversation row (and its owner) exists in `sessions.db`.
+    assert shell.session.step_store is None
+    assert not any(isinstance(plugin, StepPersistence) for plugin in shell.plugins)
+    # Prompting still works without the attach (and creates the conversation row snapshot helpers need).
     shell.send_input('hello')
     shell.send_input('/exit')
     assert await shell.run() == 'exit'
