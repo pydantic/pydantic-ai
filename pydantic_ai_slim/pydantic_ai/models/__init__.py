@@ -85,6 +85,7 @@ from .._framing import (
     capability_frames_in_scope,
     frame,
     in_second_model_prompt,
+    is_data_frame_tag,
     lookalike_frame_note,
     lookalike_note_announcement,
     lookalike_tags,
@@ -2260,6 +2261,27 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         if self.profile.get('may_tokenize_special_tokens_in_content', False):
             return break_special_tokens(formatted)
         return formatted
+
+    def _format_downloaded_text_file(self, text: str, *, media_type: str, identifier: str) -> str:
+        """`_format_inlined_text_file` for a file the message-mapping step downloaded, with the note for any lookalike in it.
+
+        `prepare_messages` saw an empty body for a document given by URL, so the text it holds is checked here, as the
+        text of any other file is, and a note follows it in a `<system>` block when it copies a frame. Call it inside
+        `capability_frames_in_scope`, for the frames of the request's capabilities.
+        """
+        formatted = self._format_inlined_text_file(text, media_type=media_type, identifier=identifier)
+        if not (
+            tags := lookalike_tags(_utils.format_inlined_text_file(text, media_type=media_type, identifier=identifier))
+        ):
+            return formatted
+        note = lookalike_frame_note(
+            'file',
+            preceding=True,
+            tags=tags,
+            system_role=False,
+            sealed=self._seals_system_blocks,
+        )
+        return f'{formatted}\n\n{system_frame(note, sealed=self._seals_system_blocks)}'
 
     def prepare_messages(
         self,
@@ -5590,8 +5612,15 @@ def _leading_system_prompt_count(request: ModelRequest) -> int:
 
 
 def _has_user_lookalike(all_sources: list[list[tuple[LookalikeSource, list[str]]]]) -> bool:
-    """Whether any part's lookalike text was written by the user."""
-    return any(source == 'user' for sources in all_sources for source, _ in sources)
+    """Whether any part's lookalike text written by the user copies a tag that speaks in system voice.
+
+    A copied data frame, such as `<status_report>`, doesn't make "the other <system> block" ambiguous.
+    """
+    return any(
+        source == 'user' and not all(is_data_frame_tag(tag) for tag in tags)
+        for sources in all_sources
+        for source, tags in sources
+    )
 
 
 def _with_tool_notes(

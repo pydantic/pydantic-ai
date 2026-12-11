@@ -554,11 +554,13 @@ def capability_frames(
     capabilities: Mapping[str, AbstractCapability[Any]],
     active_ids: Collection[str],
     tools: Iterable[ToolDefinition],
+    messages: Sequence[ModelMessage] = (),
 ) -> CapabilityFrames | None:
-    """The frames of the capabilities in `active_ids`, or `None` when none of them frames a part in a tag.
+    """The frames of the capabilities in `active_ids` and of the data parts in `messages`, or `None` when there are none.
 
     A capability's frames are the tags of the data part kinds it declares, and its own tools are the function tools it
-    contributed.
+    contributed. The tag of a data part in `messages` is a frame the model sees too, such as a resumed history's part
+    from a capability that is no longer active, though that capability's tools stay out.
     """
     owners: dict[str, set[str]] = {}
     for capability_id in active_ids:
@@ -566,11 +568,19 @@ def capability_frames(
             rendering = kind._class_rendering  # pyright: ignore[reportPrivateUsage]
             if rendering is not None and rendering.tag is not None:
                 owners.setdefault(rendering.tag, set()).add(capability_id)
-    if not owners:
+    history = {
+        tag
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CapabilityPart) and part.rendering.voice == 'data' and (tag := part.rendering.tag)
+    } - owners.keys()
+    if not owners and not history:
         return None
     framing = {capability_id for ids in owners.values() for capability_id in ids}
     return CapabilityFrames(
         owners={tag: frozenset(ids) for tag, ids in owners.items()},
+        history_tags=frozenset(history),
         tool_owners={
             tool.name: capability_id
             for tool in tools

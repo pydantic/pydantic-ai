@@ -4974,7 +4974,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         and agent, and the request's span records the tag. The text itself goes out unchanged.
         """
         frames = capability_frames(
-            run_context.capabilities, run_context.active_capability_ids, parameters.function_tools
+            run_context.capabilities, run_context.active_capability_ids, parameters.function_tools, messages
         )
         if frames is None:
             return parameters

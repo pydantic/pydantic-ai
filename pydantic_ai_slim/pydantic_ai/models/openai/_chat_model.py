@@ -40,6 +40,7 @@ from pydantic import JsonValue, ValidationError
 
 from ... import _utils, usage
 from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
+from ..._framing import capability_frames_in_scope
 from ..._http import to_httpx2_timeout
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -582,7 +583,10 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 f'Chat Completions. Use `OpenAIResponsesModel`{remedy} instead.',
             )
 
-        openai_messages = await self._map_messages(messages, model_request_parameters, model_settings=model_settings)
+        with capability_frames_in_scope(model_request_parameters._capability_frames):  # pyright: ignore[reportPrivateUsage]
+            openai_messages = await self._map_messages(
+                messages, model_request_parameters, model_settings=model_settings
+            )
         self._finalize_cache_breakpoints(tools, openai_messages)
 
         response_format: chat.completion_create_params.ResponseFormat | None = None
@@ -1603,10 +1607,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             )
         if _is_text_like_media_type(item.media_type):
             downloaded_text = await _download_item(item, data_format='text')
-            return self._inline_text_file_part(
-                downloaded_text['data'],
-                media_type=item.media_type,
-                identifier=item.identifier,
+            return ChatCompletionContentPartTextParam(
+                text=self._format_downloaded_text_file(
+                    downloaded_text['data'], media_type=item.media_type, identifier=item.identifier
+                ),
+                type='text',
             )
         else:
             if not profile.get('openai_chat_supports_document_input', True):

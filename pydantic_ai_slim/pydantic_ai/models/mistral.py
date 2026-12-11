@@ -14,6 +14,7 @@ from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
 from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
+from .._framing import capability_frames_in_scope
 from .._http import HTTPTimeout, legacy_httpx
 from .._run_context import RunContext
 from .._utils import (
@@ -481,7 +482,7 @@ class MistralModel(Model[Mistral]):
         with _map_api_errors(self.model_name):
             response = await self.client.chat.complete_async(
                 model=str(self._model_name),
-                messages=await self._map_messages(messages, model_request_parameters),
+                messages=await self._map_messages_in_frames(messages, model_request_parameters),
                 n=1,
                 tools=cast(list[MistralChatCompletionRequestTool], tools) if tools else UNSET,
                 tool_choice=tool_choice,
@@ -512,7 +513,7 @@ class MistralModel(Model[Mistral]):
     ) -> MistralEventStreamAsync[MistralCompletionEvent]:
         """Create a streaming completion request to the Mistral model."""
         response: MistralEventStreamAsync[MistralCompletionEvent] | None
-        mistral_messages = await self._map_messages(messages, model_request_parameters)
+        mistral_messages = await self._map_messages_in_frames(messages, model_request_parameters)
         reasoning_effort = self._translate_thinking(model_request_parameters)
 
         # TODO(Marcelo): We need to replace the current MistralAI client to use the beta client.
@@ -795,6 +796,13 @@ class MistralModel(Model[Mistral]):
         if file_content:
             yield await self._map_user_prompt(UserPromptPart(content=file_content))
 
+    async def _map_messages_in_frames(
+        self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters
+    ) -> list[MistralMessages]:
+        """`_map_messages`, noting copies of the request's capability frames in the text it downloads."""
+        with capability_frames_in_scope(model_request_parameters._capability_frames):  # pyright: ignore[reportPrivateUsage]
+            return await self._map_messages(messages, model_request_parameters)
+
     async def _map_messages(
         self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters
     ) -> list[MistralMessages]:
@@ -943,7 +951,7 @@ class MistralModel(Model[Mistral]):
         if _is_text_like_media_type(item.media_type):
             downloaded_text = await _download_item(item, data_format='text')
             return MistralTextChunk(
-                text=self._format_inlined_text_file(
+                text=self._format_downloaded_text_file(
                     downloaded_text['data'],
                     media_type=item.media_type,
                     identifier=item.identifier,

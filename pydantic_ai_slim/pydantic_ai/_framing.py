@@ -620,10 +620,7 @@ def _lookalike_note(
 ) -> str:
     """`lookalike_frame_note` for lookalikes of system-voice tags and the framework's data frames."""
     item = _LOOKALIKE_ITEM[source]
-    frames = _capability_frames.get()
-    data = [
-        tag for tag in dict.fromkeys(tags) if tag in _NOTED_DATA_TAGS or (frames is not None and tag in frames.owners)
-    ]
+    data = [tag for tag in dict.fromkeys(tags) if is_data_frame_tag(tag)]
     voice = [tag for tag in tags if tag not in data]
     if data and not voice:
         return f'The {position} {named} contains {_data_frame_clause(data, source, author)}. The rest of the {item} is unaffected.'
@@ -639,6 +636,12 @@ def _lookalike_note(
         user_note_wording=user_note_wording,
     )
     return f'{note} It also contains {_data_frame_clause(data, source, author)}.' if data else note
+
+
+def is_data_frame_tag(tag: str) -> bool:
+    """Whether a copy of `tag` is a copy of a data frame, rather than of a tag that speaks in system voice."""
+    frames = _capability_frames.get()
+    return tag in _NOTED_DATA_TAGS or (frames is not None and frames.is_frame(tag))
 
 
 def _data_frame_clause(data: Sequence[str], source: LookalikeSource, author: str) -> str:
@@ -773,11 +776,11 @@ _system_voice_tags: tuple[str, ...] = (SYSTEM_TAG, CONTEXT_TAG, CONTEXT_DIFF_TAG
 
 @dataclass(frozen=True)
 class CapabilityFrames:
-    """The frames of the capabilities active on a request, whose copies in text from anyone else get a note.
+    """The frames the model sees on a request, whose copies in text from anyone else get a note.
 
     A capability's frame is the tag of a data part kind it declares. Only the tags of capabilities in force on the
-    request count: not those of a capability the agent doesn't have, and not ordinary words that merely happen to be
-    another capability's tag. The text a capability's own tool returns is its own, so it isn't checked for the
+    request count, and of data parts in the history it sends: not those of a capability the agent doesn't have, and not
+    ordinary words that merely happen to be another capability's tag. The text a capability's own tool returns is its own, so it isn't checked for the
     capability's own tags.
     """
 
@@ -787,10 +790,18 @@ class CapabilityFrames:
     tool_owners: Mapping[str, str]
     """The id of the capability each function tool belongs to, by tool name."""
 
+    history_tags: frozenset[str] = frozenset()
+    """The tags of data parts in the sent history that no active capability frames, such as those of a capability
+    that is no longer active. The model sees them as genuine frames, so their copies are noted, in any tool's result."""
+
+    def is_frame(self, tag: str) -> bool:
+        """Whether `tag` is a capability's frame the model sees on this request."""
+        return tag in self.owners or tag in self.history_tags
+
     def noted_tags(self, tool_name: str | None) -> tuple[str, ...]:
         """The tags a copy of which gets a note in the text of a tool result from `tool_name`, or in any other text."""
         owner = self.tool_owners.get(tool_name) if tool_name is not None else None
-        return tuple(sorted(tag for tag, ids in self.owners.items() if owner not in ids))
+        return tuple(sorted((*self.history_tags, *(tag for tag, ids in self.owners.items() if owner not in ids))))
 
 
 _capability_frames: ContextVar[CapabilityFrames | None] = ContextVar('pydantic_ai.capability_frames', default=None)
