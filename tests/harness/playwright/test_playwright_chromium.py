@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, Callable, Iterator
@@ -219,7 +218,19 @@ async def test_page_scripts_open_no_refused_socket(
 
 
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
-@pytest.mark.parametrize('placement', ['markup', 'script', pytest.param('shadow', id='component'), 'header'])
+@pytest.mark.parametrize(
+    'placement',
+    [
+        'markup',
+        'script',
+        'delayed',
+        'own-matches',
+        'proto-matches',
+        'nodelist-length',
+        pytest.param('shadow', id='component'),
+        'header',
+    ],
+)
 async def test_page_content_loads_no_refused_url(
     action: str, placement: str, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -231,6 +242,16 @@ async def test_page_content_loads_no_refused_url(
     page = {
         'markup': f'<script type="speculationrules">{rules}</script>',
         'script': f'<body><script>{add} document.body.append(s)</script>',
+        'delayed': (
+            "<body><script>const s = document.createElement('script'); document.body.append(s); "
+            f"setTimeout(() => {{ s.type = 'speculationrules'; s.textContent = {json.dumps(rules)}; }}, 50);</script>"
+        ),
+        'own-matches': f'<body><script>{add} s.matches = () => false; document.body.append(s)</script>',
+        'proto-matches': f'<body><script>Element.prototype.matches = () => false; {add} document.body.append(s)</script>',
+        'nodelist-length': (
+            "<body><script>Object.defineProperty(NodeList.prototype, 'length', { get: () => 0 }); "
+            f'{add} document.body.append(s)</script>'
+        ),
         'shadow': f"<body><div id=h></div><script>{add} h.attachShadow({{mode: 'closed'}}).append(s)</script>",
         'header': 'x',
     }[placement]
@@ -293,34 +314,45 @@ async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypa
     assert 'GET /refused' not in server.requests
 
 
+async def _drain_stream(stream: asyncio.StreamReader) -> None:
+    while await stream.read(65_536):
+        pass
+
+
 @asynccontextmanager
 async def _shared_browser(*switches: str) -> AsyncGenerator[tuple[str, Browser]]:
     """A Chromium the session reaches over `cdp_url`, and a second client of it."""
-    profile = tempfile.mkdtemp()
-    async with async_playwright() as driver:
-        process = await asyncio.create_subprocess_exec(
-            driver.chromium.executable_path,
-            '--headless=new',
-            '--no-sandbox',
-            '--remote-debugging-port=0',
-            f'--user-data-dir={profile}',
-            *switches,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert process.stderr is not None
-        try:
-            # Chromium names the port it took once it is listening.
-            line = b''
-            while b'DevTools listening on' not in line:
-                line = await asyncio.wait_for(process.stderr.readline(), READINESS_WAIT_TIMEOUT)
-                assert line, 'Chromium exited before it was listening'
-            endpoint = line.split()[-1].decode()
-            yield endpoint, await driver.chromium.connect_over_cdp(endpoint)
-        finally:
-            process.terminate()
-            await process.communicate()
-            shutil.rmtree(profile, ignore_errors=True)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        async with async_playwright() as driver:
+            process = await asyncio.create_subprocess_exec(
+                driver.chromium.executable_path,
+                '--headless=new',
+                '--no-sandbox',
+                '--remote-debugging-port=0',
+                f'--user-data-dir={profile}',
+                *switches,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert process.stderr is not None
+            drain: asyncio.Task[None] | None = None
+            try:
+                # Chromium names the port it took once it is listening.
+                line = b''
+                while b'DevTools listening on' not in line:
+                    line = await asyncio.wait_for(process.stderr.readline(), READINESS_WAIT_TIMEOUT)
+                    assert line, 'Chromium exited before it was listening'
+                endpoint = line.split()[-1].decode()
+                # Keep draining stderr while Chromium runs so >64 KiB of log output cannot fill the pipe and deadlock it.
+                drain = asyncio.create_task(_drain_stream(process.stderr))
+                yield endpoint, await driver.chromium.connect_over_cdp(endpoint)
+            finally:
+                if process.returncode is None:
+                    process.terminate()
+                await process.wait()
+                if drain is not None:
+                    drain.cancel()
+                    await asyncio.gather(drain, return_exceptions=True)
 
 
 async def test_another_contexts_document_is_passed_on_unchanged(server: _Server) -> None:

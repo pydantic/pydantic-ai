@@ -34,6 +34,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LiveSessions, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
+from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -340,6 +341,47 @@ async def test_ctrl_c_follows_the_terminal_between_running_operations() -> None:
             release.set()
     assert results == {'shown': True, 'hidden': False}
     assert signal.getsignal(signal.SIGINT) is original
+
+
+async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_path: Path) -> None:
+    """A session the terminal isn't showing prints nowhere, so it names what it drops on the terminal shown."""
+    started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
+    desk = Desk(tmp_path)
+    desk.agents = {'b': blocked('b', started, release, calls)}
+    await desk.process.conversations.listing()
+    async with desk.live.serving():
+        b = await desk.live.new(workspace=desk.folder('b'))
+        b.send_input('go')
+        await started['b'].wait()
+        b.send_input('queued in b')
+        b.send_input('x' * 5000)
+        for n in range(25):
+            b.send_input(f'more {n}')
+        conversation = b.conversation.conversation_id
+    shown = desk.shown()
+    assert f'Input that never ran in session {conversation} is dropped:\n  queued in b\n' in shown
+    assert f'  {"x" * 197}...  more 0' in shown.replace('\n', '')
+    assert 'more 17\n  ... and 7 more' in shown
+    assert 'queued in b' not in desk.outputs['b'].getvalue()
+    await desk.home.close('exit')
+
+
+async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk = Desk(tmp_path)
+    async with desk.live.serving():
+        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b.session.unread_steering = ['caf\u00e9']
+        shown = desk.live.shown_console = Console(file=io.StringIO())
+
+        def unencodable(*args: object, **kwargs: object) -> None:
+            raise UnicodeEncodeError('ascii', 'caf\u00e9', 3, 4, 'ordinal not in range')
+
+        monkeypatch.setattr(shown, 'print', unencodable)
+        await desk.live.close(b.live_session.id)
+        assert b.live_session not in desk.live.listing()
+    await desk.home.close('exit')
 
 
 async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> None:
@@ -1039,6 +1081,99 @@ async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_ca
     assert await desk.run(body) == 'exit'
 
 
+@pytest.mark.parametrize('placement', ['composer', 'picker'])
+async def test_the_live_count_shows_a_hidden_session_waiting_on_an_approval(
+    tmp_path: Path, placement: QuestionPlacement
+) -> None:
+    """The terminal counts other live sessions waiting on the user, excludes itself, and repaints immediately."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement=placement),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+        assert isinstance(web, WebPlugin)
+        answerer = web.service.answerer
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        # Pin the editor clock so the idle repaint timer cannot mask a missing subscription repaint.
+        assert terminal.editor is not None
+        terminal.editor.clock = lambda: 0.0
+        home.send_input('/permissions auto')
+        home.send_input(f'/resume {b.conversation.conversation_id}')
+        await until(desk.live, lambda: terminal.shown is other and home.idle)
+        # A wait in the shown session itself is not counted in the live segment.
+        shown_wait = b.wait_for_user('a question')
+        assert toolbar(other).endswith(' 2 live')
+        assert other.status.live() == '2 live'
+        shown_wait()
+        assert home.status.live() == '', 'hidden sessions render no live segment'
+        home.send_input('clean up')
+        await settle(lambda: bool(answerer.questions) or home.idle)
+        assert home.live_session.waiting_for == TOOL_APPROVAL_WAIT
+        assert toolbar(other).endswith(' 2 live · 1 waiting')
+        assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
+        # A second hidden session waiting increases the count and repaints too.
+        c = await desk.live.new(workspace=desk.folder('c'))
+        second_wait = c.wait_for_user('an ask_user question')
+        assert toolbar(other).endswith(' 3 live · 2 waiting')
+        assert any('3 live · 2 waiting' in line for line in desk.screen.lines())
+        second_wait()
+        await desk.live.close(c.id)
+        assert toolbar(other).endswith(' 2 live · 1 waiting')
+        (card,) = answerer.questions
+        question = answerer.request(card.id).questions[0]
+        answerer.reply(card.id, [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+        await until(desk.live, lambda: home.idle)
+        assert ran == [COMMAND]
+        assert home.live_session.waiting_for is None
+        assert toolbar(other).endswith(' 2 live')
+        assert any('2 live' in line and 'waiting' not in line for line in desk.screen.lines())
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_the_live_count_shows_a_terminal_only_hidden_session_waiting_on_an_approval(tmp_path: Path) -> None:
+    """Without the `web` plugin, a hidden session's terminal approval still reports a wait and clears on interrupt."""
+    ran: list[str] = []
+    ask_user = PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu')
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, ask_user),
+        settings=Settings(model=None, question_placement='composer'),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        assert terminal.editor is not None
+        terminal.editor.clock = lambda: 0.0
+        home.send_input('/permissions auto')
+        home.send_input(f'/resume {b.conversation.conversation_id}')
+        await until(desk.live, lambda: terminal.shown is other and home.idle)
+        home.send_input('clean up')
+        await until(desk.live, lambda: home.live_session.waiting_for == TOOL_APPROVAL_WAIT)
+        assert toolbar(other).endswith(' 2 live · 1 waiting')
+        assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
+        assert home.live_session.interrupt()
+        await until(desk.live, lambda: home.idle)
+        assert ran == []
+        assert home.live_session.waiting_for is None
+        assert toolbar(other).endswith(' 2 live')
+        assert any('2 live' in line and 'waiting' not in line for line in desk.screen.lines())
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
 async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path) -> None:
     """An approval focused with F2 loses focus when another session is shown, so Enter later cannot approve it unseen."""
     ran: list[str] = []
@@ -1349,15 +1484,20 @@ async def test_chat_opens_sessions_for_the_browser_beside_the_terminal(tmp_path:
     assert 'Showing session' in '\n'.join([*screen.history, *screen.lines()])
 
 
+@pytest.mark.parametrize(
+    'error, hinted',
+    [(RuntimeError('broken source'), False), (ImportError('broken source', name='pydantic_ai_harness.coder'), True)],
+)
 async def test_a_failed_reload_from_a_shown_session_keeps_its_conversation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, hinted: bool
 ) -> None:
+    """Only a harness that failed to import points at a restart: `/reload` doesn't refresh it."""
     Opener.live.clear()
     Opener.started = anyio.Event()
     screen = SurfaceTerminal(width=100, height=30)
 
     def broken(build: Callable[[], object]) -> object:
-        raise RuntimeError('broken source')
+        raise error
 
     monkeypatch.setattr('pydantic_ai_pax.app.reload_clai', broken)
     conversations: list[str] = []
@@ -1397,4 +1537,6 @@ async def test_a_failed_reload_from_a_shown_session_keeps_its_conversation(
                 store=SettingsStore(tmp_path / 'config.db'),
                 builtin_plugins=[PluginSettings(id='opener', factory=f'{__name__}:Opener')],
             )
-    assert 'Reload failed: RuntimeError: broken source' in '\n'.join([*screen.history, *screen.lines()])
+    shown = '\n'.join([*screen.history, *screen.lines()])
+    assert f'Reload failed: {type(error).__name__}: broken source' in shown
+    assert ('Harness is not refreshed by /reload.' in shown) is hinted

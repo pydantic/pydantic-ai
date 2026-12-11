@@ -11,6 +11,7 @@ which raises a summary the model got wrong instead, so the user sees the summari
 
 import re
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
@@ -25,7 +26,7 @@ from pydantic import (
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold, on_event
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -35,7 +36,6 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
-    CompactionStrategy,
     ContextUsageMeasuredEvent,
     FallbackCompaction,
     RelevanceCompaction,
@@ -46,6 +46,7 @@ from pydantic_ai_harness.compaction import (
     estimate_context_tokens,
     estimate_message_tokens,
 )
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
@@ -319,9 +320,10 @@ def build_chain(
 ) -> FallbackCompaction[None]:
     """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
 
-    It triggers at `threshold_tokens` when set, else at `threshold` of the window. With a decision model
-    as `judge`, `RelevanceCompaction` runs first, reducing steps with the summarizer (or, for `truncation`,
-    by cutting their tool results). With `explicit`, for `/compact`, a summary the model got wrong
+    It compacts when compaction is requested: `build_threshold` requests it at `threshold_tokens` when
+    set, else at `threshold` of the window. With a decision model as `judge`, `RelevanceCompaction` runs
+    first, reducing steps with the summarizer (or, for `truncation`, by cutting their tool results) down
+    to half the threshold. With `explicit`, for `/compact`, a summary the model got wrong
     (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their compaction
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
     fits its target, which would leave `/compact` nothing to do below the threshold.
@@ -329,39 +331,50 @@ def build_chain(
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
         fallback_on = (*fallback_on, UnexpectedModelBehavior)
-    sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-        max_messages=1, keep_tokens=config.protected_tokens
-    )
+    sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(keep_tokens=config.protected_tokens)
     max_tokens = config.threshold_tokens
     max_fraction = config.threshold if max_tokens is None else None
     summarizer: SummarizingCompaction[None] | None = None
     if config.strategy == 'summarization':
         summarizer = SummarizingCompaction(
             model=config.summarization_model,
-            max_messages=1,
             keep_tokens=config.protected_tokens,
             summarization_capabilities=summarization_capabilities,
         )
-    chain: list[CompactionStrategy[None]] = [] if summarizer is None else [summarizer]
+    chain: list[AbstractCapability[None]] = [] if summarizer is None else [summarizer]
     if judge is not None:
         relevance = RelevanceCompaction[None](
             judge,
             summarizer=summarizer,
-            max_tokens=max_tokens,
-            max_fraction=max_fraction,
+            target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
+            target_fraction=None if max_fraction is None else max_fraction / 2,
             context_window=config.context_window,
             keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
             judge_capabilities=judge_capabilities,
         )
         chain = [relevance, *chain]
+    background = config.background_compaction and summarizer is not None
     return FallbackCompaction(
         fallback_chain=[*chain, sliding],
-        max_tokens=max_tokens,
-        max_fraction=max_fraction,
-        context_window=config.context_window,
+        # Only what the background summary starts at a share of: `build_threshold` triggers compaction.
+        max_tokens=max_tokens if background else None,
+        max_fraction=max_fraction if background else None,
+        context_window=config.context_window if background else None,
         fallback_on=fallback_on,
-        background_start=config.background_start if config.background_compaction and summarizer else None,
+        background_start=config.background_start if background else None,
     )
+
+
+def build_threshold(config: CompactionSettings) -> CompactionThreshold | FallbackWindowThreshold:
+    """Request compaction at `threshold_tokens` when set, else at `threshold` of the window.
+
+    The window is `context_window` when set, else the model's, or 200k for a model that doesn't know its own.
+    """
+    if config.threshold_tokens is not None:
+        return CompactionThreshold(tokens=config.threshold_tokens)
+    if config.context_window is not None:
+        return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
+    return FallbackWindowThreshold(fraction=config.threshold)
 
 
 @dataclass
@@ -436,8 +449,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
+            build_threshold(self.settings),
             self.chain,
-            ReportContextUsage(context_window=self.settings.context_window),
+            ReportContextUsage(context_window=self.settings.context_window, measure_after_compaction=True),
             _ContextGauge(
                 status=self.host.status,
                 threshold=self.settings.threshold,
@@ -471,6 +485,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 name='auto-compact',
                 description='Choose when compaction runs, or set it: a share of the window (70%) or tokens (150k)',
                 handler=self._auto_compact,
+                during_turn=True,
                 ahead=True,
                 complete=lambda args: ('150k', '70%', 'reset') if len(args) <= 1 else (),
             ),
@@ -548,32 +563,34 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         model = await conversation.resolved_model()
         if model is None:
             raise ValueError('Choose a model first: /set model <Tab>')
-        # Counted as the provider reported them, so thinking returned without text is not missed.
-        tokens = sum(estimate_message_tokens(before))
-        focus = ' '.join(args) or None
-        tracer = agent_instrumentation.tracer()
-        conversation_id = conversation.conversation_id
-        after: list[ModelMessage] | None = None
-        if focus is None:
-            after = await self.chain.take_background_compaction(
-                before, model=model, conversation_id=conversation_id, tracer=tracer
-            )
-        else:
-            # A summary written in the background has no focus, and the history is about to change.
-            await self.chain.discard_background_compaction(conversation_id)
-        if after is None:
-            # Cap the protected target at half the history: a conversation just over the protected tail
-            # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
-            # The kept messages can still exceed it by the whole message that crosses it.
-            tail = min(self.settings.protected_tokens, tokens // 2)
-            chain = build_chain(
-                self.settings.model_copy(update={'protected_tokens': tail}),
-                explicit=True,
-                summarization_capabilities=self._recorder,
-            )
-            after = await compact_now(
-                chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
-            )
+        # The agent's own model (no model chosen) isn't ours to close: a run or task may be using it.
+        async with model if conversation.model is not None and isinstance(model, Model) else nullcontext(model):
+            # Counted as the provider reported them, so thinking returned without text is not missed.
+            tokens = sum(estimate_message_tokens(before))
+            focus = ' '.join(args) or None
+            tracer = agent_instrumentation.tracer()
+            conversation_id = conversation.conversation_id
+            after: list[ModelMessage] | None = None
+            if focus is None:
+                after = await self.chain.take_background_compaction(
+                    before, model=model, conversation_id=conversation_id, tracer=tracer
+                )
+            else:
+                # A summary written in the background has no focus, and the history is about to change.
+                await self.chain.discard_background_compaction(conversation_id)
+            if after is None:
+                # Cap the protected target at half the history: a conversation just over the protected tail
+                # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
+                # The kept messages can still exceed it by the whole message that crosses it.
+                tail = min(self.settings.protected_tokens, tokens // 2)
+                chain = build_chain(
+                    self.settings.model_copy(update={'protected_tokens': tail}),
+                    explicit=True,
+                    summarization_capabilities=self._recorder,
+                )
+                after = await compact_now(
+                    chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
+                )
         remaining = sum(estimate_message_tokens(after))
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'

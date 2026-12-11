@@ -1,4 +1,7 @@
-"""Pull requests run a subset of the CI test matrix; the merge queue, `main` and tags run all of it.
+"""Pull requests run a subset of the CI test matrix; the merge queue and tags run all of it.
+
+A push to `main` runs all of it too, unless it reuses the merge group's results for the same commit:
+`classify` then outputs `reuse`, and the test jobs skip.
 
 Each test job's matrix carries a single-value `pull_request` dimension whose `exclude` entries drop the
 legs a pull request skips. Those legs may only repeat what another leg already checks: a leg that collects
@@ -308,6 +311,25 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
         assert _render(cancel_in_progress, {'github': {'event_name': event_name}}) is cancels
 
 
+def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
+    """setup-uv keys the cache by the runner's OS: a restoring job on another image misses it every time.
+
+    Then it downloads the whole environment, torch's CUDA wheels included, which outlasts `test-examples`'s
+    10-minute limit and, in a merge group, cancels the run.
+    """
+    jobs = {name: _mapping(job) for name, job in _mapping(_workflow()['jobs']).items()}
+    sharing = {
+        name
+        for name, job in jobs.items()
+        for step in _list(job.get('steps', []))
+        if _mapping(_mapping(step).get('with') or {}).get('cache-suffix') == 'all-extras'
+    }
+    assert {'test-all-extras', 'test-examples', 'quality'} <= sharing
+    assert {name: jobs[name]['runs-on'] for name in sharing} == {
+        name: jobs['test-all-extras']['runs-on'] for name in sharing
+    }
+
+
 def test_merge_groups_stop_a_matrix_at_its_first_failed_leg():
     """A merge group's `cancel-after-` job acts once the whole matrix has finished, so its legs must fail fast."""
     jobs = _mapping(_workflow()['jobs'])
@@ -338,7 +360,7 @@ def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route:
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
-@pytest.mark.parametrize('job_name', ('test', 'test-all-extras', 'test-examples'))
+@pytest.mark.parametrize('job_name', ('test', 'test-examples'))
 def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
     versions = sorted(
         {_text(leg['python-version']) for leg in _expand(job_name, 'merge_group')},
@@ -361,9 +383,12 @@ def _all_extras_splits(version: str, route: str) -> int:
 def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     job = _job('test-all-extras')
     env = _mapping(job['env'])
-    versions: set[str] = {'3.11', '3.13', '3.14', '3.15'}
+    versions: set[str] = {'3.11', '3.13', '3.14'}
     if event_name != 'pull_request':
-        versions.add('3.12')
+        versions |= {'3.12', '3.15'}
+    elif route == 'harness_only':
+        # The `test` job runs no 3.15 cell for this route, so this leg is its only 3.15 run of `tests/harness`.
+        versions.add('3.15')
     expected: set[tuple[str, int]] = {
         (version, shard) for version in versions for shard in range(1, _all_extras_splits(version, route) + 1)
     }
@@ -440,3 +465,30 @@ def test_pull_requests_keep_every_leg_a_coverage_or_report_step_runs_on(job_name
         for leg in _expand(job_name, 'merge_group', route):
             if _truthy(_Expression(condition, {**_context('merge_group', route), 'matrix': leg}).evaluate()):
                 assert _identity(leg) in reduced, f'{job_name}: {step.get("name")!r} runs on {leg}, which a PR skips'
+
+
+# --- Reuse on `main` --------------------------------------------------------------------------------------------------
+
+
+def test_check_allows_the_reuse_skips_only_when_reusing():
+    jobs = _mapping(_workflow()['jobs'])
+    (step,) = [
+        step for step in map(_mapping, _list(_job('check')['steps'])) if 'allowed-skips' in _mapping(step['with'])
+    ]
+
+    def allowed_skips(reuse: str) -> set[str]:
+        outputs = {**ROUTES['full'], 'content_only': 'false', 'docs_changed': 'false', 'reuse': reuse}
+        context = {'github': {'ref_type': 'branch'}, 'needs': {'classify': {'outputs': outputs}}}
+        return set(_text(_render(_mapping(step['with'])['allowed-skips'], context)).split(','))
+
+    gated = {name for name, job in jobs.items() if 'outputs.reuse' in str(_mapping(job).get('if', ''))}
+    # These skip with `harness-integration-changes`, whose outputs are then empty.
+    dependents = {name for name, job in jobs.items() if _mapping(job).get('needs') == ['harness-integration-changes']}
+    # `docs-only` and `content-checks` run for changes only a pull request is classified as having.
+    assert allowed_skips('true') == gated | dependents | {'docs-only', 'content-checks'}
+    for job_name in gated:
+        assert "needs.classify.outputs.reuse != 'true'" in str(_job(job_name)['if'])
+    assert not {'quality', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
+    assert 'quality' not in allowed_skips('true')
+    # These feed later runs, so they run on every `main` push.
+    assert not {'warm-douwebot-tools', 'classify', 'quality', 'test-durations-baseline'} & gated
