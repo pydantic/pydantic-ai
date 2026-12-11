@@ -703,7 +703,7 @@ _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    assert (merged.conversation_id, merged.watcher.poll_max) == ('c2', 9.0)
+    assert merged.watcher.poll_max == 9.0
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -1233,14 +1233,14 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ShellJobReports': CapabilityCase(
         Combines(
-            'two for one conversation are one delivery surface stated twice; the last watcher and conversation win',
+            'two for one conversation are one delivery surface stated twice; the last watcher wins',
             make=lambda: (
                 ShellJobWatcher(
                     conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: None, poll_max=5.0
-                ).reports(conversation_id='c1'),
+                ).reports(),
                 ShellJobWatcher(
                     conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: None, poll_max=9.0
-                ).reports(conversation_id='c2'),
+                ).reports(),
             ),
             check=_check_shell_job_reports,
         ),

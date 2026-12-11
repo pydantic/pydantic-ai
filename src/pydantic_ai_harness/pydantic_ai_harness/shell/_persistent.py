@@ -277,18 +277,17 @@ async def run_persistent_command(
             settle_job(ctx, command_id)
         raise
     if output.ctx is not None and (mode == 'background' or exit_code is None):
-        job_name = job.workspace.paths.basename(job.directory)
         await output.ctx.emit(
             CommandBackgroundedEvent(
                 tool_call_id=ctx.tool_call_id,
-                job_id=job_name,
+                job_id=command_id,
                 command=command,
                 pid=job.pid,
                 launch_tool='shell',
                 output_path=job.output_path,
                 status_path=job.status_path,
                 job=make_background_shell_job(
-                    job_id=job_name,
+                    job_id=command_id,
                     command=command,
                     pid=job.pid,
                     launch_tool='shell',

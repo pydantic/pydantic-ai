@@ -503,7 +503,7 @@ class TestShellBackgroundEvents:
             streamed(respond),
             capabilities=[
                 Shell(denied_commands=[], tools=['shell']),
-                watcher.reports(conversation_id='conv-win'),
+                watcher.reports(),
             ],
         )
 
@@ -570,7 +570,7 @@ class TestShellBackgroundEvents:
             streamed(respond),
             capabilities=[
                 Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
-                watcher.reports(conversation_id='conv-1'),
+                watcher.reports(),
             ],
         )
         async with watcher.opened():
@@ -598,7 +598,7 @@ class TestShellBackgroundEvents:
         async with watcher.opened():
             await Agent(
                 streamed(no_shell_respond),
-                capabilities=[watcher.reports(conversation_id='conv-1')],
+                capabilities=[watcher.reports()],
             ).run('plain', conversation_id='conv-1')
         assert no_shell_instructions == ['']
 
@@ -616,7 +616,7 @@ class TestShellBackgroundEvents:
                 streamed(resumed_respond),
                 capabilities=[
                     Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
-                    fresh.reports(conversation_id='conv-1'),
+                    fresh.reports(),
                 ],
             ).run('resumed', conversation_id='conv-1')
         assert 'Jobs started before a restart' in resumed_instructions[0]
@@ -820,7 +820,7 @@ class TestShellJobWatcherAndReports:
             paused = await agent.run(
                 'run gated tool',
                 conversation_id=cid,
-                capabilities=[watcher.reports(conversation_id=cid)],
+                capabilities=[watcher.reports()],
             )
             assert isinstance(paused.output, DeferredToolRequests)
             assert watcher.waiting(cid)
@@ -830,7 +830,7 @@ class TestShellJobWatcherAndReports:
                 message_history=paused.all_messages(),
                 deferred_tool_results=paused.output.build_results(approve_all=True),
                 conversation_id=cid,
-                capabilities=[watcher.reports(conversation_id=cid)],
+                capabilities=[watcher.reports()],
             )
             assert resumed.output == 'Done after approval.'
             assert not watcher.waiting(cid)
@@ -912,7 +912,7 @@ class TestShellJobWatcherAndReports:
             async with agent.iter(
                 'run suspended',
                 conversation_id=cid,
-                capabilities=[watcher.reports(conversation_id=cid)],
+                capabilities=[watcher.reports()],
             ) as run:
                 async for _ in run:
                     pass
@@ -925,7 +925,7 @@ class TestShellJobWatcherAndReports:
             resumed = await agent.run(
                 message_history=run.result.all_messages(),
                 conversation_id=cid,
-                capabilities=[watcher.reports(conversation_id=cid)],
+                capabilities=[watcher.reports()],
             )
             assert resumed.output == 'Saw job notice.'
             assert not watcher.waiting(cid)
@@ -1124,7 +1124,7 @@ class TestShellJobWatcherAndReports:
 
             closed_agent = Agent(
                 streamed(respond_ok),
-                capabilities=[_CloseQueue(), watcher.reports(conversation_id='conv-a')],
+                capabilities=[_CloseQueue(), watcher.reports()],
             )
             watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=closed_status))
             await closed_agent.run('hi', conversation_id='conv-a')
@@ -1186,14 +1186,14 @@ class TestShellJobWatcherAndReports:
             # A replayed `CommandBackgroundedEvent(job=None)` reaches listeners but starts no watch.
             agent = Agent(
                 streamed(respond),
-                capabilities=[watcher.reports(conversation_id='conv-a'), _ReplayEvents(), _Emitter()],
+                capabilities=[watcher.reports(), _ReplayEvents(), _Emitter()],
             )
             await agent.run('replay', conversation_id='conv-a')
             assert seen and seen[0].job is None
             assert not watcher.waiting('conv-a')
             # A pending notice is delivered into the next run on its conversation.
             watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
-            delivery_agent = Agent(streamed(respond), capabilities=[watcher.reports(conversation_id='conv-a')])
+            delivery_agent = Agent(streamed(respond), capabilities=[watcher.reports()])
             result = await delivery_agent.run('hi', conversation_id='conv-a')
             history = result.all_messages()
             assert _job_notices(history)
@@ -1244,7 +1244,7 @@ class TestShellJobWatcherAndReports:
                 await anyio.lowlevel.checkpoint()
             failing_agent = Agent(
                 streamed(respond_boom),
-                capabilities=[watcher.reports(conversation_id='conv-a')],
+                capabilities=[watcher.reports()],
             )
             with pytest.raises(RuntimeError, match='boom'):
                 await failing_agent.run('hi', conversation_id='conv-a')
@@ -1252,7 +1252,7 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            ok_agent = Agent(streamed(respond_ok), capabilities=[watcher.reports(conversation_id='conv-a')])
+            ok_agent = Agent(streamed(respond_ok), capabilities=[watcher.reports()])
             result = await ok_agent.run('hi', conversation_id='conv-a')
             assert _job_notices(result.all_messages())
             assert not watcher.waiting('conv-a')
@@ -1268,7 +1268,7 @@ class TestShellJobWatcherAndReports:
 
             collect_agent = Agent(
                 streamed(respond_ok),
-                capabilities=[_CollectOnRun(), watcher.reports(conversation_id='conv-a')],
+                capabilities=[_CollectOnRun(), watcher.reports()],
             )
             result = await collect_agent.run('hi', conversation_id='conv-a')
             assert not _job_notices(result.all_messages())

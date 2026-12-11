@@ -223,9 +223,9 @@ class ShellJobWatcher:
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
 
-    def reports(self, *, conversation_id: str | None = None) -> ShellJobReports:
+    def reports(self) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
-        return ShellJobReports(watcher=self, conversation_id=conversation_id)
+        return ShellJobReports(watcher=self)
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -249,6 +249,10 @@ class ShellJobWatcher:
     def waiting(self, conversation_id: str) -> bool:
         """Whether at least one finished shell job notice awaits delivery for `conversation_id`."""
         return bool(self._pending.get(conversation_id))
+
+    def watched_job_ids(self, conversation_id: str) -> tuple[str, ...]:
+        """The job ids currently being watched for `conversation_id`."""
+        return tuple(job_id for job_id, watched in self._watched.items() if watched.conversation_id == conversation_id)
 
     @contextmanager
     def _receiving(
@@ -419,8 +423,6 @@ class ShellJobReports(AbstractCapability[object]):
     """Deliver finished background shell job notices into a run via core's queued-message seam."""
 
     watcher: ShellJobWatcher
-    conversation_id: str | None = None
-    """Fallback delivery key when `ctx.conversation_id` is `None`; normally the run's own id wins."""
     id: str | None = 'shell_job_reports'
 
     async def after_node_run(
@@ -432,7 +434,7 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            self.watcher._drain_when_idle(ctx.conversation_id or self.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
         return result
 
     @on_event(EnqueuedMessagesEvent)
@@ -464,7 +466,7 @@ class ShellJobReports(AbstractCapability[object]):
             return enqueue_while_open(ctx, _completion_part(completion), priority=priority)
 
         with self.watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-            conversation_id=ctx.conversation_id or self.conversation_id or self.watcher._conversation_id(),  # pyright: ignore[reportPrivateUsage]
+            conversation_id=ctx.conversation_id or self.watcher._conversation_id(),  # pyright: ignore[reportPrivateUsage]
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):

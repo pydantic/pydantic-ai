@@ -35,7 +35,6 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
-    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -159,15 +158,6 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
 def _parse_command_id(result: str) -> str:
     assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
     return result.split('ID: ')[1].strip()
-
-
-def _tool_return_text(messages: list[ModelMessage], tool_name: str) -> str:
-    for message in reversed(messages):
-        if isinstance(message, ModelRequest):
-            for part in reversed(message.parts):
-                if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and isinstance(part.content, str):
-                    return _parse_command_id(part.content) if tool_name == 'start_command' else part.content
-    raise AssertionError(f'no {tool_name} return in messages')
 
 
 async def _check_until(ts: ShellToolset[None], working_dir: Path, command_id: str, expected: str) -> str:
