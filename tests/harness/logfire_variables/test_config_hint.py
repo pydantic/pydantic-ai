@@ -13,8 +13,8 @@ fixture in `conftest.py`; `test_a_run_writes_nothing_to_the_variable_api` says i
 from __future__ import annotations
 
 import hashlib
-import json
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Literal
 
 import logfire
 import pytest
@@ -23,6 +23,7 @@ from logfire.testing import CaptureLogfire
 from logfire.variables import Rollout, VariableConfig, VariablesConfig
 from logfire.variables.local import LocalVariableProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import Instrumentation
@@ -40,14 +41,37 @@ from ._helpers import Publish, get_weather, variables_provider, weather_toolset
 _SPAN_NAME = 'agent_control_config_hint'
 
 
-def hints(capfire: CaptureLogfire) -> list[dict[str, Any]]:
+_CONFIG = TypeAdapter(dict[str, JsonValue])
+_ENTRIES = TypeAdapter(list[dict[str, JsonValue]])
+
+
+def hints(capfire: CaptureLogfire) -> list[dict[str, object]]:
     """The attributes of each config-hint span the run exported, in order."""
     return [span['attributes'] for span in capfire.exporter.exported_spans_as_dict() if span['name'] == _SPAN_NAME]
 
 
-def baseline(attributes: dict[str, Any]) -> Any:
+def string(attributes: dict[str, object], key: str) -> str:
+    """A hint attribute that is text, such as the baseline as it was exported."""
+    value = attributes[key]
+    assert isinstance(value, str)
+    return value
+
+
+def number(attributes: dict[str, object], key: str) -> int:
+    """A hint attribute that is a count, such as the baseline's size."""
+    value = attributes[key]
+    assert isinstance(value, int)
+    return value
+
+
+def baseline(attributes: dict[str, object]) -> dict[str, JsonValue]:
     """The `AgentConfig` a hint carries, parsed."""
-    return json.loads(attributes['agent_control.baseline'])
+    return _CONFIG.validate_json(string(attributes, 'agent_control.baseline'))
+
+
+def entries(config: dict[str, JsonValue], section: str) -> list[dict[str, JsonValue]]:
+    """One list section of a baseline: its instruction blocks or its tool definitions."""
+    return _ENTRIES.validate_python(config[section])
 
 
 def existing_variable(name: str) -> VariablesConfig:
@@ -105,7 +129,7 @@ async def test_an_unconfigured_agent_reports_its_whole_baseline(capfire: Capture
     assert attributes['agent_control.baseline_source'] == 'code'
     assert attributes['agent_control.schema_sha256'] == SCHEMA_SHA256
     assert attributes['agent_control.baseline_reduction'] == 'none'
-    assert attributes['agent_control.baseline_bytes'] == len(attributes['agent_control.baseline'].encode())
+    assert attributes['agent_control.baseline_bytes'] == len(string(attributes, 'agent_control.baseline').encode())
     # Every agent reports, so the span's existence no longer says whether this one had a config. The
     # reason is what says it: `'code_default'` is a baseline waiting for a config to be created from
     # it, where `'resolved'` is one that may only be refreshing a stale `example`.
@@ -248,7 +272,7 @@ async def test_the_hint_lists_every_instruction_block(capfire: CaptureLogfire) -
     ]
     # `UNNAMED: no declared id.` is absent entirely: the function declared no id, so there is nothing
     # to address it by, and it is dynamic, so there is no text to report. Nothing left to say about it.
-    assert 'UNNAMED' not in attributes['agent_control.baseline']
+    assert 'UNNAMED' not in string(attributes, 'agent_control.baseline')
 
 
 def documented_agent(name: str, mode: Literal['text', 'structure', 'off']) -> Agent[None, str]:
@@ -285,7 +309,7 @@ async def test_a_structure_baseline_lists_what_there_is_without_what_it_says(cap
     attributes = hints(capfire)[0]
     assert attributes['agent_control.baseline_content'] == 'structure'
     assert attributes['agent_control.baseline_reduction'] == 'none'
-    assert attributes['agent_control.baseline_bytes'] == len(attributes['agent_control.baseline'].encode())
+    assert attributes['agent_control.baseline_bytes'] == len(string(attributes, 'agent_control.baseline').encode())
     assert baseline(attributes) == snapshot(
         {
             'instructions': [{'id': 'agent', 'dynamic': False}, {'id': 'toolset:weather', 'dynamic': True}],
@@ -297,7 +321,7 @@ async def test_a_structure_baseline_lists_what_there_is_without_what_it_says(cap
             ],
         }
     )
-    assert 'INTERNAL' not in attributes['agent_control.baseline']
+    assert 'INTERNAL' not in string(attributes, 'agent_control.baseline')
 
 
 @pytest.mark.parametrize('mode', ['text', 'structure'])
@@ -312,9 +336,9 @@ async def test_a_named_run_instruction_is_left_out_of_the_baseline(
         )
 
     attributes = hints(capfire)[0]
-    assert 'CALL SITE' not in attributes['agent_control.baseline']
-    assert 'run:plan' not in attributes['agent_control.baseline']
-    assert [block['id'] for block in baseline(attributes)['instructions']] == ['agent', 'toolset:weather']
+    assert 'CALL SITE' not in string(attributes, 'agent_control.baseline')
+    assert 'run:plan' not in string(attributes, 'agent_control.baseline')
+    assert [block['id'] for block in entries(baseline(attributes), 'instructions')] == ['agent', 'toolset:weather']
 
 
 async def test_an_agent_reporting_no_baseline_is_still_listed(capfire: CaptureLogfire) -> None:
@@ -477,8 +501,8 @@ async def test_a_dynamic_blocks_rendered_text_never_reaches_the_hint(capfire: Ca
         await agent.run('hello', deps='ACME Health (patient records)')
 
     attributes = hints(capfire)[0]
-    assert 'tok_SECRET_9f2' not in attributes['agent_control.baseline']
-    assert 'ACME Health' not in attributes['agent_control.baseline']
+    assert 'tok_SECRET_9f2' not in string(attributes, 'agent_control.baseline')
+    assert 'ACME Health' not in string(attributes, 'agent_control.baseline')
     assert baseline(attributes)['instructions'] == [
         {'id': 'agent', 'instructions': 'You are a support agent.', 'dynamic': False},
         {'id': 'agent:tenant', 'dynamic': True},
@@ -505,7 +529,7 @@ async def test_only_canonical_settings_reach_the_hint(capfire: CaptureLogfire) -
 
     attributes = hints(capfire)[0]
     assert baseline(attributes)['settings'] == {'temperature': 0.1}
-    assert 'sk-secret' not in attributes['agent_control.baseline']
+    assert 'sk-secret' not in string(attributes, 'agent_control.baseline')
 
 
 async def test_the_baseline_is_the_code_and_not_what_a_managed_config_would_do(capfire: CaptureLogfire) -> None:
@@ -615,7 +639,7 @@ async def test_normalized_name_collision_reports_each_code_identity(capfire: Cap
         'checkout-assistant',
         'checkout_assistant',
     ]
-    assert [baseline(hint)['instructions'][0]['instructions'] for hint in attributes] == ['FIRST', 'SECOND']
+    assert [entries(baseline(hint), 'instructions')[0]['instructions'] for hint in attributes] == ['FIRST', 'SECOND']
 
 
 async def test_each_logfire_project_is_reported_to(capfire: CaptureLogfire) -> None:
@@ -737,7 +761,7 @@ async def test_client_defined_tools_are_left_out_of_the_baseline(capfire: Captur
             capabilities=[AgentControl()],
         ).run('hello')
 
-    assert [tool['name'] for tool in baseline(hints(capfire)[0])['tool_definitions']] == ['get_weather']
+    assert [tool['name'] for tool in entries(baseline(hints(capfire)[0]), 'tool_definitions')] == ['get_weather']
 
 
 def _noop() -> str:
@@ -779,7 +803,7 @@ async def test_an_oversized_baseline_drops_its_tool_definitions(capfire: Capture
     }
     # The size and the digest are the full baseline's, so a consumer sees how far over the budget it
     # was, and two reports of the same code agree however much of it each could carry.
-    assert attributes['agent_control.baseline_bytes'] > 1024 * 1024
+    assert number(attributes, 'agent_control.baseline_bytes') > 1024 * 1024
     assert attributes['agent_control.baseline_sha256'] != hashlib.sha256(canonical_json(carried)).hexdigest()
 
 
@@ -796,8 +820,8 @@ async def test_a_baseline_too_large_even_reduced_is_omitted_and_says_so(capfire:
     assert attributes['agent_control.baseline_reduction'] == 'omitted'
     assert 'agent_control.baseline' not in attributes
     assert attributes['agent_control.variable_name'] == 'agent__omitted_baseline'
-    assert attributes['agent_control.baseline_bytes'] > 1024 * 1024
-    assert len(attributes['agent_control.baseline_sha256']) == 64
+    assert number(attributes, 'agent_control.baseline_bytes') > 1024 * 1024
+    assert len(string(attributes, 'agent_control.baseline_sha256')) == 64
 
 
 async def test_a_run_writes_nothing_to_the_variable_api(capfire: CaptureLogfire) -> None:
@@ -810,8 +834,8 @@ async def test_a_run_writes_nothing_to_the_variable_api(capfire: CaptureLogfire)
     """
     calls: list[str] = []
 
-    def record(method: str) -> Any:
-        def recorded(_self: LocalVariableProvider, *_args: Any, **_kwargs: Any) -> None:
+    def record(method: str) -> Callable[..., None]:
+        def recorded(_self: LocalVariableProvider, *_args: object, **_kwargs: object) -> None:
             calls.append(method)
 
         return recorded

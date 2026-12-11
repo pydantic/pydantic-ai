@@ -8,61 +8,83 @@ baseline functions the adapter delegates to (`AgentConfig`, `apply_instructions`
 from __future__ import annotations
 
 import pathlib
-from typing import Any
+from typing import NotRequired
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
+from typing_extensions import TypedDict
 
 SPEC = pathlib.Path(__file__).parent / 'spec'
 """The cross-language vectors both cores are tested against; see `spec/README.md` beside them."""
 
 
-_OBJECT = TypeAdapter(dict[str, Any])
-_ARRAY = TypeAdapter(list[Any])
+class Vector(TypedDict):
+    """One case of a spec file: its name, what the core is given, and what it has to answer."""
+
+    name: str
+    input: JsonValue
+    expected: JsonValue
 
 
-def _vectors(name: str) -> list[dict[str, Any]]:
-    return TypeAdapter(list[dict[str, Any]]).validate_json((SPEC / name).read_text())
+class BaselineVector(Vector):
+    warnings: NotRequired[list[str]]
 
 
-def expand_repeats(value: Any) -> Any:
+class ConfigParsingVector(Vector):
+    warnings: list[str]
+    unrecognized_settings: NotRequired[list[str]]
+
+
+class AgentNameVector(TypedDict):
+    name: str
+    input: str
+    variable_name: NotRequired[str]
+    error: NotRequired[str]
+    warning: NotRequired[str]
+
+
+def _read(name: str) -> str:
+    return (SPEC / name).read_text()
+
+
+def expand_repeats(value: JsonValue) -> JsonValue:
     """Expand the vector files' `{repeat, times}` shorthand, which keeps the 64 KiB cases readable."""
     match value:
         case {'repeat': str(text), 'times': int(times)} if len(value) == 2:
             return text * times
         case dict():
-            return {key: expand_repeats(item) for key, item in _OBJECT.validate_python(value).items()}
+            return {key: expand_repeats(item) for key, item in value.items()}
         case list():
-            return [expand_repeats(item) for item in _ARRAY.validate_python(value)]
+            return [expand_repeats(item) for item in value]
         case _:
             return value
 
 
 @pytest.fixture(scope='session')
-def agent_name_vectors() -> list[dict[str, Any]]:
-    return _vectors('agent-name.json')
+def agent_name_vectors() -> list[AgentNameVector]:
+    return TypeAdapter(list[AgentNameVector]).validate_json(_read('agent-name.json'))
 
 
 @pytest.fixture(scope='session')
-def baseline_vectors() -> list[dict[str, Any]]:
-    return _vectors('baseline.json')
+def baseline_vectors() -> list[BaselineVector]:
+    return TypeAdapter(list[BaselineVector]).validate_json(_read('baseline.json'))
 
 
 @pytest.fixture(scope='session')
-def config_parsing_vectors() -> list[dict[str, Any]]:
-    return _vectors('config-parsing.json')
+def config_parsing_vectors() -> list[ConfigParsingVector]:
+    return TypeAdapter(list[ConfigParsingVector]).validate_json(_read('config-parsing.json'))
 
 
 @pytest.fixture(scope='session')
-def instructions_apply_vectors() -> list[dict[str, Any]]:
-    return _vectors('instructions-apply.json')
+def instructions_apply_vectors() -> list[Vector]:
+    return TypeAdapter(list[Vector]).validate_json(_read('instructions-apply.json'))
 
 
 @pytest.fixture(scope='session')
-def tools_apply_vectors() -> list[dict[str, Any]]:
-    return _vectors('tools-apply.json')
+def tools_apply_vectors() -> list[Vector]:
+    return TypeAdapter(list[Vector]).validate_json(_read('tools-apply.json'))
 
 
 @pytest.fixture(scope='session')
-def settings_apply_vectors() -> list[dict[str, Any]]:
-    return _vectors('settings-apply.json')
+def settings_apply_vectors() -> list[Vector]:
+    return TypeAdapter(list[Vector]).validate_json(_read('settings-apply.json'))

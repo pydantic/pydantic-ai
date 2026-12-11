@@ -5,7 +5,7 @@ import re
 import sys
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import httpx
 import logfire
@@ -30,15 +30,17 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import AgentControl as RootAgentControl
-from pydantic_ai_harness.logfire import AgentControl, OnUnmatched, TargetingContext
-from pydantic_ai_harness.logfire._contract import (
-    MAX_MODEL_FACING_TEXT_LENGTH,
+from pydantic_ai_harness.logfire import (
     AgentConfig,
     AgentConfigSettings,
+    AgentControl,
     InstructionBlock,
+    OnUnmatched,
     ParameterOverride,
+    TargetingContext,
     ToolDefinitionOverride,
 )
+from pydantic_ai_harness.logfire._contract import MAX_MODEL_FACING_TEXT_LENGTH
 
 from ._helpers import (
     Publish,
@@ -58,7 +60,7 @@ def instructions_seen(messages: list[ModelMessage]) -> list[str]:
     return [m.instructions for m in messages if isinstance(m, ModelRequest) and m.instructions is not None]
 
 
-def config_hint(capfire: CaptureLogfire) -> dict[str, Any]:
+def config_hint(capfire: CaptureLogfire) -> dict[str, object]:
     """The attributes of the run's config-hint span. `test_config_hint.py` owns its full contract."""
     spans = capfire.exporter.exported_spans_as_dict()
     return next(span['attributes'] for span in spans if span['name'] == 'agent_control_config_hint')
@@ -191,7 +193,7 @@ def capture_instructions(seen: list[InstructionPart]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-async def run_blocks(capfire: CaptureLogfire, name: str, value: dict[str, Any]) -> list[InstructionPart]:
+async def run_blocks(capfire: CaptureLogfire, name: str, value: dict[str, object]) -> list[InstructionPart]:
     """Publish `value` for `agent__<name>`, run an agent with a block of each kind, return what it sent.
 
     The agent covers every source a managed `id` can address: its own literal (`agent`), one declared
@@ -273,7 +275,7 @@ every request of the run), which is what puts it inside the prefix a provider ca
     ],
 )
 async def test_instruction_blocks_the_model_receives(
-    capfire: CaptureLogfire, name: str, value: dict[str, Any], expected: list[tuple[str | None, str, bool]]
+    capfire: CaptureLogfire, name: str, value: dict[str, object], expected: list[tuple[str | None, str, bool]]
 ) -> None:
     # The whole contract in one table: an entry with no `id` adds a block, and an entry with one
     # replaces or drops the block the agent assembled under that key.
@@ -319,7 +321,7 @@ async def test_a_named_run_instruction_is_not_addressable(capfire: CaptureLogfir
         pytest.param({'instructions': [{'id': 'toolset:weather', 'instructions': None}]}, id='dropping-it'),
     ],
 )
-async def test_a_dynamic_block_is_not_addressable(capfire: CaptureLogfire, value: dict[str, Any]) -> None:
+async def test_a_dynamic_block_is_not_addressable(capfire: CaptureLogfire, value: dict[str, object]) -> None:
     """A block the agent recomputes per request is not the managed config's to change.
 
     Replacing it pins one rendering forever; dropping it removes the computation. Either way the block
@@ -761,7 +763,9 @@ async def test_oversized_code_instructions_do_not_affect_run(capfire: CaptureLog
         with pytest.warns(UserWarning, match='leaving it out of the published baseline'):
             result = await agent.run('hello')
     assert result.output.startswith('success')
-    assert json.loads(config_hint(capfire)['agent_control.baseline'])['instructions'] == [
+    baseline = config_hint(capfire)['agent_control.baseline']
+    assert isinstance(baseline, str)
+    assert json.loads(baseline)['instructions'] == [
         {'id': 'agent:rest', 'instructions': 'AGENT: and something publishable.', 'dynamic': False}
     ]
 
@@ -1056,7 +1060,7 @@ UNMATCHED_CASES = [
 
 
 async def run_with_unmatched(
-    capfire: CaptureLogfire, name: str, value: dict[str, Any], on_unmatched: OnUnmatched
+    capfire: CaptureLogfire, name: str, value: dict[str, object], on_unmatched: OnUnmatched
 ) -> list[InstructionPart]:
     """Run the block-of-each-kind agent plus the weather toolset's tool under one `on_unmatched` policy."""
     seen: list[InstructionPart] = []
@@ -1074,7 +1078,7 @@ async def run_with_unmatched(
 
 @pytest.mark.parametrize('value,message', UNMATCHED_CASES)
 async def test_on_unmatched_error_fails_the_run_with_the_warning_message(
-    capfire: CaptureLogfire, value: dict[str, Any], message: str
+    capfire: CaptureLogfire, value: dict[str, object], message: str
 ) -> None:
     # For the deployment that would rather stop than run with part of its published config silently
     # unapplied. The message is the one `'warn'` would have emitted, so a warning someone tolerated
@@ -1085,7 +1089,7 @@ async def test_on_unmatched_error_fails_the_run_with_the_warning_message(
 
 @pytest.mark.parametrize('value,message', UNMATCHED_CASES)
 async def test_on_unmatched_ignore_applies_nothing_and_says_nothing(
-    capfire: CaptureLogfire, value: dict[str, Any], message: str
+    capfire: CaptureLogfire, value: dict[str, object], message: str
 ) -> None:
     with warnings.catch_warnings(record=True) as caught:
         parts = await run_with_unmatched(capfire, 'unmatched_ignore', value, 'ignore')
@@ -1094,7 +1098,9 @@ async def test_on_unmatched_ignore_applies_nothing_and_says_nothing(
 
 
 @pytest.mark.parametrize('value,message', UNMATCHED_CASES)
-async def test_on_unmatched_warn_is_the_default(capfire: CaptureLogfire, value: dict[str, Any], message: str) -> None:
+async def test_on_unmatched_warn_is_the_default(
+    capfire: CaptureLogfire, value: dict[str, object], message: str
+) -> None:
     with pytest.warns(UserWarning, match=message):
         parts = await run_with_unmatched(capfire, 'unmatched_warn', value, 'warn')
     assert triples(parts) == [AGENT_BLOCK, TOOLSET_BLOCK]
@@ -1230,7 +1236,7 @@ def _refuse_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.AsyncClient, 'send', send)
 
 
-def refusal_logs(capfire: CaptureLogfire) -> list[dict[str, Any]]:
+def refusal_logs(capfire: CaptureLogfire) -> list[dict[str, object]]:
     return [
         span['attributes']
         for span in capfire.exporter.exported_spans_as_dict()
@@ -1422,7 +1428,7 @@ async def test_a_refused_managed_model_is_reported_under_on_unmatched(
 
 
 @pytest.mark.parametrize('allowed_models', ['openai:*', ['*'], ['openai:gpt-*'], [':*'], ['open*:*']])
-def test_allowed_models_refuses_entries_it_would_misread(allowed_models: Any) -> None:
+def test_allowed_models_refuses_entries_it_would_misread(allowed_models: str | list[str]) -> None:
     with pytest.raises(UserError, match='`allowed_models`'):
         AgentControl('misread', allowed_models=allowed_models)
 
@@ -1580,8 +1586,8 @@ async def test_rename_routes_to_the_tool_the_model_was_handed(capfire: CaptureLo
         """Stands in for a name-based policy: it records the name it is asked to authorize."""
 
         async def call_tool(
-            self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-        ) -> Any:
+            self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
+        ) -> object:
             authorized.append(name)
             return await super().call_tool(name, tool_args, ctx, tool)
 

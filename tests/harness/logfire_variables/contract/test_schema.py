@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai_harness.logfire._contract import (
     AGENT_CONFIG_JSON_SCHEMA,
@@ -27,24 +26,37 @@ LOCKSTEP = (
 
 CANONICAL_SCHEMA_SHA256 = 'e4c38488d6c46440dbf31939291e13fcd56814c1305bc9012cd2158733b0bbad'
 
-INSTRUCTIONS_SCHEMA: dict[str, Any] = AGENT_CONFIG_JSON_SCHEMA['properties']['instructions']
-SETTINGS_SCHEMA: dict[str, Any] = AGENT_CONFIG_JSON_SCHEMA['properties']['settings']
-TOOL_OVERRIDE_SCHEMA: dict[str, Any] = AGENT_CONFIG_JSON_SCHEMA['properties']['tool_definitions']['items']
+_SCHEMA = TypeAdapter(dict[str, JsonValue])
+_SCHEMAS = TypeAdapter(list[dict[str, JsonValue]])
+
+AGENT_CONFIG_SCHEMA = _SCHEMA.validate_python(AGENT_CONFIG_JSON_SCHEMA)
+_SECTIONS = _SCHEMA.validate_python(AGENT_CONFIG_SCHEMA['properties'])
+INSTRUCTIONS_SCHEMA = _SCHEMA.validate_python(_SECTIONS['instructions'])
+SETTINGS_SCHEMA = _SCHEMA.validate_python(_SECTIONS['settings'])
+TOOL_OVERRIDE_SCHEMA = _SCHEMA.validate_python(_SCHEMA.validate_python(_SECTIONS['tool_definitions'])['items'])
 
 # The object branch of an `instructions` entry, the other branch being a bare string.
-INSTRUCTION_BLOCK_SCHEMA: dict[str, Any] = next(
-    option for option in INSTRUCTIONS_SCHEMA['anyOf'][1]['items']['anyOf'] if option['type'] == 'object'
+_INSTRUCTIONS_LIST_SCHEMA = _SCHEMAS.validate_python(INSTRUCTIONS_SCHEMA['anyOf'])[1]
+INSTRUCTION_BLOCK_SCHEMA = next(
+    option
+    for option in _SCHEMAS.validate_python(_SCHEMA.validate_python(_INSTRUCTIONS_LIST_SCHEMA['items'])['anyOf'])
+    if option['type'] == 'object'
 )
 
 
-def subschemas(schema: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def property_names(schema: dict[str, JsonValue]) -> set[str]:
+    """The names of the properties an object schema declares."""
+    return set(_SCHEMA.validate_python(schema['properties']))
+
+
+def subschemas(schema: dict[str, JsonValue]) -> Iterator[dict[str, JsonValue]]:
     """Every object schema reachable from `schema`, itself included."""
     yield schema
-    properties: dict[str, Any] = schema.get('properties', {})
-    any_of: list[Any] = schema.get('anyOf', [])
+    properties = _SCHEMA.validate_python(schema.get('properties', {}))
+    any_of = TypeAdapter(list[JsonValue]).validate_python(schema.get('anyOf', []))
     for child in [*properties.values(), schema.get('items'), schema.get('additionalProperties'), *any_of]:
         if isinstance(child, dict):
-            yield from subschemas(TypeAdapter(dict[str, Any]).validate_python(child))
+            yield from subschemas(child)
 
 
 def test_schema_matches_the_digest_every_copy_pins() -> None:
@@ -64,15 +76,15 @@ def test_the_canonical_form_encodes_non_ascii_the_way_json_stringify_does() -> N
 
 
 def test_every_model_field_is_described() -> None:
-    assert set(AgentConfig.model_fields) == set(AGENT_CONFIG_JSON_SCHEMA['properties']), LOCKSTEP
-    assert set(AgentConfigSettings.model_fields) == set(SETTINGS_SCHEMA['properties']), LOCKSTEP
-    assert set(ToolDefinitionOverride.model_fields) == set(TOOL_OVERRIDE_SCHEMA['properties']), LOCKSTEP
-    assert set(InstructionBlock.model_fields) == set(INSTRUCTION_BLOCK_SCHEMA['properties']), LOCKSTEP
+    assert set(AgentConfig.model_fields) == property_names(AGENT_CONFIG_SCHEMA), LOCKSTEP
+    assert set(AgentConfigSettings.model_fields) == property_names(SETTINGS_SCHEMA), LOCKSTEP
+    assert set(ToolDefinitionOverride.model_fields) == property_names(TOOL_OVERRIDE_SCHEMA), LOCKSTEP
+    assert set(InstructionBlock.model_fields) == property_names(INSTRUCTION_BLOCK_SCHEMA), LOCKSTEP
 
 
 def test_schema_is_permissive_at_every_level() -> None:
     # A closed schema anywhere would make the Logfire backend reject a write that `AgentConfig` is
     # built to tolerate, so the forward-compatibility contract lives in the stored schema too.
-    for subschema in subschemas(AGENT_CONFIG_JSON_SCHEMA):
+    for subschema in subschemas(AGENT_CONFIG_SCHEMA):
         assert subschema.get('additionalProperties') is not False, LOCKSTEP
         assert 'enum' not in subschema, LOCKSTEP

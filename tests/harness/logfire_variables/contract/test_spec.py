@@ -18,15 +18,18 @@ import hashlib
 import warnings
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
-from typing import Any
+from typing import NotRequired
 
 import pytest
+from pydantic import JsonValue, TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai_harness.logfire._contract import (
     AgentConfig,
     AgentSupport,
     ApplyIssue,
     Block,
+    CollisionScope,
     Destination,
     Section,
     ToolDef,
@@ -38,7 +41,63 @@ from pydantic_ai_harness.logfire._contract import (
 )
 from pydantic_ai_harness.logfire._contract._reporting import reset_warned_messages
 
-from .conftest import SPEC, expand_repeats
+from .conftest import SPEC, AgentNameVector, BaselineVector, ConfigParsingVector, Vector, expand_repeats
+
+
+class PartJson(TypedDict):
+    """A code-side instruction block as the vectors write one."""
+
+    text: str
+    id: NotRequired[str | None]
+    dynamic: NotRequired[bool]
+
+
+class ToolJson(TypedDict):
+    """A code-side tool definition as the vectors write one."""
+
+    name: str
+    description: NotRequired[str | None]
+    parameters_json_schema: NotRequired[dict[str, JsonValue]]
+    toolset: NotRequired[str | None]
+
+
+class BaselineInput(TypedDict, total=False):
+    blocks: list[PartJson]
+    model: str
+    settings: dict[str, JsonValue]
+    tools: list[ToolJson]
+
+
+class InstructionsApplyInput(TypedDict):
+    parts: NotRequired[list[PartJson]]
+    config: JsonValue
+
+
+class ToolsApplyInput(TypedDict):
+    tools: NotRequired[list[ToolJson]]
+    config: JsonValue
+    reserved: NotRequired[list[str]]
+    collision_scope: NotRequired[CollisionScope]
+
+
+class DestinationJson(TypedDict):
+    id: str
+    default: NotRequired[bool]
+    accepts_additions: NotRequired[bool]
+
+
+class SupportJson(TypedDict):
+    sections: list[Section]
+    destinations: NotRequired[list[DestinationJson]]
+    settings: NotRequired[list[str]]
+
+
+class SettingsApplyInput(TypedDict):
+    config: JsonValue
+    support: NotRequired[SupportJson | None]
+
+
+_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 # A distinctive fragment of each warning, mapped to the code the vectors name it by. Both cores word
 # their warnings for their own users; what has to match is which decision was taken.
@@ -76,36 +135,26 @@ def _record_warnings() -> Iterator[list[warnings.WarningMessage]]:
 
 
 def test_the_baseline_vectors(
-    baseline_vectors: list[dict[str, Any]], _record_warnings: list[warnings.WarningMessage]
+    baseline_vectors: list[BaselineVector], _record_warnings: list[warnings.WarningMessage]
 ) -> None:
     caught = _record_warnings
     for vector in baseline_vectors:
         # Each vector is its own process as far as the once-per-process warning guard is concerned.
         reset_warned_messages()
         del caught[:]
-        data: dict[str, Any] = vector['input']
-        blocks = [
-            Block(text=block['text'], id=block.get('id'), dynamic=block.get('dynamic', False))
-            for block in data.get('blocks', [])
-        ]
-        tools = [
-            ToolDef(
-                name=tool['name'],
-                description=tool.get('description'),
-                parameters_json_schema=tool.get('parameters_json_schema', {}),
-                toolset=tool.get('toolset'),
-            )
-            for tool in data.get('tools', [])
-        ]
+        data = TypeAdapter(BaselineInput).validate_python(vector['input'])
         baseline = build_baseline(
-            instructions=blocks, model=data.get('model'), settings=data.get('settings'), tools=tools
+            instructions=parts_of(data.get('blocks', [])),
+            model=data.get('model'),
+            settings=data.get('settings'),
+            tools=tools_of(data.get('tools', [])),
         )
         assert baseline.model_dump(exclude_none=True) == vector['expected'], vector['name']
         assert [code_of(str(warning.message)) for warning in caught] == vector.get('warnings', []), vector['name']
 
 
 def test_the_config_parsing_vectors(
-    config_parsing_vectors: list[dict[str, Any]], _record_warnings: list[warnings.WarningMessage]
+    config_parsing_vectors: list[ConfigParsingVector], _record_warnings: list[warnings.WarningMessage]
 ) -> None:
     caught = _record_warnings
     for vector in config_parsing_vectors:
@@ -119,7 +168,7 @@ def test_the_config_parsing_vectors(
             assert list(config.settings.unrecognized) == vector['unrecognized_settings'], vector['name']
 
 
-def support_of(data: Any) -> AgentSupport | None:
+def support_of(data: SupportJson | None) -> AgentSupport | None:
     """The `support` an apply vector declares, or `None` for an adapter that declares nothing.
 
     Read here rather than in each vector's assertions because it is the same three lines in every
@@ -128,9 +177,8 @@ def support_of(data: Any) -> AgentSupport | None:
     """
     if data is None:
         return None
-    sections: list[Section] = data['sections']
     return AgentSupport(
-        sections=frozenset(sections),
+        sections=frozenset(data['sections']),
         destinations=tuple(
             Destination(
                 id=destination['id'],
@@ -143,7 +191,7 @@ def support_of(data: Any) -> AgentSupport | None:
     )
 
 
-def issues_as_paths(issues: Sequence[ApplyIssue]) -> list[dict[str, Any]]:
+def issues_as_paths(issues: Sequence[ApplyIssue]) -> list[dict[str, object]]:
     """Every issue as the fields it actually set, which is what the vectors compare.
 
     The message is left out on purpose: each core words it for its own users, and what has to match
@@ -155,16 +203,16 @@ def issues_as_paths(issues: Sequence[ApplyIssue]) -> list[dict[str, Any]]:
     ]
 
 
-def parts_of(parts: list[dict[str, Any]]) -> list[Block]:
+def parts_of(parts: list[PartJson]) -> list[Block]:
     return [Block(text=part['text'], id=part.get('id'), dynamic=part.get('dynamic', False)) for part in parts]
 
 
-def parts_as_json(blocks: Sequence[Block]) -> list[dict[str, Any]]:
+def parts_as_json(blocks: Sequence[Block]) -> list[dict[str, object]]:
     """Each part as the vectors write one: `id` even when absent, `dynamic` only when it is set."""
     return [{'id': block.id, 'text': block.text, **({'dynamic': True} if block.dynamic else {})} for block in blocks]
 
 
-def tools_of(tools: list[dict[str, Any]]) -> list[ToolDef]:
+def tools_of(tools: list[ToolJson]) -> list[ToolDef]:
     return [
         ToolDef(
             name=tool['name'],
@@ -176,7 +224,7 @@ def tools_of(tools: list[dict[str, Any]]) -> list[ToolDef]:
     ]
 
 
-def tools_as_json(tools: Sequence[ToolDef]) -> list[dict[str, Any]]:
+def tools_as_json(tools: Sequence[ToolDef]) -> list[dict[str, object]]:
     """Each tool as the vectors write one, leaving out what it does not carry."""
     return [
         {
@@ -189,19 +237,19 @@ def tools_as_json(tools: Sequence[ToolDef]) -> list[dict[str, Any]]:
     ]
 
 
-def test_the_instructions_apply_vectors(instructions_apply_vectors: list[dict[str, Any]]) -> None:
+def test_the_instructions_apply_vectors(instructions_apply_vectors: list[Vector]) -> None:
     for vector in instructions_apply_vectors:
-        data: dict[str, Any] = expand_repeats(vector['input'])
-        expected: dict[str, Any] = expand_repeats(vector['expected'])
+        data = TypeAdapter(InstructionsApplyInput).validate_python(expand_repeats(vector['input']))
+        expected = _OBJECT.validate_python(expand_repeats(vector['expected']))
         applied = apply_instructions(parts_of(data.get('parts', [])), AgentConfig.model_validate(data['config']))
         assert parts_as_json(applied.blocks) == expected.get('parts', []), vector['name']
         assert issues_as_paths(applied.issues) == expected['issues'], vector['name']
 
 
-def test_the_tools_apply_vectors(tools_apply_vectors: list[dict[str, Any]]) -> None:
+def test_the_tools_apply_vectors(tools_apply_vectors: list[Vector]) -> None:
     for vector in tools_apply_vectors:
-        data: dict[str, Any] = expand_repeats(vector['input'])
-        expected: dict[str, Any] = expand_repeats(vector['expected'])
+        data = TypeAdapter(ToolsApplyInput).validate_python(expand_repeats(vector['input']))
+        expected = _OBJECT.validate_python(expand_repeats(vector['expected']))
         applied = apply_tool_definitions(
             tools_of(data.get('tools', [])),
             AgentConfig.model_validate(data['config']),
@@ -214,17 +262,17 @@ def test_the_tools_apply_vectors(tools_apply_vectors: list[dict[str, Any]]) -> N
         assert issues_as_paths(applied.issues) == expected['issues'], vector['name']
 
 
-def test_the_settings_apply_vectors(settings_apply_vectors: list[dict[str, Any]]) -> None:
+def test_the_settings_apply_vectors(settings_apply_vectors: list[Vector]) -> None:
     for vector in settings_apply_vectors:
-        data: dict[str, Any] = expand_repeats(vector['input'])
-        expected: dict[str, Any] = expand_repeats(vector['expected'])
+        data = TypeAdapter(SettingsApplyInput).validate_python(expand_repeats(vector['input']))
+        expected = _OBJECT.validate_python(expand_repeats(vector['expected']))
         applied = apply_settings(AgentConfig.model_validate(data['config']), support=support_of(data.get('support')))
         assert applied.settings == expected.get('settings', {}), vector['name']
         assert issues_as_paths(applied.issues) == expected['issues'], vector['name']
 
 
 def test_the_agent_name_vectors(
-    agent_name_vectors: list[dict[str, Any]], _record_warnings: list[warnings.WarningMessage]
+    agent_name_vectors: list[AgentNameVector], _record_warnings: list[warnings.WarningMessage]
 ) -> None:
     caught = _record_warnings
     for vector in agent_name_vectors:
@@ -234,9 +282,10 @@ def test_the_agent_name_vectors(
         except ValueError:
             assert vector.get('error') == 'empty', vector['name']
         else:
-            assert variable_name == vector['variable_name'], vector['name']
+            assert variable_name == vector.get('variable_name'), vector['name']
         warned = ['prefix-added-automatically' for warning in caught if 'prefix is added' in str(warning.message)]
-        assert warned == ([vector['warning']] if vector.get('warning') else []), vector['name']
+        expected_warning = vector.get('warning')
+        assert warned == ([expected_warning] if expected_warning else []), vector['name']
         assert len(caught) == len(warned), vector['name']
 
 

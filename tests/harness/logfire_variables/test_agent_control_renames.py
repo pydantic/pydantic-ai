@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -39,8 +38,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
-from pydantic_ai_harness.logfire import AgentControl
-from pydantic_ai_harness.logfire._contract import AgentConfig, ToolDefinitionOverride
+from pydantic_ai_harness.logfire import AgentConfig, AgentControl, ToolDefinitionOverride
 
 from ._helpers import Publish
 
@@ -88,7 +86,7 @@ async def test_a_name_keyed_policy_still_matches_a_renamed_tool(publish: Publish
     hooks = Hooks[object]()
 
     @hooks.on.before_tool_execute(tools=['weather'])
-    async def record(ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]):
+    async def record(ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]):
         hooked.append(call.tool_name)
         return args
 
@@ -252,7 +250,7 @@ async def stream_weather_then_finish(
         yield {0: DeltaToolCall(name='weather_now', json_args='{"city": "Paris"}', tool_call_id='call')}
 
 
-def event_tool_names(events: Sequence[AgentStreamEvent | AgentRunResultEvent[Any]]) -> list[tuple[str, str]]:
+def event_tool_names(events: Sequence[AgentStreamEvent | AgentRunResultEvent[object]]) -> list[tuple[str, str]]:
     """The tool name each event that carries one shows its consumer, with the event's kind."""
     names: list[tuple[str, str]] = []
     for event in events:
