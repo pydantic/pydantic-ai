@@ -20,6 +20,8 @@ class RunDurability:
     The engine is the run's durability capability, found in the agent's capabilities or those passed to
     `run(capabilities=...)`. Unlike [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context],
     which only considers the agent's own, `active` also counts one passed for the run.
+
+    The framework builds it for each run: read it from `ctx.durability` rather than constructing one.
     """
 
     __slots__ = ('_capability',)

@@ -1520,9 +1520,27 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         outside.container_noun,
     ) == (False, False, True, False, False, (), None, None)
 
-    engine = _StartOrderJournalDurability()
-    durability = RunDurability(engine)
-    spec = engine.engine_spec
+    class Suspended(Exception):
+        pass
+
+    class Diverged(Exception):
+        pass
+
+    class UnusualJournalDurability(JournalDurability):
+        """Every spec field `RunDurability` reads set away from its default, so each property's mapping is pinned."""
+
+        engine_spec = replace(
+            JournalDurability.engine_spec,
+            engine_name='Unusual journal stub',
+            durable_container_noun='ledger',
+            replays_orchestrator_code=False,
+            thread_wakeable_loop=False,
+            control_flow_error_types=(Suspended,),
+            wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+            nondeterminism_error_types=(Diverged,),
+        )
+
+    durability = RunDurability(UnusualJournalDurability())
     assert (
         durability.active,
         durability.replays_code,
@@ -1532,16 +1550,7 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.nondeterminism_error_types,
         durability.name,
         durability.container_noun,
-    ) == (
-        True,
-        spec.replays_orchestrator_code,
-        spec.thread_wakeable_loop,
-        bool(spec.control_flow_error_types),
-        'function' not in spec.wrapped_toolset_kinds,
-        spec.nondeterminism_error_types,
-        spec.engine_name,
-        spec.durable_container_noun,
-    )
+    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
 
 
 _NON_USER_CONTENT_ITEMS = [
