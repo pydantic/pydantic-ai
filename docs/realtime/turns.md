@@ -132,7 +132,7 @@ same meaning as [on a standard model](../message-history.md#framework-frames-and
 | Provider | Notes and the announcement |
 | --- | --- |
 | [OpenAI](openai.md) `gpt-realtime`, [Azure](azure.md) (including Voice Live) | `system` messages |
-| [OpenAI](openai.md#typed-text-runs-the-backend) GPT-Live | Developer-role items, which Live reads as the application's words. With `'always'` the announcement is in the instructions, which go to the backend, so use the default if the voice model should have it |
+| [OpenAI](openai.md#typed-text-runs-the-backend) GPT-Live | Developer-role items, which go to the backend. The voice model doesn't see the notes or the announcement ([#16979](https://github.com/pydantic/pydantic-ai/issues/16979)) |
 | [Gemini Live](gemini.md) | `<system>`-tagged user turns that don't complete the turn |
 | [xAI](xai.md), [Eleven Realtime](elevenlabs.md) | `<system>`-tagged user text |
 | [ElevenLabs Agents](elevenlabs.md) | `<system>`-tagged contextual updates |
