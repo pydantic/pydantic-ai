@@ -588,7 +588,7 @@ Question keys, route labels, and the option names a question key carries for one
 
 Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage.*`, and no metrics are recorded for `decide` spans: the model request span above them already reports the total of its `decide` spans' usage, and a backend that adds up usage across spans would count it twice.
 
-### End user on every span {#end-user}
+### End user {#end-user}
 
 A run's [`user_id`](agent.md#run-user-id) is recorded as the standard OpenTelemetry `user.id` attribute on the agent run span and on every model request and tool span of the run, including those of runs started from it that inherit it. A [realtime session](realtime/observability.md)'s `user_id` is recorded the same way, on its session, `chat` and tool spans. It's identity rather than content, so [`include_content=False`](#excluding-prompts-and-completions) doesn't remove it. The attribute is absent when the run has no `user_id`.
 
