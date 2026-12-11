@@ -658,6 +658,27 @@ class TestPermissions:
         [request] = permission_requests(result.output)
         assert (request.action, request.subject) == ('command', 'git push')
 
+    @pytest.mark.parametrize('create_parents', [False, True])
+    async def test_a_plain_approved_write_records_nothing(self, tmp_path: Path, create_parents: bool) -> None:
+        """Without a directory rule, an approved write attaches no metadata, as before `create_parents` existed."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'out/report.txt', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=create_parents),
+                Permissions('read-only'),
+            ],
+        )
+        held = (await agent.run('go')).output
+        assert isinstance(held, DeferredToolRequests)
+
+        results = await ask_permissions(held, _Person(PermissionDecision(approved=True)))
+
+        assert results is not None
+        assert results.metadata == {}
+
     async def test_other_approvals_are_left_for_the_next_handler(self, tmp_path: Path) -> None:
         requests = DeferredToolRequests(approvals=[ToolCallPart('other', {}, tool_call_id='x')])
 

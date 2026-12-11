@@ -2945,6 +2945,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         return result.stdout.removesuffix('\n')
 
 
+def creates_parents(file_system: FileSystemToolset[AgentDepsT]) -> bool:
+    """Whether `file_system` creates the missing parents of a file it writes, for `Permissions`.
+
+    See `parents_to_create` for why this stays a private function rather than a toolset property.
+    """
+    return file_system._create_parents  # pyright: ignore[reportPrivateUsage]
+
+
 async def parents_to_create(
     file_system: FileSystemToolset[AgentDepsT], workspace: WorkspaceBackend, path: str
 ) -> list[str]:

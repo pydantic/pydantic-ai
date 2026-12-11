@@ -38,7 +38,7 @@ from pydantic_ai_harness.file_system._tool_kinds import (
     WRITE_TOOL_KINDS,
     written_paths,
 )
-from pydantic_ai_harness.file_system._toolset import FileSystemToolset, parents_to_create
+from pydantic_ai_harness.file_system._toolset import FileSystemToolset, creates_parents, parents_to_create
 from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
@@ -88,8 +88,12 @@ class _Asked(BaseModel):
     reason: str
     person_only: bool = False
     operation: FileOperation | None = None
-    creates: tuple[str, ...] = ()
-    """The directories the call creates, which an approval of `subject` alone doesn't cover."""
+    creates: tuple[str, ...] | None = None
+    """The directories the call creates, which an approval of `subject` alone doesn't cover.
+
+    `None` when the call can't create any that a `create_directory` rule covers: no `create_parents`, or no such rule.
+    Then an approval records nothing about directories, as before `create_parents` existed.
+    """
 
 
 class _Decision(NamedTuple):
@@ -385,7 +389,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return decision
         answered = _answered(ctx.tool_call_metadata)
         shown = None if answered is None else answered.creates
-        if asked is not None and shown is not None and not set(asked.creates) <= set(shown):
+        if asked is not None and shown is not None and not set(asked.creates or ()) <= set(shown):
             # The call now creates a directory the person wasn't shown, such as one removed meanwhile.
             return decision
         if (
@@ -395,15 +399,17 @@ class Permissions(AbstractCapability[AgentDepsT]):
             and answered is not None
             and answered.remember
         ):
-            self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates))
+            self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates or ()))
         return decision._replace(verdict='allow', source='approved')
 
     def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, asked: _Asked) -> bool:
         if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
-            remembered = _Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates)
+            remembered = _Remembered(
+                conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates or ()
+            )
             return _remembered_in(ctx.messages, remembered, tool_name)
-        return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates) in self.remembered
+        return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates or ()) in self.remembered
 
     async def after_tool_execute(
         self,
@@ -426,7 +432,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not isinstance(existing, dict) or 'permissions' in existing:
             return tool_return
         remembered = _RememberedMetadata(
-            permissions=_Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates)
+            permissions=_Remembered(
+                conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates or ()
+            )
         )
         dumped = remembered.model_dump(mode='json', exclude_defaults=True)
         return replace(tool_return, metadata={**existing, **dumped})
@@ -445,19 +453,22 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return _Decision('ask', 'protected', protected, protected.reason)
         if rule is not None and rule.verdict == 'ask':
             return _Decision('ask', 'rule', _rule_asks(rule, subject, tool_def, creates), rule.reason)
-        asked = self._mode_asks(mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
+        asked = self._mode_asks(
+            mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None, creates=creates
+        )
         if asked is not None:
             return _Decision('ask', 'mode', asked, asked.reason)
         return _Decision('allow', 'mode') if rule is None else _Decision('allow', 'rule', reason=rule.reason)
 
     async def _parent_rule(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, args: dict[str, Any], *, posix: bool
-    ) -> tuple[PermissionRule[AgentDepsT], list[str]] | None:
+    ) -> tuple[PermissionRule[AgentDepsT] | None, list[str]] | None:
         """The rule that denies or asks about creating a missing parent of the file a write, move or copy makes.
 
         With `create_parents`, `FileSystem` creates those directories without a `create_directory` call, so that
-        tool's rules are applied to each of them here, with a reason naming the directory. Returns the rule and
-        the parents the call would create. The workspace is only checked when such a rule could apply.
+        tool's rules are applied to each of them here, with a reason naming the directory. Returns the rule, if one
+        denies or asks, and the parents the call would create; `None` when the check doesn't apply: no
+        `create_parents`, or no such rule. The workspace is only checked when it does.
         """
         name = _PARENT_CREATING_ARGS.get(tool_def.tool_kind)
         if name is None or not isinstance(path := args.get(name), str):
@@ -465,6 +476,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if (found := _calling_file_system(ctx, tool_def)) is None:
             return None
         file_system, directory_def = found
+        if not creates_parents(file_system):
+            return None
         rules = [
             rule
             for rule in self.rules
@@ -474,8 +487,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return None
         # Only the parents `FileSystem` would create: none without `create_parents`, or for a path it refuses.
         parents = await parents_to_create(file_system, ctx.workspace, path)
-        rule = _strictest_parent_rule(rules, parents, posix=posix)
-        return None if rule is None else (rule, parents)
+        return _strictest_parent_rule(rules, parents, posix=posix), parents
 
     async def _protected_asks(
         self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
@@ -491,10 +503,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     async def _rule(
         self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> tuple[PermissionRule[Any] | None, str | None, tuple[PermissionAction, str] | None, bool, tuple[str, ...]]:
+    ) -> tuple[
+        PermissionRule[Any] | None, str | None, tuple[PermissionAction, str] | None, bool, tuple[str, ...] | None
+    ]:
         """The rule deciding this call, its shell command, its subject, whether the workspace is POSIX, and more.
 
-        The last is the parent directories the call creates, when a `create_directory` rule applies to them.
+        The last is the parent directories the call creates, when a `create_directory` rule applies to them, and
+        `None` when the call can't create any such rule covers.
         """
         command = shell_command(tool_def, args)
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
@@ -504,12 +519,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
             rule is None or _VERDICT_RANK[endpoint.verdict] > _VERDICT_RANK[rule.verdict]
         ):
             rule = endpoint
-        creates: tuple[str, ...] = ()
+        creates: tuple[str, ...] | None = None
         if (parent := await self._parent_rule(ctx, tool_def, args, posix=posix)) is not None:
             # Whichever rule decides, the directories are part of what is asked about, so an approval of the file
             # alone, or of other directories, doesn't cover them.
             parent_rule, creates = parent[0], tuple(parent[1])
-            if rule is None or _VERDICT_RANK[parent_rule.verdict] > _VERDICT_RANK[rule.verdict]:
+            if parent_rule is not None and (
+                rule is None or _VERDICT_RANK[parent_rule.verdict] > _VERDICT_RANK[rule.verdict]
+            ):
                 rule = parent_rule
         return rule, command, _subject(tool_def, args, command), posix, creates
 
@@ -519,7 +536,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
         subject: tuple[PermissionAction, str] | None,
-        creates: tuple[str, ...],
+        creates: tuple[str, ...] | None,
         *,
         posix: bool,
     ) -> _Asked | None:
@@ -579,6 +596,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         command: str | None,
         allowed: bool,
+        creates: tuple[str, ...] | None,
     ) -> _Asked | None:
         """What the mode asks about a call; a rule's allow skips read-only's blanket ask, not `ask_commands`."""
         if mode == 'full':
@@ -592,6 +610,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
                     subject=subject,
                     reason='Read-only mode asks before every file write.',
                     operation=_OPERATIONS.get(tool_def.tool_kind),
+                    creates=creates,
                 )
             return None
         if command is None:
@@ -746,7 +765,7 @@ def _rule_asks(
     rule: PermissionRule[Any],
     subject: tuple[PermissionAction, str] | None,
     tool_def: ToolDefinition,
-    creates: tuple[str, ...],
+    creates: tuple[str, ...] | None,
 ) -> _Asked | None:
     """What a rule asks about a call that runs a command or writes a file; `None` for any other call."""
     if subject is None:
@@ -863,10 +882,18 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 reason=asked.reason,
                 person_only=asked.person_only,
                 operation=asked.operation,
-                creates=asked.creates,
+                creates=asked.creates or (),
             )
         )
     return found
+
+
+def _asked_creates(requests: DeferredToolRequests, call_id: str) -> tuple[str, ...] | None:
+    """The directories the held call `call_id` was asked about creating.
+
+    `None` when it can't create any a rule covers.
+    """
+    return _AskedMetadata.model_validate(requests.metadata[call_id]).permissions.creates
 
 
 async def ask_permissions(requests: DeferredToolRequests, approver: Approver) -> DeferredToolResults | None:
@@ -888,8 +915,9 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
             approvals[call_id] = ToolDenied(denial_message(request, reason=decision.reason))
             continue
         approvals[call_id] = ToolApproved()
-        # A file write's approval records the directories it was shown to create, so the call creates no others.
-        creates = request.creates if request.action == 'write' else None
+        # A file write that could create directories a rule covers records the ones it was shown, so the call
+        # creates no others. Any other approval records nothing about directories, as before `create_parents`.
+        creates = _asked_creates(requests, call_id)
         if decision.remember or creates is not None:
             answered = _AnsweredMetadata(permissions=_Answered(remember=decision.remember, creates=creates))
             metadata[call_id] = answered.model_dump(mode='json', exclude_defaults=True)

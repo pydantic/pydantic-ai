@@ -124,8 +124,8 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
     """Send the agent back to verify its code edits before the run ends.
 
     A successful `FileSystem` `write_file`, `edit_file`, `delete_file`, `move_file` or `copy_file` call, or a
-    shell command matching `edit_commands`, is an edit and makes earlier verification results stale. A shell command matching
-    `verification_commands` records whether it passed. When the run would end after an edit and the
+    shell command matching `edit_commands`, is an edit and makes earlier verification results stale. A shell
+    command matching `verification_commands` records whether it passed. When the run would end after an edit and the
     latest run of every verification command since then did not pass, a
     [`VerificationRequiredPart`][pydantic_ai_harness.require_verification.VerificationRequiredPart] carrying
     `instructions` is added and the model answers again, up to `max_attempts` times per run. A run that
