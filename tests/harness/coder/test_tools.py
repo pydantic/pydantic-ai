@@ -923,7 +923,7 @@ Available sub-agents:
             authority='operator',
             path_authority={str(tmp_path / 'vendor'): 'none'},
         )
-        guidance = next(item for item in Coder().capabilities if type(item).__name__ == '_CoderGuidance')
+        guidance = next(item for item in Coder().capabilities if item.id == 'coder_instructions')
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
         run_guidance = await guidance.for_run(ctx)
         assert calls == []
