@@ -33,6 +33,7 @@ flowchart TB
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai_harness import ConversationSearch, SlidingWindowCompaction, StepPersistence
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import SqliteStepStore
@@ -43,7 +44,8 @@ agent = Agent(
     capabilities=[
         StepPersistence(store=store),
         ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        SlidingWindowCompaction(max_messages=40),
+        CompactionThreshold(fraction=0.8),
+        SlidingWindowCompaction(keep_messages=40),
     ],
 )
 
@@ -62,7 +64,7 @@ Compaction keeps the live history inside the context window, so an exact detail 
 - Over a `HistorySource`, ranking runs on the event loop, so only the newest `max_scanned_messages` in-scope messages (2,000 by default) are scored. When older messages fall outside that window the result says so (`in the newest 2000 of 5000 persisted messages; older messages were not searched`). A `run_id` search scores the newest messages of that one run, so it still reaches an older run.
 - Over a `HistorySource`, each result names its run (`run: ... | conversation: ...`). The tool's optional `run_id` argument searches one run's full record, so a run a compaction receipt references is directly resolvable.
 - Over a `HistorySource`, the tool reads the store when called, so it sees everything persisted so far, including earlier steps of the current run.
-- Over a `HistorySource`, history a run inherits through `message_history` is indexed under the run that first persisted it, so threaded runs do not return the same message once per run (with the instruction-change exception under [Limitations](#limitations)).
+- Over a `HistorySource`, history a run inherits through `message_history` is indexed under the run that first persisted it, so threaded runs do not return the same message once per run, even after a compaction (with the exceptions under [Limitations](#limitations)).
 - Over a `HistorySource`, instruction changes recorded in history (`on_change='append'`) are searchable as system text; the initial instructions are not indexed.
 - Over a `HistorySource`, what a capability added to the conversation, such as a sub-agent's report or a background tool's result, is searchable, labeled with the part's `kind` rather than as user text. A part scoped to a single request (`scope='request'`) is not indexed.
 - Long messages are clipped to 500 characters for display (200 for system text and tool-call arguments). When the matched term lies past the cutoff, the excerpt shows the text around it instead of the start. Over a `HistorySource`, the index always holds the full text.
@@ -75,7 +77,15 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 `StepPersistence` saves the full history at every step. A compaction that persists its edits (like `SummarizingCompaction`) changes later snapshots only, so the earlier snapshots of the same run still hold the originals.
 
-`SnapshotHistorySource` replays a run's `complete` snapshots in order, drops summary artifacts, and appends only what each snapshot adds past its longest overlap with what it has collected so far. `interrupted` snapshots (unsettled tool work, synthesized tool returns) stay out. Overlap is matched on a content hash of each message, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
+`SnapshotHistorySource` replays a run's `complete` snapshots in order and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps, and part by part where a compaction merges or edits them. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
+
+These stay out of the record:
+
+- `interrupted` snapshots (unsettled tool work, synthesized tool returns).
+- A `SummarizingCompaction` summary. Other summaries, such as one from `InContextCompaction` or your own strategy, stay searchable.
+- A compaction's note of what it left out (`kind='truncation'`), including your own strategy's.
+- A compaction receipt.
+- A `ResetCompaction` notice and current state.
 
 `SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
 
@@ -220,8 +230,9 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 
 - Search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
 - With `SnapshotHistorySource`, recovering compaction-dropped originals needs the pre-compaction snapshots. A store with bounded snapshot retention (a per-run snapshot cap) can prune them; the search then returns what the surviving snapshots carry.
-- With `SnapshotHistorySource`, if a snapshot that dropped a prefix also repeats the exchange that ends the accumulated history, the repeat is absorbed into the overlap and indexed once.
-- Over a `HistorySource`, an inherited request that gets an instruction change in a later run is indexed again with that change, so its other parts can match twice. A run that branches from before such a change, followed by one that continues past it, indexes from the changed request onward once more.
+- With `SnapshotHistorySource`, if a snapshot that dropped messages also repeats an earlier reply word for word, and the provider returned no response ID, the two can be indexed as one.
+- With `SnapshotHistorySource`, when compaction edits a message in place, what it wrote is indexed next to the original. `ClearToolResults` does this when it clears a tool result, and when it adds its note to a summary an application wrote: that summary is indexed again after each pass.
+- Over a `HistorySource`, the first inherited message that a run changes is indexed again with the change, along with the inherited messages after it. A run changes a message by adding an instruction change to it, by editing it in place in a compaction, or, for an agent with a dynamic system prompt, by generating that prompt again, which each run does.
 - Over a `HistorySource`, the tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.
 - Over a `HistorySource`, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored. A [searchable source](#indexed-search) avoids both.
 - With `SnapshotHistorySource`, reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search.

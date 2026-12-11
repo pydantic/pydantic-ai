@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import EventStreamBuffer
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall
@@ -599,7 +600,7 @@ async def process_tool_calls(
         tool_calls=tool_calls,
         tool_call_results=tool_call_results,
         tool_call_metadata=tool_call_metadata,
-        tool_call_answered_by=tool_call_answered_by,
+        tool_call_answered_by=dict(tool_call_answered_by or {}),
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
@@ -609,6 +610,27 @@ async def process_tool_calls(
             yield event
     if processor.final_result:
         output_final_result.append(processor.final_result)
+
+
+def _record_supplied_denials(
+    tool_manager: ToolManager[DepsT],
+    tool_calls: list[_messages.ToolCallPart],
+    tool_call_results: dict[str, DeferredToolResult],
+) -> None:
+    """Record the denial of every call in a batch that its supplied result denies.
+
+    The results supplied with the batch — on resume, or from an inline
+    `HandleDeferredToolCalls` handler — are the decisions for these calls, and they
+    are applied before any call in the batch runs. Record each denial now: a denied
+    call never executes, so nothing later would record it, and recording after the
+    batch would let a sibling's failure drop the event and would timestamp it only
+    once the other calls had finished.
+    """
+    run_ctx = tool_manager.ctx
+    assert run_ctx is not None  # A step's tool manager is always bound to the run.
+    for call in tool_calls:
+        if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
+            record_denied_tool_call(run_ctx, call)
 
 
 @dataclasses.dataclass
@@ -631,7 +653,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     output_parts: list[_messages.ModelRequestPart]
     final_result: result.FinalResult[NodeRunEndT] | None
-    tool_call_answered_by: dict[str, str] | None
+    tool_call_answered_by: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    """Who answered each deferred call, keyed by `tool_call_id`, recorded on its `ToolReturnPart.answered_by`."""
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -1047,7 +1070,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                         call,
                         approved=deferred_result,
                         metadata=metadata,
-                        answered_by=(self.tool_call_answered_by or {}).get(call.tool_call_id),
+                        answered_by=self.tool_call_answered_by.get(call.tool_call_id),
                     )
                 else:
                     validated = await self.tool_manager.validate_tool_call(call)
@@ -1115,12 +1138,28 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 if self._is_retry_wins_trigger(part, kind=kind):
                     self.retry_wins_triggered = True
 
+    async def _call_tool_stamped(
+        self,
+        tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Run the call, and stamp who answered it, if anyone, on its return so the history and the result event agree."""
+        tool_parts, user_content = await self._call_tool(tool_call, tool_call_result=tool_call_result)
+        call = tool_call.call if isinstance(tool_call, ValidatedToolCall) else tool_call
+        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
+            tool_parts = [
+                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
+                for part in tool_parts
+            ]
+        return tool_parts, user_content
+
     async def _call_tool(
         self,
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
         *,
         tool_call_result: DeferredToolResult | None,
-    ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
+    ) -> _FunctionCallResult:
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
@@ -1270,6 +1309,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         deferred_metadata: dict[str, dict[str, Any]],
         deferred_validated_args: dict[str, dict[str, Any]],
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        _record_supplied_denials(self.tool_manager, tool_calls, tool_call_results)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()
         ordered_events = mode == 'parallel_ordered_events'
@@ -1369,7 +1409,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ) -> _FunctionCallResult:
         """Call a tool once the run's tool-concurrency limit has room for it."""
         async with self.tool_manager.acquire_tool_call_capacity(tool_name):
-            return await self._call_tool(call, tool_call_result=tool_call_result)
+            return await self._call_tool_stamped(call, tool_call_result=tool_call_result)
 
     def _settle_call(
         self,
@@ -1725,6 +1765,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Execute the calls a handler resolved, filling the `new_deferred_*` mappings with the ones that defer again."""
         handler_tool_call_results = handler_results.to_tool_call_results()
+        # A call this handler resolves is attributed only by this resolution: an earlier answerer of the same call
+        # (say, the approver of a tool that then asked a question) mustn't carry over to an answer that names none.
+        for tool_call_id in handler_tool_call_results:
+            self.tool_call_answered_by.pop(tool_call_id, None)
+        self.tool_call_answered_by.update(handler_results.answered_by)
         resolved_calls = [
             call
             for call in [
@@ -1943,6 +1988,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         ordered_events = mode == 'parallel_ordered_events'
         task_indices = sorted(set(executable_indices) - results.output_results.keys())
         segments = self._segment_calls(task_indices, self.tool_calls, mode=mode)
+        _record_supplied_denials(self.tool_manager, self.tool_calls, self.calls_to_run_results)
 
         try:
             for segment in segments:
@@ -2009,7 +2055,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             if self.call_kinds[index] == 'output':
                 return index, await self._run_output_tool_call(call)
             try:
-                return index, await self._call_tool(
+                return index, await self._call_tool_stamped(
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
                 )

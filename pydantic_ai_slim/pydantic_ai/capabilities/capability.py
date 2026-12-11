@@ -171,6 +171,16 @@ class Capability(AbstractCapability[AgentDepsT]):
             return materialized[0]
         return CombinedToolset[AgentDepsT](materialized)
 
+    def _empty_own_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        """The function toolset `get_toolset` hands over when it is the only one and holds no tools yet.
+
+        `None` once this capability has other toolsets or its own function toolset has tools. A toolset returned here
+        contributes nothing right now, so it is told apart from any other toolset, which may add tools later.
+        """
+        if self.toolsets or self._function_toolset.tools:
+            return None
+        return self._function_toolset
+
     def _toolset_id(self, index: int) -> str | None:
         """The `id` for the leaf toolset this capability builds around the callable at `index`.
 
