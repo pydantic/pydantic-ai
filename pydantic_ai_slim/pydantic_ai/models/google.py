@@ -1816,7 +1816,7 @@ class GeminiStreamedResponse(StreamedResponse):
     _pending_web_search_return: NativeToolReturnPart | None = field(default=None, init=False)
     _grounding_metadata: GroundingMetadata | None = field(default=None, init=False)
     # Counted when the stream ends without grounding metadata; any chunk can carry a search.
-    _tool_call_search_queries: set[str] = field(default_factory=set[str], init=False)
+    _stream_search_queries: set[str] = field(default_factory=set[str], init=False)
     # google-genai streams a long decode's continuation requests as one stream, each request's chunks under its own
     # `response_id`. The first text or thinking of a new request starts a new part, as in the unary response, which
     # the SDK merges from each request's parts.
@@ -1842,7 +1842,7 @@ class GeminiStreamedResponse(StreamedResponse):
             for event in self._map_trailing_grounding():
                 yield event
             if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
-                _set_web_search_usage(self._usage, self._tool_call_search_queries, False, billed_per_prompt=False)
+                _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
         except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
@@ -1897,11 +1897,11 @@ class GeminiStreamedResponse(StreamedResponse):
         )
         if (initial_input_tokens := _initial_input_tokens(chunk)) is not None:
             mark_context_input_tokens(self, initial_input_tokens)
+        self._stream_search_queries.update(_tool_call_search_queries(chunk))
         # Grounding is counted from each chunk alone, and `web_searches` isn't carried forward like the token
         # fields in `_usage_metadata_as_usage`: Gemini sends all grounding metadata once, on the final chunk,
         # with the last `usage_metadata`. Seen in every grounded stream cassette and in live streams on
         # Gemini 3, 3.1 Pro and 2.5, with and without server-side tool invocations (2026-09-30).
-        self._tool_call_search_queries.update(_tool_call_search_queries(chunk))
         web_search_queries, returned_web_source = _grounding_searches(chunk)
         _set_web_search_usage(
             self._usage,
