@@ -299,7 +299,9 @@ class XaiModelSettings(ModelSettings, total=False):
     history before it have changed since, or the response was stored without a digest (by an earlier release), the
     request starts over instead: it sends the whole history and the instructions, and doesn't continue from the
     response. Without the response in the `message_history`, the request
-    sends what it's given, the instructions included, so the model may see the instructions twice.
+    sends what it's given, the instructions included, so the model may see the instructions twice. A conversation
+    started from an id with no stored response in the history should keep passing that id on later turns: the response
+    it produced is unsigned, so naming that response instead starts over and drops the earlier context.
     """
 
     xai_include_encrypted_content: bool

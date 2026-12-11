@@ -153,6 +153,8 @@ async def main():
 
 When the stored response is in the `message_history`, only the messages after it are sent, without the instructions: the stored response already holds them. If the instructions or the history before it have changed since, the request starts over and sends everything without continuing from the response, since xAI would otherwise carry on from its own copy. Without the response in the `message_history`, the request sends what it's given, the instructions included, so the model may see the instructions twice.
 
+A conversation started from an id with no stored response in the history, such as one begun elsewhere, should keep passing that id on later turns: the response it produced isn't signed (it doesn't cover what xAI holds for the id), so naming it instead starts over and drops the earlier context.
+
 !!! warning "Redacting stored history"
     Each stored response records a digest of its parts and the history it was created from as [`history_digest`][pydantic_ai.messages.ModelResponse.history_digest], which is how the next request knows it can continue. The digest is a plain SHA-256 by default, so anyone holding the stored history can use it to test guesses at content redacted from that history after it was sent, such as a PIN or an account number. If you redact history after the fact, pass a secret as the `history_digest_key` argument to [`XaiModel`][pydantic_ai.models.xai.XaiModel] to make it an HMAC.
 

@@ -149,6 +149,56 @@ async def test_xai_response_started_from_an_unverified_seed_id_is_not_signed(all
     assert get_mock_chat_create_kwargs(mock_client)[0]['previous_response_id'] == 'seed-id'
 
 
+async def test_xai_seeded_conversation_keeps_continuing_from_the_seed_id(allow_model_requests: None):
+    """The seed isn't in the history, so passing it again on a later turn sends the request as given."""
+    mock_client = MockXai.create_mock([create_response(content='first'), create_response(content='second')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(
+        m,
+        instructions='Be brief.',
+        model_settings=XaiModelSettings(xai_store_messages=True, xai_previous_response_id='seed-id'),
+    )
+
+    first = await agent.run('continue')
+    await agent.run('again', message_history=first.all_messages())
+
+    second_kwargs = get_mock_chat_create_kwargs(mock_client)[1]
+    assert second_kwargs['previous_response_id'] == 'seed-id'
+    assert [message['role'] for message in second_kwargs['messages']] == [
+        'ROLE_SYSTEM',
+        'ROLE_USER',
+        'ROLE_ASSISTANT',
+        'ROLE_USER',
+    ]
+
+
+async def test_xai_seeded_conversation_starts_over_when_continuing_from_its_unsigned_response(
+    allow_model_requests: None,
+):
+    """A seeded response is unsigned, so naming it on the next turn starts over and the seed's context is dropped."""
+    mock_client = MockXai.create_mock([create_response(content='first'), create_response(content='second')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, instructions='Be brief.', model_settings=XaiModelSettings(xai_store_messages=True))
+
+    first = await agent.run('continue', model_settings=XaiModelSettings(xai_previous_response_id='seed-id'))
+    *_, unsigned = first.all_messages()
+    assert isinstance(unsigned, ModelResponse) and unsigned.history_digest is None
+    await agent.run(
+        'again',
+        message_history=first.all_messages(),
+        model_settings=XaiModelSettings(xai_previous_response_id=unsigned.provider_response_id),
+    )
+
+    second_kwargs = get_mock_chat_create_kwargs(mock_client)[1]
+    assert 'previous_response_id' not in second_kwargs
+    assert [message['role'] for message in second_kwargs['messages']] == [
+        'ROLE_SYSTEM',
+        'ROLE_USER',
+        'ROLE_ASSISTANT',
+        'ROLE_USER',
+    ]
+
+
 async def test_xai_response_is_signed_over_the_history_it_was_sent(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
 ):
