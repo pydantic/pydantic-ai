@@ -331,6 +331,8 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     ]
     model = provider.model.partition('/')[2]
     declaration = douwebot_opencode_run.PROVIDER_DECLARATIONS.get(provider.name, {})
+    if declaration:
+        declaration = {**declaration, 'env': [provider.key_variable]}
     declared = {provider.name: {**declaration, 'models': {model: MODEL_DECLARATIONS.get(provider.model, {})}}}
     assert launch.config.providers == (declared if provider.declares_model else {})
     secrets = {

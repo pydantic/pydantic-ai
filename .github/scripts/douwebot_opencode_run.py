@@ -160,12 +160,11 @@ REFUSELESS = Provider(
     restart_on_failure=True,
     declares_model=True,
 )
-# What a run's config declares about a provider, beside the model. OpenCode 2.2.5 otherwise learns Refuseless's package,
-# endpoint and key variable only from the catalog it fetches while it runs.
+# What a run's config declares about a provider, beside the model and the link's `key_variable` as `env`. OpenCode 2.2.5
+# otherwise learns Refuseless's package, endpoint and key variable only from the catalog it fetches while it runs.
 PROVIDER_DECLARATIONS: dict[str, dict[str, object]] = {
     'refuseless': {
         'package': '@opencode/ai/providers/openai-compatible',
-        'env': ['REFUSELESS_API_KEY'],
         # https://docs.refuseless.com/quickstart.md
         'settings': {'baseURL': 'https://api.refuseless.com/v1'},
     },
@@ -432,7 +431,10 @@ def read_only_config(*, agent: str, provider: Provider, steps: int | None = None
         # An empty entry leaves a model the catalog already has as it is.
         declaration = MODEL_DECLARATIONS.get(provider.model, {})
         models = {provider.model.partition('/')[2]: declaration}
-        config['providers'] = {provider.name: PROVIDER_DECLARATIONS.get(provider.name, {}) | {'models': models}}
+        provider_declaration = PROVIDER_DECLARATIONS.get(provider.name, {})
+        if provider_declaration:
+            provider_declaration = provider_declaration | {'env': [provider.key_variable]}
+        config['providers'] = {provider.name: provider_declaration | {'models': models}}
     return config
 
 
@@ -827,19 +829,19 @@ def run_with_fallback(
     `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's, Mistral's or
     Refuseless's, also hands it on after an error in `restart_errors`, whether or not the run finished a step. Every
     link but the last passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too;
-    the caller checks the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
-    the run's session once: `correct` runs the command it is given, which continues the session, in the same environment
-    and stream, sends its own message, and returns the served result with its own added. That turn runs with what is
-    left of `steps`, and `validate` checks its result. The next link runs the run from scratch, and each link runs it at
-    most once. The workflow's run number plus `matrix_index`, the run's place in its job matrix, rotates each run of
-    consecutive links on one model, so such links take turns being tried first. `launch` runs the command in the
-    environment it is given and writes the event stream to the stream it is given, which `output` holds after each run.
-    It also gets the run's provider, whose `cli` says whether the command runs OpenCode or, for a Mistral link, Vibe,
-    and so which stream format `output` holds. Each run gets a config that allows only its provider, or for Vibe only
-    its model and the `read_file` tool, and an environment whose only provider key is that account's. A run whose
-    process fails prints its model, error type, status and provider code, and for a `provider.go-limit` the Go usage
-    window and its retry-after; a Vibe run's error type is the one OpenCode 2.2.5 gives the same HTTP status. Each run
-    appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned result and `output`
+    the caller checks the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the
+    link first continues the run's session once: `correct` runs the command it is given, which continues the session, in
+    the same environment and stream, sends its own message, and returns the served result with its own added. That turn
+    runs with what is left of `steps`, and `validate` checks its result. The next link runs the run from scratch, and
+    each link runs it at most once. The workflow's run number plus `matrix_index`, the run's place in its job matrix,
+    rotates each run of consecutive links on one model, so such links take turns being tried first. `launch` runs the
+    command in the environment it is given and writes the event stream to the stream it is given, which `output` holds
+    after each run. It also gets the run's provider, whose `cli` says whether the command runs OpenCode or, for a
+    Mistral link, Vibe, and so which stream format `output` holds. Each run gets a config that allows only its provider,
+    or for Vibe only its model and the `read_file` tool, and an environment whose only provider key is that account's. A
+    run whose process fails prints its model, error type, status and provider code, and for a `provider.go-limit` the Go
+    usage window and its retry-after; a Vibe run's error type is the one OpenCode 2.2.5 gives the same HTTP status. Each
+    run appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned result and `output`
     come from the run that served, so a run the chain moved past shows only as its `Attempt` and its span, which count
     that run's own steps and tokens.
 
