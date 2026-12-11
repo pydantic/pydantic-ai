@@ -80,7 +80,10 @@ _DENIAL = (
 
 
 async def test_a_denial_applied_while_replaying_is_not_recorded(capfire: CaptureLogfire) -> None:
-    """The run span still ends after the engine catches up, and carries no second record of the denial."""
+    """The run span still ends after the engine catches up, and carries no second record of the denial.
+
+    Not a VCR test: what it varies is the replay state the engine reports, which no recording holds.
+    """
     replaying = True
 
     def catch_up() -> None:
@@ -95,6 +98,10 @@ async def test_a_denial_applied_while_replaying_is_not_recorded(capfire: Capture
 
 
 async def test_a_denial_applied_while_not_replaying_is_recorded(capfire: CaptureLogfire) -> None:
+    """The live twin of the replaying case records the denial once.
+
+    Not a VCR test: what it varies is the replay state the engine reports, which no recording holds.
+    """
     with replay_scope(is_replaying=lambda: False):
         await _deny_on_resume(capfire)
 
@@ -102,7 +109,10 @@ async def test_a_denial_applied_while_not_replaying_is_recorded(capfire: Capture
 
 
 async def test_a_denial_is_recorded_when_the_engine_cannot_report_replaying(capfire: CaptureLogfire) -> None:
-    """An engine that reports each durable unit instead can't say it is replaying at a given moment."""
+    """An engine that reports each durable unit instead can't say it is replaying at a given moment.
+
+    Not a VCR test: what it varies is the replay state the engine reports, which no recording holds.
+    """
     with replay_scope():
         await _deny_on_resume(capfire)
 
