@@ -10065,10 +10065,12 @@ class CapabilityEvent:
     """The namespaced event kind, injected as the default on registered subclasses."""
 
     capability_id: str | None = None
-    """The run id of the capability that emitted this event.
+    """The run id of the capability this event is attributed to.
 
     Stamped at emission when unset; a pre-set value is preserved, so a capability re-emitting an
-    event on behalf of another instance can keep the original attribution.
+    event on behalf of another instance can keep the original attribution. That also means any
+    capability can name another one here: it says who the event is for, not who emitted it, so
+    don't use it to decide what an event is allowed to do.
     """
 
     tool_call_id: str | None = None
