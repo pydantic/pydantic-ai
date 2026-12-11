@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -46,7 +45,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
-from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher, ShellLaunchTool
+from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTaskEvent,
@@ -76,6 +75,7 @@ from ..append_only import (
 )
 from ..capability_cases import Unbuildable
 from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
+from .shell._context import fake_job
 
 
 def _run_look_up(topic: str) -> tuple[str, dict[str, object]]:
@@ -671,24 +671,20 @@ def _shell_job_reports(
         sleep=stepped_sleep,
     )
 
-    @dataclass(frozen=True, kw_only=True)
-    class _FakeJob:
-        job_id: str = 'a' * 32
-        command: str = 'echo hi'
-        pid: int = 1234
-        launch_tool: ShellLaunchTool = 'start_command'
-        tool_call_id: str | None = 'call_1'
-        conversation_id: str | None = 'parent'
-        output_path: str = ''
-        status_path: str = ''
+    async def job_status() -> tuple[bool, int | None]:
+        return (not finished.is_set(), 0 if finished.is_set() else None)
 
-        async def status(self) -> tuple[bool, int | None]:
-            return (not finished.is_set(), 0 if finished.is_set() else None)
+    async def job_alive() -> bool:
+        return not finished.is_set()
 
-        async def is_alive(self) -> bool:
-            return not finished.is_set()
-
-    job = _FakeJob(output_path=str(tmp_path / 'output.log'), status_path=str(tmp_path / 'status.json'))
+    job = fake_job(
+        status=job_status,
+        is_alive=job_alive,
+        launch_tool='start_command',
+        conversation_id='parent',
+        tool_call_id='call_1',
+        output_path=str(tmp_path / 'output.log'),
+    )
 
     @asynccontextmanager
     async def watching() -> AsyncGenerator[None]:

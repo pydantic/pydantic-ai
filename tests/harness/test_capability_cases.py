@@ -40,7 +40,6 @@ def test_only_the_listed_cases_are_unbuildable() -> None:
         'PGTaskDurability',
         'RenderWorkflows',
         'SSHWorkspace',
-        'ShellJobReports',
     ]
 
 

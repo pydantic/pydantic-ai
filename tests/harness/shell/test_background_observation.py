@@ -415,7 +415,11 @@ class TestShellBackgroundEvents:
             _release_fifo(gate)
 
     async def test_windows_job_watcher_throttles_liveness_checks(self) -> None:
-        """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks using its injected `clock`."""
+        """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks using its injected `clock`.
+
+        Not a VCR test: the poll loop is driven by a fake `'windows'` backend with an injected `clock` and `sleep`,
+        so the run makes no provider request and there is no exchange to record.
+        """
         now = 100.0
         poll_tick = anyio.Event()
         sleep_ready = anyio.Event()

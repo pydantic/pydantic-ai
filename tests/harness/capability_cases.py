@@ -1244,9 +1244,9 @@ CASES: dict[str, CapabilityCase] = {
             ),
             check=_check_shell_job_reports,
         ),
-        build=Unbuildable(
-            'A delivery capability, built only by `ShellJobWatcher.reports`; the history suite reaches it through its own conversation, not through `Shell`.'
-        ),
+        build=lambda _: ShellJobWatcher(
+            conversation_id=lambda: 'c', can_wake=lambda: False, wake=lambda: None
+        ).reports(),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
     'LocalTaskLink': CapabilityCase(
