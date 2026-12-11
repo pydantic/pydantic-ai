@@ -66,7 +66,7 @@ def _run_ctx(
         tool_call_approved=tool_call_approved,
     )
     # A guardrail records its decisions as the capability whose hook is running.
-    return ctx if capability is None else ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+    return ctx if capability is None else ctx.attributed_to(capability)
 
 
 def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
@@ -91,7 +91,7 @@ async def _guard_args(
     ctx: RunContext[object] | None = None,
 ) -> dict[str, Any]:
     return await guard.before_tool_execute(
-        (ctx if ctx is not None else _run_ctx())._attributed_to(guard),  # pyright: ignore[reportPrivateUsage]
+        (ctx if ctx is not None else _run_ctx()).attributed_to(guard),
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args=args,
@@ -106,7 +106,7 @@ async def _guard_result(
     ctx: RunContext[object] | None = None,
 ) -> Any:
     return await guard.after_tool_execute(
-        (ctx if ctx is not None else _run_ctx())._attributed_to(guard),  # pyright: ignore[reportPrivateUsage]
+        (ctx if ctx is not None else _run_ctx()).attributed_to(guard),
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args={},

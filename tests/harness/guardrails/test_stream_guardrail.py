@@ -93,7 +93,7 @@ def _describe(event: AgentStreamEvent | AgentRunResultEvent[str]) -> str:
 
 def _hook_ctx(capability: AbstractCapability[object], ctx: RunContext[object]) -> RunContext[object]:
     """`ctx` as `capability`'s own, as the agent passes it to the capability's hooks, so its decisions are attributed to it."""
-    return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+    return ctx.attributed_to(capability)
 
 
 class _RealtimeModel(RealtimeModel):

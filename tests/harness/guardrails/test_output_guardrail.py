@@ -49,7 +49,7 @@ def _run_ctx(
         tracer=tracer if tracer is not None else NoOpTracer(),
     )
     # A guardrail records its decisions as the capability whose hook is running.
-    return ctx if capability is None else ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+    return ctx if capability is None else ctx.attributed_to(capability)
 
 
 _TEXT_OUTPUT_CONTEXT = OutputContext(mode='text', output_type=str, object_def=None, has_function=False)
