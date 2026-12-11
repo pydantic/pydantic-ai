@@ -20,7 +20,9 @@ import pydantic_ai_pax.__main__ as entry_point
 import pydantic_ai_pax.cli.cli as cli
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.messages import WorkspaceRef
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.config import Settings
@@ -159,7 +161,11 @@ def start(
     """
     monkeypatch.chdir(folder)
     if agent is not None:
-        monkeypatch.setattr(cli, '_import_agent', lambda args: (agent, None, None))
+
+        def import_agent(args: argparse.Namespace) -> tuple[Agent[None, str], object, str | None]:
+            return agent, None, None
+
+        monkeypatch.setattr(cli, '_import_agent', import_agent)
         argv = ('--agent', 'stub:agent', *argv)
     monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(database), *argv])
     seen: list[str | None] = []
@@ -208,7 +214,9 @@ def as_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
 class Sandbox(AbstractCapability[None]):
     """Supplies the run's workspace, as a sandbox or remote one does."""
 
-    def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspace[None]:  # pragma: no cover
+    def get_workspace(
+        self, ctx: RunContext[None], *, ref: WorkspaceRef | None
+    ) -> WorkspaceBackend | None:  # pragma: no cover
         raise NotImplementedError
 
 
@@ -693,10 +701,14 @@ async def test_a_session_with_no_trust_question_says_the_dotenv_is_not_loaded(
         headless=True,
         workspace=folder,
     )
+
+    async def never(target: str, details: str) -> bool | None:
+        pytest.fail('a workspace pinned elsewhere is never asked about')
+
     try:
         assert shell.session.trust is None
         with loading_after_trust(folder):
-            await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=pytest.fail)
+            await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=never)
     finally:
         await shell.close('exit')
     assert 'CLAI_DOTENV_TEST' not in os.environ
