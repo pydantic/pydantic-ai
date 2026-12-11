@@ -209,20 +209,17 @@ def incomplete_tool_call_message(max_tokens: int | None) -> str:
 
 
 _OBJECT_ERROR_TYPES = frozenset({'dict_type', 'model_type', 'model_attributes_type', 'dataclass_type'})
-
-_UNPARSED = object()
-"""Marks an input `_with_json_string_hints` hasn't parsed yet; a failed parse is recorded as `None`."""
+_ARRAY_ERROR_TYPES = frozenset({'list_type', 'tuple_type', 'set_type', 'frozen_set_type'})
 
 
 def _parse_once(value: str, parsed_inputs: dict[int, object]) -> object:
     """*value* parsed as JSON, or `None` if it isn't JSON, parsing each input object once across calls."""
-    if (parsed := parsed_inputs.get(id(value), _UNPARSED)) is _UNPARSED:
+    if id(value) not in parsed_inputs:
         try:
-            parsed = json.loads(value)
+            parsed_inputs[id(value)] = json.loads(value)
         except (ValueError, RecursionError):
-            parsed = None
-        parsed_inputs[id(value)] = parsed
-    return parsed
+            parsed_inputs[id(value)] = None
+    return parsed_inputs[id(value)]
 
 
 def _with_json_string_hints(errors: list[ErrorDetails]) -> list[ErrorDetails]:
@@ -241,7 +238,7 @@ def _with_json_string_hints(errors: list[ErrorDetails]) -> list[ErrorDetails]:
             continue
         if detail['type'] in _OBJECT_ERROR_TYPES:
             noun, expected = 'object', dict
-        elif detail['type'] == 'list_type':
+        elif detail['type'] in _ARRAY_ERROR_TYPES:
             noun, expected = 'array', list
         else:
             continue

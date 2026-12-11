@@ -2333,6 +2333,24 @@ _JSON_TOO_DEEP = '[[[1]]]'
             '`items` must be an array; you sent a string containing JSON. Send the array itself, not a string.',
             id='list',
         ),
+        pytest.param(
+            'point',
+            '[1, 2]',
+            '`point` must be an array; you sent a string containing JSON. Send the array itself, not a string.',
+            id='tuple',
+        ),
+        pytest.param(
+            'tags',
+            '["a"]',
+            '`tags` must be an array; you sent a string containing JSON. Send the array itself, not a string.',
+            id='set',
+        ),
+        pytest.param(
+            'frozen_tags',
+            '["a"]',
+            '`frozen_tags` must be an array; you sent a string containing JSON. Send the array itself, not a string.',
+            id='frozenset',
+        ),
         pytest.param('mapping', 'not json', None, id='not-json'),
         pytest.param('mapping', '[1]', None, id='json-wrong-type-for-object'),
         pytest.param('items', '{"a": 1}', None, id='json-wrong-type-for-array'),
@@ -2364,6 +2382,9 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
         'record': {'name': 'x'},
         'attrs': {'name': 'x'},
         'items': [1, 2],
+        'point': [1.0, 2.0],
+        'tags': ['a'],
+        'frozen_tags': ['a'],
         'count': 3,
     }
     state = {'calls': 0}
@@ -2386,6 +2407,9 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
         record: _JsonStringRecord,
         attrs: _JsonStringAttrs,
         items: list[int],
+        point: tuple[float, float],
+        tags: set[str],
+        frozen_tags: frozenset[str],
         count: int,
     ) -> str:
         return 'ok'
@@ -2427,13 +2451,15 @@ async def test_json_string_in_a_union_is_parsed_once_however_many_branches_fail(
         state['calls'] += 1
         if state['calls'] == 1:
             return ModelResponse(parts=[ToolCallPart('save', {'value': sent})])
+        if state['calls'] == 2:
+            return ModelResponse(parts=[ToolCallPart('save', {'value': {'name': 'x'}})])
         return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent(FunctionModel(model))
 
     @agent.tool_plain
     def save(value: _JsonStringGroup | _JsonStringRecord | dict[str, int] | list[int]) -> str:
-        return 'ok'  # pragma: no cover
+        return 'ok'
 
     result = await agent.run('go')
 
@@ -2443,7 +2469,34 @@ async def test_json_string_in_a_union_is_parsed_once_however_many_branches_fail(
         if part.outcome == 'retried'
     ]
     details = TypeAdapter(list[dict[str, Any]]).validate_python(retry.content)
-    assert len(details) >= 4
+    assert details == snapshot(
+        [
+            {
+                'type': 'model_type',
+                'loc': ['value', '_JsonStringGroup'],
+                'msg': 'Input should be a valid dictionary or instance of _JsonStringGroup. `value._JsonStringGroup` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+                'input': '{"name": "x"}',
+            },
+            {
+                'type': 'dataclass_type',
+                'loc': ['value', '_JsonStringRecord'],
+                'msg': 'Input should be a dictionary or an instance of _JsonStringRecord. `value._JsonStringRecord` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+                'input': '{"name": "x"}',
+            },
+            {
+                'type': 'dict_type',
+                'loc': ['value', 'dict[str,int]'],
+                'msg': 'Input should be a valid dictionary. `value.dict[str,int]` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+                'input': '{"name": "x"}',
+            },
+            {
+                'type': 'list_type',
+                'loc': ['value', 'list[int]'],
+                'msg': 'Input should be a valid list',
+                'input': '{"name": "x"}',
+            },
+        ]
+    )
     assert parsed.count(sent) == 1
 
 
