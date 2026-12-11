@@ -45,7 +45,7 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     detail = f'model {error.model_name}' + (f', {error.phase}' if error.phase else '')
     if causes:
         detail += f': {_shorten(causes[-1])}'
-    return f'{_scrub_header_value(message)} ({detail})'
+    return f'{scrub_header_value(message)} ({detail})'
 
 
 def error_message(error: BaseException) -> str:
