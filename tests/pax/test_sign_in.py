@@ -348,7 +348,7 @@ async def test_a_browser_in_the_working_directory(
     filename: str,
     refused: str | None,
 ) -> None:
-    """Windows would start it instead of the browser `webbrowser` names, and FastMCP's handler takes no path to one."""
+    """Windows could start it instead of the browser `webbrowser` names, and FastMCP's handler takes no path to one."""
     handled: list[str] = []
 
     async def redirect_handler(self: OAuth, authorization_url: str) -> None:
