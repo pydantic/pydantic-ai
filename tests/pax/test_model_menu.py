@@ -535,10 +535,10 @@ def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest
     assert result.item is not None and result.item.value == 'unused:model'
 
 
-@pytest.mark.parametrize('delete_key', ['ctrl-d', 'delete'])
-def test_cannot_delete_picker_status_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_key: str) -> None:
+@pytest.mark.parametrize('key', ['ctrl-d', 'delete', 'ctrl-e', 'ctrl-r'])
+def test_picker_management_keys_ignore_status_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     context, _ = make_context(tmp_path)
-    pressed = iter(['end', delete_key, 'escape'])
+    pressed = iter(['end', key, 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     assert build_model_picker(context, message='Deleted unused:model.').run().cancelled
 
@@ -778,7 +778,9 @@ def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPat
     no_chat_import.assert_not_called()
 
 
-async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
+async def test_shell_registers_model_subcommands_and_deprecated_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     shell = create_shell(
         Agent(TestModel()),
@@ -814,6 +816,10 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
         with pytest.raises(ValueError, match='opens a terminal menu or prompt'):
             await commands.execute_async('/model_settings unsaved:three')
     assert 'unsaved:three' not in store.models()
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.field_menu.menu_key', lambda: 'escape')
+    assert await commands.execute_async('/model_settings test') == (
+        'Use `/model settings` (model, space, settings).\nNo changes.'
+    )
 
 
 @pytest.mark.parametrize(

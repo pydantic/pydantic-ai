@@ -146,6 +146,10 @@ def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_pat
     source = ModelSettingsSource(context.store, old, rename_model=context.rename_model)
     rows = {row.key: row for row in source.rows()}
     source.apply(rows['display_name'], 'Work')
+    source.apply(rows['display_name'], ' ')
+    assert context.store.model_settings(old) == saved
+    assert model_label(context.store, old) == old
+    source.apply(rows['display_name'], 'Work')
     assert source.problem(rows['model_id'], 'bad id')
     assert source.problem(rows['model_id'], '')
     assert source.problem(rows['display_name'], 'bad\nlabel')
@@ -170,6 +174,23 @@ def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_pat
     assert other.settings.model == other.settings.session_namer_model == new
     assert other.settings.chains == {'team': [new, 'openai:backup']}
     assert set(applied) == set(other_applied) == {'model', 'models.chains', 'sessions.naming_model'}
+
+
+def test_id_edit_preserves_a_plugin_settings_template(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    source = ModelSettingsSource(
+        context.store, 'openai:old', settings_as='anthropic:template', rename_model=context.rename_model
+    )
+    rows = {row.key: row for row in source.rows()}
+    assert 'anthropic_thinking_mode' in rows and 'base_url' not in rows
+    assert 'Saved provider model ID' in source.apply(rows['model_id'], 'new')
+    rows = {row.key: row for row in source.rows()}
+    assert 'anthropic_thinking_mode' in rows and 'base_url' not in rows
+    assert source.apply(rows['anthropic_thinking_mode'], 'enabled').startswith('Saved')
+    assert context.store.model_settings('openai:new') == {'anthropic_thinking_mode': 'enabled'}
+    assert context.store.model_settings('openai:old') == {}
+    assert context.settings.model == 'openai:new'
 
 
 @pytest.mark.parametrize('occupied', ['entry', 'settings'])
