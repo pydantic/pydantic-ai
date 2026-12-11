@@ -47,6 +47,7 @@ from pydantic_ai_pax.runtime.session import (
     ShellLineWorkspace,
     runs_unwrapped,
     shell_line_workspace,
+    unreachable_workspace,
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -412,6 +413,13 @@ async def test_a_shell_line_runs_unwrapped_where_the_agents_commands_do(
     assert (folder / 'ran').exists() and not bwrap_log.exists()
 
 
+class RemoteGroup(CombinedCapability[None]):
+    """A group that supplies its own workspace, as a sandbox bundle might."""
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:  # pragma: no cover
+        raise AssertionError('a `!` line never opens it')
+
+
 @pytest.mark.parametrize('bubblewrap_on', [False, True])
 async def test_a_shell_line_never_runs_here_when_the_agents_workspace_is_elsewhere(
     folder: Path, tmp_path: Path, bubblewrap_on: bool
@@ -427,10 +435,39 @@ async def test_a_shell_line_never_runs_here_when_the_agents_workspace_is_elsewhe
     assert await shell.run() == 'exit'
 
     assert (
-        "This conversation's commands run in the agent's SSHWorkspace, which `!` lines cannot reach. Nothing ran."
-    ) in output.getvalue()
+        "This conversation's commands run in SSHWorkspace, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
     assert saved_prompts(shell) == []
     assert not (folder / 'ran').exists()
+
+
+def test_a_group_that_supplies_the_workspace_is_where_shell_lines_cannot_run() -> None:
+    """A group subclass passed to the run that supplies the workspace itself counts, as it does for `supplies_workspace`."""
+    group = RemoteGroup([])
+    assert unreachable_workspace([group], []) is group
+    assert unreachable_workspace([RemoteGroup([], defer_loading=True)], []) is None
+
+
+async def test_a_shell_line_runs_here_when_a_capability_function_comes_first(folder: Path, tmp_path: Path) -> None:
+    """A capability function's workspace is known only once a run starts, so a `!` line runs here as before."""
+
+    def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
+        return None
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[later, SSHWorkspace('build@remote.example', working_dir='/srv/app')],
+    )
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
 
 
 async def test_a_shell_line_runs_here_in_the_agents_own_local_workspace(folder: Path, tmp_path: Path) -> None:

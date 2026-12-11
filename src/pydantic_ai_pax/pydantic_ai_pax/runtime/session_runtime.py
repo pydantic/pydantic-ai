@@ -2007,7 +2007,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 )
             if place is None and (supplier := unreachable_workspace(configured, session.messages)) is not None:
                 raise UserError(
-                    f"This conversation's commands run in the agent's {type(supplier).__name__}, "
+                    f"This conversation's commands run in {type(supplier).__name__}, "
                     'which `!` lines cannot reach. Nothing ran.'
                 )
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
