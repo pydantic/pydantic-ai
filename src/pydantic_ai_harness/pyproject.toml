@@ -18,7 +18,7 @@ format-jinja = "0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ 
 [project]
 name = "pydantic-ai-harness"
 dynamic = ["version", "dependencies", "optional-dependencies"]
-description = "The official capability library and harness for Pydantic AI"
+description = "The official capability SDK and harness for Pydantic AI"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

@@ -4873,20 +4873,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         yielded = True
                     return
             await session_stack.enter_async_context(toolset)
-            # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation,
-            # while seeded history is taken to carry its own, with its dynamic system prompts re-evaluated.
-            # The model sends this standing prompt as instructions, and the session records it.
+            # Seeded history is taken to carry its own system prompts, with the dynamic ones re-evaluated.
             # Seeded from the run's own history, as `iter` is, so what `for_run` and `before_run` hooks change in
             # `ctx.messages` is what the session is seeded with.
             seeded_history = list(run_context.messages)
-            system_prompt_parts: list[_messages.SystemPromptPart] = []
             if seeded_history:
                 await _system_prompt.reevaluate_dynamic_system_prompts(
                     seeded_history, self._system_prompt_dynamic_functions, run_context, append=False
-                )
-            else:
-                system_prompt_parts = await _system_prompt.resolve_system_prompts(
-                    self._system_prompts, self._system_prompt_functions, run_context
                 )
 
             # As before a standard run's request, the history processors (`process_history` hooks) run over the
@@ -4896,6 +4889,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # history's start, and what a reconnect replays. The state loaded above, from the raw seed, is what a
             # deferred processor the seed loaded runs on.
             seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
+            # The agent's system prompts open a fresh conversation. This is decided on the processed seed, so one the
+            # processors emptied counts as fresh too (a standard run raises there instead). The model sends this
+            # standing prompt as instructions, and the session records it.
+            system_prompt_parts: list[_messages.SystemPromptPart] = []
+            if not seeded_history:
+                system_prompt_parts = await _system_prompt.resolve_system_prompts(
+                    self._system_prompts, self._system_prompt_functions, run_context
+                )
             # What the model has loaded and had revealed follows the processed seed, as a standard run refreshes it
             # after its `before_run` and history processing: a processor that drops the turn which loaded a capability
             # drops its tools, hooks and instructions too. KEEP IN SYNC with `_refresh_loaded_capability_ids` and
