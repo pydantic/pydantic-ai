@@ -236,7 +236,8 @@ Gotchas:
   is called again on the original's own text: a redaction from it is written there and a `block`
   blocks the run. A run resumed without a new prompt screens the most recent prompt in the history
   again.
-- Redaction spans carry `guardrail.replacement` under `trace_include_content`, never the original value.
+- Redaction spans carry `pydantic_ai.guardrail.replacement` under `trace_include_content`, never the original value.
+- Block, retry and approval spans name the deciding guard as `pydantic_ai.guardrail.guard`, and in an input, output or stream guardrail chain its index as `pydantic_ai.guardrail.position`.
 - `email` also matches `git@github.com`; on code agents use `personal_data(only=['us_ssn', 'credit_card', 'iban'])`.
 - AWS *secret* keys are not in the defaults; add via `extra=`. Regex detectors do not catch prompt injection.
 - `OutputGuardrail` sees only the final output: under `run_stream()`, chunks are already sent, and

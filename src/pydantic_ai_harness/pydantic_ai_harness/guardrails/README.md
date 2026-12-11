@@ -540,7 +540,7 @@ Each guardrail on a durable-capable agent needs an explicit, distinct `id`, whic
 
 ## Tracing
 
-`block`, `replace`, `approve` and an output `retry` are recorded as spans on the run's tracer, so a guardrail decision shows up in Logfire traces with `guardrail.*` attributes:
+`block`, `replace`, `approve` and an output `retry` are recorded as spans on the run's tracer, so a guardrail decision shows up in Logfire traces with `pydantic_ai.guardrail.*` attributes:
 
 | Span | Recorded when |
 | --- | --- |
