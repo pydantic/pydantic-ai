@@ -346,6 +346,8 @@ With manual turn control, [`create_response()`][pydantic_ai.realtime.RealtimeSes
 can request the greeting without adding a text turn. If a response is already active, the request is
 held until that response completes and is dropped if the user barges in, so returning from
 `create_response()` does not mean speech has started.
+A held `create_response()` always goes out, even if nothing joined the conversation since the last response was
+requested (unlike [the automatic reply to tool results](tools.md#concurrent-tool-execution)).
 
 Server VAD enables `interrupt_response` by default, so any detected speech cancels a greeting in flight. This
 includes speaker echo and microphone transients while the audio path opens. Until the greeting has

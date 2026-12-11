@@ -15,7 +15,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
 )
-from pydantic_ai_harness.conversation_search._source import without_summary_artifacts
+from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
@@ -242,7 +242,7 @@ class RepoHistorySource:
             saved = await self._sessions.saved(entry.id)
         except LookupError:
             return []
-        messages = without_summary_artifacts(saved.messages)
+        messages = without_compaction_artifacts(saved.messages)
         if cacheable:
             self._saved_cache[entry.id] = (key, messages)
         return messages

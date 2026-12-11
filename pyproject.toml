@@ -361,6 +361,7 @@ include = [
     "scripts/check_test_waits.py",
     "scripts/test_check_test_waits.py",
     "scripts/durable_exec_contract.py",
+    "scripts/durable_exec_support.py",
     "scripts/update_openrouter_input_modalities.py",
     "scripts/generate_spec_providers.py",
     ".github/scripts/ci_duration.py",
@@ -392,6 +393,7 @@ include = [
     ".github/scripts/test_agent_spend_report.py",
     ".github/scripts/test_docs_navigation_workflow.py",
     ".github/scripts/test_protect_github_dir.py",
+    ".github/scripts/test_pr_readiness.py",
     ".github/scripts/test_pr_guard.py",
     ".github/scripts/test_lint_exemptions.py",
     ".github/scripts/test_ci_content_classifier.py",
@@ -510,6 +512,7 @@ quote-style = "single"
 ".github/scripts/test_agent_spend_report.py" = ["D"]
 ".github/scripts/test_docs_navigation_workflow.py" = ["D"]
 ".github/scripts/test_protect_github_dir.py" = ["D"]
+".github/scripts/test_pr_readiness.py" = ["D"]
 ".github/scripts/test_pr_guard.py" = ["D"]
 ".github/scripts/test_lint_exemptions.py" = ["D"]
 ".github/scripts/test_ci_content_classifier.py" = ["D"]
@@ -709,6 +712,7 @@ include = [
     "pydantic_evals/**/*.py",
     "pydantic_graph/**/*.py",
     "src/pydantic_ai_harness/pydantic_ai_harness/**/*.py",
+    "src/pydantic_ai_pax/pydantic_ai_pax/**/*.py",
     "tests/**/*.py",
     "scripts/durable_exec_contract.py",
 ]
@@ -725,6 +729,7 @@ omit = [
     "tests/harness/**/*_live.py",  # live sandbox tiers; run only with provider credentials
     "tests/ui_roundtrip/*.py",  # need Node and the JS UI clients; run only in `ui-roundtrip.yml`
     "tests/harness/playwright/test_playwright_chromium.py",  # needs an installed Chromium, which the test jobs lack
+    "src/pydantic_ai_pax/pydantic_ai_pax/runtime/reloading.py",  # runs only in `tests/pax/test_reload.py`'s subprocesses, on a copy of the package
 ]
 branch = true
 # Disable include-ignored warnings as --source is enabled automatically causing a self conflict as per:

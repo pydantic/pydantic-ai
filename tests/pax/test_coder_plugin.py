@@ -35,7 +35,7 @@ from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
+from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource, DelegateModel
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
@@ -458,6 +458,13 @@ async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> 
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
     assert notices(session.messages) == [[], [], [CHANGED], []]
+
+
+def test_a_delegate_model_saves_only_the_fields_chosen() -> None:
+    assert DelegateModel(model='openai:gpt-5', description='Fast').model_dump() == {
+        'model': 'openai:gpt-5',
+        'description': 'Fast',
+    }
 
 
 @dataclass

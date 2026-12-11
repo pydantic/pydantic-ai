@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     LocalWorkspace,
     ModelFallback,
+    PrefixTools,
     local_workspace,
 )
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded, UserError
@@ -239,6 +240,96 @@ async def test_no_workspace_fails_the_run_naming_coder() -> None:
         await Agent(TestModel(), capabilities=[Coder()]).run('go')
     assert 'from pydantic_ai.capabilities import LocalWorkspace' in str(raised.value)
     assert '- LocalWorkspace: .' in str(raised.value)
+
+
+_LARGE_OUTPUT = '\n'.join(f'line {i} needle' if i == 7000 else f'line {i}' for i in range(12_000))
+"""A tool result over `Coder`'s 64,000-character limit."""
+
+_SPILL_HANDLE = re.compile(r"stored to handle '([^']+)'")
+
+
+def _dump_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('dump', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _dump_agent(capability: AbstractCapability[object]) -> Agent[object]:
+    agent = Agent[object](FunctionModel(_dump_then_finish), capabilities=[capability])
+
+    @agent.tool_plain
+    def dump() -> str:
+        return _LARGE_OUTPUT
+
+    return agent
+
+
+def _dump_return(messages: list[ModelMessage]) -> str:
+    content = next(
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'dump'
+    )
+    assert isinstance(content, str)
+    return content
+
+
+@pytest.mark.parametrize('prefix', [None, 'repo'])
+async def test_coder_spills_a_large_tool_result_to_the_workspace(tmp_path: Path, prefix: str | None) -> None:
+    coder = Coder[object](repo_context=False, sub_agents=False)
+    bound = coder if prefix is None else PrefixTools[object](coder, prefix=prefix)
+    read_file, grep = (name if prefix is None else f'{prefix}_{name}' for name in ('read_file', 'grep'))
+    agent = _dump_agent(bound)
+    first = await agent.run('dump it', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+    [spill] = [path for path in (tmp_path / '.pydantic-ai-harness' / 'tool-output').rglob('*') if path.is_file()]
+    assert spill.read_text() == _LARGE_OUTPUT
+    marker = _dump_return(first.all_messages())
+    assert marker.startswith(
+        f"[Tool output too large ({len(_LARGE_OUTPUT):,} chars); stored to handle '{spill}'. "
+        f"Read it with {read_file}(path='{spill}').]\nline 0\n"
+    )
+    assert len(marker) < 2_000
+
+    def follow_the_marker(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returns:
+            return ModelResponse(parts=[TextPart('\n---\n'.join(part.model_response_str() for part in returns))])
+        match = _SPILL_HANDLE.search(_dump_return(messages))
+        assert match is not None
+        handle = match.group(1)
+        return ModelResponse(
+            parts=[
+                ToolCallPart(read_file, {'path': handle, 'offset': 11_999, 'limit': 2}),
+                ToolCallPart(grep, {'pattern': 'needle', 'path': handle, 'literal': True}),
+            ]
+        )
+
+    # A later run continues from the stored history: the marker it holds still leads to the spill.
+    second = await agent.run(
+        'read it back',
+        message_history=first.all_messages(),
+        model=FunctionModel(follow_the_marker),
+        workspace=LocalWorkspaceBackend(working_dir=tmp_path),
+    )
+    read, found = second.output.split('\n---\n')
+    assert read.endswith(' | 12000 lines]\n 11999\tline 11998\n 12000\tline 11999\n')
+    assert found.endswith(':7001:line 7000 needle')
+
+
+async def test_coder_truncates_a_large_tool_result_it_cannot_spill(tmp_path: Path) -> None:
+    agent = _dump_agent(Coder[object](repo_context=False, sub_agents=False))
+    workspace = ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)))
+    with pytest.warns(UserWarning, match="could not spill a 'dump' result"):
+        result = await agent.run('dump it', workspace=workspace)
+
+    truncated = _dump_return(result.all_messages())
+    assert len(truncated) == 64_000
+    assert truncated.startswith('line 0\n')
+    assert truncated.endswith('\nline 11999')
+    assert 'rerun the original tool for the full output' in truncated
+    assert not (tmp_path / '.pydantic-ai-harness').exists()
 
 
 async def test_coder_read_file_returns_a_large_image_as_a_file(tmp_path: Path) -> None:

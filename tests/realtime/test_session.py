@@ -7,7 +7,7 @@ import gc
 import io
 import warnings
 import wave
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -41,6 +41,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     BinaryAudio,
     BinaryContent,
     BinaryImage,
@@ -10097,7 +10098,9 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
         raise ApprovalRequired()
 
     def deny(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
-        return DeferredToolResults(approvals={call.tool_call_id: False for call in requests.approvals})
+        return DeferredToolResults(
+            approvals={call.tool_call_id: False for call in requests.approvals}, answered_by={'tc': 'alice'}
+        )
 
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='danger', args='{}'), ResponseDone()])
     model = FakeRealtimeModel(conn)
@@ -10111,11 +10114,12 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
                 approvals=[ToolCallPart(tool_name='danger', args='{}', tool_call_id='tc')], validated_args={'tc': {}}
             )
         ),
-        DeferredToolResultsEvent(DeferredToolResults(approvals={'tc': False})),
+        DeferredToolResultsEvent(DeferredToolResults(approvals={'tc': False}, answered_by={'tc': 'alice'})),
     ]
     result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
     assert isinstance(result.part, ToolReturnPart)
     assert result.part.outcome == 'denied'
+    assert result.part.answered_by == 'alice'
     assert 'denied' in str(result.part.content).lower()
 
 
@@ -11693,6 +11697,196 @@ async def test_agent_realtime_session_metadata_and_conversation_id() -> None:
     result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
     assert 'conv-1' in str(result.part.content)
     assert 'gold' in str(result.part.content)
+
+
+async def test_agent_realtime_session_user_id() -> None:
+    agent: Agent[object, str] = Agent()
+
+    @agent.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'user={ctx.user_id}'
+
+    for user_id in ('u-1', None):
+        conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='whoami', args='{}'), ResponseDone()])
+        async with agent.realtime(FakeRealtimeModel(conn), user_id=user_id).session() as session:
+            events = [e async for e in session]
+        result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+        assert result.part.content == f'user={user_id}'
+
+
+async def test_run_started_from_a_realtime_run_hook_inherits_the_session_user_id() -> None:
+    seen: list[str | None] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    @dataclass
+    class StartsRun(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            await inner.run('from before_run')
+
+    agent: Agent[object, str] = Agent(capabilities=[StartsRun()])
+    conn = FakeRealtimeConnection([ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn), user_id='u-rt').session() as session:
+        _ = [e async for e in session]
+    assert seen == ['u-rt']
+
+
+async def test_runs_started_by_realtime_setup_hooks_are_for_the_session_user_not_the_caller() -> None:
+    """A session opened from another user's run sets up as its own user: its `for_run` hooks run before it's handed out."""
+    seen: list[tuple[str, str | None]] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append((str(ctx.prompt), ctx.user_id))
+        return ''
+
+    @dataclass
+    class StartsRun(AbstractCapability[object]):
+        async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+            await inner.run('capability for_run')
+            return self
+
+    class StartsRunToolset(FunctionToolset[object]):
+        async def for_run(self, ctx: RunContext[object]) -> FunctionToolset[object]:
+            await inner.run('toolset for_run')
+            return self
+
+    session_agent: Agent[object, str] = Agent(capabilities=[StartsRun()], toolsets=[StartsRunToolset()])
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    assert sorted(seen) == [('capability for_run', 'alice'), ('toolset for_run', 'alice')]
+
+
+async def test_realtime_event_listeners_start_runs_as_the_session_user_not_the_consumers() -> None:
+    """`on_event` and `wrap_run_event_stream` run as the consumer iterates the session; they act for the session's user."""
+    seen: list[tuple[str, str | None]] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append((str(ctx.prompt), ctx.user_id))
+        return ''
+
+    @dataclass
+    class StartsRunOnEvent(AbstractCapability[object]):
+        async def on_event(self, ctx: RunContext[object], *, event: AgentStreamEvent) -> None:
+            await inner.run('on_event')
+
+    @dataclass
+    class StartsRunsInWrapper(AbstractCapability[object]):
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            try:
+                async for event in stream:
+                    await inner.run('wrap_run_event_stream')
+                    yield event
+            finally:
+                await inner.run('wrap_run_event_stream cleanup')
+
+    session_agent: Agent[object, str] = Agent(capabilities=[StartsRunOnEvent(), StartsRunsInWrapper()])
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([InputTranscript(text='hi', is_final=True), ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    assert {prompt for prompt, _ in seen} == {'on_event', 'wrap_run_event_stream', 'wrap_run_event_stream cleanup'}
+    assert {user for _, user in seen} == {'alice'}
+
+
+async def test_realtime_instruction_refresh_starts_runs_as_the_session_user_not_the_callers() -> None:
+    """Instructions are re-resolved after each response, from whatever context processed it; a dynamic instruction that
+    starts a run does so as the session's user."""
+    seen: list[str | None] = []
+    recorder: Agent[object, str] = Agent(TestModel(), name='recorder')
+
+    @recorder.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    session_agent: Agent[object, str] = Agent()
+
+    @session_agent.instructions
+    async def dynamic(ctx: RunContext) -> str:
+        await recorder.run('from a dynamic instruction')
+        return 'be brief'
+
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([OutputTranscript(text='Hello.', is_final=True), ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    # Once at connect, and again on each refresh after a response.
+    assert len(seen) > 1
+    assert set(seen) == {'alice'}
+
+
+async def test_a_realtime_session_opened_without_a_user_id_inherits_the_runs() -> None:
+    """A session opened from inside a run without its own `user_id` is for that run's user."""
+    session_agent: Agent[object, str] = Agent()
+
+    @session_agent.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'user={ctx.user_id}'
+
+    seen: list[str] = []
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='whoami', args='{}'), ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            events = [e async for e in session]
+        result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+        seen.append(str(result.part.content))
+        return 'done'
+
+    await caller.run('go', user_id='alice')
+    assert seen == ['user=alice']
+
+
+async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
+    inner: Agent[object, str] = Agent(TestModel(call_tools=['whoami']))
+
+    @inner.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'inner user={ctx.user_id}'
+
+    agent: Agent[object, str] = Agent()
+
+    @agent.tool
+    async def delegate(ctx: RunContext) -> str:
+        return (await inner.run('who?')).output
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='delegate', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn), user_id='u-rt').session() as session:
+        events = [e async for e in session]
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert 'inner user=u-rt' in str(result.part.content)
 
 
 async def test_session_stamps_conversation_id_and_classic_resume_resolves_it() -> None:

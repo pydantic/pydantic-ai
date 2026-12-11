@@ -26,10 +26,10 @@ network:
     - console.anthropic.com
     - docs.anthropic.com
     - platform.claude.com
-    - api.z.ai
 
     # OpenAI-compatible ecosystem
     - api.openai.com
+    - api.refuseless.com
     - platform.openai.com
     - developers.openai.com
     - api.deepseek.com
