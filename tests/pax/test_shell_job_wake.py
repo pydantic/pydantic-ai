@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shlex
 import signal
@@ -135,8 +134,8 @@ def _make_shell(
     return shell
 
 
-def _watcher_tasks(watcher: ShellJobWatcher) -> set[asyncio.Task[object]]:
-    return watcher.watcher_tasks
+def _watcher_tasks(watcher: ShellJobWatcher) -> set[str]:
+    return set(watcher._watched)  # pyright: ignore[reportPrivateUsage]
 
 
 def _extract_command_id(messages: list[ModelMessage]) -> str:
@@ -1288,10 +1287,12 @@ async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
             return LocalWorkspaceBackend(sandbox)
 
-    def record_wake() -> bool:
+    decided = anyio.Event()
+
+    def record_wake() -> None:
         nonlocal wakes
         wakes += 1
-        return True
+        decided.set()
 
     model = TestModel(custom_output_text='ok')
     agent = Agent(

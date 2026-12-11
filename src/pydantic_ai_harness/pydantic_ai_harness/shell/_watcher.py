@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
@@ -172,13 +171,6 @@ class ShellJobWatcher:
     def is_open(self) -> bool:
         """Whether the watcher task group is currently open."""
         return self._group is not None
-
-    @property
-    def watcher_tasks(self) -> set[asyncio.Task[object]]:
-        """The live watcher tasks this watcher's group owns; other watchers' tasks never count."""
-        if self._group is None:
-            return set()
-        return {task for task in self._group._tasks if not task.done()}  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
     @property
     def active(self) -> bool:

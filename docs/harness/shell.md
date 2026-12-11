@@ -369,16 +369,16 @@ watcher = ShellJobWatcher(
     wake=wake,
 )
 agent = Agent(
-    'openai:gpt-5.4-mini',
+    '{{ openai:medium }}',
     capabilities=[LocalWorkspace('.'), Shell(), watcher.reports(conversation_id=conversation_id)],
 )
 
 
 async def main() -> None:
     async with watcher.opened():
-        await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        first = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
         await woken.wait()  # the watcher woke us when the job finished
-        await agent.run('Check on the tests.', conversation_id=conversation_id)
+        await agent.run('Check on the tests.', conversation_id=conversation_id, message_history=first.all_messages())
 
 
 anyio.run(main)
