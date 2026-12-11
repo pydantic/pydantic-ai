@@ -122,7 +122,7 @@ def test_the_verdict_names_a_file_part() -> None:
 async def test_a_download_is_refused_and_recorded() -> None:
     """`refusing_file_downloads` stops a file download at the transport and records its URL."""
     with refusing_file_downloads() as attempted, pytest.raises(AssertionError, match='no file may be downloaded'):
-        await download_item(ImageUrl('https://files.example.test/chart.png'))
+        await download_item(ImageUrl('https://files.example.test/chart.png'), data_format='bytes')
     assert attempted == ['https://files.example.test/chart.png']
 
 

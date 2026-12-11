@@ -588,10 +588,11 @@ venv = ".venv"
 # see https://github.com/microsoft/pyright/issues/7771 - we don't want to error on decorated functions in tests
 # which are not otherwise used
 executionEnvironments = [
-    # These two import `scripts/durable_exec_contract.py` by name. Pyright applies the first entry whose
+    # These three import `scripts/durable_exec_contract.py` by name. Pyright applies the first entry whose
     # root contains a file, so they precede `tests`.
     { root = "tests/durable_exec/test_durable_exec_contract_manifest.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     { root = "tests/durable_exec/test_durable_exec_contract_touched.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
+    { root = "tests/durable_exec/test_durable_tool_result_decoding.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # Imports `scripts/update_openrouter_input_modalities.py` by name.
     { root = "tests/models/openrouter/test_update_input_modalities.py", extraPaths = ["scripts"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # Imports `scripts/generate_spec_providers.py` by name.

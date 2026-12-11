@@ -1095,6 +1095,7 @@ def _build_file_shaped_data(hatchet: Hatchet) -> Scenario:
     agent = Agent(
         file_shaped_data_model(),
         name='file_shaped_data',
+        deps_type=type(None),
         toolsets=[file_shaped_data_tool()],
         capabilities=[durability],
     )

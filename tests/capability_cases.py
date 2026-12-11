@@ -23,7 +23,7 @@ import copy
 import importlib
 import pkgutil
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1277,7 +1277,7 @@ class _ReportsToolData(AbstractCapability[None]):
 
 
 @contextmanager
-def refusing_file_downloads() -> Iterator[list[str]]:
+def refusing_file_downloads() -> Generator[list[str]]:
     """Route every file download to a transport that refuses it, and yield the URLs one was attempted for.
 
     Host names resolve to themselves, so a download of a URL on a reserved test domain reaches the transport.
