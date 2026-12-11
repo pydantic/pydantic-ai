@@ -93,6 +93,25 @@ async def test_internal_run_follows_the_parents_content_setting(
     assert ('inner prompt' in str(inner)) == recorded
 
 
+@pytest.mark.parametrize('last_include_content', [True, False])
+async def test_internal_run_follows_the_last_instrumentation(
+    capfire: CaptureLogfire, last_include_content: bool
+) -> None:
+    """With two `Instrumentation`s, the internal run takes its settings from the last one applied.
+
+    Distinct `id`s, so the run keeps both rather than combining them into one.
+    """
+    first = Instrumentation(settings=InstrumentationSettings(include_content=not last_include_content), id='first')
+    last = Instrumentation(settings=InstrumentationSettings(include_content=last_include_content), id='last')
+    await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner(), first]).run(
+        'hi', capabilities=[last]
+    )
+
+    inner = [span for span in _spans(capfire) if span['attributes'].get('gen_ai.agent.name') == 'inner']
+    assert inner
+    assert ('inner prompt' in str(inner)) == last_include_content
+
+
 async def test_internal_run_is_traced_under_instrument_all(capfire: CaptureLogfire) -> None:
     Agent.instrument_all(True)
     await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run('hi')
