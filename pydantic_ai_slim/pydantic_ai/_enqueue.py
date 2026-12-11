@@ -10,19 +10,22 @@ import threading
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias
+from copy import deepcopy
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
 from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
 from ._framing import resembles_frame
-from ._utils import fill_run_metadata
+from ._utils import fill_run_metadata, is_str_dict
 from ._uuid import uuid7
-from .exceptions import UserError
+from .exceptions import ModelRetry, UserError
 from .messages import (
+    _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     Authority,
+    BinaryContent,
     CapabilityEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -243,9 +246,10 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
     An allowlist, so a part type added later is refused until it's decided how it reads below the application's voice: a
     capability part is lowered when it's stamped, a system prompt becomes an instruction at `ceiling`, user text at
     `'none'` becomes data, retry feedback becomes the capability's own text (user text at `'user'`, data at `'none'`),
-    and a plain tool return is tool output whatever its sender. Anything else is refused, such as the framework's
-    records of the run's own state, which the model reads in the application's voice, a summary standing in for earlier
-    history, a typed tool return the framework acts on, and speech below `'user'`.
+    and a plain tool return is tool output whatever its sender (as are the fields of a typed one a hook received that
+    its kind declares no shape for, which `hold_added_messages` lets through). Anything else is refused, such as the
+    framework's records of the run's own state, which the model reads in the application's voice, a summary standing in
+    for earlier history, a typed tool return the framework acts on, and speech below `'user'`.
     """
     if ceiling == 'operator':
         return part
@@ -278,7 +282,7 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
             return part
         case SpeechPart() if ceiling == 'user':
             return part
-        case ToolReturnPart() if type(part) is ToolReturnPart:
+        case ToolReturnPart() if type(part) is ToolReturnPart and not _is_legacy_discovery(part):
             return part
         case _:
             raise UserError(
@@ -962,6 +966,307 @@ def _deliver_into_request(
     ctx._appended_messages.replace(target, replaced)  # pyright: ignore[reportPrivateUsage]
     request_context.messages = [replaced if message is target else message for message in request_context.messages]
     return events
+
+
+def hold_feedback(error: ModelRetry, held: tuple[str, Authority]) -> None:
+    """Mark retry feedback a capability below `'operator'` wrote, so it reaches the model with that authority.
+
+    Only for one it raised or changed: one that hands on an inner capability's unchanged keeps that one's mark.
+    """
+    error._pydantic_ai_held_to = held  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass
+class MessagesSnapshot:
+    """What the messages a hook received said before it ran, for `hold_added_messages`.
+
+    Copies, not the messages themselves, which the hook can change.
+    """
+
+    # The messages and parts received, kept alive so their `id`s stay theirs.
+    received: list[object]
+    # By the `id` of each message and request part received, what it said, to tell one the hook edited in place.
+    said: dict[int, object]
+    # What each response and request part received said, by `_fingerprint`, to tell a new one from a copy.
+    copies: dict[tuple[type, object], list[object]]
+    # The `instructions` of the requests received.
+    instructions: set[str | None]
+    # By the `id` of each request received, what its request-scoped system prompts said: one belongs to its own request.
+    request_scoped: dict[int, list[object]] = field(default_factory=dict[int, list[object]])
+
+
+def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
+    """What `messages` say before a hook runs, for `hold_added_messages`."""
+    snapshot = MessagesSnapshot(received=[], said={}, copies={}, instructions=set())
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            _snapshot_item(snapshot, message, copy_said(message))
+            continue
+        snapshot.received.append(message)
+        snapshot.said[id(message)] = _request_shape(message)
+        snapshot.instructions.add(message.instructions)
+        for part in message.parts:
+            _snapshot_request_part(snapshot, message, part)
+    return snapshot
+
+
+def _snapshot_request_part(snapshot: MessagesSnapshot, request: ModelRequest, part: ModelRequestPart) -> None:
+    """Record what request part `part` of `request` says before a hook runs."""
+    if _is_legacy_discovery(part):
+        # The framework reads which tools were discovered from its metadata, so an edit to that has to show too.
+        _snapshot_item(snapshot, part, replace(copy_said(part), metadata=deepcopy(part.metadata)))
+    else:
+        # A plain tool return is tool output whoever edits it, and can hold any object. A typed one is copied: the
+        # framework acts on it, so `within_ceiling` refuses an edited one.
+        _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else _copy_typed(_meant(part)))
+    if _is_request_scoped(part):
+        snapshot.request_scoped.setdefault(id(request), []).append(copy_said(part))
+
+
+def _meant(part: ModelRequestPart) -> ModelRequestPart:
+    """The part a legacy `RetryPromptPart` always meant, which a durable engine's codec loads it as; others as they are.
+
+    Copying the deprecated part itself would warn.
+    """
+    # TODO(v3): remove along with `RetryPromptPart`.
+    return _translate_legacy_retry_part(part) if isinstance(part, RetryPromptPart) else part  # pyright: ignore[reportDeprecated]
+
+
+T = TypeVar('T')
+
+
+def copy_said(item: T) -> T:
+    """A deep copy of what `item` tells the model, sharing every `metadata` in it, which the model doesn't read.
+
+    Application metadata can hold any object: one whose copy doesn't equal it would make an unchanged item look
+    edited, and one that can't be copied would fail a hook that changed nothing.
+    """
+    memo: dict[int, Any] = {}
+    _share_metadata(item, memo)
+    return deepcopy(item, memo)
+
+
+def _copy_typed(part: ModelRequestPart) -> ModelRequestPart:
+    """`copy_said(part)`, with a copy of its `metadata` too if its tool kind declares a shape for it.
+
+    The framework acts on that metadata, such as the `confirmed` a provider adapter sends an acknowledgement for, so an
+    edit to it in place has to show against the copy.
+    """
+    said = copy_said(part)
+    if isinstance(part, ToolReturnPart) and _declares_metadata(part):
+        said = replace(said, metadata=deepcopy(part.metadata))
+    return said
+
+
+def _is_typed_return(value: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
+    """Whether `value` is a typed tool return: a subclass of `ToolReturnPart` a tool kind registered, not the plain class."""
+    return type(value) is not ToolReturnPart and isinstance(value, ToolReturnPart)
+
+
+def _declares_metadata(part: ToolReturnPart[Any, Any]) -> bool:
+    kind = _TOOL_KINDS.get(part.tool_kind) if part.tool_kind is not None else None
+    return kind is not None and kind.metadata is not None
+
+
+def _share_metadata(value: object, memo: dict[int, Any]) -> None:
+    if isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            _share_metadata(item, memo)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for f in fields(value):
+            child = getattr(value, f.name, None)
+            if f.name == 'metadata':
+                memo[id(child)] = child
+            else:
+                _share_metadata(child, memo)
+
+
+def says_the_same(a: object, b: object) -> bool:
+    """Whether `a` and `b` tell the model the same, comparing every field but `metadata`, which the model doesn't read.
+
+    A durable hook's return comes back through its engine rebuilt, with application metadata that needn't equal the
+    original, such as a tuple that comes back a list, so a hook that changed nothing still compares the same.
+    """
+    if isinstance(a, BinaryContent) and isinstance(b, BinaryContent):
+        # The codec narrows binary content to the class its media type implies, which tells the model nothing new.
+        return all(says_the_same(getattr(a, f.name), getattr(b, f.name)) for f in fields(BinaryContent) if f.compare)
+    if is_dataclass(a) and not isinstance(a, type):
+        return type(a) is type(b) and all(
+            says_the_same(getattr(a, f.name), getattr(b, f.name))
+            for f in fields(a)
+            if f.compare and f.name != 'metadata'
+        )
+    if isinstance(a, list | tuple) and isinstance(b, list | tuple):
+        first, second = cast(Sequence[object], a), cast(Sequence[object], b)
+        return len(first) == len(second) and all(says_the_same(x, y) for x, y in zip(first, second))
+    if isinstance(a, dict) and isinstance(b, dict):
+        first_map, second_map = cast(dict[object, object], a), cast(dict[object, object], b)
+        return first_map.keys() == second_map.keys() and all(
+            says_the_same(value, second_map[key]) for key, value in first_map.items()
+        )
+    return _same_scalar(cast(object, a), b)
+
+
+def _same_scalar(a: object, b: object) -> bool:
+    """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    return a == b
+
+
+def _snapshot_item(snapshot: MessagesSnapshot, item: ModelResponse | ModelRequestPart, said: object) -> None:
+    snapshot.received.append(item)
+    snapshot.said[id(item)] = said
+    snapshot.copies.setdefault(_fingerprint(said), []).append(said)
+
+
+def _fingerprint(item: object) -> tuple[type, object]:
+    """A key equal items share, so a new item is only compared with the received ones that could equal it."""
+    return type(item), getattr(item, 'timestamp', None)
+
+
+def hold_added_messages(
+    messages: Sequence[ModelMessage], snapshot: MessagesSnapshot, capability_id: str, ceiling: Authority
+) -> None:
+    """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
+
+    A part or response counts as added when it's a new one equal to none the hook received, or one it received and
+    changed in place, so a hook that copies the history or only removes from it adds nothing. Each added request part
+    is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
+    received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
+    declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
+    place, so the history the deprecated mirroring already appended them to is held too.
+    """
+    added = _Added(snapshot)
+    for message in messages:
+        if added(message):
+            # Only the message itself: a copy of one the hook received keeps that one's parts and instructions, which
+            # it didn't add, and `_hold_added_parts` holds the parts it did add.
+            if isinstance(message, ModelResponse):
+                _response_within_ceiling(message, capability_id, ceiling)
+            elif message.instructions not in snapshot.instructions:
+                _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
+        if isinstance(message, ModelRequest):
+            _hold_added_parts(message, added, capability_id, ceiling)
+
+
+def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
+    """Whether `part` is a plain tool return in the legacy shape the tool execution gate reads discovered tools from.
+
+    That's a `search_tools` return whose `metadata` holds `discovered_tools`: unlike other tool output, the framework acts
+    on it, so a capability below operator authority can neither add one nor change one it received.
+    """
+    from pydantic_ai.toolsets._tool_search import _SEARCH_TOOLS_NAME  # pyright: ignore[reportPrivateUsage]
+
+    return (
+        type(part) is ToolReturnPart
+        and part.tool_name == _SEARCH_TOOLS_NAME
+        and is_str_dict(part.metadata)
+        and 'discovered_tools' in part.metadata
+    )
+
+
+def _is_request_scoped(part: object) -> bool:
+    return isinstance(part, SystemPromptPart) and part.scope == 'request'
+
+
+def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
+    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+
+    The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
+    """
+    parts = [
+        held_part(part, capability_id, ceiling)
+        if added(part, request) and not added.only_changed_plain_fields(part)
+        else part
+        for part in request.parts
+    ]
+    if any(new is not old for new, old in zip(parts, request.parts)):
+        request.parts = parts
+
+
+def _request_shape(message: ModelRequest) -> tuple[str | None, list[int]]:
+    """A request's instructions and which parts it has, which an edit in place to the request itself changes."""
+    return message.instructions, [id(part) for part in message.parts]
+
+
+_NOT_RECEIVED = object()
+
+
+class _Added:
+    """Whether a message or part is one a hook added: a new one equal to none it received, or one it changed.
+
+    A new request always counts, as what it can add itself is `instructions`, which `hold_added_messages` checks
+    against those received; its parts are checked one by one.
+    """
+
+    def __init__(self, snapshot: MessagesSnapshot):
+        self._snapshot = snapshot
+
+    def __call__(self, item: ModelMessage | ModelRequestPart, request: ModelRequest | None = None) -> bool:
+        said = self._snapshot.said.get(id(item), _NOT_RECEIVED)
+        if isinstance(item, ModelRequest):
+            return said is _NOT_RECEIVED or _request_shape(item) != said
+        if not isinstance(item, ModelResponse):
+            item = _meant(item)
+        if said is _NOT_RECEIVED:
+            if _is_request_scoped(item):
+                # An answered request-scoped prompt is dropped from its own request, so a copy in another is a new one.
+                copies = self._snapshot.request_scoped.get(id(request), ()) if request is not None else ()
+            else:
+                copies = self._snapshot.copies.get(_fingerprint(item), ())
+            if not any(says_the_same(item, old) for old in copies):
+                return True
+            return self._changed_declared_metadata(item)
+        return not says_the_same(item, said) or self._changed_declared_metadata(item)
+
+    def _changed_declared_metadata(self, item: ModelMessage | ModelRequestPart) -> bool:
+        """Whether `item` is a typed tool return the hook received whose `metadata`, which its kind declares, changed.
+
+        `says_the_same` ignores metadata, which a durable engine rebuilds without it equaling the original; a shape the
+        framework acts on is plain data, so it is compared here.
+        """
+        legacy = _is_legacy_discovery(item)
+        if not legacy and (not _is_typed_return(item) or not _declares_metadata(item)):
+            return False
+        original = self._received_original(item)
+        return original is not None and item.metadata != original.metadata
+
+    def only_changed_plain_fields(self, part: ModelRequestPart) -> bool:
+        """Whether `part` is a typed tool return the hook received that only changed fields its kind declares no shape for.
+
+        Those are `content` if the kind declares no content shape and `metadata` if it declares no metadata shape: the
+        framework doesn't act on them, so they're tool output whoever writes them, as a plain `ToolReturnPart`'s are. A
+        hook that changed the type or any other field, or one the kind does declare a shape for, isn't covered.
+        """
+        if not isinstance(part, ToolReturnPart) or type(part) is ToolReturnPart or part.tool_kind is None:
+            return False
+        kind = _TOOL_KINDS.get(part.tool_kind)
+        original = self._received_original(part)
+        if kind is None or original is None:
+            return False
+        if kind.metadata is not None and part.metadata != original.metadata:
+            return False
+        rebuilt = replace(part, content=original.content) if kind.content is None else part
+        return says_the_same(rebuilt, original)
+
+    def _received_original(self, part: ToolReturnPart[Any, Any]) -> ToolReturnPart[Any, Any] | None:
+        """What `part`, a typed tool return, said when the hook received it: itself edited in place, or its rebuild."""
+        said = self._snapshot.said.get(id(part), _NOT_RECEIVED)
+        if _is_typed_return(said) or _is_legacy_discovery(said):
+            return said
+        for (part_type, _), olds in self._snapshot.copies.items():
+            if part_type is type(part):
+                for old in olds:
+                    if _is_typed_return(old) and old.tool_call_id == part.tool_call_id:
+                        return old
+        return None
+
+
+def held_part(part: ModelRequestPart, capability_id: str, ceiling: Authority) -> ModelRequestPart:
+    """`part` as `ctx.enqueue` sends it for a capability at `ceiling`: within the ceiling, and attributed to the capability."""
+    held = within_ceiling(part, capability_id, ceiling)
+    return _stamped(held, capability_id, ceiling) if isinstance(held, CapabilityPart) else held
 
 
 def _put_deliveries(

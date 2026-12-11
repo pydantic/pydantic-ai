@@ -49,6 +49,7 @@ from .abstract import (
     _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -283,6 +284,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # `Hooks`/`ProcessEventStream` must not revoke its user callbacks' permission to emit
         # `CustomEvent`s.
         return self.wrapped._emits_app_events
+
+    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
+        # Only a hook the wrapper hands on runs the application's functions: an override of its own is its code, held to
+        # its authority, even around `Hooks`.
+        return getattr(type(self), hook) is getattr(WrapperCapability, hook) and self.wrapped._runs_app_callbacks(hook)
 
     @property
     def _effective_authority(self) -> Authority:

@@ -20,6 +20,7 @@ from ._warnings import (
 if TYPE_CHECKING:
     from .conversation import Conversation
     from .messages import (
+        Authority,
         ModelMessage,
         ModelRequestAttempt,
         ModelResponse,
@@ -99,6 +100,9 @@ class ModelRetry(Exception):
 
     message: str
     """The message to return to the model."""
+
+    _pydantic_ai_held_to: tuple[str, Authority] | None = None
+    """The capability below `'operator'` that raised or changed this from a model request hook, and its authority."""
 
     def __init__(self, message: str):
         self.message = message
