@@ -335,6 +335,36 @@ async def test_rejection_of_forcing_is_not_remembered_for_another_api_serving_th
     assert responses_tool_choices == ['required']
 
 
+async def test_a_responses_api_rejecting_forcing_is_not_classified_or_sent_again(allow_model_requests: None) -> None:
+    """Only `OpenAIChatModel` reads a 400 naming `tool_choice` as a rejected forcing; the Responses API keeps its error.
+
+    Its rejection stays a plain `ModelHTTPError`, and the request isn't sent again with `'auto'`.
+    """
+    tool_choices: list[Any] = []
+
+    def responses_handler(request: httpx2.Request) -> httpx2.Response:
+        tool_choices.append(json.loads(request.content).get('tool_choice'))
+        error = {'message': 'only "auto" is supported for tool_choice', 'type': 'invalid_request_error', 'code': None}
+        return httpx2.Response(400, json={'error': error})
+
+    client = AsyncOpenAI(
+        api_key='test',
+        base_url='https://example.com/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(responses_handler)),
+    )
+    agent = Agent(
+        OpenAIResponsesModel('llama-4', provider=OpenAIProvider(openai_client=client)), output_type=ToolOutput(Fruit)
+    )
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Fruit?')
+
+    assert not isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.status_code == 400
+    assert tool_choices == ['required']
+
+
 async def test_rejected_unrelated_400_is_not_sent_again(allow_model_requests: None) -> None:
     """A 400 that doesn't name `tool_choice` stays a plain request rejection."""
     api = AutoOnlyApi(rejection_message='Invalid value for `temperature`')
