@@ -31,6 +31,7 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PROJECT_MCP_FILE, PROJECT_MCP_FILES, MCPStore, UserFile
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd
+from pydantic_ai_pax.ui.rendering import theme
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.mcp.client import SignIn, http_client
@@ -82,15 +83,25 @@ def __getattr__(name: str) -> object:
 DEFER_LOADING_FEATURE = 'mcp-defer-loading'
 """The feature saved plugin-settings servers need when they use `defer_loading` or `description`."""
 
+AUTHORITY_FEATURE = 'mcp-authority'
+"""The feature saved plugin-settings servers need when they set `authority`."""
+
 
 def _requires(settings: MCPSettings) -> dict[str, list[str]]:
     """Tag servers saved with the on-demand keys: a build without them drops the servers instead of failing.
 
-    `host.save_settings` writes both keys for every server, so it leaves only an empty `servers` untagged.
+    `host.save_settings` writes `defer_loading`, `description` and `authority` for every server, so a non-empty
+    save is tagged with both features and only an empty `servers` stays untagged.
     """
-    if any({'defer_loading', 'description'} & server.model_fields_set for server in settings.servers.values()):
-        return {'servers': [DEFER_LOADING_FEATURE]}
-    return {}
+    features = [
+        feature
+        for feature, keys in (
+            (DEFER_LOADING_FEATURE, {'defer_loading', 'description'}),
+            (AUTHORITY_FEATURE, {'authority'}),
+        )
+        if any(keys & server.model_fields_set for server in settings.servers.values())
+    ]
+    return {'servers': features} if features else {}
 
 
 class MCPPlugin(Plugin[MCPSettings]):
@@ -103,7 +114,10 @@ class MCPPlugin(Plugin[MCPSettings]):
     def __init__(self, host: PluginHost[None], settings: MCPSettings, *, store: MCPStore | None = None) -> None:
         """`store` defaults to the user's `mcp.json`, with the session's project files; tests pass their own."""
         super().__init__(host, settings)
-        self.servers = MCPServers(store or MCPStore(workspace=host.workspace), settings.servers)
+        self.servers = MCPServers(store or MCPStore(workspace=host.workspace), settings.servers, notify=self._notify)
+
+    def _notify(self, notice: str) -> None:
+        self.host.console.print(notice, markup=False, style=theme.color(theme.WARNING))
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (

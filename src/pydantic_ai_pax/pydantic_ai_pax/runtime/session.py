@@ -102,6 +102,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     local_workspace_roots,
     registered_capabilities,
     registered_local_workspaces,
+    trust_scope,
     works_in,
 )
 from pydantic_ai_pax.ui import telemetry
@@ -129,11 +130,24 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
-_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None] = ContextVar(
-    'pax_folder_authority', default=None
-)
-"""The running session's folder (`Session.workspace`), the `authority` its `LocalWorkspace` gives its files, and the
-absolute paths its `untrusted_paths_authority` lowers."""
+@dataclass(frozen=True, kw_only=True)
+class _RunFolder:
+    """The running session's folder and the trust that sets the `authority` of its files."""
+
+    folder: str
+    """`Session.workspace`."""
+    authority: Authority
+    """The `authority` the session's `LocalWorkspace` gives the folder's files."""
+    lowered: dict[str, Authority] = field(default_factory=dict[str, Authority])
+    """The absolute paths its `untrusted_paths_authority` lowers."""
+    trust: WorkspaceTrust | None = None
+    """The session's folder trust; `None` for a host that decides the folder's authority itself."""
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
+    """`Session.resolve_trust`, which looks up the trust of a folder in another trust scope."""
+
+
+_FOLDER_AUTHORITY: ContextVar[_RunFolder | None] = ContextVar('pax_folder_authority', default=None)
+"""The running session's folder and its trust, for `folder_authority`, `scope_authority` and the paths it lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
@@ -159,26 +173,65 @@ async def folder_authority(directory: str | Path) -> Authority:
 
     `'operator'` for any other directory, a subfolder included, and outside a session's run.
     """
+    return await _run_folder_authority(directory, elsewhere='operator')
+
+
+async def workspace_authority(directory: str | Path) -> Authority:
+    """The `authority` the running session gives the files in its folder, `directory`.
+
+    `'none'` if `directory` no longer resolves to the session's folder, as when a folder is replaced by a symlink
+    during the session: its files are no longer the ones the session's trust was decided for. `'operator'` outside a
+    session's run.
+    """
+    return await _run_folder_authority(directory, elsewhere='none')
+
+
+async def _run_folder_authority(directory: str | Path, *, elsewhere: Authority) -> Authority:
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
-    session_folder, authority, _ = folder
     resolved = await to_thread.run_sync(Path(directory).resolve)
-    return authority if str(resolved) == session_folder else 'operator'
+    return folder.authority if str(resolved) == folder.folder else elsewhere
 
 
-def set_folder_authority(folder: str, authority: Authority, path_authority: Mapping[str, Authority] | None) -> None:
-    """Make `folder`, its `authority` and the paths its `path_authority` lowers the running session's folder."""
+async def scope_authority(directory: Path) -> Authority:
+    """The most `authority` folder trust gives the files in `directory` during the running session's run.
+
+    In the session's trust scope, `'operator'`: the session's own decision is what `folder_authority` gives. In
+    another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
+    and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
+    """
+    if (folder := _FOLDER_AUTHORITY.get()) is None or folder.trust is None:
+        return 'operator'
+    scope = await to_thread.run_sync(trust_scope, directory)
+    if scope.key == folder.trust.scope.key:
+        return 'operator'
+    other = None if folder.resolve_trust is None else await folder.resolve_trust(directory)
+    # A host that can't look up another folder's decision leaves it undecided.
+    return 'none' if other is None else other.authority
+
+
+def set_folder_authority(
+    folder: str,
+    authority: Authority,
+    path_authority: Mapping[str, Authority] | None,
+    *,
+    trust: WorkspaceTrust | None = None,
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
+) -> None:
+    """Make `folder`, its `authority`, the paths its `path_authority` lowers and its trust the running session's folder."""
     root = Path(folder)
     lowered: dict[str, Authority] = {
         str(root / path): level for path, level in (path_authority or {}).items() if level == 'none'
     }
-    _FOLDER_AUTHORITY.set((folder, authority, lowered))
+    _FOLDER_AUTHORITY.set(
+        _RunFolder(folder=folder, authority=authority, lowered=lowered, trust=trust, resolve_trust=resolve_trust)
+    )
 
 
 def folder_lowered_paths() -> dict[str, Authority]:
     """The absolute paths the running session's folder lowers, such as `workspace.untrusted_paths`; empty outside a run."""
     folder = _FOLDER_AUTHORITY.get()
-    return {} if folder is None else folder[2]
+    return {} if folder is None else folder.lowered
 
 
 def run_folder_authority() -> Authority:
@@ -187,7 +240,7 @@ def run_folder_authority() -> Authority:
     For a workspace made from the session's folder, such as a `/workspace` copy of it, which takes the folder's trust.
     """
     folder = _FOLDER_AUTHORITY.get()
-    return 'operator' if folder is None else folder[1]
+    return 'operator' if folder is None else folder.authority
 
 
 class SessionStepStore(SqliteStepStore):
@@ -2140,7 +2193,13 @@ class Session(Generic[DepsT, OutputT]):
     def shell_line_scope(self) -> Generator[None]:
         """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
         with self._folder_authority():
-            set_folder_authority(self.workspace, self._authority(), None)
+            set_folder_authority(
+                self.workspace,
+                self._authority(),
+                None,
+                trust=self.trust or self.folder_trust,
+                resolve_trust=self.resolve_trust,
+            )
             yield
 
     def _authority(self) -> Authority:
@@ -2169,7 +2228,13 @@ class Session(Generic[DepsT, OutputT]):
             )
 
         session_paths = await path_authority_in(self.workspace)
-        set_folder_authority(self.workspace, authority, session_paths)
+        set_folder_authority(
+            self.workspace,
+            authority,
+            session_paths,
+            trust=self.trust or self.folder_trust,
+            resolve_trust=self.resolve_trust,
+        )
         folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
         own = await to_thread.run_sync(

@@ -343,16 +343,37 @@ async def test_menu_rows_show_the_on_demand_state(tmp_path: Path, monkeypatch: p
         ({'a': {'command': 'x', 'description': 'Docs.'}}, {'servers': frozenset({'mcp-defer-loading'})}),
         ({'a': {'command': 'x', 'defer_loading': False}}, {'servers': frozenset({'mcp-defer-loading'})}),
         ({'a': {'command': 'x', 'description': None}}, {'servers': frozenset({'mcp-defer-loading'})}),
+        ({'a': {'command': 'x', 'authority': 'none'}}, {'servers': frozenset({'mcp-authority'})}),
+        (
+            {'a': {'command': 'x', 'defer_loading': True}, 'b': {'command': 'y', 'authority': 'none'}},
+            {'servers': frozenset({'mcp-defer-loading', 'mcp-authority'})},
+        ),
+        (
+            {'a': {'command': 'x', 'description': 'Docs.', 'authority': 'user'}},
+            {'servers': frozenset({'mcp-defer-loading', 'mcp-authority'})},
+        ),
     ],
-    ids=['eager', 'on-demand', 'described', 'explicit-default', 'explicit-null'],
+    ids=[
+        'eager',
+        'on-demand',
+        'described',
+        'explicit-default',
+        'explicit-null',
+        'authority',
+        'both-servers',
+        'both-keys',
+    ],
 )
-def test_saved_on_demand_servers_are_tagged_for_older_builds(
+def test_servers_saved_with_a_newer_key_are_tagged_for_older_builds(
     servers: dict[str, JsonValue], requirements: dict[str, frozenset[str]]
 ) -> None:
-    """A build without on-demand servers drops tagged plugin-settings servers instead of failing to load `mcp`."""
+    """A server saved with a key an older build doesn't know, on-demand loading or `authority`, is tagged.
+
+    An older build then drops those plugin-settings servers instead of failing to load `mcp`.
+    """
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=io.StringIO()), settings={'servers': servers})
     MCPPlugin.from_host(host)
     assert host.requirements == requirements
-    assert 'mcp-defer-loading' in SUPPORTED_FEATURES
+    assert {'mcp-defer-loading', 'mcp-authority'} <= SUPPORTED_FEATURES
     applied = apply_requirements({'servers': servers}, host.requirements, defaults={}, supported=frozenset())
     assert applied.settings == ({} if requirements else {'servers': servers})

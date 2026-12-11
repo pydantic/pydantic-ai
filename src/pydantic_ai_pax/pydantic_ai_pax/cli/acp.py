@@ -318,7 +318,7 @@ async def _session_config(
             )
         )
         # For `folder_authority` and Review, as `Session` sets it in the terminal.
-        set_folder_authority(resolved, trust.authority, path_authority)
+        set_folder_authority(resolved, trust.authority, path_authority, trust=trust)
         local: AgentCapability[None] | None = local_workspace(
             configured, folder, authority=trust.authority, path_authority=path_authority
         )

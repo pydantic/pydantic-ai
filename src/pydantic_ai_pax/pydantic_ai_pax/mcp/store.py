@@ -182,6 +182,17 @@ class MCPStore:
         return {path: servers for path, servers in loaded if servers is not None}
 
 
+def project_root(path: Path) -> Path:
+    """The folder a project MCP file belongs to.
+
+    The folder holding `.pax` or `.clai` for `.pax/mcp_servers.json` or `.clai/mcp_servers.json`, and the folder
+    holding `.mcp.json` for Claude Code's file.
+    """
+    if path.parts[-2:] in (PROJECT_MCP_FILE.parts, _LEGACY_PROJECT_MCP_FILE.parts):
+        return path.parent.parent
+    return path.parent
+
+
 def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], accepted: dict[str, str]) -> Servers | None:
     """The file's servers when its bytes are the accepted ones.
 
@@ -199,8 +210,7 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
         servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
-    # The folder holding `.pax`/`.clai` for `.pax/mcp_servers.json` (or `.clai/mcp_servers.json`), or the folder holding `.mcp.json`.
-    root = path.parent.parent if model is ProjectFile else path.parent
+    root = project_root(path)
     return {
         name: server.model_copy(update={'command': project_program(server.command, root)})
         if isinstance(server, StdioServer)

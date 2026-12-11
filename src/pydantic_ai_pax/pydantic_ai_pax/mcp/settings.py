@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, HttpUrl, TypeAdapter, model_validator
 
+from pydantic_ai.messages import Authority
+
 ServerName = Annotated[str, Field(pattern=r'^[A-Za-z][A-Za-z0-9-]{0,63}$')]
 """Underscores are reserved for the `server_tool` separator, so two pairs cannot produce one name."""
 
@@ -29,6 +31,12 @@ class ServerSettings(BaseModel):
     """
     description: str | None = Field(default=None, min_length=1)
     """What the model reads about an on-demand server in the `load_capability` catalog."""
+    authority: Authority | None = None
+    """How much authority the server's content has with the model: `'operator'`, `'user'` or `'none'`.
+
+    Where the file is only caps it: a server from a project file never has more than its folder's trust allows.
+    Unset, a server has as much as that allows: `'operator'` in your own `mcp.json`.
+    """
 
 
 class StdioServer(ServerSettings):
