@@ -42,7 +42,7 @@ class InputSource(SettingsSource):
                 for action in _ACTIONS
             ),
             *(
-                FieldRow(key=action, label=action, description=binding.description, default='')
+                FieldRow(key=action, label=action, description=binding.description, default=binding.key)
                 for action, binding in self.plugin_bindings.items()
             ),
             FieldRow(
