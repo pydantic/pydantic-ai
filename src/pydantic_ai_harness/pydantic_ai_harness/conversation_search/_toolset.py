@@ -396,7 +396,7 @@ def _construction_stacklevel() -> int:
 class _BoundsItsScan(Protocol):
     """A searchable source with its own `max_scanned_messages`, such as `ConversationStoreHistorySource`."""
 
-    max_scanned_messages: int
+    _max_scanned_messages: int
 
 
 def _reject_scan_options(
