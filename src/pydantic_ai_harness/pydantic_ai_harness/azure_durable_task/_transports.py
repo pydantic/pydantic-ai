@@ -131,23 +131,6 @@ class _Call:
 
 
 _CALL = TypeAdapter(_Call)
-
-
-@dataclass(kw_only=True)
-class _DynamicCall(_Call):
-    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
-
-    A class of its own, so the activity inputs of function and MCP tool calls stay what they were before it existed.
-    """
-
-    discovered_fingerprint: str | None = None
-    """A fingerprint of the definition the dynamic toolset returned at discovery.
-
-    It decodes as `None` from an input recorded before it existed, which skips the check.
-    """
-
-
-_DYNAMIC_CALL = TypeAdapter(_DynamicCall)
 # By alias, so nested models and pydantic dataclasses revalidate through the tool's alias-reading schema.
 # This adapter sees no field types, so a `TypedDict` or stdlib dataclass outside a model still ships by Python name.
 _FUNCTION_TOOL_ARGS = TypeAdapter(dict[str, object])
@@ -196,6 +179,23 @@ def discovery_transport(restore: RestoreContext) -> _Transport[ToolsetGetToolsPa
         lambda params: _Discovery(ContextSnapshot.capture(params.ctx)),
         lambda wire: ToolsetGetToolsParams(restore(wire.context)),
     )
+
+
+@dataclass(kw_only=True)
+class _DynamicCall(_Call):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the activity inputs of function and MCP tool calls stay what they were before it existed.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from an input recorded before it existed, which skips the check.
+    """
+
+
+_DYNAMIC_CALL = TypeAdapter(_DynamicCall)
 
 
 def dynamic_transport(restore: RestoreContext) -> _Transport[DynamicToolsetCallToolParams, _DynamicCall]:
