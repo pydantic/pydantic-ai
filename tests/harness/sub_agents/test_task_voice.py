@@ -951,5 +951,5 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
             assert run.result is not None
             messages = run.result.all_messages()
         parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
-        assert [type(part).__name__ for part in parts] == ['ParentMessagePart']
-        assert isinstance(parts[0], ParentMessagePart) and parts[0].content == TASK
+        assert len(parts) == 1 and isinstance(parts[0], ParentMessagePart)
+        assert parts[0].content == TASK
