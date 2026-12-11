@@ -49,8 +49,8 @@ they agree in the same PR.
   methods, which the loader calls once per load (`collect`), after awaiting
   `prepare()`. No registration calls, no module-level dicts, no import-time side
   effects. Tests call `load_plugin(PluginClass, host)`; it raises `TypeError` for
-  a plugin that overrides `prepare`, whose tests call `from_host`, then
-  `await plugin.prepare()`, then `collect`.
+  a plugin that overrides `prepare`, whose tests use
+  `await prepare_plugin(PluginClass, host)`.
 - **One method per moment, one typed event per method.** A handler never receives
   `*args`, `**kwargs`, `dict`, or `context: object = None`.
 - **No string sub-dispatch.** A handler does not receive `event_type: str` and
@@ -69,8 +69,11 @@ they agree in the same PR.
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
   To change how commands run in the session's own folder while keeping each
-  conversation there, as `/sandbox bubblewrap` does, return a wrapper from
-  `local_wrapper` instead of supplying the workspace; the footer's
+  conversation there, as `/workspace bubblewrap` does, return a wrapper from
+  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_shell_line_workspace`. It wraps the agent's own
+  `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
+  `env` and root (the agent's folder under `--agent`); the footer's
   `auto mode (no sandbox)` reads both (`runs_unwrapped`).
 - **Pax moments are `on_<subject>_<moment>`** (`on_turn_start`). Core hooks stay
   core's, reached through a `Hooks` capability. Do not wrap a core hook in a
@@ -152,7 +155,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   rest act on the oldest live session, until a session loads it (`ProcessPlugins.claim`).
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
-  `LiveSession`/`LiveSessions` protocols are public: `PLUGINS.md`'s "Several live
+  `LiveSession`/`LiveSessions` protocols are public: `docs/writing-plugins.md`'s "Several live
   sessions" is their contract, with the six rules every plugin follows. Change them
   as public API, and update that section in the same PR.
 - **A process holds many live sessions; a conversation is live in one.**
@@ -193,7 +196,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   live, and the session Pax started with is closed for idleness like any other while
   hidden. Prompts queued for a session stay its own when the terminal shows another.
   `pax --web` keeps its terminal on the session it started with. With one live
-  session nothing changes, and the toolbar adds `N live` only for more.
+  session nothing changes, and the toolbar adds `N live` only for more (with `M waiting` when other live sessions wait on the user).
 - **Load runs `on_session_start` for that plugin; unload runs `on_session_end`.** A
   plugin cannot tell whether it was loaded at startup or later, and must not
   need to.
@@ -309,8 +312,9 @@ passes the same trigger to `RelevanceCompaction`. While `run.decision_model` is 
 (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
 chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
 without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
-plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; tests use
-`collect(CompactionPlugin.from_host(...))`, or await `prepare` first. Harness owns the trigger; do not add
+plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; use
+`await prepare_plugin(CompactionPlugin, ...)` in tests, or `collect(CompactionPlugin.from_host(...))` when
+skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
 `/compact` drives the chain without the judge, regardless of threshold, keeps the result only
@@ -346,8 +350,8 @@ yet, such as a resumed one, reads its last response's `context_tokens`.
 1. Add the event dataclass and an `on_*` method (or a `get_*` method with a
    no-op default) to `Plugin`, and route it in `_HANDLERS` or `collect`.
 2. Fire it, or read the collected value, from exactly one place in the shell.
-3. Document it in `PLUGINS.md` in the table it belongs to, and in
-   `docs/declarative-plugins.md` if it changes the design.
+3. Document it in the "What a plugin declares" table in `docs/writing-plugins.md`,
+   and in `docs/declarative-plugins.md` if it changes the design.
 
 ## The `/plugins`, `/set`, `/theme`, `/model`, and `/model add` menus
 
