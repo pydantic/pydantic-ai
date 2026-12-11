@@ -4,8 +4,10 @@ from collections.abc import AsyncIterator, Sequence
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceBackend
 
 WORKSPACE_TOOL_CALLS: list[tuple[str, dict[str, object]]] = [
@@ -66,3 +68,8 @@ async def call_tool(
 ) -> str:
     """Call `name` with `arguments` once, then finish; return the tool result or retry prompt text."""
     return '\n'.join(await call_tools(capabilities, [(name, arguments)], workspace=workspace))
+
+
+def combined_leaves(*capabilities: AbstractCapability[None]) -> list[AbstractCapability[None]]:
+    """The leaves of an agent built with `capabilities`, which combines those sharing an id."""
+    return leaf_capabilities(Agent(TestModel(), deps_type=type(None), capabilities=list(capabilities)).root_capability)

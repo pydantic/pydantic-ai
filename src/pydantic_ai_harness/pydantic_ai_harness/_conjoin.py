@@ -14,6 +14,7 @@ it, whatever its value, as `RecordsStated` records. The few defaults that restri
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import MISSING, Field
 from typing import Any, ClassVar, Self, TypeVar, overload
@@ -44,9 +45,24 @@ class RecordsStated:
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         instance = super().__new__(cls)
-        positional = [field.name for field in cls.__dataclass_fields__.values() if field.init and not field.kw_only]
-        instance._stated = frozenset(positional[: len(args)]) | frozenset(kwargs)
+        instance._stated = frozenset(kwargs) | cls._stated_positionally(len(args))
         return instance
+
+    @classmethod
+    def _stated_positionally(cls, count: int) -> frozenset[str]:
+        """The fields the first `count` positional arguments of the constructor set.
+
+        They are bound by the parameters of the class's own `__init__`, which a subclass may have redeclared. When
+        those can't be read (`*args`, or an `__init__` that isn't Python), every field counts as stated, so
+        combining keeps the narrower value of each rather than letting the others widen one it may have set.
+        """
+        if not count:
+            return frozenset()
+        code = getattr(cls.__init__, '__code__', None)
+        parameters = code.co_varnames[1 : code.co_argcount] if code is not None else ()
+        if code is None or code.co_flags & inspect.CO_VARARGS or count > len(parameters):
+            return frozenset(name for name, field in cls.__dataclass_fields__.items() if field.init)
+        return frozenset(parameters[:count])
 
     def __post_init__(self) -> None:
         """Mark construction done: a field assigned from now on counts as stated."""

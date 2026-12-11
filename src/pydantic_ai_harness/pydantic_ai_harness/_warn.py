@@ -302,6 +302,10 @@ def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
             parent_new = super(cls, subcls).__new__
             if parent_new is object.__new__:
                 return object.__new__(subcls)
+            if getattr(subcls.__init__, '__code__', None) not in _SHIM_INIT_CODES:
+                # A subclass that keeps its own `__init__` binds positional arguments by its own parameters,
+                # which a recording base (`RecordsStated`) reads from that `__init__` itself.
+                return parent_new(subcls, *args, **kwargs)
             # A base that records the constructor's arguments in `__new__` (`RecordsStated`) gets them by the
             # names they reach `__init__` under, positional ones included. A name given both ways raises here the
             # error `__init__` would, before the merged call raises one that names `__new__`.

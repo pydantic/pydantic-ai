@@ -7,7 +7,7 @@ import posixpath
 import re
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from pydantic_ai.agent import AbstractAgent
@@ -323,6 +323,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             max_list_results=cls._smallest(file_systems, 'max_list_results', lambda fs: fs.max_list_results),
             max_search_results=cls._smallest(file_systems, 'max_search_results', lambda fs: fs.max_search_results),
             max_find_results=cls._smallest(file_systems, 'max_find_results', lambda fs: fs.max_find_results),
+            max_line_chars=cls._smallest(file_systems, 'max_line_chars', lambda fs: fs.max_line_chars),
             read_only=any(fs.read_only for fs in file_systems),
             content_hashes=all(fs.content_hashes for fs in file_systems),
             tools=tools,
@@ -393,10 +394,13 @@ def _spelling(root: str | Path | None) -> str:
     if root is None:
         return '.'
     spelling = workspace_path(Path(root))
-    if _DRIVE_LETTER.match(str(root)):
-        # `C:/` is the drive's root and `C:` its working directory, which POSIX normalization would equate.
-        # Only a letter drive is Windows: `ntpath` reads POSIX `//srv/repo/..` as a UNC drive and keeps it.
-        return ntpath.normpath(str(root)).replace('\\', '/')
+    # `C:/` is the drive's root and `C:` its working directory, which POSIX normalization would equate, and so would
+    # `Path`, which drops the trailing `/`: a drive written out in `root` is normalized as written. The workspace
+    # gets `spelling`, though, where `Path` has dropped the `./` of `./C:/..`, leaving the root of drive `C:`.
+    # Only a letter drive is Windows: `ntpath` reads POSIX `//srv/repo/..` as a UNC drive and keeps it.
+    for written in (str(root), spelling):
+        if _DRIVE_LETTER.match(PureWindowsPath(written).drive):
+            return ntpath.normpath(written).replace('\\', '/')
     return posixpath.normpath(spelling)
 
 

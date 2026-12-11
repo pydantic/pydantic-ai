@@ -19,6 +19,7 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import anyio.lowlevel
@@ -27,7 +28,6 @@ from PIL import Image
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
-from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -58,6 +58,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.file_system import (
+    DEFAULT_TOOL_NAMES,
     FILE_SYSTEM_TOOL_NAMES,
     READ_ONLY_TOOL_NAMES,
     RIPGREP_TOOL_NAMES,
@@ -74,7 +75,7 @@ from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests.harness.conftest import IsStr
 
 from ...workspace_fakes import RunOnlyWorkspaceBackend
-from .._tool_calls import call_tool, call_tools
+from .._tool_calls import call_tool, call_tools, combined_leaves
 from .conftest import tools_path
 
 
@@ -3489,13 +3490,8 @@ class TestReadFileInARun:
 # Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
 
 
-def _combined_leaves(*capabilities: AbstractCapability[None]) -> list[AbstractCapability[None]]:
-    """The leaves of an agent built with `capabilities`, which combines those sharing an id."""
-    return leaf_capabilities(Agent(TestModel(), deps_type=type(None), capabilities=list(capabilities)).root_capability)
-
-
 def _combined_file_system(*capabilities: AbstractCapability[None]) -> FileSystem[None]:
-    [merged] = [leaf for leaf in _combined_leaves(*capabilities) if isinstance(leaf, FileSystem)]
+    [merged] = [leaf for leaf in combined_leaves(*capabilities) if isinstance(leaf, FileSystem)]
     return merged
 
 
@@ -3563,13 +3559,21 @@ def test_file_system_fields_conjoin() -> None:
 def test_file_system_limits_conjoin() -> None:
     """The smaller limit wins, whichever instance states it; a stated `None` is unbounded."""
     first = FileSystem(
-        max_read_lines=500, max_list_results=100, max_read_chars=None, max_image_side=512, max_media_bytes=1_000_000
+        max_read_lines=500,
+        max_list_results=100,
+        max_read_chars=None,
+        max_image_side=512,
+        max_media_bytes=1_000_000,
+        max_line_chars=None,
     )
-    second = FileSystem(max_read_lines=100, max_find_results=7, max_read_chars=10_000, max_media_bytes=5_000_000)
+    second = FileSystem(
+        max_read_lines=100, max_find_results=7, max_read_chars=10_000, max_media_bytes=5_000_000, max_line_chars=300
+    )
     for pair in ((first, second), (second, first)):
         merged = _combined_file_system(*pair)
         assert (merged.max_read_lines, merged.max_list_results, merged.max_find_results) == (100, 100, 7)
         assert (merged.max_read_chars, merged.max_image_side, merged.max_media_bytes) == (10_000, 512, 1_000_000)
+        assert merged.max_line_chars == 300
     # An instance that leaves a limit unstated does not bound it: a stated `None` stays unbounded.
     assert _combined_file_system(FileSystem(max_read_chars=None), FileSystem()).max_read_chars is None
 
@@ -3608,6 +3612,8 @@ def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: s
         # `C:/` is the drive's root; `C:` is the drive's working directory, so neither contains the other.
         (FileSystem(root_dir='C:/'), FileSystem(root_dir='C:'), 'only be compared'),
         (FileSystem(root_dir='C:'), FileSystem(root_dir='C:/'), 'only be compared'),
+        # `Path` drops the `./` of `./C:/..`, so the workspace gets `C:/..`, which Windows reads as the drive's root.
+        (FileSystem(root_dir='./C:/..'), FileSystem(root_dir='..'), 'only be compared'),
         (FileSystem(root_dir='/', denied_patterns=['etc/**']), FileSystem(), 'relative to their own `root_dir`'),
         (FileSystem(tools=['read_file']), FileSystem(tools=['write_file']), 'no entry is in all of them'),
         (FileSystem(max_retries=1), FileSystem(max_retries=2), 'disagree on `max_retries`'),
@@ -3618,12 +3624,43 @@ def test_file_systems_that_cannot_conjoin_raise(first: FileSystem[None], second:
         _combined_file_system(first, second)
 
 
+@dataclass
+class _ToolsByPosition(FileSystem[None]):
+    """A subclass that takes `tools` positionally, after `root_dir`, with its own `__init__`."""
+
+    tools: Sequence[str] = DEFAULT_TOOL_NAMES
+
+
+def test_a_subclass_that_takes_tools_positionally_keeps_its_tool_selection_when_combined() -> None:
+    """Tools passed positionally to a subclass's own `__init__` are recorded as stated, so combining keeps them."""
+    merged = _combined_file_system(_ToolsByPosition(), _ToolsByPosition(None, ['read_file']))  # pyright: ignore[reportCallIssue]
+    assert list(merged.tools) == ['read_file']
+
+
+class _ForwardsItsArguments(FileSystem[None]):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+
+def test_positional_arguments_that_cannot_be_traced_to_fields_count_every_field_as_stated() -> None:
+    """With `*args`, which field a positional argument sets can't be read, so combining keeps every field's narrower value.
+
+    Had nothing been recorded, the other instance's wider `max_read_lines` would apply instead.
+    """
+    merged = _combined_file_system(_ForwardsItsArguments(None), _ForwardsItsArguments(max_read_lines=5000))
+    assert merged.max_read_lines == 2000
+
+
 @pytest.mark.parametrize(
     'roots',
     [('//srv/repo/..', '//srv/repo/'), ('//srv/repo/', '//srv/repo/..')],
 )
 def test_posix_double_slash_roots_are_not_read_as_windows_drives(roots: tuple[str, str]) -> None:
-    """`//srv/repo/..` is `/srv` and `//srv/repo/` is `/srv/repo` for POSIX, so neither contains the other."""
+    """POSIX and Windows disagree on these roots, so combining them is refused rather than guessed at.
+
+    For POSIX, `//srv/repo/..` is `//srv`, which contains `//srv/repo`; `ntpath` reads both as the share
+    `//srv/repo`. The two platform spellings disagree on whether they are one directory, as in the tests above.
+    """
     with pytest.raises(UserError, match='only be compared'):
         _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
 

@@ -50,6 +50,7 @@ from pydantic_ai_harness.sub_agents import AgentOverride
 from pydantic_ai_harness.system_reminders import LLMReminder
 
 from ..capability_cases import Anonymous, Collides, Conjoins, Narrows, Rejected, shipped_capability_types
+from ._tool_calls import combined_leaves
 from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
 
 
@@ -298,13 +299,8 @@ async def test_coder_and_researcher_compose() -> None:
 # Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
 
 
-def _combined_leaves(*capabilities: AbstractCapability[None]) -> list[AbstractCapability[None]]:
-    """The leaves of an agent built with `capabilities`, which combines those sharing an id."""
-    return leaf_capabilities(Agent(TestModel(), deps_type=type(None), capabilities=list(capabilities)).root_capability)
-
-
 def _combined_shell(*capabilities: AbstractCapability[None]) -> Shell[None]:
-    [merged] = [leaf for leaf in _combined_leaves(*capabilities) if isinstance(leaf, Shell)]
+    [merged] = [leaf for leaf in combined_leaves(*capabilities) if isinstance(leaf, Shell)]
     return merged
 
 

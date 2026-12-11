@@ -51,8 +51,9 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     Toolset,
 )
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
@@ -130,7 +131,6 @@ from pydantic_ai_harness import (
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
-from pydantic_ai_harness.file_system import READ_ONLY_TOOL_NAMES
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
@@ -394,6 +394,21 @@ _COMMANDS = (
 )
 
 
+def _offered_tools(capability: AbstractCapability[None]) -> list[str]:
+    """The tools an agent with `capability` offers the model, read from the model request; none of them runs."""
+    offered: list[str] = []
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.extend(tool.name for tool in info.function_tools)
+        return ModelResponse(parts=[TextPart('done')])
+
+    with tempfile.TemporaryDirectory() as directory:
+        Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(directory), capability]
+        ).run_sync('List your tools.')
+    return offered
+
+
 def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
     """The tools, path accesses, and limits `file_system` allows, out of fixed probes.
 
@@ -401,10 +416,8 @@ def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
     a probe the policy allows, like a write to `.env`, would otherwise be carried out. The public route is covered by
     `test_a_file_system_beside_coder_restricts_coders_file_tools`.
     """
-    # The unfiltered toolset, whose tools `read_only` narrows below as `FileSystem.get_toolset` does.
+    allowed: set[object] = {('tool', name) for name in _offered_tools(file_system)}
     toolset = file_system._file_system_toolset()  # pyright: ignore[reportPrivateUsage]
-    tools = {name for name in toolset.tools if not file_system.read_only or name in READ_ONLY_TOOL_NAMES}
-    allowed: set[object] = {('tool', name) for name in tools}
     for path in _PATHS:
         for write in (False, True):
             # The allow, deny and read-only check every file tool runs before touching a path.
@@ -425,8 +438,8 @@ def _shell_allows(shell: Shell[None]) -> frozenset[object]:
     policy allows, like `rm -rf build`, would otherwise run. The public route is covered by
     `test_a_shell_beside_coder_restricts_coders_shell`.
     """
+    allowed: set[object] = {('tool', name) for name in _offered_tools(shell)}
     toolset = shell.get_toolset()
-    allowed: set[object] = {('tool', name) for name in toolset.tools}
     for command in _COMMANDS:
         # The allow, deny, operator and interactive check every command tool runs before spawning.
         try:
