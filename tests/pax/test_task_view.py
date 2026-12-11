@@ -23,7 +23,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, ParentMessagePart
+from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
 from pydantic_ai_pax.runtime.tasks import Tasks
+from pydantic_ai_pax.ui.control_hints import keyboard_hints
 from pydantic_ai_pax.ui.menus.task_view import Action, TaskView, perform, task_rows, transcript_blocks
 from tests.pax.live_script import frame, press
 
@@ -90,6 +92,34 @@ class Driver:
         return frame(self.view.app)
 
 
+@pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
+def test_task_hints_follow_state_and_dispatch_advertised_controls(keyboard: KeyboardLabels) -> None:
+    running, finished = task('a'), task('b', outcome='ok')
+    with keyboard_hints(lambda: keyboard):
+        driver = Driver(running, finished, size=(160, 26))
+    controls = driver.view.controls
+    assert controls.hint('scroll').keys == ('pageup', 'pagedown')
+    scroll_key_label = {
+        'mac': 'Fn+↑/↓',
+        'pc': 'PgUp/PgDn',
+        'neutral': 'PgUp/PgDn (Fn+↑/↓)',
+    }[keyboard]
+    scroll_hint = f'{scroll_key_label} scroll'
+    assert controls.hint('scroll').label == scroll_key_label
+    assert controls.hint('scroll').render() == scroll_hint
+    assert scroll_hint in driver.screen()
+    assert 'Ctrl+B background' in driver.screen()
+    assert 'Ctrl+R resume' not in driver.screen()
+    driver.press(controls.hint('task-background').keys[0], controls.hint('task-stop').keys[0])
+    assert driver.acts == [('background', 'a', ''), ('stop', 'a', '')]
+    driver.press('down')
+    assert 'Ctrl+B background' not in driver.screen()
+    assert 'Ctrl+R resume' in driver.screen()
+    driver.press(controls.hint('task-resume').keys[0])
+    assert driver.acts[-1] == ('resume', 'b', '')
+    assert not driver.view.app.running
+
+
 def test_sidebar_shows_the_tree_and_the_transcript_follows_the_selection() -> None:
     parent, child, failed = task('a', agent='Explore'), task('b', parent='a'), task('c', agent='Plan', outcome='failed')
     failed.output, failed.resumable = 'the model refused', False
@@ -99,7 +129,7 @@ def test_sidebar_shows_the_tree_and_the_transcript_follows_the_selection() -> No
     assert '❯ ⠋ Explore aaaaaaaa' in screen and '✗ Plan cccccccc' in screen
     assert 'Explore · aaaaaaaa · starting' in screen
     assert 'inspect a' in screen and '› Type to steer Explore, then Enter.' in screen
-    assert 'Ctrl+B background - Ctrl+X stop - Esc close - ↑↓ tasks - PgUp/PgDn scroll' in screen
+    assert 'Ctrl+B background - Ctrl+X stop - Esc close - ↑↓ tasks - PgUp/PgDn (Fn+↑/↓) scroll' in screen
 
     screen = driver.press('down', 'down', 'down')
     assert '❯ ✗ Plan cccccccc' in screen, 'the selection stops at the last task'
@@ -348,7 +378,7 @@ def test_a_small_terminal_gives_its_space_to_the_transcript(
     screen = Driver(record, size=size).screen()
     assert all(title in screen for title in shown) and not any(title in screen for title in hidden)
     assert ('1h 2m' in screen) == ('Tasks' in shown), 'a running task shows how long it has run'
-    assert ('PgUp/PgDn scroll' in screen) == (size[0] == 110), 'the footer keeps the hints that fit'
+    assert ('PgUp/PgDn (Fn+↑/↓) scroll' in screen) == (size[0] == 110), 'the footer keeps the hints that fit'
 
 
 async def test_perform_steers_while_running_then_offers_a_prompt() -> None:

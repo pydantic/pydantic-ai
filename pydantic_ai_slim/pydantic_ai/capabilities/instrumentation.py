@@ -31,6 +31,7 @@ from pydantic_ai._instrumentation import (
     model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
+    record_approval_decision,
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
@@ -680,6 +681,9 @@ class Instrumentation(AbstractCapability[Any]):
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
+            if ctx.tool_call_approved:
+                # The approval was granted even though the arguments it approved don't validate.
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
             if self.settings.include_content and span.is_recording():
@@ -857,6 +861,12 @@ class Instrumentation(AbstractCapability[Any]):
             attributes['pydantic_ai.approval.answered_by'] = answered_by
 
         async def call_with_bound_span(span: Span) -> Any:
+            if ctx.tool_call_approved:
+                # The call runs because a deferred approval was granted, so the span
+                # `_run_tool_span` opened is where the decision is applied: record it as an
+                # event on that span. (A denied call never reaches this hook; its decision
+                # is recorded by the tool-execution path when the batch's results are applied.)
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
             with bind_tool_call_span(span, run_id=ctx.run_id):
