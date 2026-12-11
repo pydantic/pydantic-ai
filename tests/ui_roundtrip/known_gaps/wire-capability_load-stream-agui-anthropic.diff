@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -213,0 +214,22 @@
+@@ -231,0 +232,22 @@
 +    },
 +    {
 +     "text": "<system><pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context></system>",
@@ -23,7 +23,7 @@
 +    {
 +     "text": "Question 2",
 +     "type": "text"
-@@ -245,22 +266,0 @@
+@@ -263,22 +284,0 @@
 -    },
 -    {
 -     "text": "<system><pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context></system>",
@@ -46,7 +46,7 @@
 -    {
 -     "text": "Question 2",
 -     "type": "text"
-@@ -301,161 +300,0 @@
+@@ -328,170 +327,0 @@
 -{
 - "system": [
 -  {
@@ -195,6 +195,15 @@
 -    ],
 -    "type": "object"
 -   }
+-  },
+-  {
+-   "name": "pydantic_ai_deferred_tools",
+-   "description": "Placeholder that lets deferred tools be added later; never callable.",
+-   "input_schema": {
+-    "type": "object",
+-    "properties": {}
+-   },
+-   "defer_loading": true
 -  },
 -  {
 -   "name": "refund_status",

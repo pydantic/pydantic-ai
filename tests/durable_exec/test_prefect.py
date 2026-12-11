@@ -2946,6 +2946,28 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     assert key_for(stamped_history) != key_for(history)
 
 
+def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
+    """`may_add_deferred_tools` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest is the one `test_cache_policy_keys_for_unset_ui_visibility_are_pinned` pins, computed before the field
+    existed. The flag is derived from `deferred_capability_ids`, which stays in the key, so a set one doesn't fork it.
+
+    A unit test of `compute_key`, not a VCR test: a recorded run can't show that a key matches one computed before the
+    field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+
+    def key_for(value: ModelRequestParameters) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    parameters = ModelRequestParameters(function_tools=[tool_def])
+    assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(replace(parameters, may_add_deferred_tools=True)) == key_for(parameters)
+    assert key_for(replace(parameters, deferred_capability_ids={'files'})) != key_for(parameters)
+
+
 def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
     """An unset `pricing_provider` stays out of the key, as an unset `ui_visibility` does; a set one stays in.
 
