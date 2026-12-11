@@ -21,7 +21,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     LocalWorkspace,
 )
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.exceptions import CallDeferred, SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -908,6 +908,34 @@ async def test_without_interactive_handlers_preserves_declining_external_handler
     )
     assert await wrapped.handle_deferred_tool_calls(ctx, requests=pending) is None
     assert len(seen) == 1 and [call.tool_call_id for call in seen[0].calls] == ['c1'] and seen[0].approvals == []
+    # A call deferred with `kind='question'` keeps its kind through the wrapper (the `_kinds` map survives).
+    question_kinds: list[str] = []
+
+    def observe_kind(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        (call,) = requests.calls
+        question_kinds.append(requests.kind(call.tool_call_id))
+        return None
+
+    agent: Agent[None, object] = Agent(
+        deps_type=type(None),
+        model=FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('ask_question', {}, tool_call_id='q1')])
+                if not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        output_type=[str, DeferredToolRequests],
+        capabilities=without_interactive_handlers([HandleDeferredToolCalls[None](observe_kind)]),
+    )
+
+    @agent.tool_plain
+    def ask_question() -> str:
+        raise CallDeferred(kind='question')
+
+    result = await agent.run('go')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert question_kinds == ['question']
 
 
 def _live_runtime(live_id: str = 'perm-live') -> LiveRuntime:

@@ -15,7 +15,7 @@ import inspect
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
@@ -463,8 +463,11 @@ class _ExternalCallsOnly(WrapperCapability[AgentDepsT]):
         if not requests.calls:
             return None
         call_ids = {call.tool_call_id for call in requests.calls}
-        calls_only = DeferredToolRequests(
-            calls=requests.calls,
+        # `replace` (not a rebuild) keeps the private `_kinds` map, so a tool that deferred with
+        # `CallDeferred(kind='question')` still reports `kind(...) == 'question'` to the wrapped handler.
+        calls_only = replace(
+            requests,
+            approvals=[],
             metadata={k: v for k, v in requests.metadata.items() if k in call_ids},
             validated_args={k: v for k, v in requests.validated_args.items() if k in call_ids},
         )
