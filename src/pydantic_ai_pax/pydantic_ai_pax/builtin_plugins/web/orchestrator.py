@@ -25,7 +25,6 @@ from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -59,9 +58,11 @@ You are Pax's orchestrator. You manage workspaces: checkouts of a repository on 
 with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, steer \
 them, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
 can make; `workspace_create` makes one (it does not start anything); `session_start` starts its session with \
-a prompt; `session_wait` waits for the turn to end or for a question; `session_read` shows the latest \
+a prompt; `session_wait` waits for the turn to end, a question, or an approval; `session_read` shows the latest \
 items; `session_send` steers it with another prompt; `session_answer` answers its questions; \
-`session_interrupt` stops a turn. Ask the user with `ask_user_question` when a choice is theirs. Never \
+`session_interrupt` stops a turn. When a session waits for the user to approve a tool call or a plan, tell them: only \
+they can approve it, in that session; `session_wait` then keeps waiting until they have answered and the \
+session moves on. Ask the user with `ask_user_question` when a choice is theirs. Never \
 destroy a workspace unasked: before `workspace_destroy`, ask with `ask_user_question`, offering the \
 options `Destroy ID` and `Keep ID`, and destroy it only if the user picks `Destroy ID`."""
 
@@ -91,7 +92,7 @@ def read_saved(path: Path) -> Saved:
     """The conversation in `path`; empty when there is none or it cannot be read."""
     data, revision = _revision(path)
     try:
-        messages = [] if data is None else ModelMessagesTypeAdapter.validate_json(data, context=STORED_HISTORY_CONTEXT)
+        messages = [] if data is None else ModelMessagesTypeAdapter.validate_json(data)
     except ValidationError:
         messages = []
     return Saved(messages=messages, revision=revision)

@@ -21,7 +21,12 @@ from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.grok import grok_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
-from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile, openai_model_profile
+from pydantic_ai.profiles.openai import (
+    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    OpenAIJsonSchemaTransformer,
+    OpenAIModelProfile,
+    openai_model_profile,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.realtime import RealtimeModelProfile
@@ -187,6 +192,13 @@ class AzureProvider(_OpenAISDKProvider):
                 ModelProfile(
                     supports_compaction_on_demand=True,
                     compaction_instructions='system_prompt',
+                ),
+                # `gpt-6.2-sol` and `gpt-6.2-astra` read the top-level `instructions` after the conversation and
+                # never cache them on Azure OpenAI either, while leading input messages are cached (measured on
+                # `gpt-6.2-sol`: https://github.com/pydantic/pydantic-ai/issues/13923). Like OpenAI, this matches
+                # the deployment name, so a deployment named differently from its model opts in with `profile=`.
+                OpenAIModelProfile(
+                    openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES)
                 ),
             )
 

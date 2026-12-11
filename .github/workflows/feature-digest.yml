@@ -1,0 +1,159 @@
+# description: Surface up to five unconsidered feature requests in a weekly Slack digest.
+name: Pydantic AI Feature Digest
+
+on:
+  schedule:
+    - cron: '20 9 * * 3'
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: feature-digest-weekly
+  cancel-in-progress: false
+
+jobs:
+  rank:
+    name: Rank weekly feature digest candidates
+    if: github.repository == 'pydantic/pydantic-ai'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      has_candidates: ${{ steps.snapshot.outputs.has_candidates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install the typed-boundary dependency
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+
+      - name: Build bounded feature snapshot
+        id: snapshot
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          snapshot="$RUNNER_TEMP/feature-candidates.json"
+          python3 .github/scripts/feature_digest.py snapshot --snapshot-path "$snapshot"
+          count=$(jq '.candidates | length' "$snapshot")
+          echo "has_candidates=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Preserve exact candidate allowlist
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # No run_attempt suffix: "Re-run failed jobs" re-evaluates the attempt number
+          # while only the original upload exists.
+          name: feature-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/feature-candidates.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Set up OpenCode and review tools
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        uses: ./.github/actions/setup-douwebot-tools
+        with:
+          # A chain that names a Mistral link runs it on Mistral's Vibe CLI.
+          vibe: ${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '"mistral/') }}
+
+      - name: Select weekly feature picks with model chain
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        run: |
+          export PATH="$RUNNER_TEMP/douwebot-tools/bin:$RUNNER_TEMP/douwebot-tools/opencode/node_modules/.bin:$PATH"
+          # A cancelled job signals only the step's entry process; `exec` makes that the runner, so it exports its span.
+          exec python3 .github/scripts/run_triage_chain.py feature-digest \
+            --snapshot "$RUNNER_TEMP/feature-candidates.json" \
+            --output "$RUNNER_TEMP/feature-picks.json"
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }} # zizmor: ignore[secrets-outside-env] -- the default-branch runner hands OpenCode only the key of the provider it runs on, and the Logfire token
+          OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }} # zizmor: ignore[secrets-outside-env] -- used only by the second OpenCode Go link of the provider chain
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by the Coding Plan link of the provider chain
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by a Mistral link of the provider chain
+          MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }} # zizmor: ignore[secrets-outside-env] -- used only by the second Mistral link of the provider chain
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by the Refuseless link of the provider chain
+          PR_REVIEW_MODEL_CHAIN: ${{ vars.PR_REVIEW_MODEL_CHAIN }}
+          LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }} # zizmor: ignore[secrets-outside-env] -- a write-only ingest token; OpenCode exports with it, and has no tool that reads its environment
+          LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
+          PYTHONPATH: ${{ runner.temp }}/douwebot-tools/python
+
+      - name: Upload validated feature picks
+        if: steps.snapshot.outputs.has_candidates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: feature-picks-${{ github.run_id }}
+          path: ${{ runner.temp }}/feature-picks.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  apply:
+    name: Publish weekly feature digest
+    needs: [rank]
+    if: needs.rank.outputs.has_candidates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/feature_digest.py
+            .github/scripts/issue_pr_attention_monitor.py
+            .github/scripts/triage_models.py
+            .github/scripts/requirements.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Install the typed-boundary dependency
+        # Pinned exactly: this job holds a write-scoped token, so a compromised new release must never reach it.
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+
+      - name: Restore exact candidate allowlist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: feature-candidates-${{ github.run_id }}
+          path: ${{ github.workspace }}
+
+      - name: Restore validated feature picks
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: feature-picks-${{ github.run_id }}
+          path: ${{ github.workspace }}
+
+      - name: Validate picks and build the digest
+        id: apply
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 .github/scripts/feature_digest.py apply
+          --snapshot-path feature-candidates.json
+          --agent-output feature-picks.json
+
+      - name: Post the weekly feature digest to the triage channel
+        if: steps.apply.outputs.should_post == 'true'
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          errors: true
+          payload: ${{ steps.apply.outputs.slack_payload }}
+          webhook: ${{ secrets.PYDANTIC_AI_TRIAGE_SLACK_WEBHOOK_URL }} # zizmor: ignore[secrets-outside-env] -- trusted SHA-pinned Slack webhook action in the write-only apply job
+          webhook-type: incoming-webhook
+
+      # Labeling comes after the Slack post on purpose: a failed delivery
+      # leaves the picks unconsumed, so they surface again next week.
+      - name: Mark surfaced picks considered
+        if: steps.apply.outputs.should_post == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DIGEST_PICKED: ${{ steps.apply.outputs.picked_numbers }}
+        run: python3 .github/scripts/feature_digest.py finalize

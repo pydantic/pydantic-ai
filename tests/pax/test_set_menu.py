@@ -146,7 +146,9 @@ def test_space_toggles_scrolled_setting_and_save_close_persists(
 
 
 @pytest.mark.parametrize('searchable', [True, False])
-@pytest.mark.parametrize('key', ['model', 'display.theme', 'display.spinner', 'display.tool_calls', 'updates.channel'])
+@pytest.mark.parametrize(
+    'key', ['model', 'display.theme', 'display.spinner', 'display.transcript', 'display.tool_calls', 'updates.channel']
+)
 def test_space_cycles_declared_choices_and_wraps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, searchable: bool, key: str
 ) -> None:

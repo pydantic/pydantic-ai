@@ -24,7 +24,6 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import GuardOutcome, as_guards, evaluate_all, trace_block, trace_redaction
 
@@ -244,7 +243,7 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse a run whose events the guard cannot hold back, before any model stream opens."""
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             raise UserError(
                 'StreamGuardrail cannot run under durable execution: the durable model request streams its events '
                 "to the durability's event stream handler before any capability wraps them, so they would not be "

@@ -12,20 +12,38 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 from tests.pax.test_live_prompt import editor
+
+
+def _headless_shell(
+    agent: Agent[None, str], tmp_path: Path, transcript: StringIO, *, width: int | None = None
+) -> SessionRuntime[None, str]:
+    return create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, width=width),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
 
 
 @pytest.mark.parametrize('supplied_handler', [False, True])
@@ -359,18 +377,7 @@ async def test_shell_routes_steering_and_reports_expired_images(tmp_path: Path) 
         return 'done'
 
     transcript = StringIO()
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=transcript),
-        settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-    )
+    shell = _headless_shell(agent, tmp_path, transcript)
     async with editor() as (live, _, _):
         live.steer = shell.steer
         live.buffer.replace('idle')
@@ -830,18 +837,7 @@ async def test_shell_echoes_steering_while_run_blocked(
             return result
 
     transcript = Transcript()
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=transcript),
-        settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-    )
+    shell = _headless_shell(agent, tmp_path, transcript)
     if blocked == 'model':
 
         async def resolve(name: str) -> Model:
@@ -904,20 +900,15 @@ async def test_turn_drains_accepted_steering_before_finishing(
     monkeypatch.setattr(StreamRenderer, 'echo_prompt', paused_echo)
 
     transcript = StringIO()
-    shell = create_shell(
-        Agent(TestModel(custom_output_text='answer')),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=transcript),
-        settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-    )
+    shell = _headless_shell(Agent(TestModel(custom_output_text='answer')), tmp_path, transcript)
 
-    async def prompt(text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[str]:
+    async def prompt(
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent] = (),
+        model: str | None = None,
+        model_settings: ModelSettings | None = None,
+    ) -> AgentRunResult[str]:
         tool_started.set()
         await model_release.wait()
         model_done.set()
@@ -1129,3 +1120,80 @@ async def test_a_cleared_edit_left_once_idle_brings_back_a_command_draft() -> No
         with pytest.raises(PromptWakeup):
             await live.read()
         assert live.buffer.text == '!ls'
+
+
+async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Path) -> None:
+    """Steering the model never read and input still queued are listed when the session closes, not lost silently."""
+    agent = Agent(TestModel())
+    started = anyio.Event()
+
+    @agent.tool_plain
+    async def wait_for_input() -> str:
+        started.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = StringIO()
+    shell = _headless_shell(agent, tmp_path, transcript, width=200)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await started.wait()
+        assert shell.steer('also the parser')
+        shell.send_input('then the\x1bc lexer\nand tests')
+        tasks.cancel_scope.cancel()
+    await shell.close('exit')
+    dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
+    assert 'also the parser (steering)' in dropped and 'then the\\x1bc lexer and tests' in dropped
+    assert '\x1b' not in dropped, 'queued text is made inert'
+
+
+async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Path) -> None:
+    """Steering Pax holds until the turn's first request is listed when the turn ends before it; images show as such."""
+    reached = anyio.Event()
+
+    async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
+        reached.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = StringIO()
+    shell = _headless_shell(Agent(TestModel(), capabilities=[ProcessHistory(hold)]), tmp_path, transcript, width=200)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        assert shell.steer('early')
+        assert shell.session.steer('', images=[BinaryContent(b'png', media_type='image/png')])
+        tasks.cancel_scope.cancel()
+    await shell.close('exit')
+    dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
+    assert 'early (steering)' in dropped and '[image] (steering)' in dropped
+
+
+@pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])
+async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path, switch: str) -> None:
+    transcript = StringIO()
+    shell = _headless_shell(Agent(TestModel()), tmp_path, transcript)
+    await shell.session.prompt('hi')
+    saved = shell.session.conversation_id
+    if switch == 'resume':
+        await shell.session.clear()
+    shell.session.unread_steering = ['stale']
+    if switch == 'clear':
+        await shell.session.clear()
+    elif switch == 'fork':
+        await shell.session.fork()
+    elif switch == 'turn':
+        await shell.session.prompt('again')
+    else:
+        await shell.session.resume(saved)
+    assert shell.session.unread_steering == []
+    await shell.close('exit')
+    assert 'stale' not in transcript.getvalue()
+
+
+async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:
+    transcript = StringIO()
+    shell = _headless_shell(Agent(TestModel()), tmp_path, transcript)
+    await shell.session.prompt('start')
+    await shell.close('exit')
+    assert 'dropped' not in transcript.getvalue()

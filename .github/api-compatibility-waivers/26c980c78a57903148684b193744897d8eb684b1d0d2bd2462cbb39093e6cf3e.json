@@ -1,5 +1,5 @@
 {
-  "against": "v2.79.0",
+  "against": "v2.80.0",
   "reason": "`InstructionDeltaPart.authority` is now a read-only property derived from the part's new `source`. The constructor still accepts `authority=` (deprecated, through a wrapped `__init__` the checker can't see), reading `.authority` returns the same values, and stored histories with `authority` load as before. Assigning `part.authority` after construction now raises `AttributeError`, deliberately: authority follows the part's source and can't be raised in place. No code in the repo assigns it; the upgrade guide names the break. Approved by Douwe (#69).",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16532"
 }

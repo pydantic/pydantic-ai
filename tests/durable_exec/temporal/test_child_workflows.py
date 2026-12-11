@@ -4,12 +4,20 @@ import asyncio
 import re
 from collections.abc import Callable
 from datetime import timedelta
+from decimal import Decimal
 from typing import Protocol
 
 import anyio
 import pytest
 
-from pydantic_ai import Agent, DeferredToolRequests, FunctionToolset, ToolCallPart, ToolDefinition, ToolReturnPart
+from pydantic_ai import (
+    Agent,
+    DeferredToolRequests,
+    FunctionToolset,
+    ToolCallPart,
+    ToolDefinition,
+    ToolReturnPart,
+)
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
 from pydantic_ai.exceptions import (
@@ -50,6 +58,7 @@ try:
     from pydantic_ai.durable_exec.temporal._durability import worker_registrations
     from pydantic_ai.durable_exec.temporal._operation_backend import registered_child_workflow_names
 
+    from ..child_usage_scenarios import PARALLEL_OUTCOME, ROLL_UP_CASES, run_lead, usage_agents
     from ._shared import (
         TASK_QUEUE,
         _workflow_failure_cause,  # pyright: ignore[reportPrivateUsage]
@@ -1102,3 +1111,89 @@ async def test_parent_cancellation_reaches_child_without_livelock(
         assert isinstance(child_error.value.__cause__, TemporalCancelledError)
     else:
         assert isinstance(child_error.value.__cause__, TemporalCancelledError | TerminatedError)
+
+
+def _fail_attempt(failing_attempts: int) -> None:
+    if workflow.info().attempt <= failing_attempts:
+        raise ApplicationError('The child attempt failed after delegating.')
+
+
+usage_delegate_agent, usage_lead_agent = usage_agents(
+    delegate_name='usage_delegate_agent',
+    lead_name='usage_lead_agent',
+    durability=TemporalDurability[None],
+    child_workflow={
+        'temporal': {
+            'child_workflow': ChildWorkflowConfig(
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=1))
+            )
+        }
+    },
+    fail_attempt=_fail_attempt,
+)
+
+
+@workflow.defn
+class ChildUsageWorkflow:
+    __pydantic_ai_agents__ = [usage_lead_agent, usage_delegate_agent]
+
+    @workflow.run
+    async def run(self, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None) -> str:
+        return await run_lead(usage_lead_agent, prompt, total_tokens_limit, cost_limit)
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'total_tokens_limit', 'cost_limit', 'expected'),
+    [
+        *[('delegate once', tokens, cost, outcome) for tokens, cost, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, None, PARALLEL_OUTCOME),
+        # Only the attempt that succeeded adds its usage.
+        ('fail 1', None, None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
+        (
+            'fail 2',
+            None,
+            None,
+            'ChildWorkflowError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
+        ),
+    ],
+)
+async def test_child_workflow_usage_rolls_up_into_the_parent(
+    client: Client, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None, expected: str
+) -> None:
+    workflow_id = f'test_child_workflow_usage_rolls_up_{prompt}_{total_tokens_limit}_{cost_limit}'.replace(' ', '_')
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow]):
+        result = await client.execute_workflow(
+            ChildUsageWorkflow.run, args=[prompt, total_tokens_limit, cost_limit], id=workflow_id, task_queue=TASK_QUEUE
+        )
+
+    assert result == expected
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_child_workflow_usage_history_recorded_before_the_roll_up_replays(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history without the patch marker replays without the roll-up, even where adding it would trip a limit."""
+    workflow_id = 'test_child_workflow_usage_history_before_roll_up'
+    patched = workflow.patched
+
+    def before_the_roll_up(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:child_workflow_usage' and patched(patch_id)
+
+    with monkeypatch.context() as before:
+        before.setattr(workflow, 'patched', before_the_roll_up)
+        async with Worker(
+            client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+        ):
+            result = await client.execute_workflow(
+                ChildUsageWorkflow.run, args=['delegate once', 50], id=workflow_id, task_queue=TASK_QUEUE
+            )
+
+    assert result == snapshot('usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1')
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

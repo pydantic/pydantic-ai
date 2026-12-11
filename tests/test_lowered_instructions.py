@@ -16,6 +16,7 @@ import warnings
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import pydantic_core
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
@@ -359,6 +360,8 @@ async def test_a_statement_round_trips_and_older_history_loads_unchanged():
 
     dumped = ModelMessagesTypeAdapter.dump_json(messages)
     assert b'"source":{"capability_id":' in dumped
+    # An older reader still finds the `authority` it reads.
+    assert b'"authority":"none"' in dumped
     assert ModelMessagesTypeAdapter.validate_json(dumped) == messages
 
     # A history stored before `source` existed has `authority` on the part instead, and nothing else about it changed.
@@ -379,9 +382,13 @@ async def test_a_statement_round_trips_and_older_history_loads_unchanged():
 
 
 def test_instruction_delta_authority_and_source_are_one_fact():
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
-    with pytest.warns(PydanticAIDeprecationWarning, match='`authority=` on `InstructionDeltaPart` is deprecated'):
-        lowered = InstructionDeltaPart(id=instruction_id, content='Note.', authority='user')  # pyright: ignore[reportCallIssue]
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match='`authority=` on `InstructionDeltaPart` is deprecated.*pass `source=` instead',
+    ):
+        lowered = InstructionDeltaPart(id=instruction_id, content='Note.', authority='user')  # pyright: ignore[reportDeprecated]
     assert lowered.source == CapabilitySource(capability_id='mcp', authority='user')
     assert lowered.authority == 'user'
     assert replace(lowered, content='Other.').source == lowered.source
@@ -393,24 +400,28 @@ def test_instruction_delta_authority_and_source_are_one_fact():
         lowered.authority = 'operator'  # pyright: ignore[reportAttributeAccessIssue]
     # An explicit `None` (an unset trust setting) is refused rather than falling back to the operator's source.
     for not_a_level in (None, 'admin'):
+        untyped: dict[str, Any] = {'authority': not_a_level}  # as a caller without type checking passes it
         with pytest.raises(UserError, match='`authority` must be one of'):
-            InstructionDeltaPart(id=instruction_id, content='Note.', authority=not_a_level)  # pyright: ignore[reportCallIssue]
+            InstructionDeltaPart(id=instruction_id, content='Note.', **untyped)
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_validated(authority: Authority):
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': authority}
     source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
 
     direct = TypeAdapter(InstructionDeltaPart).validate_python(stored)
     from_json = TypeAdapter(InstructionDeltaPart).validate_json(json.dumps(stored))
     in_union = TypeAdapter(ModelRequestPart).validate_python(stored)
+    assert isinstance(in_union, InstructionDeltaPart)
 
     assert direct.source == from_json.source == in_union.source == source
     assert direct.authority == authority
 
 
 def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': 'invalid'}
 
     for adapter in (TypeAdapter(InstructionDeltaPart), TypeAdapter(ModelRequestPart)):
@@ -436,6 +447,7 @@ def test_a_part_that_already_has_a_source_is_loaded_as_it_is():
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Authority):
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
     source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
     part = InstructionDeltaPart(id=instruction_id, content='Note.', source=source)
@@ -448,6 +460,19 @@ def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Aut
     ):
         assert dumped['authority'] == authority and 'source' in dumped
     assert TypeAdapter(ModelRequestPart).validate_json(TypeAdapter(ModelRequestPart).dump_json(part)) == part
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+def test_serializing_by_inference_carries_the_derived_authority(authority: Authority):
+    """`pydantic_core.to_json`, which Temporal's converter calls, writes `authority` too, so an older worker reads it.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
+    source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+    part = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp')), content='Note.', source=source)
+
+    assert json.loads(pydantic_core.to_json(part))['authority'] == authority
+    assert json.loads(pydantic_core.to_json(ModelRequest(parts=[part])))['parts'][0]['authority'] == authority
 
 
 @pytest.mark.parametrize(
@@ -464,8 +489,11 @@ def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Aut
 def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     source: Authority, legacy: Authority, expected: Authority
 ):
-    """A stored level only goes down: a doctored or mismatched pair is never raised."""
-    stored: dict[str, Any] = {
+    """A stored level only goes down: a doctored or mismatched pair is never raised.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
+    stored: dict[str, object] = {
         'part_kind': 'instruction-delta',
         'id': 'capability:mcp',
         'content': 'Note.',
@@ -481,26 +509,32 @@ def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     assert in_union.authority == expected
 
 
-@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
-def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(authority: Authority):
-    """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`."""
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none', None])
+def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(authority: Authority | None):
+    """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`.
+
+    One pickled before `authority` existed either (`None` here) has neither, and is the operator's.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
     old = object.__new__(InstructionDeltaPart)
-    old.__dict__.update(
-        {
-            'id': instruction_id,
-            'content': 'Note.',
-            'base_hash': None,
-            'authority': authority,
-            'part_kind': 'instruction-delta',
-        }
-    )
+    state: dict[str, object] = {
+        'id': instruction_id,
+        'content': 'Note.',
+        'base_hash': None,
+        'part_kind': 'instruction-delta',
+    }
+    if authority is not None:
+        state['authority'] = authority
+    old.__dict__.update(state)
 
     loaded = pickle.loads(pickle.dumps(old))
 
-    assert loaded.authority == authority
+    expected = authority or 'operator'
+    assert loaded.authority == expected
     assert loaded.source == (
-        OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+        OperatorSource() if expected == 'operator' else CapabilitySource(capability_id='mcp', authority=expected)
     )
     assert 'authority' not in loaded.__dict__
     dumped = TypeAdapter(ModelRequestPart).dump_json(loaded)

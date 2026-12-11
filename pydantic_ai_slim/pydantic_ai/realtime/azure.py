@@ -34,7 +34,7 @@ from ._openai_protocol import (
     with_realtime_query,
 )
 from ._openai_webrtc import hang_up_call as _hang_up_call, relay_sdp_offer as _relay_sdp_offer
-from ._utils import resolve_advertised_tools
+from ._utils import resolve_advertised_tools, with_long_running_tools_note
 from .codec import OutputSpeechTimestamps, OutputTranscript, RealtimeCodecEvent
 from .model import RealtimeClientSecret, WebRTCAnswer
 from .openai import (
@@ -897,6 +897,8 @@ class AzureRealtimeModel(OpenAIRealtimeModel):
         if (voice := _voice_live_voice(settings)) is not None:
             config['voice'] = voice
         config.update(_voice_live_response_config(tools, settings))
+        advertised_tools, _ = resolve_advertised_tools(list(tools or []), settings.get('tool_choice'))
+        config['instructions'] = with_long_running_tools_note(instructions, advertised_tools)
         thinking = settings.get('thinking')
         if (
             temperature := _voice_live_temperature(settings, cascade=cascade, model_name=self.model, thinking=thinking)
