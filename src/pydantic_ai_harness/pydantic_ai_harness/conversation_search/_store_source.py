@@ -32,7 +32,8 @@ def _unclaimed_messages(
 ) -> tuple[list[ModelMessage], int]:
     """The searchable messages of one history that no earlier history holds, and the position of the first.
 
-    Adds the history's entry ids to `seen`. With `run_id`, only that run's messages are returned.
+    Adds the history's entry ids to `seen`. Histories share only their beginnings, so without `run_id` what is
+    left is one unbroken tail, numbered from the first. With `run_id`, only that run's messages are returned.
     """
     searchable = [(entry, message) for entry in entries for message in without_compaction_artifacts([entry.message])]
     messages: list[ModelMessage] = []
@@ -110,7 +111,7 @@ class ConversationStoreHistorySource:
     def _rank(self, query: str, loaded: _Loaded, limit: int, context_lines: int) -> HistoryMatches:
         sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
-        windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines)
+        _, windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines)
         return HistoryMatches(
             (
                 HistoryMatch(

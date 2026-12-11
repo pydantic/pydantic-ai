@@ -25,12 +25,15 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationStoreHistorySource,
     HistoryMatches,
+    SnapshotHistorySource,
 )
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 
 
 def _turn(prompt: str, reply: str, *, run_id: str | None = None) -> list[ModelMessage]:
@@ -212,11 +215,34 @@ Found 1 match(es) for 'giraffe' in the newest 2 of 4 persisted messages; older m
 """)
 
 
+@pytest.mark.parametrize('query, answer', [('zebra', 'Found 0 match(es)'), ('giraffe', 'No matches')])
+async def test_a_scan_that_may_return_no_matches_still_says_whether_any_matched(query: str, answer: str) -> None:
+    store = InMemoryStepStore()
+    agent = Agent(TestModel(call_tools=[]), capabilities=[StepPersistence(store=store)])
+    await agent.run('the zebra', conversation_id='chat')
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if isinstance(messages[-1].parts[-1], UserPromptPart):
+            return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': query})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    search = ConversationSearch(SnapshotHistorySource(store), scope='conversation', max_matches=0)
+    result = await Agent(FunctionModel(model), capabilities=[search]).run('go', conversation_id='chat')
+
+    [returned] = [
+        part.model_response_str()
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returned.startswith(answer)
+
+
 def test_max_scanned_messages_belongs_to_the_source() -> None:
     store = InMemoryConversationStore()
     with pytest.raises(ValueError, match='max_scanned_messages must be positive, got 0'):
         ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=0)
 
     source = ConversationStoreHistorySource(store, conversation_scope=None)
-    with pytest.raises(UserError, match='pass `max_scanned_messages` to the source'):
+    with pytest.raises(UserError, match='To bound this source, pass `max_scanned_messages`'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()

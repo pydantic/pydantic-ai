@@ -336,11 +336,12 @@ def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: in
 
 def rank_windows(
     query: str, sections: list[Section], params: Bm25Params, *, limit: int, context_lines: int
-) -> list[tuple[Section, range, int, float]]:
+) -> tuple[bool, list[tuple[Section, range, int, float]]]:
     """The best `limit` matches over `sections`, as `(section, window, match, score)`, indices into the section.
 
     Ranking is BM25 over every message of `sections`. A window stays within its section, and a message already
-    shown by a better match is not matched again.
+    shown by a better match is not matched again. The first value says whether any message matched, which can be
+    true with no windows when `limit` is zero.
     """
     # Documents are index-aligned across the flattened sections.
     flat_index_lines: list[str] = []
@@ -352,7 +353,8 @@ def rank_windows(
 
     windows: list[tuple[Section, range, int, float]] = []
     shown: set[tuple[int, int]] = set()
-    for doc_index, score in bm25_rank(query, flat_index_lines, params):
+    ranked = bm25_rank(query, flat_index_lines, params)
+    for doc_index, score in ranked:
         if len(windows) == limit:
             break
         section_index, line_index = locations[doc_index]
@@ -364,7 +366,7 @@ def rank_windows(
         # overlaps this one is skipped instead of repeating the same lines.
         shown.update((section_index, index) for index in window)
         windows.append((section, window, line_index, score))
-    return windows
+    return bool(ranked), windows
 
 
 def _searched_note(searched: int, total: int) -> str:
@@ -390,7 +392,9 @@ def _construction_stacklevel() -> int:
     return level
 
 
-def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: float) -> None:
+def _reject_scan_options(
+    source: SearchableHistorySource, *, max_scanned_messages: int, bm25_k1: float, bm25_b: float
+) -> None:
     """Raise if an option that only configures the scan was set for a `SearchableHistorySource`."""
     scan_options = (
         ('max_scanned_messages', max_scanned_messages, DEFAULT_MAX_SCANNED_MESSAGES),
@@ -399,9 +403,12 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
     )
     ignored = ', '.join(f'`{name}`' for name, value, default in scan_options if value != default)
     if ignored:
+        # Imported here: the source's module imports this one's ranking.
+        from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
+
         hint = ''
-        if max_scanned_messages != DEFAULT_MAX_SCANNED_MESSAGES:
-            hint = ' To bound a `ConversationStoreHistorySource`, pass `max_scanned_messages` to the source.'
+        if isinstance(source, ConversationStoreHistorySource) and max_scanned_messages != DEFAULT_MAX_SCANNED_MESSAGES:
+            hint = ' To bound this source, pass `max_scanned_messages` to the source.'
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.{hint}')
 
 
@@ -451,8 +458,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if max_scanned_messages < 1:
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         searchable = isinstance(source, SearchableHistorySource)
-        if searchable:
-            _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
+        if isinstance(source, SearchableHistorySource):
+            _reject_scan_options(source, max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
         self._max_matches = max_matches
@@ -552,9 +559,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             limit=self._max_matches,
             context_lines=self._context_lines,
         )
-        searched = 'persisted history'
+        cut: str | None = None
         if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
-            searched = _searched_note(matches.searched_messages, matches.total_messages)
+            cut = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [
             match
@@ -564,7 +571,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ][: self._max_matches]
         echoed = _echo_query(query)
         if not matches:
-            return f"No matches for '{echoed}' in {searched}."
+            return f"No matches for '{echoed}' in {cut or 'persisted history'}."
         terms = frozenset(tokenize(query))
         results: list[str] = []
         for match in matches:
@@ -575,13 +582,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
             label = _section_label(match.run_id, match.conversation_id)
             results.append(f'[{label}]\n{excerpt}' if label else excerpt)
-        where = '' if searched == 'persisted history' else f' in {searched}'
+        where = '' if cut is None else f' in {cut}'
         return f"Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
 
     def _render_matches(self, query: str, sections: list[Section], total_messages: int) -> str:
         # Rank on the untruncated rendering so terms past the display cutoff stay
         # findable, then show excerpts clipped around the query terms.
-        windows = rank_windows(
+        matched, windows = rank_windows(
             query, sections, self._params, limit=self._max_matches, context_lines=self._context_lines
         )
         echoed = _echo_query(query)
@@ -589,7 +596,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         searched = f'{total_messages} persisted messages'
         if scored < total_messages:
             searched = _searched_note(scored, total_messages)
-        if not windows:
+        if not matched:
             return f"No matches for '{echoed}' in {searched}."
 
         terms = frozenset(tokenize(query))

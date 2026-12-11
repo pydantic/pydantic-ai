@@ -287,8 +287,6 @@ User: unlabeled\
         with pytest.raises(UserError) as exc_info:
             Agent(TestModel(), deps_type=type(None), capabilities=[capability])
 
-        hint = ' To bound a `ConversationStoreHistorySource`, pass `max_scanned_messages` to the source.'
         assert str(exc_info.value) == (
             f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
-            + (hint if 'max_scanned_messages' in options else '')
         )
