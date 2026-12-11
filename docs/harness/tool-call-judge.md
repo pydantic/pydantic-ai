@@ -128,7 +128,7 @@ A tool registered with `requires_approval=True` and a judge are two gates, and b
 
 1. The call's arguments are validated and the call is deferred, before any execution hook runs. The judge does not see it and is not billed for it.
 2. A person approves or denies it.
-3. On denial the call is over. On approval the call is executed, and the judge is asked then, about the same arguments the person saw, unless a [tool validation hook](../hooks.md#tool-validation-hooks) rewrote them: the person sees the model's arguments, the judge the rewritten ones.
+3. On denial the call is over. On approval the call is executed, and the judge is asked then, about the arguments the tool will receive, which the request's [`validated_args`][pydantic_ai.tools.DeferredToolRequests.validated_args] previews, including any rewrite by a [tool validation hook](../hooks.md#tool-validation-hooks).
 
 So the judge is the second gate, not the first, and the effective rule is that both must allow. The judge can still block a call a person approved; it can never release one a person denied, because a denied call never reaches execution. Adding a judge to a tool that already asks a person can only narrow what runs.
 
@@ -161,7 +161,7 @@ judge = ToolCallJudge(
 
 The judge then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results rendered as a transcript and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
 
-Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
+Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
 
 Either way, what the judge is shown leaves the process. The whole validated argument dict goes to the judging model's provider before the verdict comes back, so a call is disclosed even when it is then blocked. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the judge to a provider you already trust with that data.
 

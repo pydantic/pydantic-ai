@@ -15,6 +15,7 @@ from pydantic_ai._utils import is_str_dict as _is_str_dict
 
 from ... import _instructions
 from ...conversation_store import ConversationEntry, ConversationStore
+from ...exceptions import UserError
 from ...messages import (
     _FILE_URL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ERROR_OUTCOMES,
@@ -22,6 +23,7 @@ from ...messages import (
     BinaryContent,
     CachePoint,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     DocumentUrl,
     FilePart,
@@ -48,6 +50,7 @@ from ...messages import (
     ToolCallPart,
     ToolPartKind,
     ToolReturnPart,
+    ToolUIVisibility,
     UploadedFile,
     UploadedFileProviderName,
     UserContent,
@@ -84,7 +87,15 @@ from .._adapter import (
     tool_availability_delta_payload,
     tool_retry_payload,
 )
-from .._utils import client_error_text, get_ui_message_id, set_ui_message_id, without_internal_text_metadata
+from .._utils import (
+    client_error_text,
+    client_view,
+    custom_file_identifier,
+    get_ui_message_id,
+    load_provider_details,
+    set_ui_message_id,
+    without_internal_text_metadata,
+)
 from ._event_stream import VercelAIEventStream
 from ._utils import (
     CAPABILITY_LOAD_DELTA_DATA_TYPE,
@@ -94,6 +105,7 @@ from ._utils import (
     MODEL_SETTINGS_DELTA_DATA_TYPE,
     PROVIDER_METADATA_KEY,
     TOOL_AVAILABILITY_DELTA_DATA_TYPE,
+    TOOL_OUTPUT_PART_TYPES,
     apply_message_metadata,
     dump_message_metadata,
     dump_provider_metadata,
@@ -105,6 +117,7 @@ from ._utils import (
     load_text_part,
     merged_text_citations,
     tool_return_output,
+    without_superseded_approvals,
 )
 from .request_types import (
     DataUIPart,
@@ -249,6 +262,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         server_message_id: str | None = None,
         manage_system_prompt: Literal['server', 'client'] = 'server',
         manage_message_history: Literal['client', 'server'] = 'client',
+        default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
@@ -270,6 +284,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             server_message_id=server_message_id,
             manage_system_prompt=manage_system_prompt,
             manage_message_history=manage_message_history,
+            default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
             allowed_file_url_schemes=allowed_file_url_schemes,
@@ -306,6 +321,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         on_cancel: OnCancelFunc[BaseChunk] | None = None,
         manage_system_prompt: Literal['server', 'client'] = 'server',
         manage_message_history: Literal['client', 'server'] = 'client',
+        default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
@@ -344,6 +360,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             on_cancel=on_cancel,
             manage_system_prompt=manage_system_prompt,
             manage_message_history=manage_message_history,
+            default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
             allowed_file_url_schemes=allowed_file_url_schemes,
@@ -365,17 +382,33 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
     @cached_property
     def deferred_tool_results(self) -> DeferredToolResults | None:
-        """Extract deferred tool results from Vercel AI messages with approval responses."""
+        """Extract deferred tool results from Vercel AI messages with approval responses.
+
+        A `toolCallId` with more than one `approval-responded` part is accepted when every part maps to
+        the same approval. An `approval-responded` part whose message also holds an output part for the
+        same `toolCallId` is skipped, since that call is already answered.
+
+        Raises `UserError` for a `toolCallId` whose `approval-responded` parts map to different
+        approvals, since no single answer can be taken from them. It is resolved inside the run stream
+        (see [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so it reaches the
+        client as an `error` chunk rather than escaping the streaming response.
+        """
         if self.sdk_version < 6:
             return None
         approvals: dict[str, bool | DeferredToolApprovalResult] = {}
-        for tool_call_id, approval in iter_tool_approval_responses(self.run_input.messages):
-            if approval.approved:
-                approvals[tool_call_id] = True
-            elif approval.reason:
-                approvals[tool_call_id] = ToolDenied(message=approval.reason)
+        for tool_call_id, response in iter_tool_approval_responses(self.run_input.messages):
+            approval: bool | DeferredToolApprovalResult
+            if response.approved:
+                approval = True
+            elif response.reason:
+                approval = ToolDenied(message=response.reason)
             else:
-                approvals[tool_call_id] = False
+                approval = False
+            if approvals.setdefault(tool_call_id, approval) != approval:
+                raise UserError(
+                    f'Tool call {tool_call_id!r} has more than one `approval-responded` part with different '
+                    'answers; each tool call takes one answer.'
+                )
         return DeferredToolResults(approvals=approvals) if approvals else None
 
     @cached_property
@@ -446,7 +479,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             enqueued=enqueued,
             has_steps=any(isinstance(part, StepStartUIPart) for part in msg.parts),
         )
-        for part in msg.parts:
+        for part in without_superseded_approvals(msg.parts):
             if context.pending_returns and (
                 isinstance(part, StepStartUIPart)
                 or (not context.has_steps and isinstance(part, TextUIPart | ReasoningUIPart | FileUIPart))
@@ -477,7 +510,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                         id=provider_meta.get('id'),
                         signature=None if part.state == 'streaming' else provider_meta.get('signature'),
                         provider_name=provider_meta.get('provider_name'),
-                        provider_details=provider_meta.get('provider_details'),
+                        provider_details=load_provider_details(provider_meta.get('provider_details')),
                     )
                 )
                 restore_canonical_system(
@@ -503,7 +536,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                         content=file,
                         id=provider_meta.get('id'),
                         provider_name=provider_meta.get('provider_name'),
-                        provider_details=provider_meta.get('provider_details'),
+                        provider_details=load_provider_details(provider_meta.get('provider_details')),
                     )
                 )
                 restore_canonical_system(
@@ -567,25 +600,19 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Load a tool part of an assistant `UIMessage` as its call and, once it has output, its return."""
         tool_name = part.tool_name if isinstance(part, DynamicToolUIPart) else part.type.removeprefix('tool-')
 
-        args: str | dict[str, Any] | None = part.input
-
-        if isinstance(args, str):
-            try:
-                parsed = json.loads(args)
-                if _is_str_dict(parsed):
-                    args = parsed
-            except json.JSONDecodeError:
-                pass
-        elif isinstance(args, dict) or args is None:
-            pass
-        else:
-            assert_never(args)
-
+        args = _tool_part_args(part)
         if part.provider_executed:
             cls._load_native_tool_part(part, tool_name, args, context.builder)
             return
 
-        provider_meta = load_provider_metadata(part.call_provider_metadata)
+        # The AI SDK keeps the `providerMetadata` of a `tool-input-error` chunk as the part's result metadata, so a
+        # call that chunk opened has its call metadata there, and the outcome claim the chunk carries is there too.
+        result_meta = (
+            load_provider_metadata(part.result_provider_metadata)
+            if isinstance(part, ToolOutputErrorPart | DynamicToolOutputErrorPart)
+            else {}
+        )
+        provider_meta = load_provider_metadata(part.call_provider_metadata) or result_meta
         provider_name = provider_meta.get('provider_name')
         tool_kind = _claimed_tool_kind(provider_meta)
         context.builder.add(
@@ -595,25 +622,26 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 args=args,
                 id=provider_meta.get('id'),
                 provider_name=provider_name,
-                provider_details=provider_meta.get('provider_details'),
+                provider_details=load_provider_details(provider_meta.get('provider_details')),
                 tool_kind=tool_kind,
             )
         )
         restore_canonical_system(context.builder, provider_name, provider_meta.get('canonical_system'))
 
         if part.state == 'output-available':
-            # A synthesized interrupted return dumps as neutral `output-available`
-            # with an `'interrupted'` outcome claim in the metadata channel; restore
-            # it so a round-trip doesn't upgrade the outcome to `'success'`. Every
+            # A synthesized interrupted return, or a call skipped after the final result,
+            # dumps as neutral `output-available` with an `'interrupted'` / `'skipped'`
+            # outcome claim in the metadata channel; restore it so a round-trip doesn't
+            # upgrade the outcome to `'success'`. Every
             # return keeps the call's `tool_kind`: one that isn't a success is never
             # promoted to its typed subclass, so the kind can't pass for success.
-            interrupted = provider_meta.get('outcome') == 'interrupted'
+            claimed = provider_meta.get('outcome')
             context.pending_returns.append(
                 ToolReturnPart(
                     tool_name=tool_name,
                     tool_call_id=part.tool_call_id,
                     content=_validate_tool_output(part.output),
-                    outcome='interrupted' if interrupted else 'success',
+                    outcome=claimed if claimed in ('interrupted', 'skipped') else 'success',
                     tool_kind=tool_kind,
                 )
             )
@@ -621,7 +649,12 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             # `'failed'` and `'retried'` share `output-error`, so the outcome
             # claim in the metadata channel is what tells a retry apart from a
             # definitive failure; without it the return reloads as `'failed'`.
-            retried = provider_meta.get('outcome') == 'retried'
+            # A call the run discarded is closed with `tool-input-error`, which
+            # also lands in `output-error`, so its `'skipped'` stub or
+            # `'interrupted'` closeout is restored from the same claim (a
+            # `'success'` claim comes from streams sent before `'skipped'` existed).
+            claimed_outcome = result_meta.get('outcome', provider_meta.get('outcome'))
+            retried = claimed_outcome == 'retried'
             structured = provider_meta.get('content') if retried else None
             context.pending_returns.append(
                 ToolReturnPart(
@@ -631,7 +664,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     # ride the metadata channel as the list they are, so the
                     # provider is sent the same structure after a round-trip.
                     content=_validate_tool_output(structured) if isinstance(structured, list) else part.error_text,
-                    outcome='retried' if retried else 'failed',
+                    outcome=claimed_outcome
+                    if claimed_outcome in ('retried', 'success', 'interrupted', 'skipped')
+                    else 'failed',
                     retry=parse_tool_retry(provider_meta.get('retry')) if retried else None,
                     tool_kind=tool_kind,
                 )
@@ -661,20 +696,10 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         # So we extract and return them to the respective parts
         provider_meta = load_provider_metadata(part.call_provider_metadata)
         provider_name = provider_meta.get('provider_name')
-        provider_details = provider_meta.get('provider_details')
+        provider_details = load_provider_details(provider_meta.get('provider_details'))
         tool_kind = _claimed_tool_kind(provider_meta)
         call_meta = return_meta = {}
-        has_tool_output = isinstance(
-            part,
-            (
-                ToolOutputAvailablePart,
-                ToolOutputErrorPart,
-                ToolOutputDeniedPart,
-                DynamicToolOutputAvailablePart,
-                DynamicToolOutputErrorPart,
-                DynamicToolOutputDeniedPart,
-            ),
-        )
+        has_tool_output = isinstance(part, TOOL_OUTPUT_PART_TYPES)
 
         if has_tool_output:
             call_meta, return_meta = cls._load_builtin_tool_meta(provider_meta)
@@ -691,7 +716,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 args=args,
                 id=call_meta.get('id') or provider_meta.get('id'),
                 provider_name=call_provider_name,
-                provider_details=call_meta.get('provider_details') or provider_details,
+                provider_details=load_provider_details(call_meta.get('provider_details')) or provider_details,
                 tool_kind=_claimed_tool_kind(call_meta) or tool_kind,
             )
         )
@@ -720,7 +745,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     tool_call_id=part.tool_call_id,
                     content=output,
                     provider_name=return_meta.get('provider_name') or provider_name,
-                    provider_details=return_meta.get('provider_details') or provider_details,
+                    provider_details=load_provider_details(return_meta.get('provider_details')) or provider_details,
                     outcome=outcome,
                     # Kept on every outcome: a return that isn't a success is never
                     # promoted to its typed subclass, so the kind can't pass for success.
@@ -773,9 +798,10 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 case UserPromptPart():
                     _add_segment(segments, 'user', *_convert_user_prompt_part(part, starts_new_prompt=seen_user_prompt))
                     seen_user_prompt = True
-                case ToolReturnPart() | InstructionDeltaPart() | InstructionBaselinePart():
+                case ToolReturnPart() | InstructionDeltaPart() | InstructionBaselinePart() | CapabilityPart():
                     # Tool returns are merged into the tool call in the assistant message, and operator
-                    # instruction state stays in trusted server-side history.
+                    # instruction state stays in trusted server-side history. So do capability parts, until they
+                    # have a carrier whose trust a client can't change (#11029).
                     pass
                 case ModelSettingsDeltaPart():
                     _add_segment(
@@ -996,13 +1022,13 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
     ) -> list[UIMessagePart]:
         """Convert a ToolCallPart (with optional result) into UIMessageParts."""
         tool_result = tool_results.get(part.tool_call_id)
-        # The two outcomes the UI part state can't represent on its own: `'interrupted'` dumps as
+        # The outcomes the UI part state can't represent on its own: `'interrupted'` and `'skipped'` dump as
         # neutral `output-available` below, and `'retried'` shares `output-error` with `'failed'`.
         # Both ride the metadata channel so a dump/load round-trip doesn't degrade them to
         # `'success'` / `'failed'`, which would change how the return serializes to the provider.
         carried_outcome = (
             tool_result.outcome
-            if isinstance(tool_result, ToolReturnPart) and tool_result.outcome in ('interrupted', 'retried')
+            if isinstance(tool_result, ToolReturnPart) and tool_result.outcome in ('interrupted', 'retried', 'skipped')
             else None
         )
         call_provider_metadata = dump_provider_metadata(
@@ -1051,8 +1077,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     )
                 )
             else:
-                # `'success'` and `'interrupted'` both render as neutral tool output; only the
-                # error outcomes are errors, so a synthesized `'interrupted'` return (from
+                # `'success'`, `'interrupted'` and `'skipped'` all render as neutral tool output; only
+                # the error outcomes are errors, so a synthesized `'interrupted'` return (from
                 # message-history repair) shows its interruption message as the output rather
                 # than an error.
                 ui_parts.append(
@@ -1105,8 +1131,13 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         generate_message_id: Callable[[ModelRequest | ModelResponse, Literal['system', 'user', 'assistant'], int], str]
         | None = None,
         sdk_version: Literal[5, 6, 7] = 5,
+        default_ui_visibility: ToolUIVisibility = 'public',
     ) -> list[UIMessage]:
-        """Transform Pydantic AI messages into Vercel AI messages.
+        """Transform Pydantic AI messages into Vercel AI messages, as the client is to be sent them.
+
+        A tool's calls and returns are dumped by their `ui_visibility` stamp: neither for a `'private'` tool, and a
+        `'redacted'` tool's calls with a placeholder instead of each result. See
+        [Tool visibility](../../ui/overview.md#tool-visibility).
 
         Note: The round-trip `dump_messages` -> `load_messages` is not fully lossless for tool
         results. Successful, failed, and denied results each round-trip via their own part type
@@ -1165,20 +1196,27 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             sdk_version: Vercel AI SDK version to target: 5, 6, or 7. Defaults to 5 for backwards
                 compatibility. Set to 6 to emit tool approval parts for deferred tool calls; 7 emits
                 identically to 6 (v7's data-stream protocol equals v6's).
+            default_ui_visibility: What the client is sent for a tool part with no `ui_visibility` stamp, as
+                [`UIAdapter.default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility]. A stamped
+                part is dumped by its stamp, so this only reaches history without stamps, such as one from an
+                earlier version or a run that didn't set a default.
 
         Returns:
             A list of UIMessage objects in Vercel AI format
         """
-        tool_results = _collect_tool_results(messages)
+        messages = client_view(messages, default_ui_visibility)
+        tool_results_by_response = _collect_tool_results_by_response(messages)
         id_generator = generate_message_id or _generate_message_id
         result: list[UIMessage] = []
 
-        for msg in messages:
+        for index, msg in enumerate(messages):
             match msg:
                 case ModelRequest():
                     result.extend(cls._dump_request_ui_messages(msg, len(result), generate_message_id, id_generator))
                 case ModelResponse():
-                    ui_parts: list[UIMessagePart] = cls._dump_response_message(msg, tool_results, sdk_version)
+                    ui_parts: list[UIMessagePart] = cls._dump_response_message(
+                        msg, tool_results_by_response.get(index, {}), sdk_version
+                    )
                     if ui_parts:  # pragma: no branch
                         result.append(
                             UIMessage(
@@ -1248,20 +1286,34 @@ def _with_text_citations(
     return result
 
 
-def _collect_tool_results(messages: Sequence[ModelMessage]) -> dict[str, ToolReturnPart]:
-    """The tool returns in the requests of `messages` by tool call ID, for `dump_messages` to merge into their calls."""
-    tool_results: dict[str, ToolReturnPart] = {}
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, ToolReturnPart):
-                    tool_results[part.tool_call_id] = part
-                # TODO(v3): remove `RetryPromptPart`
-                elif isinstance(part, RetryPromptPart) and isinstance(  # pyright: ignore[reportDeprecated]
-                    translated := _translate_legacy_retry_part(part), ToolReturnPart
-                ):
-                    tool_results[part.tool_call_id] = translated
-    return tool_results
+def _collect_tool_results_by_response(messages: Sequence[ModelMessage]) -> dict[int, dict[str, ToolReturnPart]]:
+    """The tool returns in the requests of `messages`, per index of the response they answer, to merge into its calls.
+
+    A response's results ride in the `ModelRequest` right after it, so they are collected per response rather
+    than by id across the whole history: `tool_call_id` is unique within a response, not within a conversation,
+    and a provider that reuses one would otherwise show a later turn's result on an earlier call.
+
+    A turn can hold consecutive `ModelRequest`s, each carrying some of the returns, so a request's results are
+    added to the response it answers rather than to the message before it.
+    """
+    tool_results_by_response: dict[int, dict[str, ToolReturnPart]] = {}
+    response_index: int | None = None
+    for index, msg in enumerate(messages):
+        if isinstance(msg, ModelResponse):
+            response_index = index
+            continue
+        if not isinstance(msg, ModelRequest) or response_index is None:
+            continue
+        tool_results = tool_results_by_response.setdefault(response_index, {})
+        for part in msg.parts:
+            if isinstance(part, ToolReturnPart):
+                tool_results[part.tool_call_id] = part
+            # TODO(v3): remove `RetryPromptPart`
+            elif isinstance(part, RetryPromptPart) and isinstance(  # pyright: ignore[reportDeprecated]
+                translated := _translate_legacy_retry_part(part), ToolReturnPart
+            ):
+                tool_results[part.tool_call_id] = translated
+    return tool_results_by_response
 
 
 def _add_segment(
@@ -1342,7 +1394,10 @@ def _convert_user_prompt_part(
                             media_type=item.media_type,
                             # Round-trip vendor_metadata (e.g. OpenAI/xAI image `detail`,
                             # Google `video_metadata`); see `BinaryContent.vendor_metadata`.
-                            provider_metadata=dump_provider_metadata(vendor_metadata=item.vendor_metadata),
+                            provider_metadata=dump_provider_metadata(
+                                vendor_metadata=item.vendor_metadata,
+                                identifier=custom_file_identifier(item),
+                            ),
                         )
                     )
                 case ImageUrl() | AudioUrl() | VideoUrl() | DocumentUrl():
@@ -1362,6 +1417,7 @@ def _convert_user_prompt_part(
                                 force_download=item.force_download or None,
                                 vendor_metadata=item.vendor_metadata,
                                 kind=None if media_type else item.kind,
+                                identifier=custom_file_identifier(item),
                             ),
                         )
                     )
@@ -1471,6 +1527,9 @@ def _load_user_file(part: FileUIPart) -> MultiModalContent:
     # request params and is dict-validated by the constructors below.
     vendor_metadata = provider_meta.get('vendor_metadata')
     force_download = provider_meta.get('force_download', False)
+    # `provider_metadata` is the client's to send: anything but a string counts as no identifier.
+    restored_identifier = provider_meta.get('identifier')
+    identifier = restored_identifier if isinstance(restored_identifier, str) else None
     try:
         file = BinaryContent.from_data_uri(part.url)
     except ValueError:
@@ -1500,20 +1559,21 @@ def _load_user_file(part: FileUIPart) -> MultiModalContent:
                 media_type=part.media_type,
                 force_download=force_download,
                 vendor_metadata=vendor_metadata,
+                identifier=identifier,
             )
     else:
-        # `from_data_uri` succeeded: restore vendor_metadata onto the BinaryContent.
-        # Reconstruct through the constructor so a malformed client value is rejected
-        # here (matching the URL constructor path) instead of being stored unvalidated
-        # and crashing a provider model later. Re-narrow afterwards so an image
-        # round-trips back to `BinaryImage` (as `from_data_uri` returned it), not
+        # `from_data_uri` succeeded: restore vendor_metadata and the identifier onto the
+        # BinaryContent. Reconstruct through the constructor so a malformed client value
+        # is rejected here (matching the URL constructor path) instead of being stored
+        # unvalidated and crashing a provider model later. Re-narrow afterwards so an
+        # image round-trips back to `BinaryImage` (as `from_data_uri` returned it), not
         # plain `BinaryContent`.
-        if vendor_metadata is not None:
+        if vendor_metadata is not None or identifier:
             file = BinaryContent.narrow_type(
                 BinaryContent(
                     data=file.data,
                     media_type=file.media_type,
-                    identifier=file.identifier,
+                    identifier=identifier or file.identifier,
                     vendor_metadata=vendor_metadata,
                 )
             )
@@ -1592,7 +1652,7 @@ def _place_model_settings_delta(context: _AssistantLoadContext, part: ModelSetti
 
 
 def _claimed_tool_kind(metadata: Mapping[str, object]) -> ToolPartKind | None:
-    """The `tool_kind` client-echoed metadata claims, if it's the id of a defined kind."""
+    """The `tool_kind` client-echoed metadata claims, if it's the id of a defined kind or the output kind `'output'`."""
     raw_tool_kind = metadata.get('tool_kind')
     return parse_tool_kind(raw_tool_kind) if isinstance(raw_tool_kind, str) else None
 
@@ -1610,8 +1670,29 @@ def _parse_json(value: object) -> object:
         return None
     try:
         return json.loads(value)
-    except (json.JSONDecodeError, RecursionError):  # `RecursionError` on deeply nested JSON
+    except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         return None
+
+
+def _tool_part_args(part: ToolUIPart | DynamicToolUIPart) -> str | dict[str, Any] | None:
+    """A tool part's call arguments, parsed from a JSON string when they are a JSON object."""
+    args: str | dict[str, Any] | None = part.input
+    if args is None and isinstance(part, ToolOutputErrorPart):
+        # The AI SDK keeps the input of a call closed by `tool-input-error` as `rawInput` only.
+        args = part.raw_input
+
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+            if _is_str_dict(parsed):
+                args = parsed
+        except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
+            pass
+    elif isinstance(args, dict) or args is None:
+        pass
+    else:
+        assert_never(args)
+    return args
 
 
 def _retried_structured_content(tool_result: ToolReturnPart | None) -> list[Any] | None:

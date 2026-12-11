@@ -29,7 +29,7 @@ If the fix could reasonably go more than one way, or you're unsure it's actually
 
 ### Features, integrations, or API changes
 
-Before writing code, ask whether the change needs to live in core at all. Most new agent behaviors belong in [**Pydantic AI Harness**](harness/index.md), the official capability library (`src/pydantic_ai_harness` in this repo), not in core. Pydantic AI core is for the agent loop, model providers, and capabilities that require model-specific support or are fundamental to the agent experience. Standalone capabilities — guardrails, memory, context management, file system access, etc. — belong in the harness, where they can iterate faster. See [What goes where?](https://pydantic.dev/docs/ai/harness/#when-do-you-need-the-harness) for the full distinction.
+Before writing code, ask whether the change needs to live in core at all. Most new agent behaviors belong in [**Pydantic AI Harness**](harness/index.md), the official capability SDK (`src/pydantic_ai_harness` in this repo), not in core. Pydantic AI core is for the agent loop, model providers, and capabilities that require model-specific support or are fundamental to the agent experience. Standalone capabilities — guardrails, memory, context management, file system access, etc. — belong in the harness, where they can iterate faster. See [What goes where?](https://pydantic.dev/docs/ai/harness/#when-do-you-need-the-harness) for the full distinction.
 
 **If your idea is a capability**, open a [feature request](https://github.com/pydantic/pydantic-ai/issues/new?template=feature-request.yaml) for Pydantic AI Harness. You can also publish capabilities as your own package using the `pydantic-ai-<name>` convention — see [Publishing capability packages](extensibility.md#publishing-capability-packages). Once a capability has real users and a stable API, we can talk about upstreaming to harness or core.
 
@@ -92,7 +92,7 @@ How we weigh priorities:
 
 - **User demand** -- features that more users need get priority. Champion-backed features with production use cases outrank speculative additions.
 - **Provider significance** -- work that affects frontier providers (Anthropic, OpenAI, Google) or providers we know are heavily used gets priority. A model integration for a niche provider will wait; a fix for Anthropic won't.
-- **Roadmap alignment** -- features that align with our current focus areas get priority. Right now that includes the capabilities/hooks API, provider-adaptive tools, and the [Pydantic AI Harness](harness/index.md) capability library.
+- **Roadmap alignment** -- features that align with our current focus areas get priority. Right now that includes the capabilities/hooks API, provider-adaptive tools, and the [Pydantic AI Harness](harness/index.md) capability SDK.
 - **Capabilities over core** -- features that could live as a [capability](capabilities/overview.md) should go to [Pydantic AI Harness](harness/index.md) or ship as your own package — that's often the fastest path. Once it has traction, come back and we can talk about upstreaming.
 
 ## If your PR or issue has gone quiet
@@ -171,8 +171,10 @@ Only three things hand the whole project to `make typecheck-pyright`: `CI`, an i
 than Python 3.11, which is what it needs to read `pyproject.toml`, and a Pyright configuration it
 cannot reproduce.
 
-A full run is single-process unless `PYRIGHT_THREADS` says otherwise, and CI sets it to `3`.
-The variable turns on Pyright's parallel check phase, which reaches the same diagnostics in less
+A full run is single-process unless `PYRIGHT_THREADS` or `PYRIGHT_PARTS` says otherwise. CI sets
+`PYRIGHT_PARTS` to `2` on merge groups and pushes to `main`, and `PYRIGHT_THREADS` to `3` on pull
+requests.
+`PYRIGHT_THREADS` turns on Pyright's parallel check phase, which reaches the same diagnostics in less
 wall time: `auto` is up to one worker per logical core, and a positive integer caps them. Only
 `make typecheck-pyright` reads it, so `make typecheck-changed` picks it up only on a run that hands
 the whole project over: `CI`, an interpreter older than Python 3.11, or a Pyright configuration it
@@ -188,13 +190,19 @@ already near its limit swaps and comes out slower than the default. Unset the va
 `1` to go back to a single process: anything Pyright cannot read as a positive integer, `0` and
 `off` included, means `auto`.
 
+`PYRIGHT_PARTS` checks the root project in that many runs, one after the other, each over a
+consecutive slice of Pyright's file list, so no single process holds every file's types. Each run is
+single-process unless `PYRIGHT_THREADS` is set too. Only `make typecheck-pyright` reads it, as with
+`PYRIGHT_THREADS`.
+
 A process whose heap nears Node's limit, which defaults to about 4 GB on CI's runners, empties its
 whole type cache and re-evaluates what it still needs, which `--verbose` reports as `Emptying type
-cache`. A full run now does that dozens of times in a single process, and each of four workers at
-the default limit still does. CI raises the limit with `NODE_OPTIONS=--max-old-space-size=6144`,
-which every worker inherits, so each of its three workers stays below it. On CI's runners, a single
-process with an 8 GB limit still emptied its cache 22 times, against 54 to 98 at the default, and
-took 239 to 314 s against 334 to 468 s.
+cache`. It can do that in the middle of a file, and then reports a used `import a.b` as unused or a
+type as unknown ([#15632](https://github.com/pydantic/pydantic-ai/issues/15632)). CI raises the limit
+with `NODE_OPTIONS`: 6 GB for each of a pull request's three workers, and 12 GB for each of the two
+parts on merge groups and `main`. On CI's runners, one process over the whole project with a 12 GB
+limit still emptied its cache 46 to 51 times, two workers with 6 GB each did 11 to 44 times, and
+neither of the two parts ever did: the larger one peaked at 8.4 GB.
 
 ## Documentation Changes
 

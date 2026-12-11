@@ -1,4 +1,4 @@
-"""Permission modes: ask before tool calls that write files or run commands."""
+"""Permission modes and rules: allow, ask before, or deny tool calls and shell commands."""
 
 from pydantic_ai_harness.permissions._capability import (
     DEFAULT_ASK_COMMANDS,
@@ -9,9 +9,17 @@ from pydantic_ai_harness.permissions._capability import (
     PermissionRequest,
     Permissions,
     RememberedApproval,
+    approval_ask,
     ask_permissions,
     denial_message,
     permission_requests,
+)
+from pydantic_ai_harness.permissions._rules import (
+    PermissionRule,
+    PermissionRuleSpec,
+    PermissionVerdict,
+    parse_permission_rule,
+    parse_permission_rules,
 )
 
 __all__ = (
@@ -21,9 +29,15 @@ __all__ = (
     'PermissionDecision',
     'PermissionMode',
     'PermissionRequest',
+    'PermissionRule',
+    'PermissionRuleSpec',
+    'PermissionVerdict',
     'Permissions',
     'RememberedApproval',
+    'approval_ask',
     'ask_permissions',
     'denial_message',
+    'parse_permission_rule',
+    'parse_permission_rules',
     'permission_requests',
 )

@@ -35,7 +35,7 @@ class AnthropicStaleThinkingBlockWarning(Warning):
     Claude Fable 5.1 and 5.2, Claude Mythos 5.2, Claude Opus 5.5, Claude Sonnet 5.5, and Claude Haiku 5.5 bind each
     thinking block to the conversation prefix that produced it and reject a replay once that prefix changes — which a
     dynamic [instructions][pydantic_ai.Agent.instructions] function and a
-    [filtered toolset](../toolsets.md#filtering-tools) both do by design. Fable 5.2 and Mythos 5.2 enforce the check
+    [filtered toolset](../../toolsets.md#filtering-tools) both do by design. Fable 5.2 and Mythos 5.2 enforce the check
     on every account; the other models enforce it for accounts created on or after 2026-08-31, and for older accounts
     record the mismatch and act on it only if the request asks it to.
 
@@ -167,7 +167,7 @@ def thinking_with_stale_block_history(
     return OMIT, betas | {ANTHROPIC_THINKING_BINDING_BETA}, thinking_override, thinking_override
 
 
-def warn_stale_thinking_block_recovery(model_name: str) -> None:
+def warn_stale_thinking_block_recovery(model_name: str, *, stacklevel: int = 2) -> None:
     warnings.warn(
         f'{model_name!r} rejected a replayed thinking block: Anthropic binds each thinking block '
         'to the conversation prefix that produced it, and that prefix changed between requests. '
@@ -185,5 +185,5 @@ def warn_stale_thinking_block_recovery(model_name: str) -> None:
         'https://pydantic.dev/docs/ai/models/anthropic/#thinking-block-binding and '
         'https://platform.claude.com/docs/en/build-with-claude/preserved-thinking',
         AnthropicStaleThinkingBlockWarning,
-        stacklevel=2,
+        stacklevel=stacklevel,
     )

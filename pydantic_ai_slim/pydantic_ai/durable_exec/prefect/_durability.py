@@ -7,7 +7,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from prefect import task
-from prefect.context import FlowRunContext
+from prefect.context import FlowRunContext, TaskRunContext
 from prefect.utilities.hashing import hash_objects
 
 from pydantic_ai._utils import now_utc
@@ -25,7 +25,7 @@ from pydantic_ai.durable_exec._operation_backend import DurableOperationBackend
 from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import ToolsetTool
 
 from ._cache_policies import _cacheable_value  # pyright: ignore[reportPrivateUsage]
@@ -64,7 +64,15 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         journal_discovery=True,
         sequential_tools_in_durable_context=False,
         tool_config_key='prefect',
+        # A flow run's task results are cached by input, so a retried flow doesn't replay its code by position.
+        replays_orchestrator_code=False,
     )
+
+    # Tasks are keyed by their inputs, so a flow run an earlier release left in flight takes the new task as it
+    # would a tool call it hadn't made yet.
+    _records_wrapper_toolset_leaves = True
+    # An event stream handler's task is keyed by its event, a `ModelResponseRejectedEvent` included.
+    _times_streamed_responses = True
 
     def __init__(
         self,
@@ -124,6 +132,10 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
     def in_durable_context(self) -> bool:
         return FlowRunContext.get() is not None
 
+    @property
+    def in_durable_unit(self) -> bool:
+        return TaskRunContext.get() is not None or super().in_durable_unit
+
     def get_default_run_id(self) -> str | None:
         """Return an ID using the legacy flow-counter policy, or `None` outside a flow.
 
@@ -181,6 +193,24 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         return await run_start_time.with_options(name=f'{self.name}__run_start_time', **default_task_config)(
             key, sequence
         )
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # Only a `DurableWorkspace` asks, and it exists only inside a flow.
+        context = FlowRunContext.get()
+        assert context is not None
+        # A cached task keyed by the run's ID and the flow run, like the run start time, so a flow retry hands
+        # its `ensure` the token the first attempt drew, and another flow run with the same `run_id` draws its own.
+        # The counter assumes runs in one flow that reuse an ID reach `ensure` in the same order on retry.
+        key = f'pydantic_ai:workspace_create_token:{ctx.run_id}'
+        sequence = _next_flow_sequence(context, key)
+
+        @task
+        async def workspace_create_token(sequence_key: str, sequence: int) -> str:
+            return uuid4().hex
+
+        return await workspace_create_token.with_options(
+            name=f'{self.name}__workspace_create_token', **default_task_config
+        )(key, sequence)
 
     def get_durable_operation_backend(self) -> DurableOperationBackend[TaskConfig]:
         def tool_config(

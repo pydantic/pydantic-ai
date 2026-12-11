@@ -31,11 +31,13 @@ from pydantic_ai._instrumentation import (
 )
 
 from .. import _otel_messages
+from .._capability_parts import effective_authority
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
     BaseToolReturnPart,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -96,6 +98,7 @@ class InstrumentationSettings:
     include_binary_content: bool = True
     include_content: bool = True
     include_model_request_parameters: bool = True
+    include_message_history: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
 
@@ -107,6 +110,7 @@ class InstrumentationSettings:
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ):
@@ -124,7 +128,8 @@ class InstrumentationSettings:
                 its output function receives, and run and tool deferral metadata. The media type is
                 recorded either way. Binary content is found inside dictionaries, lists and
                 `ToolReturn`s, but not inside your own types: a `BinaryContent` held as a field of a
-                model or dataclass you define is still recorded in full.
+                model or dataclass you define is still recorded in full. The agent's
+                `DeferredToolRequests` output is recorded without its `validated_args`.
             include_content: Whether to include prompts, completions, and tool call arguments and responses
                 in the instrumentation events.
             include_model_request_parameters: Whether to emit the `model_request_parameters` span attribute on
@@ -134,6 +139,11 @@ class InstrumentationSettings:
                 omit it entirely, which is useful when large tool output schemas make the attribute big enough
                 to strain span export. The OpenTelemetry `gen_ai.tool.definitions` attribute (tool name,
                 description, and parameters) is always emitted regardless of this setting.
+            include_message_history: Whether each model request span's `gen_ai.input.messages` holds the whole
+                message history. Defaults to `True`. Set to `False` to record only the current request (the
+                messages sent since the previous response), so long conversations don't repeat their history on
+                every span. The agent run span's `pydantic_ai.all_messages` still holds the stored history, but if
+                history processors rewrite earlier messages, the history as sent is no longer recorded.
             version: Version of the data format. This is unrelated to the Pydantic AI package version.
                 Defaults to version 5. Versions 2, 3, and 4 are deprecated compatibility formats
                 and emit a `PydanticAIDeprecationWarning` when used.
@@ -172,6 +182,7 @@ class InstrumentationSettings:
         self.include_binary_content = include_binary_content
         self.include_content = include_content
         self.include_model_request_parameters = include_model_request_parameters
+        self.include_message_history = include_message_history
 
         if version not in (2, 3, 4, 5, 6):
             raise ValueError('Instrumentation version must be one of 2, 3, 4, 5, or 6.')
@@ -343,6 +354,9 @@ class InstrumentationSettings:
         withholds those names without rescanning every part on subsequent requests.
         """
         current_request_start = _current_request_start(input_messages)
+        if not self.include_message_history:
+            input_messages = input_messages[current_request_start:]
+            current_request_start = 0
         if message_json_cache is None:
             history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
             return safe_to_json(
@@ -460,6 +474,9 @@ class InstrumentationSettings:
             self.cost_histogram.record(float(cost), attributes)
         if time_to_first_chunk is not None:
             self.time_to_first_chunk_histogram.record(time_to_first_chunk, attributes)
+
+
+_DEFAULT_MESSAGES_TO_OTEL_MESSAGES = InstrumentationSettings.messages_to_otel_messages
 
 
 @dataclass(init=False)
@@ -585,14 +602,14 @@ def _otel_message_role(part: ModelRequestPart, version: int) -> _otel_messages.R
     OpenAI Responses, a tool-search exchange where schemas are withheld. `tool` is the one role that would actively
     mislead, being paired with `tool_call_response`.
     """
-    if isinstance(
-        part,
-        SystemPromptPart
-        | ToolAvailabilityDeltaPart
-        | CapabilityLoadDeltaPart
-        | InstructionDeltaPart
-        | ModelSettingsDeltaPart,
-    ) or (version >= 6 and isinstance(part, RetryFeedbackPart) and _retry_feedback_speaks_for_the_harness(part)):
+    if (
+        isinstance(
+            part,
+            SystemPromptPart | ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart | ModelSettingsDeltaPart,
+        )
+        or (version >= 6 and isinstance(part, RetryFeedbackPart) and _retry_feedback_speaks_for_the_harness(part))
+        or (isinstance(part, CapabilityPart | InstructionDeltaPart) and effective_authority(part) == 'operator')
+    ):
         return 'system'
     # TODO(v3): remove `RetryPromptPart`, still reachable here because `pydantic_ai.all_messages`
     # records the stored history rather than the prepared one.

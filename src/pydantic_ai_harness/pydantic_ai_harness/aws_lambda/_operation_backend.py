@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import fields
+from dataclasses import fields, replace
 from typing import Any, Literal
 
 from aws_durable_execution_sdk_python.concurrency.models import BatchResult
-from aws_durable_execution_sdk_python.config import ParallelConfig, StepConfig, StepSemantics
-from aws_durable_execution_sdk_python.retries import RetryDecision
+from aws_durable_execution_sdk_python.config import Duration, ParallelConfig, StepConfig, StepSemantics
+from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import SerDes, SerDesContext
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
@@ -14,11 +15,14 @@ from pydantic_ai.durable_exec import (
     DurableOperationId,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
+    is_non_retryable,
+    model_error_retry_after,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import ToolsetTool
 
-from ._bridge import ENGINE_NAME, current_bridge
+from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
+from ._bridge import ENGINE_NAME, current_bridge, current_step_attempt
 
 TOOL_CONFIG_KEY = 'aws_lambda'
 # Derived rather than listed so a new SDK `StepConfig` field is accepted, not rejected as unknown.
@@ -89,6 +93,10 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
     ) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=config)
 
+    def execution_attempt(self) -> int:
+        # The SDK's retry strategy also waits a model error's `retry_after`, so its attempt counts those runs too.
+        return current_step_attempt()
+
     async def execute(
         self,
         *,
@@ -98,12 +106,58 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
         cache_key: tuple[object, ...],
         config: StepConfig | None,
     ) -> object:
-        del operation_id, cache_key
+        del cache_key
 
         bridge = current_bridge()
         # Execution in a durable context guarantees a bridge.
         assert bridge is not None
+        config = _not_retrying_non_retryable(config)
+        if isinstance(operation_id, MODEL_OPERATION_IDS):
+            config = _waiting_retry_after(config)
         return await bridge.run_step(name, body, config)
+
+
+def _not_retrying_non_retryable(config: StepConfig | None) -> StepConfig:
+    """A step's config whose retry strategy fails an error a retry can't fix once, rather than retrying it.
+
+    The step's retry strategy, the SDK's default when none is set, retries any other error as before. The SDK's own
+    strategies retry every error, so without this a step that raised `UsageLimitExceeded`, say, would run again up
+    to the strategy's attempt limit and fail the same way each time.
+    """
+    step_config = config or StepConfig()
+    strategy = step_config.retry_strategy or RetryPresets.default()
+
+    def retry_strategy(error: Exception, attempts_made: int) -> RetryDecision:
+        if is_non_retryable(error):
+            return RetryDecision.no_retry()
+        return strategy(error, attempts_made)
+
+    return replace(step_config, retry_strategy=retry_strategy)
+
+
+def _waiting_retry_after(config: StepConfig | None) -> StepConfig:
+    """A model step's config whose retry strategy waits the `retry_after` a model error asked for.
+
+    The step's retry strategy, the SDK's default when none is set, still decides whether to retry. When it does and
+    the model error has a `retry_after`, the SDK suspends the execution for that long instead of the strategy's delay,
+    rounded up to whole seconds and at least one, as the SDK's own strategies wait. A strategy is a function with no
+    maximum to read, so the wait is capped at the strategy's own delay for the attempt or a minute, whichever is
+    longer.
+    """
+    step_config = config or StepConfig()
+    strategy = step_config.retry_strategy or RetryPresets.default()
+
+    def retry_strategy(error: Exception, attempts_made: int) -> RetryDecision:
+        decision = strategy(error, attempts_made)
+        if not decision.should_retry:
+            return decision
+        delay = model_error_retry_after(error, maximum=max(decision.delay_seconds, MINIMUM_RETRY_AFTER_CAP))
+        if delay is None:
+            return decision
+        # Like the SDK's own strategies, wait at least a second: a `Retry-After: 0` asks for no wait.
+        return RetryDecision.retry(Duration(seconds=max(1, math.ceil(delay))))
+
+    return replace(step_config, retry_strategy=retry_strategy)
 
 
 def _serdes(config: StepConfig | None) -> SerDes[Any] | None:

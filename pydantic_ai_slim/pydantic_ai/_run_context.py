@@ -8,10 +8,11 @@ from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import field
+from copy import copy
+from dataclasses import field, replace
 from datetime import datetime
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Generic, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeAlias, overload
 
 import anyio
 from opentelemetry.trace import NoOpTracer, Tracer
@@ -20,18 +21,26 @@ from typing_extensions import TypeVar, deprecated
 from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 
 from . import _utils, messages as _messages
+from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
+from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
 from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
     PendingMessage,
+    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
     QueueChangeMethod,
+    delivers_unit_events_live,
+    hand_built_capability_speech,
+    recorded_unit_side_effects,
     remove_pending,
     set_pending_priority,
+    stamp_capability_parts,
 )
+from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -47,6 +56,7 @@ if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
+    from .in_flight import InFlightRegistry
     from .models import AbstractModel
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
@@ -65,6 +75,23 @@ CustomEventT = TypeVar('CustomEventT', bound=_messages.CustomEvent)
 CapabilityEventT = TypeVar('CapabilityEventT', bound=_messages.CapabilityEvent)
 
 
+class OutputSubmitter(Protocol):
+    """Backs [`RunContext.submit_output`][pydantic_ai.tools.RunContext.submit_output] for one agent run."""
+
+    @property
+    def tools(self) -> dict[str, ToolDefinition]: ...
+
+    async def submit(self, ctx: RunContext[Any], tool_name: str, args: dict[str, Any]) -> None: ...
+
+    def record_prepared_tool_defs(self, tool_defs: list[ToolDefinition]) -> None:
+        """Record the output tools as this step's `prepare_output_tools` hooks left them."""
+        ...
+
+    def discard_submission(self, tool_call_id: str) -> None:
+        """Drop the output the tool call submitted, since a hook skipped its execution."""
+        ...
+
+
 class EventStreamBuffer(list[_messages.AgentStreamEvent]):
     """The run's event buffer, notifying waiting stream mergers as soon as an event lands.
 
@@ -76,12 +103,20 @@ class EventStreamBuffer(list[_messages.AgentStreamEvent]):
 
     def __init__(self, iterable: Sequence[_messages.AgentStreamEvent] = ()):
         super().__init__(iterable)
-        self.waiters: list[asyncio.Event] = []
+        self.waiters: list[asyncio.Event] = []  # noqa: TID251  (not converted to anyio yet)
 
     def append(self, event: _messages.AgentStreamEvent) -> None:
         super().append(event)
         for waiter in self.waiters:
             waiter.set()
+
+
+def dispatched_immediately(event: _messages.AgentStreamEvent) -> bool:
+    """Whether listeners receive `event` when it's emitted, before its emitter goes on, rather than at its stream position."""
+    return (
+        isinstance(event, _messages.CapabilityEvent | _messages.CompactionStartEvent)
+        and event.event_dispatch == 'immediate'
+    )
 
 
 class RealtimeEventBuffer(list[_messages.AgentStreamEvent]):
@@ -119,9 +154,14 @@ class RealtimeEventBuffer(list[_messages.AgentStreamEvent]):
 
 
 async def dispatch_event_immediate(ctx: RunContext[Any], event: _messages.AgentStreamEvent) -> None:
-    """Dispatch an immediately dispatched capability event and mark it for stream deduplication."""
-    if not isinstance(event, _messages.CapabilityEvent) or event.event_dispatch != 'immediate':
+    """Dispatch an immediately dispatched event and mark it for stream deduplication."""
+    if not dispatched_immediately(event):
         return
+    await dispatch_event_ahead(ctx, event)
+
+
+async def dispatch_event_ahead(ctx: RunContext[Any], event: _messages.AgentStreamEvent) -> None:
+    """Dispatch a buffered event to its listeners before the stream reaches it, and mark it for stream deduplication."""
     # Mark before awaiting listeners: awaiting yields the event loop, and a concurrent stream
     # consumer (e.g. the `run_stream_events` reader task) could drain the buffered event in that
     # window and dispatch it a second time if it weren't already marked. Each marker carries a
@@ -322,10 +362,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     Populated before each model request, after all model settings layers
     (model defaults, agent-level, capability, and run-level) have been merged.
-    Available throughout the model-request lifecycle. An outer `wrap_model_request` sees the
-    initially resolved value before calling its handler and the final `before_model_request`
-    value after the handler returns. Currently `None` in tool hooks, output validators,
-    and during agent construction.
+    Available throughout the model-request lifecycle. A `wrap_model_request` hook's `ctx` keeps the
+    initially resolved value, also after its handler returns; read `request_context.model_settings`
+    there for the settings the last attempt passed to the model. Currently `None` in tool hooks,
+    output validators, and during agent construction.
 
     During a realtime session this holds the merged
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
@@ -366,6 +406,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     where [`emit`][pydantic_ai.tools.RunContext.emit] raises.
     """
 
+    _in_flight: InFlightRegistry | None = field(default=None, repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's registry of in-flight work, exposed as [`in_flight`][pydantic_ai.tools.RunContext.in_flight].
+    Holds live tasks, so it is runtime-only: `None` in synthetic contexts that aren't backed by a running
+    agent, and not available across durable-execution serialization boundaries.
+    """
+
     _pending_immediate_dispatches: dict[int, list[anyio.Event]] = field(
         default_factory=dict[int, list[anyio.Event]], repr=False
     )
@@ -380,6 +428,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     )
     """Legacy `hooks.on.event` replacements, shared across the run."""
 
+    _compaction_requests: CompactionRequests | None = field(default=None, repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's pending [`request_compaction`][pydantic_ai.tools.RunContext.request_compaction], the same object
+    `GraphAgentState` holds. `None` in synthetic contexts not backed by a running agent; inside a durable unit, a
+    guard that makes `request_compaction` raise.
+    """
+
     _durable_operations: dict[tuple[str, str], _DurableOperationDispatch] | None = field(default=None, repr=False)
     """Per-run durable capability operation dispatchers, for internal use only.
 
@@ -391,6 +447,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _run_capabilities_by_id: dict[str, AbstractCapability[Any]] | None = field(default=None, repr=False)
     """Per-run capability instances used for durable recovery, for internal use only."""
 
+    _output_submitter: OutputSubmitter | None = field(default=None, repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Backs [`output_tools`][pydantic_ai.tools.RunContext.output_tools] and
+    [`submit_output`][pydantic_ai.tools.RunContext.submit_output]. `None` in synthetic contexts that
+    aren't backed by a running agent.
+    """
+
     _run_held_toolsets: dict[str, RunHeldToolset[Any]] | None = field(default=None, repr=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -400,6 +464,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     the durable unit runs in the same process as the durable container; engines that serialize the
     run context across the boundary (Temporal) leave it `None` and the units fall back to entering
     their own, which is what they have always done.
+    """
+
+    _appended_messages: AppendedMessages = field(default_factory=AppendedMessages, repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The record of the messages the run appended to [`messages`][pydantic_ai.tools.RunContext.messages], the same
+    object `GraphAgentState` holds, so framework code appending to the history from a hook records them with
+    `append_to_history`.
     """
 
     _mcp_tool_defs_cache: dict[str, dict[str, ToolDefinition]] = field(default_factory=lambda: {}, repr=False)
@@ -518,6 +590,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _answered_by: str | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
+    approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -538,6 +617,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     under the wrapper's names. Excluded from equality because it is listing bookkeeping, not run
     state.
     """
+
+    @property
+    def instrumentation(self) -> RunInstrumentation:
+        """What a capability adds to the run's trace: spans, decisions and attributes on the tool call's span.
+
+        For capabilities only, so every span carries the capability's `pydantic_ai.capability.id`; application code
+        should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
+        """
+        return RunInstrumentation(self)
 
     @property
     def model_id(self) -> str | None:
@@ -595,13 +683,26 @@ class RunContext(Generic[RunContextAgentDepsT]):
         durability capability or is run outside a durable container. A Prefect task inherits its flow's
         context, so it is `True` there.
         """
-        # Looked up through `sys.modules` like `realtime`: without the module, no durability capability exists.
-        durable_exec = sys.modules.get('pydantic_ai.durable_exec._base')
-        if durable_exec is None or self.agent is None:
-            return False
-        base: type[BaseDurabilityCapability[object]] = durable_exec.BaseDurabilityCapability
-        durability = base.from_agent(self.agent)
+        durability = self._durability
         return durability is not None and durability.in_durable_context
+
+    @property
+    def _in_durable_unit(self) -> bool:
+        """Whether this code runs inside a durable unit, like a step or task, whose result the engine records.
+
+        This includes units the user created, like a tool wrapped in its own DBOS step or Prefect task.
+        """
+        durability = self._durability
+        return durability.in_durable_unit if durability is not None else in_durable_unit()
+
+    @property
+    def _durability(self) -> BaseDurabilityCapability[object] | None:
+        return find_durability(self.agent.root_capability if self.agent is not None else None)
+
+    @property
+    def _run_durability(self) -> BaseDurabilityCapability[object] | None:
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
     def last_attempt(self) -> bool:
@@ -728,6 +829,18 @@ class RunContext(Generic[RunContextAgentDepsT]):
             self._anchored_evidence.loaded_capability_ids & self._deferred_capability_ids
         )
 
+    def _is_deferred_capability_dispatch_active(self, capability_id: str) -> bool:
+        """`capability_id in self._dispatch_active_capability_ids` for a configured deferred capability.
+
+        Answers without building the set, which hook dispatch would otherwise do once per capability. A
+        deferred id is never in the always-on part of that set, since ids are unique once duplicates are
+        combined, so it is in the set exactly when a load record or the anchored evidence names it.
+        """
+        return (
+            capability_id in self.loaded_capability_ids
+            or capability_id in self._anchored_evidence.loaded_capability_ids
+        )
+
     @property
     @deprecated(
         '`available_capability_ids` is deprecated, use `active_capability_ids` instead: for a '
@@ -752,6 +865,26 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `capabilities` registry this reads does not cross that boundary.
         """
         return {id for id, cap in self.capabilities.items() if cap.defer_loading is True}
+
+    @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call being run, or `{}` when the message history doesn't identify that call."""
+        try:
+            history = self.messages
+        except UserError:  # A durable unit's context may carry no history.
+            history = []
+        # The call is in the latest response with its ID, as an ID may repeat across responses. If that response
+        # repeats it too, the call can't be told apart.
+        calls = next(
+            (
+                matches
+                for message in reversed(history)
+                if isinstance(message, _messages.ModelResponse)
+                and (matches := [part for part in message.tool_calls if part.tool_call_id == self.tool_call_id])
+            ),
+            list[_messages.ToolCallPart](),
+        )
+        return calls[0].args_as_dict() if len(calls) == 1 else {}
 
     @property
     def available_tool_names(self) -> set[str]:
@@ -812,19 +945,18 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Demanding a separate reveal marker on top would strand a tool permanently: history
         # processing can drop the reveal while keeping the load, and from there the model has no way
         # back, because a capability-owned tool is not in the search corpus and reloading an
-        # already-active capability is refused.
+        # already-active capability is a no-op that reveals nothing.
         #
         # Both halves are load-bearing. The capability must still be *configured* deferred, not just
         # named by a load record in history: a capability that has since been reconfigured as
         # always-on never announced its tools as a bundle, so a stale record must not reveal them.
-        evidence = self._anchored_evidence
         if (
             capability_id is not None
             and capability_id in self._deferred_capability_ids
-            and capability_id in self.loaded_capability_ids | evidence.loaded_capability_ids
+            and self._is_deferred_capability_dispatch_active(capability_id)
         ):
-            return capability_id in self._dispatch_active_capability_ids
-        if tool_def.name not in self.discovered_tool_names | evidence.discovered_tool_names:
+            return True
+        if tool_def.name not in self.discovered_tool_names | self._anchored_evidence.discovered_tool_names:
             return False
         # A run holds to load, then reveal, then call. `discovered_tool_names` is raw history
         # evidence and only answers the middle step, so it can name a tool whose capability was
@@ -839,6 +971,82 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if self.tool_manager is None or self.tool_manager.tools is None:
             return {}
         return {name: tool.tool_def for name, tool in self.tool_manager.tools.items()}
+
+    @property
+    def output_tools(self) -> dict[str, ToolDefinition]:
+        """The outputs a tool can submit with [`submit_output`][pydantic_ai.tools.RunContext.submit_output], one per output type, keyed by name.
+
+        With tool output they're the agent's output tools, as this step's
+        [`prepare_output_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_output_tools] hooks left
+        them, or before the run's first step, as they're declared. With native or prompted output they're
+        the output tools tool output would have used, so they have the same names and parameter schemas
+        whatever the output mode. Plain text output has one that takes the text as `response`. Image output
+        and [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] can't be submitted.
+
+        Empty when this `RunContext` isn't backed by a running agent in this process, such as inside a
+        Temporal activity.
+        """
+        submitter = self._live_output_submitter
+        return {} if submitter is None else submitter.tools
+
+    async def submit_output(self, tool_name: str, args: dict[str, Any]) -> None:
+        """Submit the agent run's output, as if the model had called that output tool.
+
+        `args` goes through the same validation, output hooks, output functions and output validators as
+        output the model produces in the run's output mode.
+
+        From a tool, or a capability's `before_tool_execute`, `after_tool_execute` or `wrap_tool_execute`
+        hook for its call, the submission belongs to that tool call. When it's accepted, the tool still
+        returns as usual and its result is recorded in message history, and its call then counts as the
+        final output tool call of the model response it belongs to: the run ends after this step's tool
+        calls, the same way [`end_strategy`][pydantic_ai.agent.Agent.end_strategy] decides for an output
+        tool call at that position. If the tool fails or asks for a retry after submitting, the submission
+        is dropped. A rejected submission uses up one output retry, like a rejected output from the model,
+        and raises [`ToolRetryError`][pydantic_ai.exceptions.ToolRetryError] carrying the feedback. Let it
+        propagate, re-raising it if the tool catches exceptions broadly: the calling tool call is then
+        answered with that feedback, without counting against the tool's own retries. A tool that swallows
+        it returns as if it succeeded, so the model never sees the feedback.
+
+        From anywhere else in the run, such as another capability hook, the run ends with an accepted
+        submission at the next point it would otherwise continue: before the next model request is sent,
+        in which case that request isn't sent, or, from `after_model_request`, as an output tool call at
+        the start of the model response, so `end_strategy` decides what happens to its tool calls. A
+        rejected submission raises [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] carrying the feedback,
+        and doesn't use up an output retry, as there's no tool call to answer: catch it to try again, or
+        let it propagate to have the hook's own `ModelRetry` behavior apply, such as a model retry from a
+        model request hook. A run can then submit again, but only one submission outside a tool call can
+        be accepted.
+
+        Args:
+            tool_name: The name of one of [`output_tools`][pydantic_ai.tools.RunContext.output_tools].
+            args: The arguments, matching that definition's `parameters_json_schema`.
+
+        Raises:
+            UserError: If this isn't called during an agent run in the same process as the run itself (so not
+                inside a Temporal activity), if it's called from a durable step or task (such as a DBOS step or
+                Prefect task, including one the tool's own code runs), if it's called while output is being
+                validated or processed (from an output function, output validator or output hook), if the tool
+                call or, outside a tool call, the run already submitted an output, or if the run already has its
+                final result.
+            ToolRetryError: If a submission from a tool call was rejected, carrying the feedback for the model.
+                If the output retries have run out, the run then fails with
+                [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], unless another output
+                in the same response becomes the final result.
+            ModelRetry: If a submission from outside a tool call was rejected, carrying the feedback.
+        """
+        submitter = self._live_output_submitter
+        if submitter is None:
+            raise UserError(
+                '`submit_output` can only be called during an agent run, in the same process as the run itself.'
+            )
+        await submitter.submit(self, tool_name, args)
+
+    @property
+    def _live_output_submitter(self) -> OutputSubmitter | None:
+        # Read via `__dict__`, like `cancel`: `TemporalRunContext.__getattribute__` raises a
+        # serialize-it-yourself error for absent fields, but the submitter is a live view of the
+        # run's graph state that can never cross an activity boundary.
+        return self.__dict__.get('_output_submitter')
 
     def tool_name_for_kind(self, kind: _messages.ToolKindLike) -> str | None:
         """The name of the tool with this [`tool_kind`][pydantic_ai.tools.ToolDefinition.tool_kind] in the current run step, or `None` if there is none.
@@ -931,22 +1139,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 '`emit` is only available during an agent run (from tools, capability hooks, or '
                 '`AgentRun.emit`). This `RunContext` has no event stream to emit into.'
             )
-        capability_id: str | None = None
         capability = self._capability
-        if capability is not None:
-            capability_id = next(
-                (run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id
-            )
-        elif (
-            (tool_name := self._dispatched_tool_name or self.tool_name) is not None
-            and self.tool_manager is not None
-            and self.tool_manager.tools is not None
-        ):
-            if (tool := self.tool_manager.tools.get(tool_name)) is not None:
-                # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
-                # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
-                tool_capability_id = tool.tool_def.capability_id
-                capability_id = tool_capability_id if tool_capability_id in self.capabilities else None
+        capability_id = self._calling_capability_id()
 
         if isinstance(event, _messages.CapabilityEvent):
             if capability_id is None:
@@ -972,6 +1166,47 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Attribution is stamped on the event in place (never on a copy): listeners of an immediately dispatched
         # decision event mutate the dispatched object, and the emitter must be able to read those
         # decisions off its own reference as well as off the returned one.
+        # Inside a durable unit the event is recorded for replays, and still delivered live when the unit's body runs
+        # where its container waits, as outside durable execution.
+        if self._record_in_durable_unit(event, attributed=True) and not delivers_unit_events_live():
+            return event
+        await self._publish_event(event)
+        return event
+
+    def _record_in_durable_unit(
+        self, event: _messages.CustomEvent | _messages.CapabilityEvent, *, attributed: bool
+    ) -> bool:
+        """Record an event emitted through a durable unit's own context in the unit's result, returning whether it did.
+
+        The container publishes it when it gets the result, unless the body ran in the container's process and
+        already delivered it live, so it reaches the run's event stream once per recorded result, on the first run and
+        on every replay alike. Only the unit's own guarded context records: a
+        sub-agent run inside the unit emits into its own stream as before. An event dispatched immediately isn't
+        recorded: its listeners have to decide before `emit` returns, which a recording can't wait for.
+
+        `attributed` says whether `emit` already checked the event against its emitter and stamped its capability,
+        which a context rebuilt outside the run can't do; the container does it then.
+        """
+        effects = recorded_unit_side_effects()
+        if (
+            effects is None
+            or not isinstance(self.pending_messages, EnqueueGuard)
+            or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate')
+        ):
+            return False
+        if event.tool_call_id is None and self.tool_call_id is not None:
+            event.tool_call_id = self.tool_call_id
+            event.tool_name = self.tool_name
+        effects.emitted.append(event)
+        if not attributed:
+            effects.events_attributed = False
+        return True
+
+    async def _publish_event(self, event: _messages.AgentStreamEvent) -> None:
+        """Put an event in the run's event stream, awaiting its listeners first if it's dispatched immediately.
+
+        Private framework plumbing, shared by `emit` and the events core emits itself.
+        """
         self._emit_event(event)
         if (root_capability := self.root_capability) is not None:
             root_capability._prepare_event_dispatch(self, event)  # pyright: ignore[reportPrivateUsage]
@@ -980,12 +1215,41 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # An `await` inserted between the two would open a window for a concurrent stream
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
-        return event
+
+    def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+        """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
+
+        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory.
+        """
+        if type(self) is RunContext:
+            ctx = copy(self)
+            ctx._capability = capability
+            return ctx
+        # Subclasses can rely on reconstruction, e.g. TemporalRunContext's field availability guards.
+        return replace(self, _capability=capability)
+
+    def _calling_capability_id(self) -> str | None:
+        """The run id of the capability whose hook or tool is using this context, or `None` outside one."""
+        capability = self._capability
+        if capability is not None:
+            return next((run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id)
+        if (
+            (tool_name := self._dispatched_tool_name or self.tool_name) is not None
+            and self.tool_manager is not None
+            and self.tool_manager.tools is not None
+        ):
+            if (tool := self.tool_manager.tools.get(tool_name)) is not None:
+                # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
+                # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
+                tool_capability_id = tool.tool_def.capability_id
+                return tool_capability_id if tool_capability_id in self.capabilities else None
+        return None
 
     def enqueue(
         self,
         *content: EnqueueContent,
         priority: PendingMessagePriority = 'asap',
+        placement: PendingMessagePlacement = 'append',
     ) -> str | None:
         """Enqueue content to be injected into the conversation.
 
@@ -996,8 +1260,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
         a capability hook wrapping the call) goes into the
         [`ModelRequest`][pydantic_ai.messages.ModelRequest] that carries that call's
         [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart], right after it, when that request is the
-        next one sent. Anything else is added to the history as its own messages, and so is content
-        enqueued after it.
+        next one sent. Content placed `'before_prompt'` goes into the request being sent, right before its
+        [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]. Anything else is added to the history as its
+        own messages, and so is tool-call content enqueued after it.
+
+        Called from a capability's hook or tool, except an app-facing callback capability such as
+        [`Hooks`][pydantic_ai.capabilities.Hooks], whose functions are the application's, it stamps each
+        [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] that has no `capability_id` yet with the capability's
+        run id, and warns on a bare [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or user text that looks
+        like a framework frame, which a capability part should say instead. Nothing it enqueues gets more authority than
+        the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability] ceiling: a part whose source has
+        more is stored with the capability as its source, a `SystemPromptPart` below `'operator'` becomes an instruction
+        part lowered to the ceiling, user content, a `UserPromptPart` or retry feedback at `'none'` becomes data framed
+        as the capability's, and retry feedback at `'user'` becomes plain user text. Below `'operator'`, a request part
+        with no such treatment, such as a framework state record, a `CompactionPart` or a typed tool return, raises
+        `UserError`, as does a `SpeechPart` at `'none'`.
 
         Args:
             *content: One or more [`EnqueueContent`][pydantic_ai.run.EnqueueContent] items.
@@ -1012,9 +1289,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 assembled sequence must end in a request. Calling with no positional args is a no-op.
             priority: When to deliver:
                 `'asap'` (default) — at the earliest opportunity (next model request,
-                    or a redirect if the agent would otherwise end; at a deferred-tool pause the
-                    content is added to the history instead, unless every call in the paused step
-                    was deferred). From a `before_model_request`
+                    or a redirect if the agent would otherwise end; a run that pauses adds the
+                    content to the history instead, or leaves it queued; see
+                    [Injecting messages mid-run](../message-history.md#injecting-messages-mid-run)).
+                    From a `before_model_request`
                     hook, that's the request being prepared. In a realtime session, an active
                     assistant response is allowed to finish before the content is sent; otherwise it
                     is sent immediately.
@@ -1022,6 +1300,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     In a realtime session, this means after the next response completes. Either way
                     the model gets a turn on the delivered content, a `SystemPromptPart` included: it
                     marks provenance, not silence.
+            placement: Where the content lands when it's delivered into a model request:
+                `'append'` (default) — after what the history already holds, as described above.
+                `'before_prompt'` — inside the request being sent, right before its
+                    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], after anything placed there
+                    earlier. Use it for context the model should read before the user's question, such
+                    as a snapshot of stored memory recorded at the start of a run. The request hasn't been
+                    sent yet, so this doesn't change anything the provider has cached. When the request
+                    being sent holds no user prompt, such as one carrying tool results, or the content
+                    is delivered some other way (at the end of a run, when it pauses, or in a realtime
+                    session), it lands as `'append'` would put it. Takes only
+                    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds: instructions and
+                    system prompts keep `'append'`, since a model with sealed system blocks reads a
+                    request's own system prompts after the user's words, and so does plain user content,
+                    which ahead of the user's prompt would read as the user speaking.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the
@@ -1031,7 +1323,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Raises:
             UserError: If the run or realtime session has ended, or this `RunContext` isn't backed
                 by a running agent's queue (e.g. the synthetic context from
-                `Agent.system_prompt_parts`), since there'd be nowhere to deliver the message.
+                `Agent.system_prompt_parts`), since there'd be nowhere to deliver the message; or if
+                content placed `'before_prompt'` is anything but data capability parts.
         """
         if self.pending_messages is None:
             raise UserError(
@@ -1041,12 +1334,142 @@ class RunContext(Generic[RunContextAgentDepsT]):
         pending = PendingMessage.from_content(
             *content,
             priority=priority,
+            placement=placement,
             _tool_call=None if self.tool_call_id is None else (self.tool_call_id, self.run_step),
         )
         if pending is None:
             return None
-        self.pending_messages.append(pending)
+        if isinstance(self.pending_messages, EnqueueGuard):
+            # Inside a durable unit, where the run's state isn't all available: the guard records the message in
+            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
+            self.pending_messages.append(pending)
+            return pending.enqueue_id
+        # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
+        # enqueued for a tool call, such as from an `after_tool_execute` hook, queues in call order with what the
+        # call's durable unit carried, as `apply_unit_side_effects` queues that.
+        call_order = self._tool_call_order() if self.in_durable_context else None
+        self._queue_pending(pending, stacklevel=3, call_order=call_order)
         return pending.enqueue_id
+
+    def _tool_call_order(self) -> tuple[int, int] | None:
+        """The run step and the position in its model response of the tool call this context is for, or `None`.
+
+        `None` outside a tool call, or for one the history doesn't hold, such as a nested call `CodeMode` makes.
+        """
+        if (tool_call_id := self.tool_call_id) is None:
+            return None
+        for message in reversed(self.messages):
+            if isinstance(message, _messages.ModelResponse):
+                call_ids = [call.tool_call_id for call in message.tool_calls]
+                if tool_call_id in call_ids:
+                    return self.run_step, call_ids.index(tool_call_id)
+        return None
+
+    def _queue_pending(
+        self, pending: PendingMessage, *, stacklevel: int = 2, call_order: tuple[int, int] | None = None
+    ) -> None:
+        """Queue a built message as the caller of this context, held to its capability's authority.
+
+        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued. In a
+        durable run both pass the `call_order` of the tool call the content is for (see
+        `PendingMessageQueue.append_in_call_order`).
+        """
+        capability_id = self._calling_capability_id()
+        owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
+        # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
+        # is the application's, as `emit` treats their events.
+        if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
+            capability_id = None
+        elif owner is not None and capability_id is None:
+            # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still
+            # held to its authority, and named by its class.
+            capability_id = type(owner).__name__
+        # Read before stamping, which converts what a capability below operator authority built by hand.
+        hand_built = None if capability_id is None else hand_built_capability_speech(pending.messages)
+        if capability_id is not None:
+            ceiling: _messages.Authority = 'operator' if owner is None else owner._effective_authority  # pyright: ignore[reportPrivateUsage]
+            # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
+            # never reach the model with more authority than the capability has.
+            pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
+        queue = self.pending_messages
+        assert queue is not None
+        if call_order is not None and isinstance(queue, PendingMessageQueue):
+            queue.append_in_call_order(pending, call_order)
+        else:
+            queue.append(pending)
+        if hand_built is not None:
+            warnings.warn(
+                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
+                'says, so the framework renders it in the right voice and your code can find it again by type: '
+                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
+        """Ask for the message history to be compacted before the next attempt at a model request.
+
+        The next attempt runs the capabilities' [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
+        hooks for the model that will serve it, in capability order, and sends the history the first one
+        returns. Called from a `prepare_model_request` hook, that's the attempt being prepared; from
+        `process_history` or `before_model_request`, the step's first attempt; from a tool or
+        `after_model_request`, the next request's. A suspended response being resumed is never compacted, so
+        the request waits for the step after it.
+
+        The request stays pending until an attempt is sent with it: if the attempt it was made for fails
+        and another model serves the request, that attempt compacts again, for its own model. A
+        [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] listener that cancels the compaction
+        drops the request.
+
+        A call while a request is pending merges into it, so an automatic request, like one when the prompt cache
+        expired, doesn't lose a `/compact` command's focus. The merged request keeps the more important
+        [reason][pydantic_ai.messages.CompactionReason]: `'manual'`, then `'model_requested'`,
+        `'context_overflow'`, `'model_switch'`, `'threshold'` and `'cache_expiry'`, then a reason of your own, and
+        the earlier one on a tie. It keeps every focus: when both have a different one, the earlier first, separated
+        by a blank line.
+
+        With `capability`, only that capability compacts, like a trigger that comes with its own way of compacting
+        and shouldn't make a summarizer next to it compact sooner than it was configured to. A capability that
+        wraps it, like a plugin's guard, compacts for it; a capability that only a compaction capability like
+        `FallbackCompaction` holds isn't one of the run's, so scope the request to the one the agent was given.
+        With `fallback=True` as well, the other capabilities may compact once it declined. A request for one
+        capability merged into one for any capability can be served by any; two requests for different
+        capabilities merge into one for both, with a fallback when either had one.
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
+        Args:
+            reason: Why compaction is needed, passed on to the hooks and the compaction events.
+            focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, the same object the agent was given, or `None` for any
+                of them, in capability order. See
+                [`CompactionRequest.capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
+
+        Raises:
+            UserError: If this `RunContext` isn't backed by a running agent, or it's inside a durable unit
+                such as a Temporal activity, whose result is replayed without running it again, or if `fallback`
+                is set without `capability`.
+        """
+        # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
+        # wasn't given, and this one never crosses that boundary.
+        requests: CompactionRequests | None = self.__dict__.get('_compaction_requests')
+        if requests is None:
+            raise UserError(
+                '`request_compaction` is only available during an agent run (from tools or capability hooks) '
+                'in the same process as the run itself. This `RunContext` has no run to compact.'
+            )
+        requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.tools.RunContext.enqueue] before it's delivered.
@@ -1188,6 +1611,49 @@ class RunContext(Generic[RunContextAgentDepsT]):
             )
         cancellation.cancel()
 
+    @property
+    def in_flight(self) -> InFlightRegistry:
+        """The run's registry of [work that outlives the step that started it](../capabilities/custom.md#in-flight-work).
+
+        A tool or capability that starts work the model hears about later, like a tool running in the
+        background, tracks it here, so the run waits for it before it ends, or cancels it, and a UI can show
+        what is still running.
+
+        In a durable run (see [`in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context]), work
+        started from the durable container runs there alongside the run, and the durable units it calls are
+        recorded as the run's own are. A wait for an external event that the engine records, like a
+        [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume
+        token, applies each piece of work's `on_end` (see [`InFlightOnEnd`][pydantic_ai.in_flight.InFlightOnEnd]).
+
+        Raises:
+            UserError: If this `RunContext` isn't backed by a running agent in this process (e.g. the synthetic
+                context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
+                execution unit, where work it starts would be lost on replay, or the run is durable on an engine
+                that identifies each recorded unit by the order it starts in: DBOS, Hatchet, AWS Lambda, Absurd
+                and pgtask, until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
+        """
+        queue = self.pending_messages
+        if isinstance(queue, EnqueueGuard):
+            raise queue.in_flight_error()
+        if (durability := self._run_durability) is not None and durability.in_durable_context:
+            if durability.engine_spec._steps_identified_by_start_order:  # pyright: ignore[reportPrivateUsage]
+                engine, unit = durability.engine_name, durability.durable_unit_noun
+                raise UserError(
+                    f'`ctx.in_flight` is not supported in {engine} runs yet: {engine} identifies each recorded {unit} '
+                    f'by the order it starts in, so on recovery work running alongside the run could start its '
+                    f'{durability.durable_unit_plural} in a different order and read the recorded result of another '
+                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call '
+                    'itself instead.'
+                )
+        # Read via `__dict__`, like `_cancellation` in `cancel`: the registry never crosses a durable boundary.
+        registry: InFlightRegistry | None = self.__dict__.get('_in_flight')
+        if registry is None:
+            raise UserError(
+                '`ctx.in_flight` is only available during an agent run (from tools or capability hooks) in the same '
+                'process as the run itself. This `RunContext` has no run to track work for.'
+            )
+        return registry
+
     def remaining_time(self) -> float | None:
         """Return the seconds left until [`deadline`][pydantic_ai.tools.RunContext.deadline], or `None` if the run has none.
 
@@ -1246,6 +1712,56 @@ def without_tool_name_path(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT
     return with_tool_name_path(ctx, ()) if ctx._tool_name_path else ctx  # pyright: ignore[reportPrivateUsage]
 
 
+def find_durability(capability: AbstractCapability[Any] | None) -> BaseDurabilityCapability[object] | None:
+    """The durability capability in a capability tree, if any.
+
+    Looked up through `sys.modules` like `RunContext.realtime`: without the module, no durability capability exists.
+    """
+    durable_exec = sys.modules.get('pydantic_ai.durable_exec._base')
+    if durable_exec is None or capability is None:
+        return None
+    base: type[BaseDurabilityCapability[object]] = durable_exec.BaseDurabilityCapability
+    return base._find_in(capability)  # pyright: ignore[reportPrivateUsage]
+
+
+def check_realtime_durability(capabilities: Sequence[AbstractCapability[Any]]) -> None:
+    """Let a durability capability in these trees refuse a realtime session, or the signaling for one, in its container's code."""
+    for capability in capabilities:
+        if (durability := find_durability(capability)) is not None:
+            durability._check_realtime()  # pyright: ignore[reportPrivateUsage]
+
+
+_IN_DURABLE_UNIT: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.in_durable_unit', default=False)
+
+
+def in_durable_unit() -> bool:
+    """Whether the current task is running a durable unit's body, set by `CallableOperationBackend`.
+
+    In-process engines need it where their own container check stays true inside a unit (Prefect's
+    `FlowRunContext` is set inside a task), so a `DurableWorkspace` call or a capability's durable
+    operation called from a tool goes direct. Every engine also sets it around a model unit, so an
+    `OpenAIResponsesModel` uses HTTP unless it can borrow an explicit outer model or agent scope's
+    WebSocket on the same event loop.
+    """
+    return _IN_DURABLE_UNIT.get()
+
+
+@contextmanager
+def durable_unit_scope() -> Generator[None]:
+    """Mark the current task as running a durable unit's body.
+
+    `CallableOperationBackend` enters it around every unit. A `RegisteredOperationBackend` enters it
+    around its worker-side handler, so a nested durable operation called from inside the unit (a
+    `DurableWorkspace` call, a capability's durable operation called from a tool) runs directly
+    instead of scheduling a second unit.
+    """
+    token = _IN_DURABLE_UNIT.set(True)
+    try:
+        yield
+    finally:
+        _IN_DURABLE_UNIT.reset(token)
+
+
 _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
     'pydantic_ai.current_run_context',
     default=None,
@@ -1254,20 +1770,28 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 
 
 def get_current_run_context() -> RunContext[Any] | None:
-    """Get the current run context, if one is set.
+    """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
+
+    It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
+    validators, history processors and event stream handlers see it, and so does any task they start, which
+    inherits it. `wrap_run` gets `ctx` as an argument, and before it calls its handler there is no current run
+    context, so a durable operation it calls there without a `RunContext` runs inline. Where a step has a context of its
+    own (a model request, a tool call), that step's context is current for its duration. A run started inside
+    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
+    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
-        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` if not in an agent run.
+        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
 
 
 @contextmanager
-def set_current_run_context(run_context: RunContext[Any]) -> Generator[None]:
+def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[None]:
     """Context manager to set the current run context.
 
     Args:
-        run_context: The run context to set as current.
+        run_context: The run context to set as current, or `None` to run without one.
 
     Yields:
         None
@@ -1277,3 +1801,38 @@ def set_current_run_context(run_context: RunContext[Any]) -> Generator[None]:
         yield
     finally:
         _CURRENT_RUN_CONTEXT.reset(token)
+
+
+def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:
+    """Make `run_context` the current run context and return the one it replaced.
+
+    For a scope that can be closed in a different `Context` than it was entered in, where
+    `set_current_run_context`'s `reset` raises:
+    restore by swapping the returned context back in.
+    """
+    previous = _CURRENT_RUN_CONTEXT.get()
+    _CURRENT_RUN_CONTEXT.set(run_context)
+    return previous
+
+
+_CURRENT_REQUEST_ATTEMPT: ContextVar[int] = ContextVar('pydantic_ai.current_request_attempt', default=1)
+"""The [`attempt`][pydantic_ai.models.ModelRequestContext.attempt] at the request step a model is called for.
+
+A model's `request` and `request_stream` don't take the request context, so the agent graph sets this around
+calling it, for a model that needs the attempt, like a durable model that carries it into its durable unit.
+"""
+
+
+def get_current_request_attempt() -> int:
+    """The attempt at the request step the current model call is for, `1` outside an agent run's request."""
+    return _CURRENT_REQUEST_ATTEMPT.get()
+
+
+@contextmanager
+def set_current_request_attempt(attempt: int) -> Generator[None]:
+    """Make `attempt` the attempt at the request step that `get_current_request_attempt` returns."""
+    token = _CURRENT_REQUEST_ATTEMPT.set(attempt)
+    try:
+        yield
+    finally:
+        _CURRENT_REQUEST_ATTEMPT.reset(token)

@@ -35,6 +35,9 @@ Before implementing or reviewing a capability change:
 
 1. Read `src/pydantic_ai_harness/agent_docs/index.md`.
 2. Read the linked `src/pydantic_ai_harness/agent_docs/` guide for the task.
+   For changes to a conversation store or to what reads stored history (`conversation_store/`,
+   `conversation_search/`, `memory/` or `step_persistence/` under `pydantic_ai_harness/`), also
+   read core's `agent_docs/conversation-storage.md`.
 3. Read the public Pydantic AI docs for every integration point you touch:
    - capabilities: <https://pydantic.dev/docs/ai/capabilities/overview/>
    - hooks: <https://pydantic.dev/docs/ai/core-concepts/hooks/>
@@ -87,20 +90,41 @@ changed course, and what it cost.
 Emitting nothing is a valid answer when core's own spans already cover the work.
 It is an answer to state in the docs, not a step to skip.
 
-The house pattern (spans on `ctx.tracer`, attribute naming, content behind
-`trace_include_content`) is in `src/pydantic_ai_harness/agent_docs/capability-authoring.md`
-"Telemetry".
+The house pattern (`ctx.instrumentation.open_span`, `ctx.instrumentation.record_decision` and
+`ctx.instrumentation.annotate_tool_call`, what to record, content, naming) is in
+`src/pydantic_ai_harness/agent_docs/capability-authoring.md` "Telemetry".
 
 ## Framing tags
 
-A capability that writes a tag into prompt text, such as `<memory>`, `<judge_feedback>` or
-`<task_output>`, registers it once at module level with `pydantic_ai.framing.register_tag()` and
-renders it with `pydantic_ai.framing.wrap()`. Registering is what makes core's own data frames, such as a
+A capability that tells the model something mid-conversation, such as `<memory>`, `<judge_feedback>` or
+`<task_output>`, defines a `DataCapabilityPart` kind with a declared `tag`. The framework renders it and never
+escapes its body, so don't escape it yourself: text in it that looks like its tag or a framework frame gets a
+note naming its author. See <https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
+
+Only text that isn't a capability part, such as a transcript flattened for a second model, writes a tag into
+prompt text. It registers the tag once at module level with `pydantic_ai.framing.register_tag()` and renders
+it with `pydantic_ai.framing.wrap()`. Registering is what makes core's own data frames, such as a
 `<pyai:tool_result>`, neutralize the tag, so a tool result can't close the capability's frame. Use
 `neutralize_tags()` for untrusted text placed inside a frame some other way. Do not hand-roll an escaper:
 escaping only a frame's own closing tag leaves its opener and the `<system>` voice tag free to forge
 structure. Tag names are lowercase snake_case. See
 <https://pydantic.dev/docs/ai/capabilities/custom/#framing-data-in-prompt-text>.
+
+## Host access
+
+Reviewers enforce this: a capability that reads or writes files, runs commands, or starts processes does so
+through `ctx.workspace`, or through a backend or store the user passes to it explicitly. It never calls
+host I/O: `open()`, `Path.read_*`/`write_*`/`exists()`, `os` file calls or `subprocess` (pure path
+manipulation with `pathlib` is fine). The workspace capability alone sets where the agent
+works, its working directory and its limits, so every capability follows them, and adding a capability to an
+app that serves many users can't start touching the server's filesystem or open a path to running code on
+it. The exceptions are capabilities whose job is to provide the workspace, such as core's `LocalWorkspace`;
+a `working_dir=` option that adds one explicitly, as on `FileSystem`, `Shell` and `Coder`; and `CDPBrowser`,
+which may connect to, and launch, a browser on the local machine. No other capability gets an exception. Never
+make a local workspace the default when the run has none. New capabilities are reviewed against this rule;
+existing ones that don't comply yet are tracked in https://github.com/pydantic/pydantic-ai/issues/16938. See
+<https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability> and
+<https://pydantic.dev/docs/ai/capabilities/custom/#files-and-commands-go-through-the-workspace>.
 
 ## Coding standards
 
@@ -115,12 +139,14 @@ structure. Tag names are lowercase snake_case. See
 - prefer the most generic input types possible (reduce dependency chains)
 - don't add comments that restate what the code does
 - capabilities that add to or edit message history, instructions or tools follow core's
-  `agent_docs/message-history-and-caching.md`: history is append-only, content goes in the channel
+  `agent_docs/message-history-and-caching.md`: history is append-only (except a model-gated instruction
+  whose other side is nothing, which is `on_change='rewrite'`), content goes in the channel
   matching who wrote it, framework records are found by type or metadata, never by their text, and
-  any tag a capability wraps around content follows that guide's tag rules (`snake_case` names,
-  escaping every opening and closing spelling of every registered framing tag, through
-  `pydantic_ai.framing.wrap()`/`neutralize_tags()` with the tag registered (see "Framing tags"), never
-  a hand-rolled escaper, attributes, no preambles)
+  what a capability tells the model mid-conversation is a `CapabilityPart` kind (see "Framing tags"), with
+  `snake_case` tag names, attributes and no preambles; text that can't be one goes through
+  `pydantic_ai.framing.wrap()`/`neutralize_tags()` with the tag registered, never a hand-rolled escaper
+- every toolset a capability exposes has a stable `id`, the capability's own by default, as the "Durable
+  execution" rules in core's `agent_docs/capability-conformance.md` require and its `toolset_id` contract checks
 
 ## Writing style
 
@@ -172,10 +198,10 @@ only from an author with write access; any other author asks a maintainer to add
 ### Workspace and Python versions
 
 ```bash
-uv sync --locked --all-packages --all-extras --no-extra mcp-tasks --group lint
+uv sync --locked --all-packages --all-extras --group lint
 ```
 
-Harness and `pydantic-clai2` share the root `uv.lock`, `.venv`, and Pyright
+Harness and `pydantic-ai-pax` share the root `uv.lock`, `.venv`, and Pyright
 configuration. Every workspace package requires Python 3.11 or newer.
 
 ## File structure

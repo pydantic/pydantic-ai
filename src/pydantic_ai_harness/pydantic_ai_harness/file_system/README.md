@@ -39,13 +39,12 @@ and read-only glob patterns.
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import FileSystem
 
 Path('./workspace').mkdir(exist_ok=True)
 agent = Agent(
     'anthropic:claude-opus-5-5',
-    capabilities=[LocalWorkspace('./workspace'), FileSystem()],
+    capabilities=[FileSystem(working_dir='./workspace')],
 )
 
 result = agent.run_sync('Read config.toml and tell me the package name.')
@@ -58,6 +57,13 @@ print(result.output)
 [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/): your machine with `LocalWorkspace`, or
 a sandbox. A run without a workspace fails at its start.
 
+`FileSystem(working_dir='./workspace')` is shorthand for adding `LocalWorkspace('./workspace')`
+(`WindowsWorkspace` on Windows) next to `FileSystem()`. Use the workspace capability instead to set its
+`env`, `read_only` or `authority`, or to use a sandbox: a run that has another workspace as well fails at its
+start rather than picking one.
+
+[Why the workspace is a separate capability](https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 With a read-only workspace (`LocalWorkspace(..., read_only=True)`), only the
 read tools are offered. `list_files` and `grep` run `rg` inside the workspace;
 where it can't run commands, they walk its files instead, as `find_files` and
@@ -67,16 +73,16 @@ where it can't run commands, they walk its files instead, as `find_files` and
 
 | Tool | Purpose |
 |---|---|
-| `read_file` | Read a text file with line numbers and a content hash. An image (PNG, JPEG, GIF, WebP) or PDF up to 5 MB is returned as the file itself, so a model that takes files sees it; other binary files are described by size, media type and their first 64 bytes in hex. Supports `offset`/`limit` paging, at most `max_read_lines` lines per call; with `max_read_chars`, the whole result (header and hint included) fits the cap unless the cap is smaller than the header and hint themselves, the window ends on the last complete line that fits, and the continuation hint names the first line not shown. A file over 64 MiB is described by its size, not read. |
+| `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. A line longer than `max_line_chars` is cut ([Long lines and match counts](#long-lines-and-match-counts)). |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
 | `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
-| `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. |
+| `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. Starts with a count of matching lines and files. |
 | `find_files` | Glob search over file names (e.g. `*.py`, `**/*.json`). The pattern is relative to `path`; absolute patterns are rejected. |
 | `create_directory` | Create a directory and any missing parents. |
 | `file_info` | Metadata for a file or directory: size, type, whether a file is binary, a text file's line count and hash, and symlink target, where the workspace provides them. A file over 64 MiB reports its size only. |
 | `list_files` | Opt-in, ripgrep-backed: files under a directory, recursively, sorted by path, with an optional `glob`. |
-| `grep` | Opt-in, ripgrep-backed: content search with `glob`, `file_type`, `ignore_case`, `literal`, and `context` (0 to 20) options; a `path` may name a file or a directory. |
+| `grep` | Opt-in, ripgrep-backed: content search with `glob`, `file_type`, `ignore_case`, `literal`, and `context` (0 to 20) options; a `path` may name a file or a directory. Starts with a count of matching lines and files. |
 
 An explicitly unavailable run workspace fails at run start with its configured reason, rather than advice to attach a local workspace.
 
@@ -86,7 +92,7 @@ For remote workspaces, use the file tools (`grep`, `find_files`, `read_file`) ra
 
 Without `rg`, command-capable POSIX workspaces use one in-sandbox git/grep/find command for `grep`, `list_files`, and `search_files` (after an initial `rg` probe).
 
-Filesystem-only and read-only workspaces use slower, bounded file walks in Python, whose regex engine has no time limit, so they refuse a regex that repeats a repeating group, such as `(a+)+`: that shape can take exponential time. A bounded repeat of a bounded group, such as `([0-9]{1,3}[.]){3}`, is allowed. The check is a heuristic for that shape, not a time limit: other slow shapes, such as overlapping alternatives (`(a|aa)+`) or runs of quantifiers (`a*a*a*a*b`), still run.
+Filesystem-only and read-only workspaces use slower, bounded file walks in Python. They match the regex with a linear-time engine (pydantic-core's Rust regex), so no pattern, such as `(a+)+$` or `a*a*a*a*b`, can stall the run. That engine doesn't support some of Python's syntax, such as lookarounds (`(?=`, `(?<!`), backreferences (`\1`), `\Z`, atomic groups and possessive quantifiers, and limits how large a compiled pattern can be, so such a pattern is refused there with a message asking the model to rewrite it.
 
 The POSIX fallback honors nested `.gitignore` in repositories and search-root `.ignore` with git available; nested `.ignore` rules are not applied by the POSIX fallback, and rg-specific regex features require `rg`. Without git, the POSIX fallback cannot apply ignore files. With git, it also searches files git tracks even though `.gitignore` lists them, which `rg` skips. The first search that falls back in a workspace logs one debug message saying so.
 
@@ -121,6 +127,43 @@ walkers before it is shown. Ripgrep output over 8 MiB is cut, and the search
 is reported as truncated. `read_only=True` keeps only the tools in
 `READ_ONLY_TOOL_NAMES` from whatever `tools` selects.
 
+### Long lines and match counts
+
+A line longer than `max_line_chars` (2,000 characters by default) is cut, with an inline note giving
+its full length. `read_file` keeps the start of the line, and the note names the search the toolset
+offers for the rest:
+
+```text
+    12  <the first 2,000 characters>… [line 12 is 16,384 chars; first 2,000 shown; search_files with a pattern shows the text around each match]
+```
+
+`search_files` and `grep` keep a window of `max_line_chars` characters centred on the start of the
+line's first match, with `…` on each side that was cut, so a match deep inside a minified file is
+shown; a `grep` context line keeps its start. `rg` reports where the match is. Without it, or on a line
+that isn't valid UTF-8, the match is looked for again in the line's first 16,384 characters, or eight times `max_line_chars` if that is
+more; a match past that, or a window around it that doesn't match on its own, keeps the line's start
+instead. `rg` itself brings back at most the first 128 KiB of a line, and a note
+says when a match lies past that. Lines at or under the cap come back unchanged, and
+`max_line_chars=None` shows every line whole.
+
+`search_files` and `grep` results start with a count of the matching lines, not counting context
+lines, and of the files they are in:
+
+```text
+[3 matching lines in 2 files]
+src/app.py:1:import os
+src/app.py:5:    return os.name
+tests/test_app.py:2:import os
+```
+
+When a search stops early, at `max_search_results` lines or because its output or walk was cut, the
+counts are lower bounds, as in `[at least 1000 matching lines in at least 41 files, showing the first
+1000 lines]`. A search that finds nothing still returns `No matches found.`.
+
+These options bound each line and the number of lines. A whole tool result that is still too large
+is left to [`ToolOutputLimits`](../tool_output_limits/), which can spill it to the run's workspace and give the model a preview and the
+path to read or search the rest.
+
 ### Content hashes
 
 `content_hashes=False` drops the hash from `read_file` headers and from
@@ -137,6 +180,9 @@ higher, such as a parent holding sibling projects, to let the model reach
 beyond the project directory without spelling out absolute paths. `root_dir`
 must contain the working directory. To work in a subdirectory, set it on the
 workspace instead (`LocalWorkspace('./repo')`).
+
+The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
+many capabilities bring it, and starts a sandbox that isn't running to ask for it.
 
 [`PrefixTools`](https://pydantic.dev/docs/ai/capabilities/prefix-tools/) renames the tools so the model can tell two
 `FileSystem`s apart (`FileSystem().prefix_tools('wiki')` offers `wiki_read_file`), but it
@@ -185,8 +231,8 @@ def paths_read(messages: list[ModelMessage]) -> list[str]:
 `read_file` also has a typed return part, `ReadFileReturnPart`, for a return
 whose outcome is `'success'`, which includes a `Path not found: <path>` result and the
 description `read_file` returns for a file over 64 MiB, so neither means the file's content was read.
-Its `content` is the text with its header, or `[header, BinaryContent]` for an
-image or PDF. The kind declares no content shape, since `ToolKind` takes a class
+Its `content` is the text with its header, or `[header, BinaryContent]` for a
+file `read_file` returns as itself. The kind declares no content shape, since `ToolKind` takes a class
 and not a union, so `typed_content` is untyped. The other tools return text
 written for the model rather than a format to parse, so their returns stay plain
 `ToolReturnPart`s that carry the kind as `tool_kind`; the [events](#events)
@@ -201,8 +247,8 @@ so it is left out of every run step that has `read_file`. The instructions name 
 they stay the same either way; the spill marker and `Memory`'s per-call notices name `read_file` as it
 is called in the run:
 
-- `ToolOutputLimits`' `read_tool_result`, with the default `WorkspaceOverflowStore()`. Reads of its spill
-  files through `read_file` are not reduced again.
+- `ToolOutputLimits`' `read_tool_result` and `grep_tool_result`, with the default
+  `WorkspaceOverflowStore()`. Reads of its spill files through `read_file` are not reduced again.
 - `Memory`'s `read_memory`, with a `FileMemoryStore` that has no `workspace=` of its own and a relative
   `directory` inside the working directory.
 - `RepoContext`'s inventory tool, when its asset roots are inside the working directory.
@@ -216,7 +262,11 @@ and `read_file` refuses the files. To keep the dedicated reader, give `ToolOutpu
 own, and for `RepoContext` keep the asset roots readable or use an asset root outside the working
 directory.
 
-## Events
+## Telemetry
+
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+
+### Events
 
 `FileSystem` emits typed capability events in the `file_system` namespace so a
 host can show what the agent did to the workspace, or veto a change before it
@@ -262,15 +312,11 @@ lands, without parsing tool arguments:
 
 `FileEditedEvent` subclasses `FileWrittenEvent`, so a listener for writes
 receives edits too and can read the `diff` when it has one. A serialized edit
-has the kind `file_system.file_edited`. Diffs are cut at
-`MAX_EVENT_DIFF_CHARS` (8192) with a `truncated` flag, so a persisted or
-forwarded event stream cannot be flooded by one large write, and a change
-whose text is longer than `MAX_DIFF_SOURCE_CHARS` (32768) on either side is
-not diffed at all: the `diff` is the two file headers and `truncated` is set.
-The same fallback applies when `(old.count("\n") + 1) * (new.count("\n") + 1)`
-exceeds 65536, bounding line-matching work before calling the differ.
-A final line without a newline is marked the way `git diff` marks it, so a
-change to the final newline alone is visible. A `FilesSearchedEvent` counts
+has the kind `file_system.file_edited`. Long diffs are cut, with a `truncated`
+flag, so one large write can't flood a persisted or forwarded event stream; a
+very large change is not diffed at all, and its `diff` holds only the two file
+headers. A final line without a newline is marked the way `git diff` marks it,
+so a change to the final newline alone is visible. A `FilesSearchedEvent` counts
 the matches the model received; `truncated` says the search stopped at
 `max_search_results` or `max_find_results`. `search` is the deprecated name of
 `search_kind`: it still reads, with a warning, and a payload saved under it
@@ -309,18 +355,14 @@ Other capabilities subscribe with `@on_event` on a method, the way
 by importing them from `pydantic_ai_harness.file_system`, which lets subscribers
 react without depending on tool names or raw model arguments.
 
-`FileSystem` emits no OpenTelemetry spans of its own: the core tool-call span
-already records each operation and its result, and the events above carry the
-diff a trace would not.
-
-Tool errors the model can correct -- a missing file, a denied path, a stale
-edit, a directory that collides with an existing file, an invalid glob pattern,
-a path name rejected by Windows, a path name the filesystem cannot encode, an
-over-long path name, a symlink loop, a FIFO or other special file -- are surfaced as
+Tool errors the model can correct are returned as
 [`ModelRetry`](https://ai.pydantic.dev/agents/#reflection-and-self-correction),
-so the agent gets the error message back and can adjust rather than aborting
-the run. Failures the model can do nothing about, such as a full disk or a
-workspace that is gone, still abort.
+so the agent gets the error message back and can adjust rather than aborting the
+run. These include a missing file, a denied path, a stale edit, a directory that
+collides with an existing file, an invalid glob pattern, a path name rejected by
+Windows or that the filesystem cannot encode, an over-long path name, a symlink
+loop, and a FIFO or other special file. Failures the model can do nothing about,
+such as a full disk or a workspace that is gone, still abort.
 
 When an OS error supplies a filename, `FileSystem` reports it relative to
 `root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
@@ -357,16 +399,22 @@ applies the same rule to absolute symlink targets.
 - **Bounded walks.** `search_files` and `find_files` stop after 10,000
   directories or 100,000 entries and end their result with a
   `[... walk cut short ...]` line.
-- **Binary detection.** `read_file` does not decode binary bytes into the model
-  context. It returns an image (PNG, JPEG, GIF, WebP) or PDF as `BinaryContent`,
-  recognized by its leading bytes rather than its extension, which Pydantic AI
-  sends [inside the tool result or on the user channel](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-return-file-provenance)
-  depending on the model. If the model can't take that kind of file (an image on
-  a model without vision, or a PDF on Groq), Pydantic AI raises when it builds
-  the next request, which ends the run
-  ([input support by model](https://pydantic.dev/docs/ai/core-concepts/input/)).
-  A file over 5 MB, the strictest mainstream per-image limit, is described
-  instead, as is any other binary file.
+- **Binary files.** `read_file` does not decode binary bytes into the model
+  context. It recognizes an image (PNG, JPEG, GIF, WebP), PDF, or video (MP4,
+  QuickTime, WebM, FLV, MPEG, WMV, 3GP) by its leading bytes rather than its
+  extension. With `max_image_side` set (`Coder` sets 1024), a larger image is
+  first downscaled to fit, which needs Pillow (the `coder` extra installs it);
+  the hash is still that of the file. A file of those kinds up to
+  `max_media_bytes` (5 MB by default, the strictest mainstream per-image limit)
+  is then returned as `BinaryContent`, and one still over it is described
+  instead; raise it for a model that takes larger files, such as long videos. If
+  the model can't take that kind of file, it gets a note naming the file
+  instead, or a description from
+  [`FileUnderstanding`](https://pydantic.dev/docs/ai/capabilities/file-understanding/)
+  when that is on the agent. Office documents, audio, and Matroska video are
+  described rather than sent, since some models reject those formats. Other
+  binary files are described by size, media type, and their first 64 bytes in
+  hex.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
   rather than overwriting newer content.
@@ -435,12 +483,12 @@ The three rules apply at two different granularities:
 - **Direct access** (`read_file`, `write_file`, `edit_file`, `file_info`,
   `create_directory`) gates the operation's target path. You must name a path
   that the patterns permit.
-- **Walkers** (`list_directory`, `search_files`, `find_files`, `list_files`, `grep`) gate their root
-  by denied patterns, but **not** by `allowed_patterns` -- a directory root
-  like `.` never matches a file pattern such as `src/*.py`, so requiring it to
-  would make every listing fail. Instead, the root is walked and each
-  **entry** is filtered with read-level access against `allowed_patterns` and
-  `denied_patterns`. A directory listing cannot surface a path the agent
+- **Walkers** (`list_directory`, `search_files`, `find_files`, `list_files`,
+  `grep`) gate their root by denied patterns, but **not** by `allowed_patterns`:
+  a directory root like `.` never matches a file pattern such as `src/*.py`, so
+  requiring it to would make every listing fail. Instead, the root is walked and
+  each **entry** is filtered with read-level access against `allowed_patterns`
+  and `denied_patterns`. A directory listing never shows a path the agent
   couldn't otherwise read.
 
 So with `allowed_patterns=['*.py']`, `list_directory('.')` succeeds and shows
@@ -460,12 +508,15 @@ reject them.
 from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 
 FileSystem(
-    root_dir=None,                 # str | Path -- containment boundary (None = the working directory; '/' = no checks)
+    root_dir=None,                 # str | Path: containment boundary (None = the working directory; '/' = no checks)
     allowed_patterns=[],           # allowlist globs (empty = allow all)
     denied_patterns=[],            # denylist globs
     read_only_patterns=[...],      # read-only globs (defaults to secrets/.git)
     max_read_lines=2000,           # most lines one read_file returns, and its default limit
     max_read_chars=50_000,         # cap on a whole read_file result, ending on a complete line
+    max_line_chars=2000,           # longest line read_file, search_files and grep show whole (None = no cap)
+    max_image_side=None,           # downscale images read_file returns to this longest side (needs Pillow; Coder sets 1024)
+    max_media_bytes=5_000_000,     # largest image, PDF or video read_file returns as the file itself
     max_list_results=1000,         # cap for list_directory
     max_search_results=1000,       # cap for search_files and grep
     max_find_results=1000,         # cap for find_files and list_files
@@ -506,7 +557,9 @@ or a workspace capability in Python).
 
 ## Durable execution
 
-`FileSystem` works under Temporal, DBOS, and Prefect; the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).
+`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](https://pydantic.dev/docs/ai/harness/azure-durable-task/), and [Render Workflows](https://pydantic.dev/docs/ai/harness/render-workflows/); the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).
+
+On Azure Durable Task and Render, `write_file`, `edit_file` and `create_directory` run in the orchestrator or parent task, so file-change requests and write events reach listeners live. On Azure, events from the other tools are dropped, and listeners run in orchestrator code: they re-run on every replay, so keep them deterministic and idempotent, and they can't do I/O, so interactive approval of file changes through a UI or external service isn't supported on Azure yet. On Render, listeners run in the parent task, and events from the other tools are carried back to the run.
 
 ## Further reading
 

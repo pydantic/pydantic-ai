@@ -36,8 +36,9 @@ def _is_deprecation_shim(package: Path) -> bool:
 # Packages that are supporting infrastructure rather than capabilities, kept out of the README
 # capability tables per review. `media` exports the content-addressed stores Step Persistence
 # uses; its docs page and README are framed as Step Persistence supporting infrastructure, not
-# as a capability (https://github.com/pydantic/pydantic-ai-harness/issues/625).
-_NOT_A_CAPABILITY = frozenset({'media'})
+# as a capability (https://github.com/pydantic/pydantic-ai-harness/issues/625). `conversation_store` exports
+# backends of core's `ConversationStore`, documented the same way.
+_NOT_A_CAPABILITY = frozenset({'conversation_store', 'media'})
 
 
 def _capability_packages() -> list[Path]:
@@ -97,14 +98,15 @@ def test_capability_linked_from_top_readme(package: Path) -> None:
 # ACP is the one page that stays experimental.
 
 _DOCS_DIR = _ROOT / '../../docs/harness'
-# `media.md` documents Step Persistence's storage plumbing (see `_NOT_A_CAPABILITY` above),
+# `media.md` and `conversation-store.md` document storage plumbing (see `_NOT_A_CAPABILITY` above),
 # `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `integrations.md` is the overview of the
 # integration capabilities, so the capability-page checks do not apply
 # to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
 _NON_CAPABILITY_PAGES = {
     'AGENTS.md',
     'CLAUDE.md',
-    'clai2.md',
+    'conversation-store.md',
+    'pax.md',
     'examples.md',
     'gh-aw.md',
     'index.md',
@@ -121,6 +123,7 @@ _EXPERIMENTAL_MARKERS = ('HarnessExperimentalWarning', 'removed in any release',
 _LEAD_HOOK_NAMES = ('before_model_request', 'after_model_request', 'before_tool_execute', 'after_tool_execute')
 # ClassName-style headings are a smell, except where the class name IS the name.
 _ALLOWED_CLASSNAME_HEADINGS = {
+    'AgentCore',
     'BoxLite',
     'FileSystem',
     'GitHub',
@@ -145,8 +148,10 @@ _CAPABILITY_DOC_PAGES = _capability_doc_pages()
 # checks page-specific: a page that links the wrong module, or carries a generic
 # or empty heading, fails instead of passing on a substring match.
 _CAPABILITY_PAGE_META = {
+    'adaptive-reasoning.md': ('adaptive_reasoning', 'Adaptive Reasoning'),
     'advisor.md': ('advisor', 'Advisor'),
     'ask-user.md': ('ask_user', 'Ask User'),
+    'deny-unanswered.md': ('deny_unanswered', 'Deny Unanswered'),
     'aws-lambda.md': ('aws_lambda', 'AWS Lambda Durability'),
     'absurd.md': ('absurd', 'Absurd Durability'),
     'pgtask.md': ('pgtask', 'pgtask Durability'),
@@ -159,6 +164,7 @@ _CAPABILITY_PAGE_META = {
     'filesystem.md': ('file_system', 'FileSystem'),
     'shell.md': ('shell', 'Shell'),
     'agent-control.md': ('logfire', 'Agent Control'),
+    'announce-working-directory.md': ('announce_working_directory', 'Announce Working Directory'),
     'smart-search.md': ('smart_search', 'Smart Search'),
     'managed-prompt.md': ('logfire', 'Managed Prompt'),
     'memory.md': ('memory', 'Memory'),
@@ -170,42 +176,61 @@ _CAPABILITY_PAGE_META = {
     'kubernetes-sandbox.md': ('kubernetes_sandbox', 'Kubernetes Sandbox'),
     'render-sandbox.md': ('render_sandbox', 'Render Sandbox'),
     'sprites-sandbox.md': ('sprites_sandbox', 'Sprites Sandbox'),
+    'model-router.md': ('model_router', 'Model Router'),
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
     'boxd-sandbox.md': ('boxd_sandbox', 'boxd Sandbox'),
+    'bedrock-agentcore-sandbox.md': ('bedrock_agentcore_sandbox', 'Bedrock AgentCore Sandbox'),
     'smol-sandbox.md': ('smol_sandbox', 'Smol Sandbox'),
     'boxlite-sandbox.md': ('boxlite_sandbox', 'BoxLite Sandbox'),
     'ssh-workspace.md': ('ssh_workspace', 'SSH Workspace'),
     'bubblewrap-sandbox.md': ('bubblewrap_sandbox', 'Bubblewrapped Workspace'),
     'repo-context.md': ('repo_context', 'Repo Context'),
+    'report-stale-files.md': ('report_stale_files', 'Report Stale Files'),
     'repair-tool-arguments.md': ('repair_tool_arguments', 'Repair Tool Arguments'),
+    'convert-files.md': ('convert_files', 'Convert Files'),
     'render-workflows.md': ('render', 'Render Workflows'),
     'researcher.md': ('researcher', 'Researcher'),
     'pydantic-ai-docs.md': ('pydantic_ai_docs', 'Pydantic AI Docs'),
     'exa-search.md': ('exa', 'Exa Search'),
     'playwright.md': ('playwright', 'Playwright Browser'),
+    'computer-use.md': ('computer_use', 'Computer Use'),
     'youdotcom.md': ('youdotcom', 'You.com'),
     'keenable-search.md': ('keenable', 'Keenable Search'),
+    'firecrawl-search.md': ('firecrawl', 'Firecrawl Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
+    'cdp-browser.md': ('cdp_browser', 'CDP Browser'),
     'compaction.md': ('compaction', 'Compaction'),
     'tool-output-limits.md': ('tool_output_limits', 'Tool Output Limits'),
+    'tool-bridge.md': ('tool_bridge', 'Tool Bridge'),
     'tool-call-judge.md': ('tool_call_judge', 'Tool Call Judge'),
     'approval-reviewer.md': ('approval_reviewer', 'Approval Reviewer'),
     'permissions.md': ('permissions', 'Permissions'),
     'warn-on-cache-busts.md': ('warn_on_cache_busts', 'Warn On Cache Busts'),
+    'label-cross-model-history.md': ('label_cross_model_history', 'Label Cross Model History'),
     'step-persistence.md': ('step_persistence', 'Step Persistence'),
     'conversation-search.md': ('conversation_search', 'Conversation Search'),
+    'work-log.md': ('work_log', 'Work Log'),
+    'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
     'subagents.md': ('sub_agents', 'Subagents'),
     'peers.md': ('peers', 'Peers'),
+    'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
     'planning.md': ('planning', 'Planning'),
+    'plan-mode.md': ('plan_mode', 'Plan Mode'),
     'system-reminders.md': ('system_reminders', 'System Reminders'),
     'detect-loops.md': ('detect_loops', 'Detect Loops'),
     'tool-budgets.md': ('tool_budgets', 'Tool Budgets'),
+    'report-remaining-budget.md': ('report_remaining_budget', 'Report Remaining Budget'),
+    'report-tool-errors.md': ('report_tool_errors', 'Report Tool Errors'),
     'trajectory-judge.md': ('trajectory_judge', 'Trajectory Judge'),
     'refine-output.md': ('refine_output', 'Refine Output'),
+    'require-verification.md': ('require_verification', 'Require Verification'),
+    'wrap-up-at-limits.md': ('wrap_up_at_limits', 'Wrap Up At Limits'),
     'capability-creation.md': ('capability_creation', 'Runtime Capability Creation'),
+    'dynamic-output.md': ('dynamic_output', 'Dynamic Output'),
     'guardrails.md': ('guardrails', 'Input, Output & Tool Guardrails'),
+    'goal.md': ('goal', 'Goal'),
     'github.md': ('github', 'GitHub'),
     'google-workspace.md': ('google_workspace', 'Google Workspace'),
     'prompt-injection-defender.md': ('prompt_injection_defender', 'Prompt Injection Defender'),
@@ -417,6 +442,85 @@ def test_capability_readme_links_source(package: Path) -> None:
     )
 
 
+# --- Telemetry sections ------------------------------------------------------
+#
+# Every capability README and its `docs/harness/` page has a `## Telemetry` section that lists what the capability
+# adds to a trace (spans, span attributes, decisions, `execute_tool` attributes), the events and callbacks it offers,
+# and any extra model or network calls, or says that it adds nothing and why (#9366).
+
+_TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
+
+# Capabilities whose README or docs page has no `## Telemetry` section yet. Each one's telemetry docs change in an open
+# PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
+# as soon as either document gains the section, so both surfaces are documented in the same change.
+_TELEMETRY_PENDING = {
+    'ask_user': '#13153',
+    'background_tools': '#13152',
+    'code_mode': '#13154',
+    'compaction': '#13585',
+    'approval_reviewer': '#13585',
+    'dynamic_workflow': '#13154',
+    'guardrails': '#14249',
+    'playwright': '#13585',
+    'spend_limits': '#14250',
+    'sub_agents': '#13153',
+    'tool_call_judge': '#13585',
+    'tool_output_limits': '#13151',
+    # #15569 (internal-agent instrumentation) rewrites these capabilities' telemetry docs.
+    'advisor': '#15569',
+    'model_router': '#15569',
+    'system_reminders': '#15569',
+    'trajectory_judge': '#15569',
+}
+
+_PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
+
+
+def _telemetry_documents(package: Path) -> dict[str, Path]:
+    """The README and docs page of `package`, keyed by their path relative to the repository."""
+    readme = package / 'README.md'
+    documents = {str(readme.relative_to(_ROOT)): readme}
+    page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
+    # The durability engines that re-export core's integrations (`dbos`, `prefect`, `temporal`) have no docs page here.
+    if page_name is not None:
+        documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
+    return documents
+
+
+def _missing_telemetry(package: Path) -> list[str]:
+    """The README and docs page of `package` that lack a `## Telemetry` heading."""
+    return [
+        name
+        for name, path in _telemetry_documents(package).items()
+        if not _TELEMETRY_HEADING.search(path.read_text(encoding='utf-8'))
+    ]
+
+
+@pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
+def test_capability_documents_its_telemetry(package: Path) -> None:
+    if package.name in _TELEMETRY_PENDING:
+        pytest.skip(f'telemetry docs change in an open PR: {_TELEMETRY_PENDING[package.name]}')
+    missing = _missing_telemetry(package)
+    assert not missing, (
+        f'{", ".join(missing)} must have a `## Telemetry` section listing the spans, span attributes, decisions, '
+        '`execute_tool` attributes, events, callbacks and extra model or network calls the capability adds, or saying '
+        'that it adds nothing and why. See "Telemetry" in src/pydantic_ai_harness/agent_docs/review-checklist.md.'
+    )
+
+
+@pytest.mark.parametrize('name', sorted(_TELEMETRY_PENDING))
+def test_telemetry_allowlist_entries_are_still_missing(name: str) -> None:
+    package = next((p for p in _CAPABILITY_PACKAGES if p.name == name), None)
+    assert package is not None, f'`{name}` is not a capability package: remove it from `_TELEMETRY_PENDING`.'
+    # Both documents stay pending together: one that gains the section while the other doesn't fails here, so the entry
+    # can't keep skipping a surface that is still undocumented.
+    documented = sorted(set(_telemetry_documents(package)) - set(_missing_telemetry(package)))
+    assert not documented, (
+        f'{", ".join(documented)} now documents its telemetry: add the `## Telemetry` section to the README and the '
+        f'docs page alike, then remove `{name}` from `_TELEMETRY_PENDING` ({_TELEMETRY_PENDING[name]}).'
+    )
+
+
 @pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
 def test_capability_readme_names_models_not_aliases(package: Path) -> None:
     """GitHub and PyPI render READMEs as-is, so the docs site's `{{ provider:size }}` model aliases stay literal there."""
@@ -522,14 +626,19 @@ _PROBLEM_TO_SKILL_ROUTE = (
     ('spend ceiling', 'spend limits'),
     ('without making progress', 'loop detection'),
     ('malformed JSON', 'repair malformed tool arguments'),
+    ('the whole run ends', 'report tool exceptions to the model'),
 )
+
+
+def _section(surface: str, heading: str) -> str:
+    """The text of the section under `heading` on one surface, up to the next `##` heading."""
+    text = (_ROOT / surface).read_text(encoding='utf-8')
+    return text.split(f'\n{heading}\n', 1)[1].split('\n## ', 1)[0]
 
 
 def _section_table_rows(surface: str, heading: str) -> list[str]:
     """The table rows, header included, of the section under `heading` on one surface."""
-    text = (_ROOT / surface).read_text(encoding='utf-8')
-    section = text.split(f'\n{heading}\n', 1)[1].split('\n## ', 1)[0]
-    return [line for line in section.splitlines() if line.startswith('| ')]
+    return [line for line in _section(surface, heading).splitlines() if line.startswith('| ')]
 
 
 def _without_link_targets(rows: list[str]) -> list[str]:
@@ -558,20 +667,34 @@ def test_problem_to_capability_rows_match_across_surfaces() -> None:
     assert readme == docs
 
 
-_PACKAGES_HEADING = '## Pydantic AI, the Harness, and CLAI'
-_PACKAGES_SURFACES = ('../../docs/harness/index.md', 'README.md', '../pydantic_clai2/README.md')
+_PACKAGES_HEADING = '## Pydantic AI, the harness SDK, `Coder`, and Pax'
+_PACKAGES_SURFACES = ('../../docs/harness/index.md', 'README.md', '../pydantic_ai_pax/README.md')
 
 
 @pytest.mark.parametrize('surface', _PACKAGES_SURFACES[1:])
 def test_package_comparison_matches_across_surfaces(surface: str) -> None:
-    """The Harness docs index and the Harness and CLAI READMEs compare the three packages the same way."""
+    """The Harness docs index and the Harness and Pax READMEs draw the same four-way distinction."""
     canonical = _without_link_targets(_section_table_rows(_PACKAGES_SURFACES[0], _PACKAGES_HEADING))
     assert [row.split(' | ', 1)[0] for row in canonical[1:]] == [
         '| [Pydantic AI] (`pydantic-ai`)',
         '| [Pydantic AI Harness] (`pydantic-ai-harness`)',
-        '| [CLAI] (`pydantic-clai2`)',
+        '| [`Coder`]',
+        '| [Pax] (`pydantic-ai-pax`)',
     ]
     assert _without_link_targets(_section_table_rows(surface, _PACKAGES_HEADING)) == canonical
+
+
+_VERSION_POLICY_HEADING = '## Version policy'
+
+
+def test_version_policy_matches_across_surfaces() -> None:
+    """The README and the docs index state the same version policy, including what stays stable after 1.0."""
+    docs, readme = (
+        _without_link_targets(_section(surface, _VERSION_POLICY_HEADING).splitlines())
+        for surface in ('../../docs/harness/index.md', 'README.md')
+    )
+    assert readme == docs
+    assert '### After 1.0' in docs
 
 
 def test_packaged_skill_routes_problem_index_needs() -> None:

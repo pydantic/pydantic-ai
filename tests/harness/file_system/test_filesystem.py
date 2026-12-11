@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import os
 import posixpath
 import re
 import socket
 import stat
+import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
 import anyio.lowlevel
 import pytest
+from PIL import Image
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
@@ -33,6 +38,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
@@ -63,6 +69,7 @@ from pydantic_ai_harness.file_system._toolset import (
     _sanitize_recoverable_error,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.shell._toolset import ShellToolset
+from tests.harness.conftest import IsStr
 
 from ...workspace_fakes import RunOnlyWorkspaceBackend
 from .._tool_calls import call_tool, call_tools
@@ -79,17 +86,6 @@ class ReadOnlyMount(LocalWorkspaceBackend):
         raise WorkspaceReadOnlyError('read-only mount')
 
 
-class UntouchableWorkspace(WorkspaceBackend):
-    """A sandbox-like workspace whose first operation would create a billed environment, so any operation fails."""
-
-    @property
-    def ref(self) -> None:
-        return None
-
-    async def working_dir(self) -> str:
-        raise AssertionError('the workspace was touched')  # pragma: no cover
-
-
 class CountingWorkspace(LocalWorkspaceBackend):
     """A local workspace that counts `working_dir` and `realpath` calls."""
 
@@ -103,6 +99,49 @@ class CountingWorkspace(LocalWorkspaceBackend):
     async def realpath(self, path: str) -> str:
         self.realpath_calls += 1
         return await super().realpath(path)
+
+
+class SlottedWorkspace:
+    """A structural backend that cannot be weakly referenced, delegating to `inner` the members a read uses.
+
+    It doesn't subclass the protocols, since a class without `__slots__` among its bases would give it `__weakref__`.
+    """
+
+    __slots__ = ('_inner',)
+
+    def __init__(self, inner: LocalWorkspaceBackend) -> None:
+        self._inner = inner
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def working_dir(self) -> str:
+        return await self._inner.working_dir()
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._inner.read_bytes(path)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def stat(self, path: str) -> FileEntry:
+        return await self._inner.stat(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        raise NotImplementedError  # pragma: no cover
+
+    async def make_dir(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def exists(self, path: str) -> bool:
+        raise NotImplementedError  # pragma: no cover
+
+    async def realpath(self, path: str) -> str:
+        return await self._inner.realpath(path)
 
 
 class SymlinkedWorkingDir(LocalWorkspaceBackend):
@@ -206,22 +245,23 @@ class TestReadFileLineFormat:
     @pytest.mark.parametrize(
         ('text', 'offset', 'limit', 'expected'),
         [
-            pytest.param('a\nb\nc\n', 0, None, '     1\ta\n     2\tb\n     3\tc\n', id='numbered-from-one'),
-            pytest.param('no newline', 0, None, '     1\tno newline\n', id='no-trailing-newline'),
-            pytest.param('a\nb\nc\n', 0, 3, '     1\ta\n     2\tb\n     3\tc\n', id='exact-fit'),
-            pytest.param('a\nb\nc\n', 1, 2, '     2\tb\n     3\tc\n', id='exact-fit-from-offset'),
+            pytest.param('a\nb\nc\n', 1, None, '     1\ta\n     2\tb\n     3\tc\n', id='numbered-from-one'),
+            pytest.param('no newline', 1, None, '     1\tno newline\n', id='no-trailing-newline'),
+            pytest.param('a\nb\nc\n', 1, 3, '     1\ta\n     2\tb\n     3\tc\n', id='exact-fit'),
+            pytest.param('a\nb\nc\n', 2, 2, '     2\tb\n     3\tc\n', id='exact-fit-from-offset'),
+            pytest.param('a\nb\nc\n', 3, None, '     3\tc\n', id='offset-is-the-last-line'),
             pytest.param(
                 'a\nb\nc\n',
-                0,
+                1,
                 2,
-                '     1\ta\n     2\tb\n... (1 more lines. Use offset=2 to continue reading.)\n',
+                '     1\ta\n     2\tb\n... (1 more lines. Use offset=3 to continue reading.)\n',
                 id='one-line-remaining',
             ),
             pytest.param(
                 'a\nb\nc\nd\ne\n',
+                3,
                 2,
-                2,
-                '     3\tc\n     4\td\n... (1 more lines. Use offset=4 to continue reading.)\n',
+                '     3\tc\n     4\td\n... (1 more lines. Use offset=5 to continue reading.)\n',
                 id='window-from-offset',
             ),
         ],
@@ -240,15 +280,30 @@ class TestReadFileLineFormat:
         (tmp_path / 'f.txt').write_text('\n'.join(f'line{i}' for i in range(10)))
         result = await _unhashed_toolset().read_file('f.txt', limit=3, workspace=LocalWorkspaceBackend(tmp_path))
         assert isinstance(result, str)
-        assert result.endswith('     3\tline2\n... (7 more lines. Use offset=3 to continue reading.)\n')
+        assert result.endswith('     3\tline2\n... (7 more lines. Use offset=4 to continue reading.)\n')
+
+    async def test_paging_by_the_hint_reads_every_line_once(self, tmp_path: Path) -> None:
+        (tmp_path / 'f.txt').write_text(''.join(f'line{i}\n' for i in range(1, 11)))
+        toolset, ws = _unhashed_toolset(), LocalWorkspaceBackend(tmp_path)
+        numbers: list[int] = []
+        offset: int | None = 1
+        # The length bound turns a hint that never advances into a failure instead of a hang.
+        while offset is not None and len(numbers) <= 10:
+            result = await toolset.read_file('f.txt', offset=offset, limit=3, workspace=ws)
+            assert isinstance(result, str)
+            body = result.splitlines()[1:]
+            numbers += [int(line.split('\t')[0]) for line in body if '\t' in line]
+            hint = body[-1]
+            offset = int(hint.split('offset=')[1].split(' ')[0]) if hint.startswith('...') else None
+        assert numbers == list(range(1, 11))
 
     async def test_empty_file(self, tmp_path: Path) -> None:
         (tmp_path / 'empty.txt').write_text('')
         result = await _unhashed_toolset().read_file('empty.txt', workspace=LocalWorkspaceBackend(tmp_path))
         assert result == '[empty.txt | 0 lines]\n(empty file)\n'
 
-    @pytest.mark.parametrize('offset', [2, 5])
-    async def test_offset_at_or_past_the_end_is_a_retry(self, tmp_path: Path, offset: int) -> None:
+    @pytest.mark.parametrize('offset', [3, 6])
+    async def test_offset_past_the_end_is_a_retry(self, tmp_path: Path, offset: int) -> None:
         (tmp_path / 'f.txt').write_text('a\nb\n')
         with pytest.raises(ModelRetry, match=rf'^Offset {offset} exceeds file length \(2 lines\)\.$'):
             await _unhashed_toolset().read_file('f.txt', offset=offset, workspace=LocalWorkspaceBackend(tmp_path))
@@ -313,7 +368,7 @@ def toolset(fs_root: Path) -> FileSystemToolset[None]:
     )
 
 
-def _unhashed_toolset() -> FileSystemToolset[None]:
+def _unhashed_toolset(*, max_image_side: int | None = 1024) -> FileSystemToolset[None]:
     return FileSystemToolset(
         allowed_patterns=[],
         denied_patterns=[],
@@ -322,7 +377,22 @@ def _unhashed_toolset() -> FileSystemToolset[None]:
         max_search_results=1000,
         max_find_results=1000,
         content_hashes=False,
+        max_image_side=max_image_side,
     )
+
+
+def _encoded_image(
+    size: tuple[int, int], image_format: str = 'PNG', *, noise: bool = False, mode: str = 'RGB'
+) -> bytes:
+    image = Image.frombytes(mode, size, os.urandom(size[0] * size[1] * 3)) if noise else Image.new(mode, size)
+    output = BytesIO()
+    image.save(output, format=image_format)
+    return output.getvalue()
+
+
+def _shown_size(content: BinaryContent) -> tuple[int, int]:
+    with Image.open(BytesIO(content.data)) as image:
+        return image.size
 
 
 @pytest.fixture
@@ -401,9 +471,10 @@ class TestPathSecurity:
         toolset = FileSystem[None](root_dir='/').get_toolset()
         assert isinstance(toolset, FileSystemToolset)
         assert 'escaped!' in await toolset.read_file('escape/secret.txt', workspace=ws)
-        assert (await toolset.search_files('escaped', workspace=FilesystemOnlyWorkspace(fs_root))).splitlines()[
-            0
-        ] == 'escape/secret.txt:1:escaped!'
+        assert (await toolset.search_files('escaped', workspace=FilesystemOnlyWorkspace(fs_root))).splitlines()[:2] == [
+            '[1 matching line in 1 file]',
+            'escape/secret.txt:1:escaped!',
+        ]
 
     async def test_root_at_the_filesystem_root_still_matches_patterns_through_symlinks(
         self, fs_root: Path, ws: LocalWorkspaceBackend
@@ -422,7 +493,10 @@ class TestPathSecurity:
         workspace = CountingWorkspace(fs_root)
         await toolset.write_file('new.txt', 'x\n', workspace=workspace)
         assert 'x' in await toolset.read_file('new.txt', workspace=workspace)
-        assert (await toolset.search_files('^x$', workspace=workspace)).splitlines()[0] == 'new.txt:1:x'
+        assert (await toolset.search_files('^x$', workspace=workspace)).splitlines()[:2] == [
+            '[1 matching line in 1 file]',
+            'new.txt:1:x',
+        ]
         assert (
             workspace.realpath_calls == 0
         )  # command-backed search needs no per-result realpath under an unrestricted root
@@ -437,7 +511,7 @@ class TestPathSecurity:
         workspace = CountingWorkspace(tmp_path)
         # A read-only workspace runs no commands, so the search walks the files itself.
         result = await toolset.search_files('^x$', workspace=ReadOnlyWorkspace(Workspace(workspace)))
-        assert result == 'a.txt:1:x\nb.txt:1:x'
+        assert result == '[2 matching lines in 2 files]\na.txt:1:x\nb.txt:1:x'
         assert workspace.realpath_calls == 1  # the walk's start directory, and no file it reads
 
     async def test_symlinked_working_directory_is_the_default_root(self, tmp_path: Path) -> None:
@@ -520,7 +594,47 @@ class TestRootDir:
         workspace = CountingWorkspace(tmp_path)
         read: tuple[str, dict[str, object]] = ('read_file', {'path': 'a.txt'})
         await call_tools([FileSystem[None]()], [read, read], workspace=workspace)
-        assert workspace.working_dir_calls == 1
+        # One ask for the boundary and one for the instructions naming the directory, however many requests follow.
+        assert workspace.working_dir_calls == 2
+
+    async def test_direct_calls_resolve_the_boundary_once_per_backend(self, tmp_path: Path) -> None:
+        for name in ('first', 'second'):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / 'a.txt').write_text(f'{name}\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        # An executor joined on exit, so no worker thread still holds the last call when the backends are collected below.
+        with ThreadPoolExecutor() as executor, Agent.using_thread_executor(executor):
+            first = CountingWorkspace(tmp_path / 'first')
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            # The second call reuses the bounds, resolving only the file it reads.
+            assert (first.working_dir_calls, first.realpath_calls) == (1, 3)
+            # A second backend, while the first is still alive, resolves its own bounds.
+            second = CountingWorkspace(tmp_path / 'second')
+            assert 'second' in await toolset.read_file('a.txt', workspace=second)
+            assert (second.working_dir_calls, first.working_dir_calls) == (1, 1)
+        # The toolset holds no bounds for a backend that is gone.
+        del first, second
+        gc.collect()
+        assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
+
+    async def test_direct_calls_on_a_backend_without_weak_references_resolve_each_time(self, tmp_path: Path) -> None:
+        (tmp_path / 'a.txt').write_text('slotted\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        inner = CountingWorkspace(tmp_path)
+        workspace = SlottedWorkspace(inner)
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        # Without a weak reference to key a cache, each call resolves the bounds again.
+        assert (inner.working_dir_calls, inner.realpath_calls) == (2, 4)
 
     async def test_each_run_resolves_the_boundary_in_its_own_workspace(self, tmp_path: Path) -> None:
         # One toolset serves every run, so durable execution sees the toolset it registered.
@@ -537,9 +651,6 @@ class TestRootDir:
         ]
         assert first.endswith('1\tfirst\n')
         assert second.endswith('1\tsecond\n')
-
-    async def test_a_run_without_file_operations_does_no_workspace_io(self) -> None:
-        assert await call_tools([FileSystem[None](root_dir='/srv')], [], workspace=UntouchableWorkspace()) == []
 
     async def test_no_workspace_fails_the_run(self) -> None:
         with pytest.raises(UserError, match='`FileSystem` needs a workspace') as error:
@@ -725,16 +836,22 @@ class TestReadFile:
         assert '1 lines' in result
 
     async def test_read_with_offset(self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend) -> None:
-        result = await toolset.read_file('multi.txt', offset=2, workspace=ws)
-        assert 'line3' in result
-        assert 'line1' not in result
+        result = await toolset.read_file('multi.txt', offset=3, workspace=ws)
+        assert '     3\tline3' in result
+        assert 'line2' not in result
 
-    @pytest.mark.parametrize(('offset', 'limit'), [(-1, None), (0, 0), (0, -1)])
+    @pytest.mark.parametrize(('offset', 'limit'), [(-1, None), (1, 0), (1, -1)])
     async def test_read_rejects_invalid_window(
         self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend, offset: int, limit: int | None
     ) -> None:
         with pytest.raises(ModelRetry, match=r'offset|limit'):
             await toolset.read_file('multi.txt', offset=offset, limit=limit, workspace=ws)
+
+    async def test_read_rejects_zero_offset_with_the_new_counting(
+        self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend
+    ) -> None:
+        with pytest.raises(ModelRetry, match=r'^offset counts lines from 1; use offset=1 for the first line\.$'):
+            await toolset.read_file('multi.txt', offset=0, workspace=ws)
 
     async def test_read_with_limit(self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend) -> None:
         result = await toolset.read_file('multi.txt', limit=2, workspace=ws)
@@ -806,9 +923,18 @@ class TestReadFile:
             (b'RIFF\x24\x00\x00\x00WEBPVP8 ', 'image/webp'),
             # A PDF often has no null byte near the start, so it is recognized by its signature, not as binary.
             (b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n', 'application/pdf'),
+            (b'\x00\x00\x00\x18ftypisom', 'video/mp4'),
+            (b'\x00\x00\x00\x14ftypqt  ', 'video/quicktime'),
+            (b'\x00\x00\x00\x14ftyp3gp4', 'video/3gpp'),
+            (b'\x1a\x45\xdf\xa3\x9fB\x86\x81\x01B\x82\x84webm', 'video/webm'),
+            (b'FLV\x01\x05\x00', 'video/x-flv'),
+            (b'\x00\x00\x01\xba\x44\x00', 'video/mpeg'),
+            (bytes.fromhex('3026b2758e66cf11a6d900aa0062ce6c'), 'video/x-ms-wmv'),
         ],
     )
-    async def test_read_image_or_pdf_returns_the_file(self, tmp_path: Path, data: bytes, media_type: str) -> None:
+    async def test_read_a_file_the_model_can_be_sent_returns_the_file(
+        self, tmp_path: Path, data: bytes, media_type: str
+    ) -> None:
         # The bytes decide the media type, not the extension.
         (tmp_path / 'upload.bin').write_bytes(data)
         toolset = _unhashed_toolset()
@@ -818,11 +944,214 @@ class TestReadFile:
             BinaryContent(data=data, media_type=media_type),
         ]
 
+    @pytest.mark.parametrize(
+        'data',
+        [
+            pytest.param(b'\x1a\x45\xdf\xa3\x9fB\x82\x88matroska\x00\x00', id='matroska'),
+            pytest.param(b'\x00\x00\x00\x20ftypM4A \x00\x00', id='m4a'),
+            pytest.param(b'\x00\x00\x00\x18ftypheic\x00\x00', id='heic'),
+            pytest.param(b'\x00\x00\x00\x1cftypavif\x00\x00', id='avif'),
+            pytest.param(b'fLaC\x00\x00\x00\x22', id='flac'),
+            pytest.param(b'PK\x03\x04\x14\x00\x00\x00', id='office'),
+        ],
+    )
+    async def test_a_format_that_stays_described(self, tmp_path: Path, data: bytes) -> None:
+        """Local byte sniffing with no model request, so a unit test: a recording would add nothing."""
+        # Only video `ftyp` brands on the allowlist and WebM's EBML DocType are sent as files, so Matroska and
+        # the M4A, HEIC and AVIF `ftyp` brands are described. Audio and Office documents aren't sniffed at all:
+        # some models whose profile admits the kind reject them, so FLAC and a ZIP guard that deferral.
+        (tmp_path / 'clip').write_bytes(data)
+        result = await _unhashed_toolset().read_file('clip', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, str)
+        assert 'Binary file; the first bytes in hex:' in result
+
+    @pytest.mark.parametrize('text', ['RIFF notes, not a WEBP.\n', '%PDF is a prefix.\n'])
+    async def test_text_that_starts_like_a_signature_is_read_as_text(self, tmp_path: Path, text: str) -> None:
+        """Local byte sniffing with no model request, so a unit test: a recording would add nothing."""
+        (tmp_path / 'notes.md').write_text(text)
+        result = await _unhashed_toolset().read_file('notes.md', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == f'[notes.md | 1 lines]\n     1\t{text}'
+
     async def test_read_oversized_image_is_described(self, tmp_path: Path) -> None:
         (tmp_path / 'big.png').write_bytes(b'\x89PNG\r\n\x1a\n' + bytes(5_000_000))
         toolset = _unhashed_toolset()
         result = await toolset.read_file('big.png', workspace=LocalWorkspaceBackend(tmp_path))
         assert result == '[big.png | image/png | 5000008 bytes]\nToo large to view: the limit is 5000000 bytes.\n'
+
+    async def test_max_media_bytes_sets_the_limit(self, tmp_path: Path) -> None:
+        """Local byte sniffing with no model request, so a unit test: a recording would add nothing."""
+        png = b'\x89PNG\r\n\x1a\n' + bytes(8)
+        (tmp_path / 'fits.png').write_bytes(png)
+        (tmp_path / 'over.png').write_bytes(png + b'\x00')
+        toolset = FileSystem(max_media_bytes=16, content_hashes=False).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        workspace = LocalWorkspaceBackend(tmp_path)
+        assert await toolset.read_file('fits.png', workspace=workspace) == [
+            '[fits.png | image/png | 16 bytes]\n',
+            BinaryContent(data=png, media_type='image/png'),
+        ]
+        assert await toolset.read_file('over.png', workspace=workspace) == (
+            '[over.png | image/png | 17 bytes]\nToo large to view: the limit is 16 bytes.\n'
+        )
+
+    @pytest.mark.parametrize(
+        ('image_format', 'media_type', 'size', 'shown'),
+        [
+            ('PNG', 'image/png', (3000, 2000), (1024, 683)),
+            ('JPEG', 'image/jpeg', (500, 2000), (256, 1024)),
+            ('GIF', 'image/gif', (1200, 800), (1024, 683)),
+            ('WEBP', 'image/webp', (1100, 1100), (1024, 1024)),
+        ],
+    )
+    async def test_read_large_image_is_downscaled_in_its_own_format(
+        self,
+        tmp_path: Path,
+        image_format: str,
+        media_type: str,
+        size: tuple[int, int],
+        shown: tuple[int, int],
+    ) -> None:
+        raw = _encoded_image(size, image_format)
+        (tmp_path / 'photo').write_bytes(raw)
+        result = await _unhashed_toolset().read_file('photo', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, list)
+        header, content = result
+        assert header == (
+            f'[photo | {media_type} | {len(raw)} bytes]\n'
+            f'Shown downscaled from {size[0]}x{size[1]} to {shown[0]}x{shown[1]} pixels.\n'
+        )
+        assert isinstance(content, BinaryContent)
+        assert content.media_type == media_type
+        with Image.open(BytesIO(content.data)) as image:
+            assert (image.format, image.size) == (image_format, shown)
+
+    async def test_read_image_is_downscaled_as_it_is_displayed(self, tmp_path: Path) -> None:
+        output = BytesIO()
+        exif = Image.Exif()
+        exif[0x0112] = 6  # Orientation: rotate 90 degrees to display.
+        Image.new('RGB', (3000, 2000)).save(output, format='JPEG', exif=exif)
+        (tmp_path / 'photo.jpg').write_bytes(output.getvalue())
+        result = await _unhashed_toolset().read_file('photo.jpg', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, list)
+        header, content = result
+        assert isinstance(header, str)
+        assert header.endswith('Shown downscaled from 2000x3000 to 683x1024 pixels.\n')
+        assert isinstance(content, BinaryContent)
+        assert _shown_size(content) == (683, 1024)
+
+    async def test_read_image_that_fits_is_returned_unchanged(self, tmp_path: Path) -> None:
+        raw = _encoded_image((1024, 600))
+        (tmp_path / 'small.png').write_bytes(raw)
+        result = await _unhashed_toolset().read_file('small.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == [f'[small.png | image/png | {len(raw)} bytes]\n', BinaryContent(raw, media_type='image/png')]
+
+    async def test_read_image_over_the_byte_limit_is_downscaled_under_it(self, tmp_path: Path) -> None:
+        raw = _encoded_image((1500, 1200), noise=True)
+        assert len(raw) > 5_000_000
+        (tmp_path / 'noise.png').write_bytes(raw)
+        result = await _unhashed_toolset().read_file('noise.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, list)
+        assert isinstance(result[1], BinaryContent)
+        assert len(result[1].data) <= 5_000_000
+        assert _shown_size(result[1]) == (1024, 819)
+
+    async def test_read_image_downscaled_but_still_over_the_byte_limit_is_described(self, tmp_path: Path) -> None:
+        raw = _encoded_image((2000, 1600), noise=True)
+        (tmp_path / 'noise.png').write_bytes(raw)
+        toolset = _unhashed_toolset(max_image_side=1900)
+        result = await toolset.read_file('noise.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == (
+            f'[noise.png | image/png | {len(raw)} bytes]\n'
+            'Shown downscaled from 2000x1600 to 1900x1520 pixels.\n'
+            'Too large to view: the limit is 5000000 bytes.\n'
+        )
+
+    async def test_read_tall_jpeg_is_decoded_at_a_reduced_scale(self, tmp_path: Path) -> None:
+        # A full-page screenshot: its short side is under the target, but the scale follows the long side.
+        raw = _encoded_image((1000, 26000), 'JPEG', mode='L')
+        (tmp_path / 'page.jpg').write_bytes(raw)
+        result = await _unhashed_toolset().read_file('page.jpg', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, list)
+        header, content = result
+        assert header == (
+            f'[page.jpg | image/jpeg | {len(raw)} bytes]\nShown downscaled from 1000x26000 to 39x1024 pixels.\n'
+        )
+        assert isinstance(content, BinaryContent)
+        assert _shown_size(content) == (39, 1024)
+
+    async def test_read_image_too_large_to_decode_is_described(self, tmp_path: Path) -> None:
+        # 30 megapixels in a small file: decoding it to downscale would take far more memory than the file.
+        raw = _encoded_image((6000, 5000), mode='1')
+        (tmp_path / 'huge.png').write_bytes(raw)
+        result = await _unhashed_toolset().read_file('huge.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == (
+            f'[huge.png | image/png | {len(raw)} bytes]\n'
+            'Too large to view: 6000x5000 pixels is over the 25,000,000-pixel limit for downscaling.\n'
+        )
+
+    async def test_read_progressive_jpeg_too_large_to_decode_is_described(self, tmp_path: Path) -> None:
+        # A progressive JPEG holds full-size coefficients even when decoded at a reduced scale.
+        output = BytesIO()
+        Image.new('L', (6000, 5000)).save(output, format='JPEG', progressive=True)
+        (tmp_path / 'photo.jpg').write_bytes(output.getvalue())
+        result = await _unhashed_toolset().read_file('photo.jpg', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, str)
+        assert result.endswith(
+            'Too large to view: 6000x5000 pixels is over the 25,000,000-pixel limit for downscaling.\n'
+        )
+
+    async def test_read_image_pillow_warns_about_is_described_where_warnings_are_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Between `MAX_IMAGE_PIXELS` and twice it, Pillow only warns; this suite turns warnings into errors.
+        raw = _encoded_image((3000, 2000))
+        (tmp_path / 'big.png').write_bytes(raw)
+        monkeypatch.setattr(Image, 'MAX_IMAGE_PIXELS', 4_000_000)
+        result = await _unhashed_toolset().read_file('big.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == (
+            f'[big.png | image/png | {len(raw)} bytes]\n'
+            'Too large to view: Pillow refused to decode it as a possible decompression bomb.\n'
+        )
+
+    async def test_read_image_pillow_refuses_as_a_bomb_is_described(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        raw = _encoded_image((3000, 2000))
+        (tmp_path / 'big.png').write_bytes(raw)
+        monkeypatch.setattr(Image, 'MAX_IMAGE_PIXELS', 1000)
+        result = await _unhashed_toolset().read_file('big.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == (
+            f'[big.png | image/png | {len(raw)} bytes]\n'
+            'Too large to view: Pillow refused to decode it as a possible decompression bomb.\n'
+        )
+
+    async def test_read_large_jpeg_is_decoded_at_a_reduced_scale(self, tmp_path: Path) -> None:
+        # Over the decode limit at full size, but a JPEG decodes at 1/4 scale here, under it.
+        raw = _encoded_image((6000, 5000), 'JPEG', mode='L')
+        (tmp_path / 'photo.jpg').write_bytes(raw)
+        result = await _unhashed_toolset().read_file('photo.jpg', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(result, list)
+        header, content = result
+        assert header == (
+            f'[photo.jpg | image/jpeg | {len(raw)} bytes]\nShown downscaled from 6000x5000 to 1024x853 pixels.\n'
+        )
+        assert isinstance(content, BinaryContent)
+        assert _shown_size(content) == (1024, 853)
+
+    def test_max_image_side_without_pillow_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, 'PIL', None)
+        with pytest.raises(ImportError, match=r'needs Pillow: install `pydantic-ai-harness\[coder\]`'):
+            _unhashed_toolset()
+        with pytest.raises(ImportError, match='needs Pillow'):
+            FileSystem(max_image_side=1024)
+        assert _unhashed_toolset(max_image_side=None) is not None
+
+    async def test_read_image_without_max_image_side_is_returned_unchanged(self, tmp_path: Path) -> None:
+        raw = _encoded_image((3000, 2000))
+        (tmp_path / 'big.png').write_bytes(raw)
+        toolset = _unhashed_toolset(max_image_side=None)
+        result = await toolset.read_file('big.png', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result == [f'[big.png | image/png | {len(raw)} bytes]\n', BinaryContent(raw, media_type='image/png')]
 
     async def test_limit_is_capped_by_max_read_lines(self, tmp_path: Path) -> None:
         (tmp_path / 'big.txt').write_text(''.join(f'line {number}\n' for number in range(50)))
@@ -837,7 +1166,7 @@ class TestReadFile:
         )
         result = await toolset.read_file('big.txt', limit=1000, workspace=LocalWorkspaceBackend(tmp_path))
         assert isinstance(result, str)
-        assert result.splitlines()[-2:] == ['    10\tline 9', '... (40 more lines. Use offset=10 to continue reading.)']
+        assert result.splitlines()[-2:] == ['    10\tline 9', '... (40 more lines. Use offset=11 to continue reading.)']
 
     async def test_lines_are_split_on_line_feeds_only(self, tmp_path: Path) -> None:
         # `rg` and `grep` number lines by line feeds alone, so `read_file` must too, or a model
@@ -845,17 +1174,28 @@ class TestReadFile:
         (tmp_path / 'feed.c').write_text('a = 1;\n\x0c b = 2;\x1c\u2028c\nneedle = 3;\n', encoding='utf-8')
         toolset = _unhashed_toolset()
         ws = LocalWorkspaceBackend(tmp_path)
-        assert await toolset.read_file('feed.c', offset=2, workspace=ws) == '[feed.c | 3 lines]\n     3\tneedle = 3;\n'
+        assert await toolset.read_file('feed.c', offset=3, workspace=ws) == '[feed.c | 3 lines]\n     3\tneedle = 3;\n'
         walked = await toolset.search_files('needle', workspace=ReadOnlyWorkspace(Workspace(ws)))
-        assert walked == 'feed.c:3:needle = 3;'
+        assert walked == '[1 matching line in 1 file]\nfeed.c:3:needle = 3;'
         assert 'lines: 3' in await toolset.file_info('feed.c', workspace=ws)
+
+    async def test_window_deep_into_a_file(self, tmp_path: Path) -> None:
+        # About 30 KB of short lines, so the offset lies several 4 KiB blocks into the file.
+        (tmp_path / 'long.txt').write_bytes(''.join(f'line {i}\n' for i in range(3000)).encode())
+        result = await _unhashed_toolset().read_file(
+            'long.txt', offset=2501, limit=2, workspace=LocalWorkspaceBackend(tmp_path)
+        )
+        assert result == (
+            '[long.txt | 3000 lines]\n  2501\tline 2500\n  2502\tline 2501\n'
+            '... (498 more lines. Use offset=2503 to continue reading.)\n'
+        )
 
     async def test_crlf_lines_match_without_their_carriage_return(self, tmp_path: Path) -> None:
         (tmp_path / 'dos.txt').write_bytes(b'first\r\nneedle\r\n')
         walked = await _unhashed_toolset().search_files(
             'needle$', workspace=ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         )
-        assert walked == 'dos.txt:2:needle'
+        assert walked == '[1 matching line in 1 file]\ndos.txt:2:needle'
 
     async def test_oversized_file_is_described_without_reading_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1105,7 +1445,7 @@ class HeldWriteWorkspace:
 
     @property
     def ref(self) -> WorkspaceRef | None:
-        return None
+        return None  # pragma: no cover
 
     async def working_dir(self) -> str:
         return '/work'
@@ -1150,56 +1490,64 @@ class HeldWriteWorkspace:
 class TestConcurrentChanges:
     """Calls changing one file take turns, so none is computed from content another is about to replace."""
 
-    async def test_parallel_edit_calls_to_one_file_both_land(self) -> None:
-        """Two `edit_file` calls in one model response, as a model batching its edits sends them."""
-        workspace = HeldWriteWorkspace({'/work/a.py': b'import old\nold()\n'}, held='/work/a.py')
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) > 1:
-                return ModelResponse(parts=[TextPart('done')])
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('edit_file', {'path': 'a.py', 'old_text': 'import old', 'new_text': 'import new'}),
-                    ToolCallPart('edit_file', {'path': 'a.py', 'old_text': 'old()', 'new_text': 'new()'}),
-                ]
-            )
-
-        async def release_after_the_other_edit_stops() -> None:
-            await workspace.writing.wait()
-            # The other edit either finishes or waits its turn before the held write goes ahead.
-            await anyio.wait_all_tasks_blocked()
-            workspace.release.set()
-
-        agent = Agent(FunctionModel(respond), capabilities=[FileSystem()])
-        messages: list[ModelMessage] = []
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(release_after_the_other_edit_stops)
-            messages = (await agent.run('Rename old to new', workspace=workspace)).all_messages()
-
-        returns = [part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
-        assert len(returns) == 2 and all(str(content).startswith('Edited a.py.') for content in returns)
-        assert workspace.files['/work/a.py'] == b'import new\nnew()\n'
-
-    async def test_write_into_a_directory_created_in_the_same_response(self, tmp_path: Path) -> None:
-        """Changing calls run in the order the model sent them, so a write finds the directory created before it."""
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) > 1:
-                return ModelResponse(parts=[TextPart('done')])
-            return ModelResponse(
-                parts=[
+    @pytest.mark.parametrize(
+        ('files', 'calls', 'expected'),
+        [
+            pytest.param(
+                {},
+                [
                     ToolCallPart('create_directory', {'path': 'pkg/sub'}),
-                    ToolCallPart('write_file', {'path': 'pkg/sub/a.txt', 'content': 'hello\n'}),
-                ]
-            )
+                    ToolCallPart('write_file', {'path': 'pkg/sub/a.py', 'content': 'import old\n'}),
+                ],
+                {'pkg/sub/a.py': 'import old\n'},
+                id='write-into-new-directory',
+            ),
+            pytest.param(
+                {},
+                [
+                    ToolCallPart('write_file', {'path': 'a.py', 'content': 'import old\n'}),
+                    ToolCallPart('edit_file', {'path': 'a.py', 'old_text': 'old', 'new_text': 'new'}),
+                ],
+                {'a.py': 'import new\n'},
+                id='edit-new-file',
+            ),
+            pytest.param(
+                {'pkg/sub/a.py': 'import old\n'},
+                [
+                    ToolCallPart('edit_file', {'path': 'pkg/sub/a.py', 'old_text': 'old', 'new_text': 'new'}),
+                    ToolCallPart('edit_file', {'path': 'pkg/sub/a.py', 'old_text': 'new', 'new_text': 'newer'}),
+                ],
+                {'pkg/sub/a.py': 'import newer\n'},
+                id='edit-edited-text',
+            ),
+        ],
+    )
+    async def test_changes_in_one_response_run_in_order(
+        self, tmp_path: Path, files: dict[str, str], calls: list[ToolCallPart], expected: dict[str, str]
+    ) -> None:
+        """Each change depends on the one sent before it in the same response.
 
-        agent = Agent(FunctionModel(respond), capabilities=[LocalWorkspace(tmp_path), FileSystem[object]()])
-        messages = (await agent.run('write the file')).all_messages()
+        Uses `content_hashes=False` because the edit cases reproduce the race far more often without hashes. Keep it
+        unhashed so this test still guards `sequential` for edits.
+        """
+        for path, content in files.items():
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / path).write_text(content)
 
-        returns = [part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
-        assert returns[0] == 'Created directory: pkg/sub'
-        assert str(returns[1]).startswith('Wrote 6 chars (1 lines) to pkg/sub/a.txt.')
-        assert (tmp_path / 'pkg/sub/a.txt').read_text() == 'hello\n'
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=calls)
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[object](content_hashes=False)],
+        )
+        messages = (await agent.run('change the file')).all_messages()
+
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert [part.tool_name for part in returns] == [call.tool_name for call in calls]
+        assert {path: (tmp_path / path).read_text() for path in expected} == expected
 
     async def test_edits_through_a_symlink_and_its_target_take_turns(self) -> None:
         toolset = FileSystem[None]().get_toolset()
@@ -1521,7 +1869,7 @@ class TestSearchFiles:
         workspace = LocalWorkspaceBackend(fs_root)
         assert await toolset.find_files('**/*.txt', path='.github', workspace=workspace) == '.github/workflows/ci.txt'
         assert await toolset.search_files('needle', path='.github', workspace=workspace) == (
-            '.github/workflows/ci.txt:1:needle'
+            '[1 matching line in 1 file]\n.github/workflows/ci.txt:1:needle'
         )
         assert await toolset.list_directory('.github', workspace=workspace) == '.github/workflows/'
 
@@ -1533,7 +1881,7 @@ class TestSearchFiles:
         workspace = FilesystemOnlyWorkspace(fs_root)
         assert await toolset.find_files('.github/**/*.yml', workspace=workspace) == '.github/workflows/ci.yml'
         assert await toolset.search_files('needle', include_glob='.github/**/*.yml', workspace=workspace) == (
-            '.github/workflows/ci.yml:1:needle'
+            '[1 matching line in 1 file]\n.github/workflows/ci.yml:1:needle'
         )
 
     async def test_many_globstars_match_without_blowup(self, tmp_path: Path) -> None:
@@ -1568,6 +1916,7 @@ class TestSearchFiles:
         # A read-only workspace runs no commands, so the search walks, with the file sizes its listings report.
         workspace = ReadOnlyWorkspace(Workspace(backend))
         assert (await toolset.search_files('needle', workspace=workspace)).splitlines() == [
+            '[1 matching line in 1 file]',
             'good.txt:1:needle',
             '[2 files skipped (too large or unreadable): large.txt, unreadable.txt]',
             '[3 hidden entries omitted; name a hidden path explicitly to include it]',
@@ -1577,72 +1926,55 @@ class TestSearchFiles:
         )
 
     @pytest.mark.parametrize(
-        ('pattern', 'refused'),
+        ('pattern', 'line'),
         [
-            ('(a+)+$', True),
-            ('(a*)*b', True),
-            ('(?:x|a{2,})+', True),
-            ('((a+)b)*', True),
-            (r'(\w+\s?)*$', True),
-            ('(a+){1,30}$', True),
-            ('(.*a){12}$', True),
-            ('(a{2})+', True),
-            (r'(?:\d{1,3}\.){3}\d{1,3}', False),
-            (r'(?:\d{4}){2}', False),
-            ('(?:[A-Fa-f0-9]{2}){1,8}', False),
-            ('(a{1,2}){50}$', True),
-            (r'((\d{1,3}){3}){3}', True),
-            ('(a{2}|a){3}', True),
-            (r'(\d{1,3}){1000}', True),
-            (r'(?:a{1,2}){10}(?:a{1,2}){10}$', True),
-            (r'(a{1,2}){10}$', True),
-            (r'(?:\d{1,3}\.){3}(?:\d{1,3}\.){1}\d', False),
-            ('(a+){0,1}', False),
-            ('(a+){1}', False),
-            ('(a?)+', True),
-            ('(a?b?)+$', True),
-            ('^(a{0,1}){100}a{100}$', True),
-            ('^(?:(?:a?){2}){40}b$', True),
-            ('^(?:a{2}a?){40}$', True),
-            ('(?:a+?)+$', True),
-            ('(?:ab)?c(?:de)?', False),
-            ('(?P<word>foo|bar)+', False),
-            ('(?:foo|bar)+?x', False),
-            ('colou?r', False),
-            ('(ab)+c*', False),
-            ('(?x) needle # trailing )', False),
-            ('(?x)(a+) +$', True),
-            ('(?x)(a+) # one or more\n +$', True),
-            ('(?x: (a+) + )$', True),
-            ('(?x) ( a + )', False),
-            ('(?i-x: (a+) + )', False),
-            ('(?x:(a+) # c\n)+', True),
-            ('[(?x]#(a+)+$', True),
-            (r'\(?x#(a+)+$', True),
-            ('(?x:a)#(a+)+$', True),
-            ('(?#[ comment )(a+)+$', True),
-            (r'(?#\))needle', False),
-            (r'(a+(?#\))b)+$', True),
-            ('(a+)(?#c)+$', True),
-            ('(?x)(a+) (?#c) +$', True),
-            (r'\(a+\)+', False),
-            ('([+*])+', False),
-            ('([]+)])+', False),
-            ('([^]+])+', False),
-            (r'([\]+])+', False),
+            pytest.param('(a+)+$', 'a' * 5000 + '!', id='nested-repetition'),
+            pytest.param('a*a*a*a*b', 'a' * 5000, id='adjacent-quantifiers'),
+            pytest.param('(a|a)*b', 'a' * 5000, id='overlapping-alternatives'),
+            pytest.param('.*.*.*.*x', 'a' * 5000, id='polynomial'),
         ],
     )
-    async def test_nested_repetition_is_refused_when_searching_in_python(
-        self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend, pattern: str, refused: bool
+    async def test_backtracking_patterns_search_in_linear_time_in_python(
+        self, fs_root: Path, ws: LocalWorkspaceBackend, monkeypatch: pytest.MonkeyPatch, pattern: str, line: str
     ) -> None:
-        # Python's backtracking `re` can take exponential time on `(a+)+$` and has no timeout, and it
-        # runs on the event loop, so one model call would stall every run sharing it.
-        walked = ReadOnlyWorkspace(Workspace(ws))
-        if refused:
-            with pytest.raises(ModelRetry, match='repeats a group that itself repeats'):
-                await toolset.search_files(pattern, workspace=walked)
-        else:
-            assert 'repeats a group' not in await toolset.search_files(pattern, workspace=walked)
+        # The search runs on the event loop, so it must not use Python's backtracking `re`, which can take
+        # exponential or high polynomial time on these patterns and has no timeout. Patterns `re` compiles
+        # here fail the test if they're used to search.
+        class UnsearchablePattern:
+            def search(self, *args: object) -> None:  # pragma: no cover
+                raise AssertionError('searched with Python `re`')
+
+        def compile_without_search(pattern: str, flags: int = 0) -> UnsearchablePattern:
+            re.compile(pattern, flags)  # keep the invalid-pattern check
+            return UnsearchablePattern()
+
+        guarded_re = SimpleNamespace(
+            **{name: getattr(re, name) for name in dir(re) if not name.startswith('__')},
+        )
+        guarded_re.compile = compile_without_search
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset.re', guarded_re)
+
+        (fs_root / 'long.txt').write_text(line + '\n')
+        toolset = FileSystem[None](root_dir=fs_root).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        result = await toolset.search_files(pattern, path='long.txt', workspace=ReadOnlyWorkspace(Workspace(ws)))
+        assert result == 'No matches found.'
+
+    @pytest.mark.parametrize('pattern', ['foo(?=bar)', 'foo(?!bar)', '(?<=x)foo', r'(foo)\1'])
+    async def test_patterns_the_linear_engine_cannot_compile_are_refused_in_python(
+        self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend, pattern: str
+    ) -> None:
+        with pytest.raises(
+            ModelRetry, match="syntax the linear-time engine this workspace searches with doesn't support"
+        ):
+            await toolset.search_files(pattern, workspace=ReadOnlyWorkspace(Workspace(ws)))
+
+    async def test_previously_refused_nested_groups_search_in_python(
+        self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend
+    ) -> None:
+        # The old heuristic refused harmless patterns like this one; the linear-time engine searches them.
+        result = await toolset.search_files('(li(ne)+)+[0-9]', workspace=ReadOnlyWorkspace(Workspace(ws)))
+        assert 'multi.txt' in result
 
     async def test_search_basic(self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend) -> None:
         result = await toolset.search_files('Hello', workspace=ws)
@@ -1770,8 +2102,8 @@ class TestSearchFiles:
         )
         result = await ts.search_files('findme', workspace=FilesystemOnlyWorkspace(fs_root))
         lines = result.splitlines()
-        assert len(lines) >= 6
-        assert lines[5] == '[... truncated at 5 matches]'
+        assert lines[0] == '[at least 5 matching lines in at least 1 file, showing the first 5 lines]'
+        assert lines[6] == '[... truncated at 5 matches]'
 
     async def test_search_at_cap_is_not_marked_truncated(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
         (fs_root / 'exact.txt').write_text('capmarker\ncapmarker\n')
@@ -1786,7 +2118,7 @@ class TestSearchFiles:
             max_find_results=1000,
         )
         result = await ts.search_files('capmarker', workspace=ws)
-        assert result.splitlines() == ['exact.txt:1:capmarker', 'exact.txt:2:capmarker']
+        assert result.splitlines() == ['[2 matching lines in 1 file]', 'exact.txt:1:capmarker', 'exact.txt:2:capmarker']
 
     async def test_search_at_cap_across_files_is_not_marked_truncated(
         self, fs_root: Path, ws: LocalWorkspaceBackend
@@ -1804,7 +2136,7 @@ class TestSearchFiles:
             max_find_results=1000,
         )
         result = await ts.search_files('capmarker', workspace=ws)
-        assert result.splitlines() == ['one.txt:1:capmarker', 'two.txt:1:capmarker']
+        assert result.splitlines() == ['[2 matching lines in 2 files]', 'one.txt:1:capmarker', 'two.txt:1:capmarker']
 
     async def test_search_with_zero_cap_returns_no_matches(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
         # FileSystemToolset is public, so it can be built without the capability's
@@ -2132,7 +2464,9 @@ class TestWalkerEntryResolution:
         with pytest.raises(ModelRetry, match='does not match any allowed pattern'):
             await ts.read_file('src/link', workspace=workspace)
         assert await ts.search_files('needle', path='src/link', workspace=workspace) == 'No matches found.'
-        assert await ts.search_files('needle', path='src/alias', workspace=workspace) == 'src/alias:1:needle'
+        assert await ts.search_files('needle', path='src/alias', workspace=workspace) == (
+            '[1 matching line in 1 file]\nsrc/alias:1:needle'
+        )
         in_directory = await ts.search_files('needle', path='src', workspace=workspace)
         assert 'src/ok.txt:1:needle' in in_directory
         assert 'src/link' not in in_directory
@@ -2407,6 +2741,11 @@ class TestMutationKillers:
         # Verify hash is a real hex hash not None
         assert 'hash:None' not in result
 
+    async def test_write_file_counts_a_final_line_without_a_line_feed(
+        self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend
+    ) -> None:
+        assert 'Wrote 3 chars (2 lines) to f.txt.' in await toolset.write_file('f.txt', 'a\nb', workspace=ws)
+
     async def test_edit_file_output_format(
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
     ) -> None:
@@ -2538,7 +2877,7 @@ class TestFileSystemCapability:
         assert {'search_files', 'find_files', *RIPGREP_TOOL_NAMES} <= names
         assert await call_tool(
             [capability], 'grep', {'pattern': 'NEEDLE', 'ignore_case': True}, workspace=workspace
-        ) == ('notes.txt:1:needle')
+        ) == ('[1 matching line in 1 file]\nnotes.txt:1:needle')
         assert await call_tool([capability], 'list_files', {'glob': '*.txt'}, workspace=workspace) == 'notes.txt'
         assert '`file_type` needs ripgrep' in await call_tool(
             [capability], 'grep', {'pattern': 'needle', 'file_type': 'py'}, workspace=workspace
@@ -2569,7 +2908,7 @@ class TestFileSystemCapability:
         assert exc_info.value.message == READ_ONLY_FAILURE
         assert list(tmp_path.iterdir()) == []
 
-    def test_search_files_description_has_string_return_type(self) -> None:
+    def test_search_files_description_returns_text_when_return_annotated(self) -> None:
         toolset = FileSystem().get_toolset()
         assert isinstance(toolset, FileSystemToolset)
         description = toolset.tools['search_files'].description
@@ -2577,8 +2916,8 @@ class TestFileSystemCapability:
         assert description == (
             '<summary>Search file contents using a regular expression.</summary>\n'
             '<returns>\n'
-            '<type>str</type>\n'
-            '<description>Matching lines formatted as file:line_number:text, with paths relative to the working directory.</description>\n'
+            '<description>A count of matching lines and files, then the matching lines formatted as file:line_number:text,\n'
+            'with paths relative to the working directory. A long line is cut to a window around its match.</description>\n'
             '</returns>'
         )
 
@@ -2630,6 +2969,18 @@ class TestFileSystemCapability:
     def test_non_positive_max_find_results_rejected(self) -> None:
         with pytest.raises(ValueError, match='max_find_results must be a positive integer'):
             FileSystem(max_find_results=-1)
+
+    def test_non_positive_max_image_side_rejected(self) -> None:
+        assert FileSystem().max_image_side is None
+        assert FileSystem(max_image_side=1024).max_image_side == 1024
+        with pytest.raises(ValueError, match='max_image_side must be a positive integer'):
+            FileSystem(max_image_side=0)
+
+    @pytest.mark.parametrize('value', [0, True, '1000'])
+    def test_invalid_max_media_bytes_rejected(self, value: object) -> None:
+        assert FileSystem().max_media_bytes == 5_000_000
+        with pytest.raises(ValueError, match=f'max_media_bytes must be a positive integer, got {value!r}'):
+            FileSystem(max_media_bytes=value)  # pyright: ignore[reportArgumentType]
 
     def test_boolean_limits_rejected(self) -> None:
         # `bool` is an `int` subclass, so `True` would otherwise pass as a limit of 1.
@@ -2954,7 +3305,8 @@ class TestWalkBounds:
         assert found.splitlines()[0] == 'a.txt'
         assert found.splitlines()[-1].startswith('[... walk cut short after ')
         searched = await toolset.search_files('needle', workspace=FilesystemOnlyWorkspace(loop_root))
-        assert searched.splitlines()[0] == 'a.txt:1:needle'
+        assert searched.startswith('[at least ')
+        assert searched.splitlines()[1] == 'a.txt:1:needle'
         assert searched.splitlines()[-1].startswith('[... walk cut short after ')
 
     async def test_default_caps_finish_a_symlink_loop(self, loop_root: Path, ws: LocalWorkspaceBackend) -> None:
@@ -3042,6 +3394,48 @@ class TestUsedAsAToolset:
 
 
 class TestReadFileInARun:
+    async def test_a_video_reaches_a_model_that_reads_video_in_the_tool_result(self, tmp_path: Path) -> None:
+        mp4 = b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00'
+        (tmp_path / 'demo.mp4').write_bytes(mp4)
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'demo.mp4'})])
+            return ModelResponse(parts=[TextPart('seen')])
+
+        agent = Agent(FunctionModel(model), capabilities=[LocalWorkspace(tmp_path), FileSystem[object]()])
+        result = await agent.run('watch the demo')
+        request = result.all_messages()[2]
+        assert isinstance(request, ModelRequest)
+        tool_return = request.parts[0]
+        assert isinstance(tool_return, ToolReturnPart)
+        assert tool_return.files == [BinaryContent(data=mp4, media_type='video/mp4')]
+
+    async def test_a_file_the_model_cannot_read_becomes_a_note(self, tmp_path: Path) -> None:
+        mp4 = b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00'
+        (tmp_path / 'demo.mp4').write_bytes(mp4)
+        sent: list[object] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'demo.mp4'})])
+            request = messages[-1]
+            assert isinstance(request, ModelRequest)
+            sent.extend(part.content for part in request.parts if isinstance(part, ToolReturnPart))
+            return ModelResponse(parts=[TextPart('noted')])
+
+        agent = Agent(
+            FunctionModel(model, profile=ModelProfile(supports_video_input=False)),
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[object]()],
+        )
+        result = await agent.run('watch the demo')
+        assert result.output == 'noted'
+        [content] = sent
+        assert content == [
+            IsStr(regex=r'\[demo\.mp4 \| video/mp4 \| 16 bytes.*\]\n'),
+            IsStr(regex=r'File .* \(video/mp4, 16 bytes\) was not sent: this model cannot read video\.'),
+        ]
+
     async def test_an_image_reaches_the_model_in_the_tool_result(self, tmp_path: Path) -> None:
         png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
         (tmp_path / 'chart.png').write_bytes(png)
@@ -3061,4 +3455,30 @@ class TestReadFileInARun:
         assert tool_return.content == [
             f'[chart.png | image/png | {len(png)} bytes | hash:{content_hash}]\n',
             BinaryContent(data=png, media_type='image/png'),
+        ]
+
+    async def test_a_large_image_reaches_the_model_downscaled_to_max_image_side(self, tmp_path: Path) -> None:
+        png = _encoded_image((1000, 500))
+        (tmp_path / 'chart.png').write_bytes(png)
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'chart.png'})])
+            return ModelResponse(parts=[TextPart('seen')])
+
+        capabilities = [LocalWorkspace(tmp_path), FileSystem[object](max_image_side=256)]
+        result = await Agent(FunctionModel(model), capabilities=capabilities).run('look at the chart')
+        request = result.all_messages()[2]
+        assert isinstance(request, ModelRequest)
+        tool_return = request.parts[0]
+        assert isinstance(tool_return, ToolReturnPart)
+        [image] = tool_return.files
+        assert isinstance(image, BinaryContent)
+        assert _shown_size(image) == (256, 128)
+        # The hash is of the file in the workspace, not of the downscaled copy.
+        content_hash = hashlib.sha256(png).hexdigest()[:12]
+        assert tool_return.content == [
+            f'[chart.png | image/png | {len(png)} bytes | hash:{content_hash}]\n'
+            'Shown downscaled from 1000x500 to 256x128 pixels.\n',
+            image,
         ]

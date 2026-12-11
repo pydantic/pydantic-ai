@@ -1,7 +1,7 @@
 import warnings
 from typing import Literal, assert_never
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
@@ -215,9 +215,10 @@ def support_tool_forcing(
     """Whether to send a forced tool choice, given why it can't be sent (if it can't).
 
     A forced choice Pydantic AI resolved itself (such as an output tool's) falls back to an unforced one;
-    an explicit forcing `tool_choice` raises a `UserError` with the reason instead. Where forcing would stop
-    the request from thinking (`disables_thinking`), a resolved forced choice falls back too, while an explicit
-    one is still sent.
+    an explicit forcing `tool_choice` raises a `ModelFeatureUnsupportedError` with the reason instead, before
+    the request is sent, so `ModelFallback` and `FallbackModel` fall back on it to a model that can force tool
+    use. Where forcing would stop the request from thinking (`disables_thinking`), a resolved forced choice
+    falls back too, while an explicit one is still sent.
     """
     explicit_choice = (model_settings or {}).get('tool_choice')
     # `ToolOrOutput` and `[]` only resolve to a forced choice when the output type rules out direct output, so like
@@ -225,8 +226,7 @@ def support_tool_forcing(
     explicit_forcing = explicit_choice == 'required' or (isinstance(explicit_choice, list) and bool(explicit_choice))
     if unavailable_reason is not None:
         if explicit_forcing:
-            raise UserError(
-                f'tool_choice={explicit_choice!r} is not supported by model {model_name!r}. {unavailable_reason}'
-            )
+            message = f'tool_choice={explicit_choice!r} is not supported by model {model_name!r}. {unavailable_reason}'
+            raise ModelFeatureUnsupportedError(model_name, 'tool_choice', message)
         return False
     return explicit_forcing or not disables_thinking

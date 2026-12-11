@@ -7,7 +7,7 @@ copyright (c) 2026 Vstorm.
 
 from __future__ import annotations
 
-from pydantic_ai_harness._task_report import is_task_report
+from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, is_task_report
 from pydantic_ai_harness.sub_agents._capability import SubAgents, ToolResolver
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgentFactory,
@@ -15,6 +15,12 @@ from pydantic_ai_harness.sub_agents._control import (
     DynamicAgentSpec,
     RemoteSubAgent,
     TaskControl,
+)
+from pydantic_ai_harness.sub_agents._deferred import (
+    DeferredStateStore,
+    InMemoryDeferredStateStore,
+    delegated_requests,
+    delegated_results,
 )
 from pydantic_ai_harness.sub_agents._disk import AgentOverride
 from pydantic_ai_harness.sub_agents._events import (
@@ -87,12 +93,14 @@ __all__ = [
     'DelegationSnapshot',
     'DelegationTask',
     'DelegationTaskEvent',
+    'DeferredStateStore',
     'DelegationWorkspaceRequest',
     'DelegationTasks',
     'DelegationToolCall',
     'DynamicAgentFactory',
     'DynamicAgentSpec',
     'DynamicAgents',
+    'InMemoryDeferredStateStore',
     'InMemoryTransport',
     'ModelOption',
     'ParentMessageEvent',
@@ -115,8 +123,10 @@ __all__ = [
     'TaskControl',
     'TaskFailedEvent',
     'TaskForceCancelRequestedEvent',
+    'TaskOutputPart',
     'TaskProgressEvent',
     'TaskQuestionAskedEvent',
+    'TaskQuestionPart',
     'TaskRequestEvent',
     'TaskResumedEvent',
     'TaskRetriedEvent',
@@ -125,6 +135,8 @@ __all__ = [
     'TaskSteeredEvent',
     'ToolResolver',
     'WorkspaceResolver',
+    'delegated_requests',
+    'delegated_results',
     'deserialize_message',
     'is_task_report',
     'serialize_message',
