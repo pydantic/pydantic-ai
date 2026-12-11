@@ -1,5 +1,5 @@
 {
   "against": "v2.80.0",
-  "reason": "Harness 0.x: `AzureDurableTaskDurability.engine_spec` sets the private `_records_unit_failures` to `True`: a activity that fails once its retries are spent is recorded, so a deferred capability whose tools fail to set up at the load reports the failure to the model on replay instead of failing the attempt. Every public field keeps its value.",
+  "reason": "Harness 0.x: `AzureDurableTaskDurability.engine_spec` sets the private `_records_unit_failures` to `True`: an activity that fails once its retries are spent is recorded, so a deferred capability whose tools fail to set up at the load reports the failure to the model on replay instead of failing the attempt. Every public field keeps its value.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15792"
 }
