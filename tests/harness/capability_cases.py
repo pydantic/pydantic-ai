@@ -582,7 +582,8 @@ CASES: dict[str, CapabilityCase] = {
                 ('search_memory', {'query': 'tabs'}),
                 ('delete_memory', {'file': 'missing.md'}),
             ),
-            lambda _: Memory(store=InMemoryMemoryStore()),
+            # Seeded, as an empty store's snapshot is skipped and the stream would never be sent.
+            lambda _: Memory(store=InMemoryMemoryStore({'MEMORY.md': 'The user prefers tabs.'})),
             durable_steps=DurableSteps(
                 dbos=(
                     'capability__memory.load_snapshot',
