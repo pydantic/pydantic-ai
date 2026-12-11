@@ -214,8 +214,8 @@ These are on from the start:
 - `diffs`: `/diffs`, a Git diff browser with review checkpoints and line notes for the prompt draft
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
-- `notifications`: a desktop notification when a turn finishes
-- `terminal_status`: OSC 7501 status reports, which terminals such as cmux show per pane
+- `notifications`: desktop or OSC 9 terminal notification when a turn finishes or input is needed
+- `terminal_status`: OSC 7501 status reports, OSC 0 tab titles, and OSC 9;4 tab progress
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
@@ -403,6 +403,10 @@ The sandbox stands in for the launch directory for that conversation, and `/work
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
+Some hosted sandboxes have a lifetime. Modal and Render sandboxes are terminated, with their files,
+24 hours after they start. An E2B sandbox pauses after an hour, the longest E2B's Hobby plan allows:
+a turn still running then fails, and the next turn resumes the sandbox with its files.
+
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
 its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
@@ -452,6 +456,15 @@ settings first, such as reasoning effort or thinking.
 Each model keeps its own settings. Change them later with `/model settings`, or use the
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
+
+To override the model or reasoning effort for one prompt only, include `$PROVIDER:MODEL`,
+`$PROVIDER:MODEL+EFFORT`, or a bare `+EFFORT` (for example,
+`$anthropic:claude-sonnet-4-6+high review this diff` or `+high explain this`). A bare `+EFFORT`
+counts only as the first or last word of the prompt unless a `$MODEL` word is also present. The
+override words are stripped before the prompt reaches the model, and your session model and saved
+settings stay unchanged. Words that do not resolve (such as `$PATH` or `+1`) are left as text,
+but a `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or signed out
+fails the turn instead of passing through.
 
 Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
 `deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
@@ -512,6 +525,10 @@ Shell commands the agent runs do not see your provider API keys.
 Linear and Notion can use a saved key by name, so you change it in one place. The names are labels: Pax does not set them as
 environment variables. Press <kbd>a</kbd> to add a key, <kbd>Enter</kbd> to replace one, <kbd>r</kbd> to rename, and
 <kbd>d</kbd> to delete. Values are never shown.
+
+In `/model settings`, choose **API Key** to select a saved key or **Add an API key**
+to name and enter a new one. Creating a key selects it for that model. Press
+<kbd>Esc</kbd> to keep the current choice, or reset the row to use the default credential.
 
 ![/keys listing saved API key names](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/keys.png)
 

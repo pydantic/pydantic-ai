@@ -8,12 +8,14 @@ harness `ask_permissions`. A call no handler answered, as in a session no one ca
 `full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
 """
 
+import copy
 import difflib
 import glob
+import inspect
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
@@ -22,6 +24,8 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    CapabilityOrdering,
+    DynamicCapability,
     HandleDeferredToolCalls,
     ValidatedToolArgs,
     WrapperCapability,
@@ -39,7 +43,7 @@ from pydantic_ai.tools import (
     ToolDenied,
 )
 from pydantic_ai_harness._capability_tree import capabilities_of_type
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
+from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
     DEFAULT_ASK_COMMANDS,
@@ -420,7 +424,7 @@ def is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[Abstract
 
 def has_approval_handler(supplied: Sequence[AgentCapability[AgentDepsT]]) -> bool:
     """Whether `supplied` binds an `ApprovalHandler`, directly or inside a `WrapperCapability`."""
-    return any(_is_approval_handler(capability) for capability in supplied if is_capability(capability))
+    return any(_unwraps_to(capability, ApprovalHandler) for capability in supplied if is_capability(capability))
 
 
 def unattended_only(
@@ -437,10 +441,96 @@ def unattended_only(
     return tuple(capability for capability in permissions if not isinstance(capability, DenyUnansweredInSession))
 
 
-def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
-    if isinstance(capability, ApprovalHandler):
+def _unwraps_to(
+    capability: AbstractCapability[AgentDepsT],
+    kind: type[AbstractCapability[Any]] | tuple[type[AbstractCapability[Any]], ...],
+) -> bool:
+    if isinstance(capability, kind):
         return True
-    return isinstance(capability, WrapperCapability) and _is_approval_handler(capability.wrapped)
+    return isinstance(capability, WrapperCapability) and _unwraps_to(capability.wrapped, kind)
+
+
+@dataclass
+class _ExternalCallsOnly(WrapperCapability[AgentDepsT]):
+    """Wrap a deferred-tool handler so it sees only external `calls`, never `approvals`."""
+
+    def get_ordering(self) -> CapabilityOrdering | None:
+        return self.wrapped.get_ordering()
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[AgentDepsT], *, requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        if not requests.calls:
+            return None
+        call_ids = {call.tool_call_id for call in requests.calls}
+        # `replace` (not a rebuild) keeps the private `_kinds` map, so a tool that deferred with
+        # `CallDeferred(kind='question')` still reports `kind(...) == 'question'` to the wrapped handler.
+        calls_only = replace(
+            requests,
+            approvals=[],
+            metadata={k: v for k, v in requests.metadata.items() if k in call_ids},
+            validated_args={k: v for k, v in requests.validated_args.items() if k in call_ids},
+        )
+        result = await super().handle_deferred_tool_calls(ctx, requests=calls_only)
+        if result is None or not result.calls:
+            return None
+        return DeferredToolResults(
+            calls={k: v for k, v in result.calls.items() if k in call_ids},
+            metadata={k: v for k, v in result.metadata.items() if k in call_ids},
+            answered_by={k: v for k, v in result.answered_by.items() if k in call_ids},
+        )
+
+
+def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+    def visit(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        if _unwraps_to(cap, (ApprovalHandler, AskUser)):
+            return None
+        if _unwraps_to(cap, HandleDeferredToolCalls) and not isinstance(cap, _ExternalCallsOnly):
+            return _ExternalCallsOnly(cap)
+        if isinstance(cap, DynamicCapability):
+            # Copy, then rebuild the toolset from the filtered factory: the original's `DynamicToolset` is
+            # bound to the original instance, so sharing it would strip approvals from the wrong agent.
+            # `__post_init__` is currently the only place that toolset is built, with no other side effects.
+            rebuilt = copy.copy(cap)
+            rebuilt.capability_func = _filter_callable_capability(cap.capability_func)
+            rebuilt.__post_init__()
+            return rebuilt
+        return cap
+
+    return capability.visit_and_replace(visit)
+
+
+def _filter_callable_capability(
+    factory: Callable[
+        [RunContext[AgentDepsT]],
+        AbstractCapability[AgentDepsT] | None | Awaitable[AbstractCapability[AgentDepsT] | None],
+    ],
+) -> Callable[[RunContext[AgentDepsT]], Awaitable[AbstractCapability[AgentDepsT] | None]]:
+    async def wrapped(ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        produced = factory(ctx)
+        if inspect.isawaitable(produced):
+            produced = await produced
+        return _strip_interactive(produced) if produced is not None else None
+
+    return wrapped
+
+
+def without_interactive_handlers(
+    capabilities: Sequence[AgentCapability[AgentDepsT]],
+) -> list[AgentCapability[AgentDepsT]]:
+    """Drop `ApprovalHandler` and `AskUser`, and restrict other `HandleDeferredToolCalls` to external `calls`.
+
+    Walks wrappers, combinations, and per-run callables. Used by hosts without a terminal or browser answerer
+    (such as `pax acp`) so held approvals always reach the host's permission boundary and `ask_user_question`
+    cannot hang, while plugin `CallDeferred` handlers still resolve external tool calls.
+    """
+    result: list[AgentCapability[AgentDepsT]] = []
+    for capability in capabilities:
+        if callable(capability):
+            result.append(_filter_callable_capability(capability))
+        elif (filtered := _strip_interactive(capability)) is not None:
+            result.append(filtered)
+    return result
 
 
 def approval_question(request: PermissionRequest) -> AskUserRequest:

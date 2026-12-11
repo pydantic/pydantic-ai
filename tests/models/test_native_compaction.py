@@ -26,7 +26,8 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
+from pydantic_ai.capabilities import AbstractCapability, Capability, NativeCompaction
+from pydantic_ai.messages import CapabilityLoadDeltaPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -39,7 +40,7 @@ with try_import() as openai_available:
     from openai.types.chat import ChatCompletionMessage
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAICompaction, OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from .mock_openai import (
@@ -54,7 +55,7 @@ with try_import() as openai_available:
 with try_import() as anthropic_available:
     from anthropic.types.beta import BetaTextBlock, BetaUsage
 
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicCompaction, AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
     from .test_anthropic import (
@@ -465,3 +466,66 @@ async def test_a_history_ending_in_its_compaction_is_sent_as_it_is(allow_model_r
         if isinstance(message, ModelRequest)
         for part in message.parts
     )
+
+
+@pytest.mark.parametrize(
+    'provider',
+    [
+        pytest.param('openai', marks=pytest.mark.skipif(not openai_available(), reason='openai not installed')),
+        pytest.param(
+            'anthropic', marks=pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+        ),
+    ],
+)
+async def test_in_request_compaction_keeps_a_loaded_capability(
+    allow_model_requests: None, provider: str, openai_api_key: str, anthropic_api_key: str
+):
+    """The provider compacts inside a model request, and the capability loaded before it stays usable (#11494)."""
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'
+
+    weather = Capability[None](id='weather', description='Weather forecasts.', tools=[get_forecast], defer_loading=True)
+    model: Model
+    compaction: AbstractCapability[None]
+    if provider == 'openai':
+        model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(api_key=openai_api_key))
+        compaction = OpenAICompaction(token_threshold=5000, stateless=False)
+        sentences = 1000
+    else:
+        model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+        compaction = AnthropicCompaction(token_threshold=50_000)
+        sentences = 5000
+    agent = Agent(
+        model, instructions='Answer in one short sentence.', deps_type=type(None), capabilities=[weather, compaction]
+    )
+    first = await agent.run('Load the weather capability, but do not get a forecast yet.')
+
+    padding = 'The quick brown fox jumps over the lazy dog. ' * sentences
+    second = await agent.run(
+        f'Ignore this filler: {padding}\n\nGet the forecast for Rome.', message_history=first.all_messages()
+    )
+    third = await agent.run('Get the forecast for Lima.', message_history=second.all_messages())
+
+    # Each compaction drops what came before it, so the load is recorded again on the request after each one, and
+    # nowhere else. How often the provider compacts is up to it.
+    messages = third.all_messages()
+    after_compaction = [
+        index + 1
+        for index, message in enumerate(messages[:-1])
+        if any(isinstance(part, CompactionPart) for part in message.parts)
+    ]
+    assert after_compaction
+    assert [
+        (index, part.loaded)
+        for index, message in enumerate(messages)
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart)
+    ] == [(index, ['weather']) for index in after_compaction]
+    # The model may call again once the compaction has summarized its result; every call runs.
+    assert {
+        (part.content, part.outcome)
+        for message in third.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    } == {('Sunny in Lima', 'success')}

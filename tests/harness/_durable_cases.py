@@ -36,6 +36,7 @@ from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall
@@ -49,6 +50,7 @@ from ..capability_cases import (
 )
 from ._contracts import CASES
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
+from .computer_use.display_fakes import ScreenBackend
 
 PROMPT = 'go'
 """The prompt a case's run starts with, which tells its requests apart from a nested run's."""
@@ -68,10 +70,11 @@ one a run makes gets a key of its own, and a recovery that makes them again coun
 def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
     """A model that makes the calls in order, one per response, then answers; call `i` gets the ID `call_{i}`.
 
-    It doesn't stream, so a run makes one model request per call and one to answer. A request whose first message
-    isn't the run's `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the
-    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the
-    model's profile, for a case whose capability reads it.
+    It doesn't stream, so a run makes one model request per call, one per follow-up its case's `follow_ups` counts,
+    and one to answer: every request past the calls gets the answer. A request whose first message isn't the run's
+    `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the run's model, such as
+    `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the model's profile, for
+    a case whose capability reads it.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -105,20 +108,30 @@ def build_case(name: str, directory: Path) -> list[AbstractCapability[None]]:
 
 
 def journal_breaks(
-    recorded: Sequence[str], *, prefix: str, model_request: str, calls: int, expected: tuple[str, ...], engine: str
+    recorded: Sequence[str],
+    *,
+    prefix: str,
+    model_request: str,
+    calls: int,
+    follow_ups: int,
+    expected: tuple[str, ...],
+    engine: str,
 ) -> list[str]:
     """How the durable units a run recorded differ from what its case's `durable_steps` lists for `engine`.
 
     `recorded` holds the units' names, each starting with `prefix`. The run's own model requests are left out of
-    the comparison, but there must be one per call and one to answer.
+    the comparison, but there must be one per call, one per follow-up its case's `follow_ups` counts, and one to
+    answer.
     """
     units = [unit.removeprefix(prefix) for unit in recorded]
     requests = units.count(model_request)
     journaled = tuple(unit for unit in units if unit != model_request)
     counted = (
         []
-        if requests == calls + 1
-        else [f'the run recorded {requests} `{model_request}` units, not one per call and one to answer']
+        if requests == calls + follow_ups + 1
+        else [
+            f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and one to answer'
+        ]
     )
     drifted = (
         []
@@ -167,6 +180,10 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
+    # An action on the fake screen is what recovery must not perform again.
+    monkeypatch.setattr(ScreenBackend, 'act', _counted('display.act', ScreenBackend.act))
+    # Each response's spend is accrued to the store once; recovery must not accrue it again.
+    monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 
     original_log_read = InMemoryWorkLogStore.read
 

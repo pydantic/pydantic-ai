@@ -40,6 +40,7 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
+from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
@@ -700,8 +701,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
+    def durability(self) -> RunDurability:
+        """How the durable engine running this code runs it, for a capability that adapts to durable execution.
+
+        Always set: outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False`.
+        Its properties say what the engine does, such as whether it replays this code or runs function tools in it, so a
+        capability can adapt without checking which engine it is. See
+        [`RunDurability`][pydantic_ai.tools.RunDurability].
+        """
+        return RunDurability(self._run_durability)
+
+    @property
     def _run_durability(self) -> BaseDurabilityCapability[object] | None:
-        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too. A run has
+        # at most one: the agent refuses a second before the run starts.
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property

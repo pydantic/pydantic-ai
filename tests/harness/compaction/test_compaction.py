@@ -148,7 +148,6 @@ from pydantic_ai_harness.compaction._summary import (
     SUMMARY_TIME_METADATA_KEY,
     is_summary_part,
     summary_request,
-    without_summaries,
 )
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
@@ -6443,7 +6442,6 @@ recent
         [request] = merged
         assert isinstance(request, ModelRequest)
         assert extract_previous_summary(merged) == 'S'
-        assert _user_texts(without_summaries(merged)) == ['next']
 
     @pytest.mark.parametrize(
         'part',
@@ -6459,7 +6457,6 @@ recent
 
         assert not is_summary_part(part)
         assert extract_previous_summary(messages) is None
-        assert without_summaries(messages) == messages
 
     def test_a_marked_provider_part_is_not_a_summary(self):
         part = CompactionPart(content='S', provider_name='anthropic', metadata={SUMMARY_METADATA_KEY: True})
@@ -6467,11 +6464,6 @@ recent
 
         assert not is_summary_part(part)
         assert extract_previous_summary(messages) is None
-
-    def test_other_parts_next_to_a_summary_are_kept(self):
-        messages: list[ModelMessage] = [ModelRequest(parts=[_ours('S'), UserPromptPart(content='keep me')])]
-
-        assert _user_texts(without_summaries(messages)) == ['keep me']
 
     @pytest.mark.parametrize('with_user_turn', [True, False])
     async def test_a_legacy_summary_in_the_kept_tail_is_replaced(self, with_user_turn: bool):

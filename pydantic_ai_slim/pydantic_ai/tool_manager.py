@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -1833,6 +1834,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
+            record_denied_tool_call(executed.ctx, call)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.

@@ -5506,6 +5506,27 @@ async def test_prefect_durability_tool_config_is_ignored_outside_flow() -> None:
     assert calls == 1
 
 
+async def test_prefect_durability_is_active_inside_a_tool_task() -> None:
+    """A Prefect task inherits its flow's context, so `ctx.durability` is active in a tool's task, as in flow code.
+
+    Not a VCR test: `TestModel` calls the tool, with no provider exchange.
+    """
+    seen: list[tuple[bool, bool, str | None]] = []
+    agent = Agent(TestModel(), name='durability_in_tool_task', deps_type=type(None), capabilities=[PrefectDurability()])
+
+    @agent.tool
+    async def read_durability(ctx: RunContext[None]) -> str:
+        seen.append((TaskRunContext.get() is not None, ctx.durability.active, ctx.durability.name))
+        return 'read'
+
+    @flow(name='test_prefect_durability_is_active_inside_a_tool_task')
+    async def run_durable_agent() -> str:
+        return (await agent.run('Call the tool')).output
+
+    await run_durable_agent()
+    assert seen == [(True, True, 'Prefect')]
+
+
 def test_prefect_durability_requires_agent_name() -> None:
     """PrefectDurability raises UserError when the agent has no name."""
     with pytest.raises(UserError, match='unique `name`'):

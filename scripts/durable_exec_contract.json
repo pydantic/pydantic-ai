@@ -6075,19 +6075,6 @@
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_operation_backend.py::<module>"
       ]
     },
-    "_JOURNAL_CONTEXT": {
-      "engines": [
-        "durable_exec",
-        "temporal"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_codec.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_payload_converter.py::<module>"
-      ]
-    },
     "_PYDANTIC_AI_METADATA_KEY": {
       "engines": [
         "durable_exec"

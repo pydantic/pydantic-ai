@@ -111,7 +111,12 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state, keep_lowered_instructions
+from ._capability_loads import (
+    deferred_capability_ids,
+    keep_loaded_state,
+    keep_lowered_instructions,
+    latest_compaction_index,
+)
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -4409,6 +4414,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
         )
         self._capability_load_records = _deliver_capability_loads(ctx, self.request)
+        self._capability_load_records = _keep_loaded_state_across_response_compaction(
+            ctx, self.request, self._capability_load_records
+        )
 
         ctx.state.run_step += 1
 
@@ -6816,6 +6824,43 @@ def _deliver_capability_loads(
     if loads := queue.pop_capability_loads():
         request.parts = [*request.parts, *loads]
     return loads
+
+
+def _keep_loaded_state_across_response_compaction(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    request: _messages.ModelRequest,
+    delivered: list[_enqueue.CapabilityLoadRecord],
+) -> list[_enqueue.CapabilityLoadRecord]:
+    """Record on `request` the capability loads and tool discoveries a compaction inside a model request dropped.
+
+    Such a compaction's part comes back in the response, so no `compact_history` hook runs to record them again (see
+    `_keep_capability_loads`). Restored when the next request is prepared rather than when the response is committed,
+    which would put a request between the response's tool calls and their results, or after a final answer. A no-op
+    once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
+    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed.
+    """
+    history = ctx.state.message_history
+    index = latest_compaction_index(history)
+    # Only a response a run committed, which has its `run_id`: a history assembled by hand keeps what it records.
+    if index is None or not isinstance(response := history[index], _messages.ModelResponse) or response.run_id is None:
+        return delivered
+    restored = keep_loaded_state(
+        history[:index],
+        history,
+        kept_from=len(history),
+        deferred_ids=deferred_capability_ids(build_run_context(ctx)),
+    )
+    existing = {id(message) for message in history}
+    records = [
+        part
+        for message in restored
+        if id(message) not in existing
+        for part in message.parts
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
+    ]
+    kept = len(request.parts) - len(delivered)
+    request.parts = [*request.parts[:kept], *records, *request.parts[kept:]]
+    return [*records, *delivered]
 
 
 def _reveal_tools_of_loads_before_run(

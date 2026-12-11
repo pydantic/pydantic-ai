@@ -37,6 +37,11 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
     ensure_posix_inactive,
 )
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    record_less_json,
+    tool_files_history,
+)
 
 
 async def test_roundtrip_search_paging_and_media(tmp_path: Path) -> None:
@@ -87,6 +92,17 @@ async def test_listing_newest_first_reads_an_index_not_every_transcript(tmp_path
     steps = ' '.join(row[-1] for row in plan)
     assert 'USING INDEX conversations_updated_at' in steps
     assert 'TEMP B-TREE' not in steps
+
+
+async def test_a_conversation_saved_without_tool_file_records_loads_by_the_default_rules(tmp_path: Path) -> None:
+    """A conversation saved before tool results recorded their files loads them as any record-less history does."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    saved = await store.save(summary=ConversationSummary(workspace='/a'), messages=tool_files_history())
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.execute(
+            'UPDATE conversations SET messages = ? WHERE id = ?', (record_less_json(tool_files_history()), saved.id)
+        )
+    assert_record_less_tool_files_loaded((await store.get(conversation_id=saved.id)).messages)
 
 
 async def test_content_and_naming_compare_and_swap(tmp_path: Path) -> None:

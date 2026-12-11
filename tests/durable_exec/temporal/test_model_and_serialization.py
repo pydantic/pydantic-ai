@@ -4571,24 +4571,30 @@ def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
 
 
 def test_payload_converter_decodes_journal_entries_written_before_records():
-    """A tool-call result an earlier worker journaled has no file record, and still decodes with every file.
+    """A tool-call result an earlier worker journaled has no file record, and decodes like other such history.
 
-    The application's own worker wrote it, so a workflow in flight across an upgrade keeps its tool results.
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    uploaded file comes back as the mapping it was journaled as.
     """
     files: list[DocumentUrl | ImageUrl | UploadedFile] = [
         UploadedFile('file-1', 'openai'),
         DocumentUrl('s3://bucket/report.pdf'),
         ImageUrl('https://example.com/chart.png', force_download=True),
     ]
-    result = _ToolReturn(result=files)
-    journaled = TypeAdapter[Any](CallToolResult).dump_python(result, mode='json')
+    journaled = TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json')
     del journaled['content_file_digests']
     payload = temporalio.api.common.v1.Payload(
         metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
     )
 
     converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
-    assert converter.from_payload(payload, cast(type, CallToolResult)) == result
+    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
+    assert loaded == [
+        journaled['result'][0],
+        journaled['result'][1],
+        ImageUrl('https://example.com/chart.png', identifier=files[2].identifier),
+    ]
+    assert loaded[2].force_download is False
 
 
 def test_payload_converter_leaves_out_what_a_compaction_replaced():

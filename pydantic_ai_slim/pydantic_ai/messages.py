@@ -1428,16 +1428,13 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-_JOURNAL_CONTEXT: Mapping[str, Any] = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-"""The validation context durable execution decodes its own journal with.
-
-A journal entry written before tool results recorded their files carries no record, and the worker that
-wrote it is the application's own, so it loads as it did then rather than losing files mid-run.
-"""
-
-
 def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`."""
+    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
+
+    Only an application passes it, for history it vouches for. Pydantic AI's own loaders, such as durable
+    execution's journal codec and the harness's stores, don't, so record-less tool results load there by
+    the default rules in `_check_file_provenance`.
+    """
     if not isinstance(context, Mapping):
         return False
     options = cast(Mapping[str, Any], context).get('pydantic_ai')

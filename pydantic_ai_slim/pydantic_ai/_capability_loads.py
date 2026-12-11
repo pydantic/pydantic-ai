@@ -10,8 +10,9 @@ rather than an exchange the model never made, and core then states the capabilit
 request that offers its tools again.
 
 Core's compaction step calls `keep_loaded_state` once per attempt, after whichever `compact_history` hook
-compacted, a provider's included. It's a no-op on a history it already recorded the loads in, and a plain function
-of messages and capability ids, so it runs workflow-side in a durable run.
+compacted, a provider's included. A provider compacting inside a model request runs no hook, so preparing the next
+request calls it too. It's a no-op on a history it already recorded the loads in, and a plain function of messages
+and capability ids, so it runs workflow-side in a durable run.
 """
 
 from __future__ import annotations
@@ -105,6 +106,14 @@ def deferred_capability_ids(ctx: RunContext[AgentDepsT]) -> set[str] | None:
     return {capability_id for capability_id, capability in capabilities.items() if capability.defer_loading}
 
 
+def latest_compaction_index(messages: Sequence[ModelMessage]) -> int | None:
+    """The index of the latest message holding a `CompactionPart`, or `None` when none does."""
+    for index in range(len(messages) - 1, -1, -1):
+        if any(isinstance(part, CompactionPart) for part in messages[index].parts):
+            return index
+    return None
+
+
 def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     """Where records go so they are inside the post-compaction window, without splitting a tool call from its result.
 
@@ -118,13 +127,12 @@ def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     boundary here like a summary does.
     """
     last = len(compacted) - 1
-    for index in range(last, -1, -1):
-        if any(isinstance(part, CompactionPart) for part in compacted[index].parts):
-            after = index + 1
-            if isinstance(compacted[index], ModelResponse):
-                while after < last and isinstance(compacted[after], ModelRequest):
-                    after += 1
-            return after
+    if (index := latest_compaction_index(compacted)) is not None:
+        after = index + 1
+        if isinstance(compacted[index], ModelResponse):
+            while after < last and isinstance(compacted[after], ModelRequest):
+                after += 1
+        return after
     leading = next((i for i, message in enumerate(compacted) if isinstance(message, ModelResponse)), len(compacted))
     return min(leading, kept_from, last)
 
