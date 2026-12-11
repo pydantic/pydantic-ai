@@ -50,7 +50,6 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [angr](https://github.com/angr/angr): a binary analysis platform. Its optional LLM-assisted decompiler uses Pydantic AI agents to suggest variable names, function names and types.
 - [Code-Graph-RAG](https://github.com/vitali87/code-graph-rag): a knowledge-graph RAG system for querying and editing multi-language codebases. Its query and editing agents run on Pydantic AI.
 - [CodeWiki](https://github.com/FSoft-AI4Code/CodeWiki) by **FSoft AI4Code**: a research framework for generating repository-level documentation. Its documentation agents run on Pydantic AI.
-- [TraceSurface](https://github.com/pis10/TraceSurface): finds the APIs hidden in frontend code and checks them for unauthorized access. Its inference layer runs on Pydantic AI, using native and prompted structured output.
 
 ## Domain agents and workflows
 
@@ -68,6 +67,7 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [CTF Agent](https://github.com/verialabs/ctf-agent) by **Veria Labs**: an autonomous capture-the-flag solver that races several models in parallel. Its solver is a Pydantic AI agent whose tools are a function toolset.
 - [OSINT Toolkit](https://github.com/dev-lu/osint_toolkit): a platform of tools for security analysts. Its LLM service runs on Pydantic AI.
 - [GPT Vuln-analyzer](https://github.com/morpheuslord/GPT_Vuln-analyzer): turns scanner output into vulnerability analysis. Its provider layer runs on Pydantic AI across OpenAI and Anthropic.
+- [TraceSurface](https://github.com/pis10/TraceSurface): finds the APIs hidden in frontend code and checks them for unauthorized access. Its inference layer runs on Pydantic AI, using native and prompted structured output.
 
 ## Data and infrastructure integrations
 
