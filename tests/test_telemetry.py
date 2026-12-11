@@ -550,7 +550,10 @@ async def test_attributed_to_refuses_a_tool_stamped_for_a_capability_the_run_can
 
 
 async def test_a_hook_called_directly_records_on_a_context_attributed_to_its_capability():
-    """`attributed_to` is how a unit test calls a hook outside a run: the copy is the capability's, the original isn't."""
+    """`attributed_to` is how a unit test calls a hook outside a run: the copy is the capability's, the original isn't.
+
+    A unit test: the hook is called outside a run, on a context built by hand, which is what the method is for.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
