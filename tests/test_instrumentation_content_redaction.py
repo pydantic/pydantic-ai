@@ -152,6 +152,7 @@ SECRETS = {
     'external_tool_result': 'SENTINEL-external-tool-result',
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
+    'user_id': 'SENTINEL-user-id',
     'validation_context': 'SENTINEL-validation-context',
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
@@ -1658,6 +1659,24 @@ async def _probe_run_deps(settings: InstrumentationSettings) -> None:
     assert read == [SECRETS['deps']]
 
 
+async def _probe_run_user_id(settings: InstrumentationSettings) -> None:
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('read_user_id', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+    read: list[str | None] = []
+
+    @agent.tool
+    def read_user_id(ctx: RunContext[object]) -> str:
+        read.append(ctx.user_id)
+        return 'read'
+
+    await agent.run('go', user_id=SECRETS['user_id'])
+    assert read == [SECRETS['user_id']]
+
+
 async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     agent = Agent(deps_type=str, capabilities=[Instrumentation(settings=settings)])
     read: list[str] = []
@@ -1673,6 +1692,23 @@ async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     async with agent.realtime(FakeRealtimeModel(connection), deps=SECRETS['deps']).session() as session:
         _ = [event async for event in session]
     assert read == [SECRETS['deps']]
+
+
+async def _probe_realtime_user_id(settings: InstrumentationSettings) -> None:
+    agent = Agent(capabilities=[Instrumentation(settings=settings)])
+    read: list[str | None] = []
+
+    @agent.tool
+    def read_user_id(ctx: RunContext[object]) -> str:
+        read.append(ctx.user_id)
+        return 'read'
+
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_call_id='call-1', tool_name='read_user_id', args='{}'), ResponseDone()]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection), user_id=SECRETS['user_id']).session() as session:
+        _ = [event async for event in session]
+    assert read == [SECRETS['user_id']]
 
 
 EntryPointGroup = Literal['run', 'realtime']
@@ -1789,6 +1825,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         'Handed to tools, instructions and hooks, which no span records it from; a `TemplateStr` `description` '
         'rendered from it is the description, exported by design. The probe has a tool read the sentinel.',
     ),
+    ('run', 'user_id'): NotExported(
+        _probe_run_user_id,
+        'The end user a run is for, handed to tools and hooks as `ctx.user_id`, which no span records it from. The '
+        'probe has a tool read the sentinel.',
+    ),
     ('run', 'usage_limits'): NotContent('Request and token counts.'),
     ('run', 'cancellation_token'): NotContent('A handle to cancel the run.'),
     ('run', 'timeout'): NotContent('Seconds.'),
@@ -1828,6 +1869,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('realtime', 'capabilities'): Swept(
         channels=('capability_instruction',),
         reason="A capability's instructions, in `test_no_content_reaches_telemetry_from_a_realtime_session`.",
+    ),
+    ('realtime', 'user_id'): NotExported(
+        _probe_realtime_user_id,
+        'The end user a session is for, handed to tools as `ctx.user_id`, which no span records it from. The probe '
+        'has a tool read the sentinel.',
     ),
     ('realtime', 'usage'): NotContent('Token and request counts to start from.'),
     ('realtime', 'usage_limits'): NotContent('Request and token counts.'),
