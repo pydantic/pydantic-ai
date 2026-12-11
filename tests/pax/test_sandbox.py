@@ -119,7 +119,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
-from pydantic_ai_pax.runtime.session import ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
@@ -1413,6 +1413,15 @@ class TestE2B:
         [made] = fake_e2b.sandboxes
         assert made.killed
 
+    async def test_a_refused_create_has_nothing_to_delete(
+        self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('E2B_API_KEY', 'from-env')
+        fake_e2b.create_error = OSError('E2B is down')
+        with pytest.raises(OSError, match='E2B is down'):
+            await E2BProvider().create(github=None)
+        assert fake_e2b.sandboxes == []
+
 
 @dataclass
 class FakeBoxdAccount:
@@ -1562,6 +1571,7 @@ class TestBoxd:
         await provider.delete(ref)
         # The clients made for workspaces stay open until clai is done with them.
         await provider.close(backend)
+        await provider.close(backend)  # Closing again has nothing left to close.
         await provider.close(reopened)
         assert all(client.closed for client in account.clients[-3:])
 
@@ -1636,6 +1646,18 @@ class TestBoxd:
             await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
         assert account.secrets == {}
         assert all(machine.status == 'destroyed' for machine in fake.machines.values())
+        assert all(client.closed for client in account.clients)
+
+    async def test_a_refused_machine_without_github_closes_its_client(
+        self, fake_boxd: 'tuple[FakeBoxd, FakeBoxdAccount]', tmp_path: Path
+    ) -> None:
+        import boxd
+
+        fake, account = fake_boxd
+        fake.host_root = tmp_path.resolve()
+        fake.create_errors.append(boxd.APIStatusError('quota exceeded', code='resource_exhausted', grpc_code=8))
+        with pytest.raises(boxd.APIStatusError):
+            await boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace')).create(github=None)
         assert all(client.closed for client in account.clients)
 
 
@@ -2282,6 +2304,16 @@ class TestSprites:
         with pytest.raises(OSError, match='Sprites is down'):
             await provider.create(github=GITHUB)
 
+    async def test_a_sprite_whose_setup_failed_is_destroyed(
+        self, fake_sprites: 'SpriteTransport', tmp_path: Path
+    ) -> None:
+        save_key(name='SPRITE_TOKEN', value='spr-1')
+        provider = sprites_provider.SpritesProvider(working_dir=str(tmp_path / 'workspace'))
+        fake_sprites.connect_error = OSError('exec refused')
+        with pytest.raises(OSError, match='exec refused'):
+            await provider.create(github=None)
+        assert fake_sprites.names == set()
+
 
 @pytest.fixture
 async def fake_opensandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncIterator[FakeOpenSandbox]':
@@ -2920,7 +2952,7 @@ class TestCompaction:
             async def before_run(self, ctx: RunContext[None]) -> None:
                 working_dirs.append(await ctx.workspace.working_dir())
 
-        answers = iter(['first answer ' * 200, 'hang', 'after compaction'])
+        answers = iter(['earlier answer ' * 200, 'first answer ' * 200, 'hang', 'after compaction'])
         waiting = anyio.Event()
 
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -2935,6 +2967,9 @@ class TestCompaction:
         session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
         loaded.host.conversation = session
         await plugin_of(loaded).command(['fake'])
+        # Truncation keeps the protected tail and the latest turn whole, and notes what it left out. With two turns and
+        # no protected tokens, it leaves out the earlier turn, not only the `/sandbox` notice the note would outweigh.
+        await session.prompt('an earlier question ' * 200)
         await session.prompt('a long question ' * 200)
         if trailing == '! command':
             # What `!cat log` saves: a request with no response after it.
@@ -2954,7 +2989,7 @@ class TestCompaction:
                 PluginHost[None](
                     name='compaction',
                     console=Console(file=io.StringIO()),
-                    settings={'strategy': strategy, 'summarization_model': 'test'},
+                    settings={'strategy': strategy, 'summarization_model': 'test', 'protected_tokens': 0},
                     conversation=session,
                 )
             )
@@ -2977,6 +3012,7 @@ class TestCompaction:
     async def test_a_turn_ending_unanswered_after_compacting_keeps_the_sandbox(
         self, checkout: Path, provider: FakeProvider, ending: str
     ) -> None:
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import SlidingWindowCompaction
         from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
@@ -3004,11 +3040,11 @@ class TestCompaction:
         agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
         # Compacts the third turn's history before the model is called, down to the first prompt, the second
         # answer (the latest naming the sandbox) and the third prompt.
-        compaction = SlidingWindowCompaction[None](max_messages=4, keep_messages=1)
+        compaction = SlidingWindowCompaction[None](keep_messages=1)
         session = Session(
             agent,
             deps=None,
-            plugins=[*loaded.capabilities, compaction, Probe()],
+            plugins=[*loaded.capabilities, CompactionThreshold(tokens=1), compaction, Probe()],
             workspace=checkout,
             conversations=SqliteSessionStore(database=checkout.parent / 'sessions.db'),
         )
@@ -3564,3 +3600,15 @@ async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
     assert plugin.sandbox(ref).hold() == 'none'
     await session.prompt('once more')
     assert seen[0] == 'operator' and seen[-1] == 'none'
+
+
+async def test_a_sandbox_never_lowered_keeps_operator_trust_beside_one_that_was(tmp_path: Path) -> None:
+    store = SandboxTrustStore(tmp_path / 'sessions.db')
+    await store.lower(WorkspaceRef(provider='fake', id='lowered'), 'none')
+    assert await store.lower(WorkspaceRef(provider='fake', id='other'), 'operator') == 'operator'
+
+
+def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path) -> None:
+    plugin = plugin_of(load(tmp_path))
+    [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
+    assert workspace.shell_line_workspace([]) is None

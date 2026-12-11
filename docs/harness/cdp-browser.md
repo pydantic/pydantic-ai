@@ -328,16 +328,6 @@ An agent with a durability capability (such as [Temporal](../durable_execution/t
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
 
-`browser_cdp` adds no spans: Core's tool-call spans record each call's arguments and result under the usual content
-settings. Refused egress requests get no span (Chrome reports them outside any tool call, and a refused navigation shows
-`net::ERR_BLOCKED_BY_CLIENT` in its tool result).
-
-Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browser.drive.status`,
-`cdp_browser.drive.steps`, `cdp_browser.drive.max_steps`, and `cdp_browser.drive.goal` (when the run includes content).
-Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
-using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
-write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
-
 ## Session reuse
 
 `session_scope` controls how long a Chrome lives:
@@ -432,6 +422,14 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - A process that dies without its cleanup (killed, or out of memory) leaves the Chrome it launched running on a
   kept profile, without the egress guard. Later runs on that profile fail with a `RuntimeError` naming its PIDs
   until you stop that Chrome.
+
+## Telemetry
+
+`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused navigation already shows in its tool result as `net::ERR_BLOCKED_BY_CLIENT`.
+
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
+
+Launching Chrome, or attaching to one a run shares through `user_data_dir`, is not traced, whenever it happens (see [Lifecycle](#lifecycle)): at run start by default, even when the run never calls its tools.
 
 ## API reference
 
