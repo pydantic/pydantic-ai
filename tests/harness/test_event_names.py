@@ -14,6 +14,7 @@ import pydantic_ai_harness.file_system as file_system
 import pydantic_ai_harness.shell as shell
 import pydantic_ai_harness.step_persistence as step_persistence
 import pydantic_ai_harness.sub_agents as sub_agents
+import pydantic_ai_harness.warn_on_cache_busts as warn_on_cache_busts
 from pydantic_ai import AgentStreamEvent, CapabilityEvent
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.code_mode import (
@@ -95,6 +96,8 @@ def test_derived_kinds_are_unchanged() -> None:
         sub_agents.TaskFailedEvent: 'sub_agents.task_failed',
         sub_agents.TaskProgressEvent: 'sub_agents.task_progress',
         sub_agents.TaskStartedEvent: 'sub_agents.task_started',
+        warn_on_cache_busts.CacheBustDetectedEvent: 'warn_on_cache_busts.cache_bust_detected',
+        warn_on_cache_busts.CacheNotEnabledEvent: 'warn_on_cache_busts.cache_not_enabled',
     }
     assert {event_type: event_type.kind for event_type in kinds} == kinds
     assert step_persistence.SnapshotSavedEvent.kind == f'{step_persistence.STEP_PERSISTENCE_EVENTS}.snapshot_saved'

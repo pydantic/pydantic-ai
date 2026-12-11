@@ -9,7 +9,8 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest, CompactionThreshold
+from pydantic_ai.exceptions import ModelContextWindowExceededError, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -20,17 +21,20 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
     estimate_token_count,
 )
+from tests.harness.compaction._compact import handled
 
 try:
     from logfire.testing import CaptureLogfire
@@ -81,7 +85,7 @@ def _reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 def _agent(compaction: SummarizingCompaction[None]) -> Agent[None, str]:
-    return Agent(FunctionModel(_reply), deps_type=type(None), capabilities=[compaction])
+    return Agent(FunctionModel(_reply), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), compaction])
 
 
 def _turns(count: int, size: int = 1_200) -> list[ModelMessage]:
@@ -114,18 +118,22 @@ def _compaction(
     instructions: str = SummarizingCompaction.instructions,
     tokenizer: Callable[[str], int] | None = None,
     summary_prompt: str = SummarizingCompaction.summary_prompt,
+    incremental: bool = True,
+    incremental_instruction: str | None = None,
+    max_summary_tokens: int | None = None,
 ) -> SummarizingCompaction[None]:
     """A compaction that summarizes all of a history with *summarizer* when the next prompt is added."""
     return SummarizingCompaction(
         summarizer.model,
-        max_messages=2,
         keep_messages=1,
-        preserve_first_user_message=False,
         tool_return_max_chars=tool_return_max_chars,
         model_settings=model_settings,
         instructions=instructions,
         tokenizer=tokenizer,
         summary_prompt=summary_prompt,
+        incremental=incremental,
+        incremental_instruction=incremental_instruction,
+        max_summary_tokens=max_summary_tokens,
     )
 
 
@@ -150,8 +158,8 @@ def _tiny_compaction(
 
 
 async def _compact_directly(compaction: SummarizingCompaction[None], history: list[ModelMessage]) -> list[ModelMessage]:
-    """Call `compact()` itself, as `compact_now()` and a `TieredCompaction` tier do, outside its own trigger."""
-    return await compaction.compact(history, RunContext(deps=None, model=FunctionModel(_reply), usage=RunUsage()))
+    """Call the `compact_history` hook itself, as a manual compaction does."""
+    return await handled(compaction, history)
 
 
 async def _assert_skipped_on_its_trigger(
@@ -218,6 +226,17 @@ class TestSummarizingCompaction:
         questions = [re.findall(r'question (\d+)', prompt) for prompt in summarizer.prompts]
         assert [int(index) for chunk in questions for index in chunk] == list(range(12))
 
+    async def test_the_incremental_instruction_applies_between_chunks_without_incremental(self) -> None:
+        summarizer = _Summarizer()
+        notes = 'Keep the list of open PRs current.'
+        agent = _agent(_compaction(summarizer, incremental=False, incremental_instruction=notes))
+
+        await agent.run('next', message_history=_turns(12))
+
+        assert len(summarizer.prompts) > 1
+        assert notes not in summarizer.prompts[0]
+        assert all(f'{notes}\n\n<previous-summary>' in prompt for prompt in summarizer.prompts[1:])
+
     async def test_the_caller_anchor_starts_the_chain(self) -> None:
         """An earlier compaction's summary is what the first chunk updates."""
         summarizer = _Summarizer()
@@ -274,6 +293,16 @@ class TestSummarizingCompaction:
 
         assert all(tokens <= _WINDOW - 1_200 for tokens in summarizer.request_tokens)
         assert len(summarizer.prompts) == snapshot(12)
+
+    async def test_a_smaller_max_summary_tokens_sets_the_reserve(self) -> None:
+        history = _turns(12)
+        summarizer = _Summarizer(settings=ModelSettings(max_tokens=1_200))
+        agent = _agent(_compaction(summarizer, max_summary_tokens=500))
+
+        await agent.run('next', message_history=history)
+
+        assert all(tokens <= _WINDOW - 500 for tokens in summarizer.request_tokens)
+        assert len(summarizer.prompts) == snapshot(4)
 
     async def test_a_message_larger_than_a_chunk_has_its_tool_output_cut_to_fit(self) -> None:
         summarizer = _Summarizer()
@@ -358,14 +387,12 @@ class TestSummarizingCompaction:
         """`FallbackCompaction` moves on to its next strategy when the summary would need more than 32 requests."""
         summarizer = _Summarizer(window=_TINY_WINDOW)
         history = _turns(40, size=600)
-        sliding = SlidingWindowCompaction[None](max_messages=4, keep_messages=4)
-        ctx = RunContext(deps=None, model=FunctionModel(_reply), usage=RunUsage())
-
-        compacted = await FallbackCompaction[None]([_tiny_compaction(summarizer), sliding]).compact(history, ctx)
+        sliding = SlidingWindowCompaction[None](keep_messages=4)
+        result = await handled(FallbackCompaction[None]([_tiny_compaction(summarizer), sliding]), history)
 
         assert summarizer.prompts == []
-        assert compacted == await sliding.compact(history, ctx)
-        assert len(compacted) < len(history)
+        assert result == await handled(sliding, history)
+        assert len(result) < len(history)
 
     async def test_a_return_over_32_requests_long_is_cut_rather_than_refused(self) -> None:
         """The bound counts a return as the request it's cut to fit, not its full length."""
@@ -434,3 +461,32 @@ class TestSummarizingCompaction:
 def _ours_metadata() -> dict[str, object]:
     """The metadata marking a `CompactionPart` as a summary `SummarizingCompaction` wrote."""
     return {'pydantic-ai-harness.compaction.summary.v1': True}
+
+
+class _SpendingSummarizer(_Summarizer):
+    """A summarizer during whose first request the run it compacts for makes its last requests."""
+
+    def __init__(self, usage: RunUsage) -> None:
+        self.usage = usage
+        super().__init__()
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.usage.requests = 9
+        return super()._summarize(messages, info)
+
+
+async def test_each_chunk_is_checked_against_what_the_run_spent_meanwhile() -> None:
+    """A background summary runs next to the run that started it, so a later chunk sees the requests it made since."""
+    usage = RunUsage()
+    summarizer = _SpendingSummarizer(usage)
+    model = TestModel()
+    ctx = RunContext[None](deps=None, model=model, usage=usage, usage_limits=UsageLimits(request_limit=10))
+    request = CompactionRequest(
+        reason='manual',
+        messages=_turns(12),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    with pytest.raises(UsageLimitExceeded, match='request_limit'):
+        await _compaction(summarizer).compact_history(ctx, request)
+    assert len(summarizer.prompts) == 1

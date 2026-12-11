@@ -198,8 +198,8 @@ class UsageBase:
     model or provider can't be priced, so "unknown" stays distinguishable from a genuine zero cost. Models released
     after your install can be priced by calling [`update_in_background()`][pydantic_ai.prices.update_in_background].
 
-    Requests made through the [Pydantic AI Gateway](../gateway.md#request-cost) use the cost the gateway reported,
-    when it reports one.
+    Requests made through the [Pydantic AI Gateway](../gateway.md#request-cost) or
+    [OpenRouter](../models/openrouter.md#request-cost) use the cost they reported, when they report one.
     """
 
     def __init__(self, *, details: dict[str, int] | None = None, **kwargs: Any):
@@ -272,6 +272,10 @@ class UsageBase:
             result['gen_ai.usage.input_tokens'] = self.input_tokens
         if self.output_tokens:
             result['gen_ai.usage.output_tokens'] = self.output_tokens
+        if self.output_reasoning_tokens:
+            # Part of `output_tokens`, not in addition to it. Some adapters also keep the provider's own
+            # count in `details` (e.g. `reasoning_tokens`), which stays emitted for existing queries.
+            result['gen_ai.usage.reasoning.output_tokens'] = self.output_reasoning_tokens
 
         details = self.details.copy()
         if self.cache_write_tokens:
@@ -549,7 +553,9 @@ class UsageLimits:
     """Limits on model usage.
 
     The request count is tracked by Pydantic AI, and the request limit is checked at the start of each step of the
-    agent loop. Token counts are provided in responses from the model, and the token limits are checked after each response.
+    agent loop. Token counts are provided in responses from the model: response-token limits are checked after each
+    response, and output usage carried into the next request is also checked against the output-token limit before
+    the request.
 
     The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage
     the run carries in. A run given `conversation=` or `usage=` counts on from that usage, so the limits cover the
@@ -657,6 +663,12 @@ class UsageLimits:
         if cost is not None and self.cost_limit is not None and cost > self.cost_limit:
             raise UsageLimitExceeded(
                 f'The next request would exceed the `cost_limit` of {self.cost_limit} (`cost`={cost!r})'
+            )
+
+        output_tokens = usage.output_tokens
+        if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
+            raise UsageLimitExceeded(
+                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
             )
 
     def check_cost(self, usage: RunUsage, *, warn_if_cost_unavailable: bool = True) -> None:

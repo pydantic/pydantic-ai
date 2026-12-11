@@ -54,7 +54,8 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
     Outside an orchestration, the agent behaves normally.
 
     Activities can execute more than once. Keep side effects idempotent, using
-    `RunContext.run_id` and `RunContext.tool_call_id` as application-level keys.
+    `RunContext.run_id`, `RunContext.run_step` and `RunContext.tool_call_id` together as
+    application-level keys, since some providers reuse tool call IDs across responses.
     Dependencies must be JSON serializable and are rebuilt using the agent's `deps_type`.
     """
 
@@ -72,6 +73,11 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         },
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         tool_config_key='azure_durable_task',
+        # The SDK replays the orchestrator after every activity, on a loop that rejects work from other threads.
+        # Nothing stops orchestrator code that blocks without yielding, so Code Mode refuses to run there
+        # outside an activity.
+        replays_orchestrator_code=True,
+        thread_wakeable_loop=False,
     )
 
     def __init__(

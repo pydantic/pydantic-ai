@@ -16,6 +16,7 @@ from rich.console import Console
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import Model
 from pydantic_ai_harness.step_persistence import StepPersistence
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationOrder,
@@ -35,6 +36,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
     ImportCatalog,
     ImportSource,
     find_import,
+    held_with,
     import_source,
     merge,
     save_import,
@@ -194,6 +196,7 @@ class Sessions(Generic[DepsT, OutputT]):
     async def generate(self, prompt: str) -> NamingResult | None:
         """Resolve credentials on the owning loop, without loading any coding plugins."""
         name = self.context.settings.session_namer_model
+        owned = bool(name) or self.session.model is not None
         if name:
             model = self.session.resolve_model(name)
             if isinstance(model, Awaitable):
@@ -202,7 +205,8 @@ class Sessions(Generic[DepsT, OutputT]):
             model = await self.session.resolved_model()
         if model is None:
             return None
-        return await generate_name(model=model, prompt=prompt)
+        async with model if owned and isinstance(model, Model) else nullcontext(model):
+            return await generate_name(model=model, prompt=prompt)
 
     def naming_may_see(self, summary: ConversationSummary) -> bool:
         """Whether a naming request may carry `summary`'s excerpts or title.
@@ -214,11 +218,7 @@ class Sessions(Generic[DepsT, OutputT]):
         settings = self.context.settings
         if 'session_namer' in settings.model_fields_set or settings.session_namer_model is not None:
             return True
-        if summary.model != self.session.model:
-            return False
-        # No recorded model means Pax's default, unless the session came from another agent: an import, or a
-        # fork of one, which leads its tags with the source and whose model is unknown.
-        return summary.model is not None or not (summary.tags and import_source(summary.tags[0]))
+        return held_with(summary, self.session.model)
 
     async def usage_recorded(self, conversation_id: str) -> None:
         """Refresh the current conversation's auxiliary usage after background naming records a request."""
@@ -318,13 +318,16 @@ class Sessions(Generic[DepsT, OutputT]):
         limit: int = 200,
         archived: bool | None = False,
         order_by: ConversationOrder = 'updated_at',
+        backfill_names: bool = True,
     ) -> list[ConversationSummary]:
-        """Saved conversations from every directory, newest first, as `/resume` lists them, queueing untitled ones for naming.
+        """Saved conversations from every directory, newest first, as `/resume` lists them.
 
-        `order_by='created_at'` pages by creation instead of activity, as the web sidebar lists them.
+        Queues untitled ones for naming unless `backfill_names=False`. `order_by='created_at'` pages by
+        creation instead of activity, as the web sidebar lists them.
         """
         entries = await self.store.listing(query=query, limit=limit, archived=archived, order_by=order_by)
-        self.namer.backfill(entries, client=self.naming)
+        if backfill_names:
+            self.namer.backfill(entries, client=self.naming)
         return entries
 
     async def saved(self, conversation_id: str) -> SavedConversation:

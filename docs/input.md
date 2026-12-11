@@ -16,7 +16,7 @@ Alongside text, agents can accept image, audio, video, and document input.
 
 If you have a direct URL for the image, you can use [`ImageUrl`][pydantic_ai.ImageUrl]:
 
-```py {title="image_input.py" test="skip" lint="skip"}
+```py {title="image_input.py" lint="skip"}
 from pydantic_ai import Agent, ImageUrl
 
 agent = Agent(model='{{ openai:medium }}')
@@ -27,12 +27,14 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
-#> This is the logo for Pydantic, a data validation and settings management library in Python.
+"""
+This is the logo for Pydantic, a data validation and settings management library in Python.
+"""
 ```
 
 If you have the image locally, you can also use [`BinaryContent`][pydantic_ai.BinaryContent]:
 
-```py {title="local_image_input.py" test="skip" lint="skip"}
+```py {title="local_image_input.py" test="skip - downloads an image over the network" lint="skip"}
 import httpx
 
 from pydantic_ai import Agent, BinaryContent
@@ -75,7 +77,7 @@ For documents, use [`DocumentUrl`][pydantic_ai.DocumentUrl] or [`BinaryContent`]
 
 If you have a direct URL for the document, you can use [`DocumentUrl`][pydantic_ai.DocumentUrl]:
 
-```py {title="document_input.py" test="skip" lint="skip"}
+```py {title="document_input.py" lint="skip"}
 from pydantic_ai import Agent, DocumentUrl
 
 agent = Agent(model='{{ anthropic:medium }}')
@@ -86,14 +88,16 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
-#> This document is the technical report introducing Gemini 1.5, Google's latest large language model...
+"""
+This document is the technical report introducing Gemini 1.5, Google's latest large language model...
+"""
 ```
 
-Which document formats are supported varies by model. Pydantic AI sends a document of any media type that Python's `mimetypes` knows a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`), and a model that can't read a format rejects it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
+Which document formats are supported varies by model. Pydantic AI sends a document of any `application/*` media type, or any other media type its own media type table has a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`, or `bin` for an `application/*` type the table doesn't list), and a model that can't read a format rejects it. This includes an `application/*` type no MIME database lists, such as `application/x-foo` on a [`BinaryContent`][pydantic_ai.messages.BinaryContent]: it's sent to the model as a `bin` document rather than refused before the request, so the request goes out and the model decides whether it can read it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
 
 You can also use [`BinaryContent`][pydantic_ai.BinaryContent] to pass document data directly:
 
-```py {title="binary_content_input.py" test="skip" lint="skip"}
+```py {title="binary_content_input.py" test="skip - reads a local document.pdf" lint="skip"}
 from pathlib import Path
 from pydantic_ai import Agent, BinaryContent
 
@@ -119,7 +123,7 @@ print(result.output)
 
 You can use [`TextContent`][pydantic_ai.TextContent] to provide text input with additional metadata:
 
-```py {title="text_content_input.py" test="skip" lint="skip"}
+```py {title="text_content_input.py" lint="skip"}
 from pydantic_ai import Agent, TextContent
 
 agent = Agent(model='{{ openai:medium }}')
@@ -146,7 +150,7 @@ programmatically in your agent logic.
 
 Use [`StructuredContent`][pydantic_ai.StructuredContent] to pass a structured value as part of the user prompt, such as the state of the app the user is looking at, or the data a [decision model](models/decision.md#structured-input) should judge. The value stays structured in the message history, so a [history processor](message-history.md#processing-message-history) or an evaluator can read it back, while the model is sent it as text:
 
-```py {title="structured_content_input.py" test="skip"}
+```py {title="structured_content_input.py"}
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, StructuredContent
@@ -199,6 +203,29 @@ print(UIStateContent(UIState(url='/products/42', cart_total=949.0)).content)
 
 The [Vercel AI](ui/vercel-ai.md#structured-content) and [AG-UI](ui/ag-ui.md#structured-content) adapters dump the item as ordinary text in the user message, which a frontend shows like any other user text, and carry its value in the metadata of that text part (Vercel AI) or message (AG-UI, from `ag-ui-protocol` 0.1.11), so it loads back whole. The same goes for an item [enqueued mid-run](message-history.md#injecting-messages-mid-run) with `ctx.enqueue`, which accepts it like any other user content. Like `TextContent.metadata`, its `metadata` doesn't make the round-trip.
 
+## Supported file formats
+
+Which formats a model reads depends on the provider and on the API it's reached through. The table below comes from a probe in the test suite, which sends one small file per format to a current model of each provider (listed in `PROBE_MODELS` in `tests/models/test_file_format_support.py`), in the user prompt and as a tool result, and records the outcome. A format is listed when the model's answer described the file. A format that isn't listed was rejected by the provider, refused by the model class before sending, or accepted without the model describing it.
+
+When a provider changes what it accepts, re-recording the probe updates this table, and a test fails if the model's [profile](models/overview.md#inspecting-a-models-profile) starts to disagree with it in a new way. Where the table and a profile disagree today, the profile decides what is sent; those cases are listed in the test and are being reconciled one profile at a time. A file a tool returns that the profile says the model can't read is sent as a note naming it instead. For a format a model can't read, [File Understanding](capabilities/file-understanding.md) can describe the file with a model that can.
+
+<!-- file-format-support: generated by tests/models/test_file_format_support.py -->
+| Provider and API | Images | Audio | Video | Documents | In tool results |
+|---|---|---|---|---|---|
+| Anthropic | PNG, JPEG, GIF, WebP | -- | -- | PDF, TXT | same |
+| Bedrock, Claude | PNG, JPEG, GIF, WebP | -- | -- | PDF, TXT, Markdown, CSV, HTML, DOCX, XLSX | same |
+| Bedrock, Nova | PNG, JPEG, GIF, WebP | -- | MP4, MOV, WebM, MKV, FLV, MPEG, WMV, 3GP | PDF, TXT, Markdown, CSV, HTML, DOCX, XLSX | not 3GP |
+| Google, Gemini API | PNG, JPEG, GIF, WebP, HEIC, AVIF, BMP, TIFF | WAV, MP3, FLAC, OGG, Opus, AAC, M4A, AIFF | MP4, MOV, WebM, MKV, FLV, MPEG, WMV, 3GP | PDF, TXT, Markdown, CSV, HTML, DOCX, XLSX, PPTX | same |
+| Google, Gemini API (Interactions) | PNG, JPEG, GIF, WebP, HEIC, AVIF, BMP, TIFF | WAV, MP3, FLAC, OGG, Opus, AAC, M4A, AIFF | MP4, MOV, WebM, MKV, FLV, MPEG, WMV, 3GP | PDF, Markdown, CSV, HTML, PPTX | also TXT, DOCX, XLSX |
+| Google, Vertex AI | PNG, JPEG, GIF, WebP, HEIC, AVIF, BMP, TIFF | WAV, MP3, FLAC, OGG, Opus, AAC, M4A, AIFF | MP4, MOV, WebM, MKV, FLV, MPEG, WMV, 3GP | PDF, TXT, Markdown, CSV, HTML | not 3GP |
+| Google, Vertex AI (Interactions) | PNG, JPEG, GIF, WebP, HEIC, AVIF, BMP, TIFF | WAV, MP3, FLAC, OGG, Opus, AAC, M4A, AIFF | MP4, MOV, WebM, MKV, FLV, MPEG, WMV, 3GP | PDF, CSV | same |
+| Groq | PNG, JPEG, GIF, WebP | -- | -- | -- | same |
+| Mistral | PNG, JPEG, GIF, WebP, HEIC, AVIF, BMP, TIFF | -- | -- | PDF, TXT, Markdown, CSV, HTML | same |
+| OpenAI, Chat Completions | PNG, JPEG, GIF, WebP | -- | -- | PDF, TXT, Markdown, CSV, HTML | same |
+| OpenAI, Responses | PNG, JPEG, GIF, WebP | -- | -- | PDF, TXT, Markdown, CSV, HTML, DOCX, XLSX, PPTX | same |
+| xAI | PNG, JPEG, WebP | -- | -- | PDF, TXT, Markdown, CSV, HTML, DOCX, XLSX, PPTX | same |
+<!-- /file-format-support -->
+
 
 ## User-side download vs. direct file URL
 
@@ -219,7 +246,7 @@ Support for file URLs varies depending on type and provider:
 | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] | S3 URLs (`s3://`) | `ImageUrl`, `DocumentUrl`, `VideoUrl` (Nova only) | `AudioUrl`, and `VideoUrl` outside Nova |
 | [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] | `ImageUrl`, `DocumentUrl`, `VideoUrl` | `AudioUrl` | — |
 
-When Pydantic AI downloads files itself, it downloads at most 50 MiB per file and 500 MiB in total for the files of one model request, and raises a `ValueError` past either limit. The text documents that [File Understanding](capabilities/file-understanding.md) downloads to inline in a request have a total of their own of the same size. Under a durable engine that runs each operation from its serialized inputs, such as [Temporal](durable_execution/temporal.md), [Render Workflows](harness/render-workflows.md) or [Azure Durable Task](harness/azure-durable-task.md), only the per-file limit applies to them ([#14950](https://github.com/pydantic/pydantic-ai/issues/14950)). To send larger files, pass them as [`BinaryContent`][pydantic_ai.BinaryContent], or send the URL to a provider that fetches it itself.
+When Pydantic AI downloads files itself, it downloads at most 50 MiB per file and 500 MiB in total for the files of one model or image generation request, or of one realtime session's seeded history or tool result, and raises a `ValueError` past either limit. The text documents that [File Understanding](capabilities/file-understanding.md) downloads to inline in a request have a total of their own of the same size. Under a durable engine that runs each operation from its serialized inputs, such as [Temporal](durable_execution/temporal.md), [Render Workflows](harness/render-workflows.md) or [Azure Durable Task](harness/azure-durable-task.md), only the per-file limit applies to them ([#14950](https://github.com/pydantic/pydantic-ai/issues/14950)). To send larger files, pass them as [`BinaryContent`][pydantic_ai.BinaryContent], or send the URL to a provider that fetches it itself.
 
 A model that does not accept a kind of file at all can still be given one through the [File Understanding](capabilities/file-understanding.md) capability, which has another model describe it in text first. Without it, a file in a user prompt that the model can't take fails the request, while one a tool returned is [replaced by a note naming it](tools-advanced.md#tool-return-file-provenance), so the run goes on.
 
@@ -227,7 +254,7 @@ A model API may be unable to download a file (e.g., because of crawling or acces
 
 In such cases, you can instruct Pydantic AI to download the file content locally and send that instead of the URL by setting `force_download` on the URL object:
 
-```py {title="force_download.py" test="skip" lint="skip"}
+```py {title="force_download.py" lint="skip"}
 from pydantic_ai import ImageUrl, AudioUrl, VideoUrl, DocumentUrl
 
 ImageUrl(url='https://example.com/image.png', force_download=True)
@@ -238,7 +265,7 @@ DocumentUrl(url='https://example.com/doc.pdf', force_download=True)
 
 When Pydantic AI downloads a file, it sends the `media_type` you passed if it differs from the one the URL's extension implies. Otherwise it uses the server's `Content-Type`, falling back to the URL's extension when the header is missing or generic (`application/octet-stream` or `binary/octet-stream`). Pass `media_type` explicitly for URLs without an extension, or for servers that report the wrong type:
 
-```py {title="explicit_media_type.py" test="skip" lint="skip"}
+```py {title="explicit_media_type.py" lint="skip"}
 from pydantic_ai import ImageUrl
 
 ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_download=True)
@@ -247,9 +274,11 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 !!! warning "Trust model for file URLs"
     When URLs are forwarded to the provider, the provider fetches them under its own credentials. For cloud-storage schemes like `s3://` (Bedrock) and `gs://` (Google Cloud), those credentials are your server's IAM role or service account, so whoever controls the URL effectively controls what the provider can read on your behalf.
 
-    Don't construct [`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] from untrusted user input without validating the scheme and scope. For frontend-initiated uploads to cloud storage, convert references like `s3://bucket/key` into pre-signed `https://` URLs server-side before constructing the file URL part. `force_download=True` only works for `http(s)://` URLs (it routes through the library's HTTP client and applies SSRF protection); cloud-storage schemes like `s3://` and `gs://` aren't supported by the local download path and are forwarded to the provider as-is. Only use `force_download='allow-local'` for server-authored URLs, since it allows local network access.
+    Don't construct [`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] from untrusted user input without validating the scheme and scope. For frontend-initiated uploads to cloud storage, convert references like `s3://bucket/key` into pre-signed `https://` URLs server-side before constructing the file URL part. A pre-signed Cloud Storage URL is still on `storage.googleapis.com`, so it counts as a provider file URL below and is dropped from client-submitted messages. Don't turn on [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] for untrusted history to keep it: that also accepts any other provider file reference the client sends. Instead, have the client send an upload ID, check that the current user can access that upload, and add its file part to `message_history` on the server. `force_download=True` only works for `http(s)://` URLs (it routes through the library's HTTP client and applies SSRF protection); cloud-storage schemes like `s3://` and `gs://` aren't supported by the local download path and are forwarded to the provider as-is. Only use `force_download='allow-local'` for server-authored URLs, since it allows local network access.
 
-    The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] and [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download]. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
+    The same holds for `https://` URLs that name a file in the provider's own storage, such as a Gemini Files API URL or a Cloud Storage URL on `storage.googleapis.com`, which [`GoogleModel`][pydantic_ai.models.google.GoogleModel] and [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] pass on for Google to resolve with your credentials.
+
+    The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes], [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download] and [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files], which also covers file URLs that name a file in the provider's storage. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
 
 ### Blocked addresses
 
@@ -258,6 +287,25 @@ When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves t
 The private-address block covers the special-purpose ranges that IANA's [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml) registries list as not globally reachable, such as the loopback, private-use and link-local ranges, plus the multicast ranges. The IPv6 forms that embed an IPv4 address are decoded instead, and an address in one is blocked when the IPv4 address it embeds is. The forms are IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under the well-known prefix `64:ff9b::/96` or the local-use prefix `64:ff9b:1::/48`.
 
 A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
+
+### Downloading a URL in your own code {#safe-download}
+
+[`safe_download`][pydantic_ai.models.safe_download] is the function Pydantic AI downloads file URLs with. Use it when your own code fetches a URL your application doesn't control, such as one a user entered or a model passed to a tool. It accepts `http://` and `https://` URLs, applies the checks under [Blocked addresses](#blocked-addresses) to the URL and to every redirect, and returns an `httpx2.Response` with the body already read.
+
+```py {title="safe_download.py"}
+from pydantic_ai.models import safe_download
+
+
+async def fetch_robots_txt(site: str) -> str:
+    response = await safe_download(
+        f'https://{site}/robots.txt',
+        headers={'User-Agent': 'MyBot/1.0'},
+        max_bytes=1_000_000,
+    )
+    return response.text
+```
+
+A refused URL raises a `ValueError`, as does a body larger than `max_bytes`, which defaults to the same 50 MiB that file URL downloads are limited to. While `max_bytes` is set, `safe_download` sends `Accept-Encoding: identity, gzip` (unless overridden in `headers`) and raises a `ValueError` if the server returns any encoding other than `identity`, `gzip`, or `x-gzip`, since other encodings cannot be size-bounded while streaming. Keep `max_bytes` bounded for untrusted URLs; pass `max_bytes=None` to read any encoding without a size limit only when buffering an arbitrary response from the destination (and its redirects) is safe. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked.
 
 ## Uploaded Files
 
@@ -292,6 +340,8 @@ If you want to introduce portability into your agent logic to allow the same pro
 
 ### Media Type Inference
 
+For [`FileUrl`][pydantic_ai.messages.FileUrl] subclasses, [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path] and [`UploadedFile`][pydantic_ai.messages.UploadedFile], the media type is inferred from the file extension using a table that ships with Pydantic AI. It doesn't read the operating system's MIME database (such as `/etc/mime.types` or the Windows registry) or depend on the Python version, so the same URL gets the same media type on every machine. For an extension the table doesn't have, pass `media_type` explicitly. A `BinaryContent` with an explicit `application/*` media type outside the known document types is sent as a document either way, with the table's extension where it has one and `bin` otherwise.
+
 The `media_type` parameter is optional for [`UploadedFile`][pydantic_ai.messages.UploadedFile]. If not specified, Pydantic AI will attempt to infer it from the `file_id`:
 
 1. If `file_id` is a URL or path with a recognizable file extension (e.g., `.pdf`, `.png`), the media type is inferred automatically
@@ -307,7 +357,7 @@ Follow the [Anthropic Files API docs](https://docs.anthropic.com/en/docs/build-w
 !!! note "Beta Feature"
     The Anthropic Files API is currently in beta. `AnthropicModel` automatically adds the required `anthropic-beta: files-api-2025-04-14` header when a request contains an Anthropic [`UploadedFile`][pydantic_ai.messages.UploadedFile], so you don't need to set it yourself.
 
-```py {title="uploaded_file_anthropic.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_anthropic.py" test="skip - reads a local document.pdf and uploads it to the Anthropic Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -342,7 +392,7 @@ asyncio.run(main())
 
 Follow the [OpenAI Files API docs](https://platform.openai.com/docs/api-reference/files/create) to upload files. You can access the underlying OpenAI client via `provider.client`.
 
-```py {title="uploaded_file_openai.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_openai.py" test="skip - reads a local document.pdf and uploads it to the OpenAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -383,7 +433,7 @@ asyncio.run(main())
 
 Follow the [Google Files API docs](https://ai.google.dev/gemini-api/docs/files) to upload files. You can access the underlying Google GenAI client via `provider.client`.
 
-```py {title="uploaded_file_google.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_google.py" test="skip - reads a local document.pdf and uploads it to the Gemini Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -422,9 +472,7 @@ For Bedrock, files must be uploaded to S3 separately (e.g., using [boto3](https:
 !!! note "`media_type` may be required"
     Bedrock requires `media_type` when the file extension is ambiguous or missing. For S3 URLs with clear extensions like `.pdf`, `.png`, etc., it can be inferred automatically.
 
-```py {title="uploaded_file_bedrock.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
-import asyncio
-
+```py {title="uploaded_file_bedrock.py" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 from pydantic_ai import Agent, UploadedFile
 from pydantic_ai.models.bedrock import BedrockConverseModel
 
@@ -442,11 +490,10 @@ async def main():
         ),
     ])
     print(result.output)
-    #> The document discusses the main topics and key findings...
-
-
-asyncio.run(main())
+    #> This document outlines the PDF specification version 1.4.
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 !!! note
     You can optionally specify a `bucketOwner` query parameter if the bucket is not owned by the account making the request: `s3://my-bucket/document.pdf?bucketOwner=123456789012`
@@ -455,7 +502,7 @@ asyncio.run(main())
 
 Follow the [xAI Files API docs](https://docs.x.ai/docs/guides/files) to upload files. You can access the underlying xAI client via `provider.client`.
 
-```py {title="uploaded_file_xai.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_xai.py" test="skip - reads a local document.pdf and uploads it to the xAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
