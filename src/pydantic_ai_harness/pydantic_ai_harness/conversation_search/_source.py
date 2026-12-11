@@ -194,12 +194,21 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
     record_end = len(record)
     while record_end and record[record_end - 1] not in held:
         record_end -= 1
+    # How far the record matches backwards from each end in `snapshot`, from the Z-algorithm over both reversed, in
+    # linear time: comparing from every end afresh is quadratic in a history of repeated messages.
+    reversed_keys: list[str | None] = [*reversed(record[:record_end]), None, *reversed(snapshot)]
+    matched = [0] * len(reversed_keys)
+    left = right = 0
+    for i in range(1, len(reversed_keys)):
+        if i < right:
+            matched[i] = min(right - i, matched[i - left])
+        while i + matched[i] < len(reversed_keys) and reversed_keys[matched[i]] == reversed_keys[i + matched[i]]:
+            matched[i] += 1
+        if i + matched[i] > right:
+            left, right = i, i + matched[i]
     snapshot_end = length = 0
     for end in range(1, len(snapshot) + 1):
-        run = 0
-        while run < min(record_end, end) and record[record_end - 1 - run] == snapshot[end - 1 - run]:
-            run += 1
-        if run > length:
+        if (run := matched[len(reversed_keys) - end]) > length:
             snapshot_end, length = end, run
     return record_end, snapshot_end, length
 
