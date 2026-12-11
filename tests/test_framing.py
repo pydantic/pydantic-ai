@@ -701,5 +701,6 @@ def test_the_combining_mark_ranges_match_unicodedata() -> None:
     found = {cp for cp in range(sys.maxunicode + 1) if _only_combining_marks(chr(cp))}
 
     assert all(in_ranges(cp) for cp in found)
-    if unicodedata.unidata_version == '17.0.0':
+    # The exact count only holds for the data the ranges were built from, which only some Pythons ship.
+    if unicodedata.unidata_version == '17.0.0':  # pragma: lax no cover
         assert sum(end - start + 1 for start, end in _COMBINING_MARK_RANGES) == len(found)
