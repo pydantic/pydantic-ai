@@ -1346,8 +1346,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
 
-    def run_plugins(self, *, write_diffs: WriteDiffs[DepsT] | None = None) -> tuple[AgentCapability[DepsT], ...]:
-        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, the write-diff recorder, strict mode off, then speculation.
+    def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
+        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, strict mode off, then speculation.
 
         Speculation sees the others unguarded, and the agent's own capabilities too, so its sandbox
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
@@ -1376,7 +1376,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *permissions,
             self._question_status,
             self._footer_activity,
-            self._write_diffs if write_diffs is None else write_diffs,
             NON_STRICT_SCHEMAS,
         )
         if self.session.delegations is not None:
@@ -1395,7 +1394,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child = Session(
             self.agent,
             deps=self.session.deps,
-            plugins=self.run_plugins(write_diffs=child_write_diffs),
+            plugins=self.run_plugins(),
             message_history=history,
             usage_limits=self.session.usage_limits,
             conversations=self.session.conversations,

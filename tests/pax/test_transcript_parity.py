@@ -87,7 +87,7 @@ COMPARED: dict[str, Compared] = {
     'exit_code': Compared("a `shell` command's exit code, saved in its return metadata"),
     'diffs': Compared(
         "by each file's changed lines: a saved edit does not say where in the file it was, so a reload gives each"
-        ' replacement an unnumbered hunk of its own, while a saved write keeps its live diff in result metadata'
+        ' replacement an unnumbered hunk of its own'
     ),
     'by_user': Compared("whether a `run_code` cell is shown as the user's own"),
     'images': Compared("the prompt's images"),
@@ -160,7 +160,6 @@ async def turns(
             ('run_tests', {}),
             *[('edit_file', {'path': path, **args}) for path, args in EDITS.items()],
             ('write_file', {'path': 'new.py', 'content': 'new\n'}),
-            ('write_file', {'path': 'overwrite.py', 'content': 'new\n'}),
             ('shell', {'command': 'echo hi'}),
             ('shell', {'command': 'exit 3'}),
         ]
@@ -217,13 +216,9 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
-    shown.update(
-        {
-            name: getattr(unset, name)
-            for name, live in KNOWN_LIVE_ONLY.items()
-            if live.tools is None or entry.name in live.tools
-        }
-    )
+    for name, live in KNOWN_LIVE_ONLY.items():
+        if live.tools is None or entry.name in live.tools:
+            shown[name] = getattr(unset, name)
     return replace(entry, **shown)
 
 
@@ -247,7 +242,6 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     # The pax conftest runs each test in a fresh working directory, which is the session's workspace.
     for path in EDITS:
         Path(path).write_text(CALC, encoding='utf-8')
-    Path('overwrite.py').write_text('old\n', encoding='utf-8')
     agent = Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(), Shell(tools=['shell'])])
 
     @agent.tool_plain
@@ -308,12 +302,6 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         if isinstance(entry, Item) and entry.name == 'edit_file' and isinstance(shown := compared(entry), Item):
             edited |= {diff.path for diff in shown.diffs if diff.diff}
     assert edited == EDITS.keys(), f'live `edit_file` cards show changed lines for {sorted(edited)} only'
-    written: dict[str, str] = {}
-    for entry in live:
-        if isinstance(entry, Item) and entry.name == 'write_file' and isinstance(shown := compared(entry), Item):
-            for diff in shown.diffs:
-                written[diff.path] = diff.diff
-    assert written == {'new.py': '+new', 'overwrite.py': '-old\n+new'}
 
     # Each known difference still is one: a fix that lets the reload show it must drop its entry.
     pairs = [

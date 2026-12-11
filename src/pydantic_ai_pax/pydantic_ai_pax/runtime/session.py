@@ -2377,6 +2377,12 @@ class Session(Generic[DepsT, OutputT]):
             self._accepting_steering = False
             self._run_context = None
 
+    async def _record_write_diff(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
+        """Feed the write-diff recorder this event, if the session has one."""
+        if self.write_diffs is None:
+            return
+        await self.write_diffs.on_event(ctx, event=event)
+
     async def _observed(
         self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]
     ) -> AsyncIterable[AgentStreamEvent]:
@@ -2393,6 +2399,7 @@ class Session(Generic[DepsT, OutputT]):
                     self.on_usage(ctx.messages)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
+            await self._record_write_diff(ctx, event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
