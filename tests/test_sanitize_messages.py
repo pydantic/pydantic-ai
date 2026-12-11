@@ -873,6 +873,25 @@ _UI_VISIBILITY = Rewrite(
 )
 
 
+_ANSWERED_BY = Rewrite(
+    'reset',
+    'Says who answered a deferred tool call, which only the server records from the results it was given, so a client '
+    'must not be able to name an approver: it is reset to `None` (docs/deferred-tools.md).',
+    (
+        Sentinel(
+            before=[
+                _response(ToolCallPart('look', tool_call_id='call-1')),
+                _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', answered_by='alice', timestamp=_T)),
+            ],
+            after=[
+                _response(ToolCallPart('look', tool_call_id='call-1')),
+                _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', timestamp=_T)),
+            ],
+        ),
+    ),
+)
+
+
 POLICY: dict[type, Fields | Dropped] = {
     ModelRequest: Fields(
         {
@@ -1164,7 +1183,7 @@ POLICY: dict[type, Fields | Dropped] = {
         typed_call: Fields({'tool_name': _KIND, 'args': _CONVERSATION, 'tool_kind': _KIND})
         for typed_call in (ToolSearchCallPart, LoadCapabilityCallPart, NativeToolSearchCallPart)
     },
-    ToolReturnPart: Fields({'retry': _CONVERSATION, 'part_kind': _KIND}),
+    ToolReturnPart: Fields({'retry': _CONVERSATION, 'answered_by': _ANSWERED_BY, 'part_kind': _KIND}),
     NativeToolReturnPart: Fields(
         {'provider_name': _CONVERSATION, 'provider_details': _CONVERSATION, 'part_kind': _KIND}
     ),

@@ -27,7 +27,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings, load_projec
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
-from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
@@ -53,7 +53,11 @@ def _resumed_docs(ctx: RunContext[None]) -> ClaiDocs | None:
 
 
 def create_agent(model: str | None = None) -> Agent[None, str]:
-    """Build the base Pax agent. The coding tools come from the built-in `coder` plugin, not from here."""
+    """Build the base Pax agent. The coding tools come from the built-in `coder` plugin, not from here.
+
+    Args:
+        model: The model the agent runs; without one, each run must pass one.
+    """
     return Agent(model, deps_type=type(None), capabilities=[PaxDocs(), _resumed_docs])
 
 
@@ -84,22 +88,26 @@ async def open_stock_agent(
     """Open Pax's stock coding agent for runs from code, without the terminal.
 
     The agent has the `coder`, `repo_context`, and `compaction` built-ins as the CLI configures them,
-    then `capabilities`, all bound at construction so delegated tasks carry them too. It works in
-    `workspace` on this machine unless one of `capabilities` supplies a workspace, such as a sandbox.
-    Commands get this process's environment minus LLM provider API keys. Model names, the agent's own
-    and any a run passes, resolve as in the CLI and get Pax's per-model defaults. Without `model`,
-    each run must pass one.
+    then `capabilities`, all bound at construction so delegated tasks carry them too.
+    Commands get this process's environment minus LLM provider API keys.
+    Unlike in the CLI, `coder`'s `task_control` and `repo_context`'s `global_files` are off, and nothing saved for
+    the `pax` CLI applies: no saved or drop-in plugins, no project `.pax/settings.json` (or `.clai/settings.json`),
+    no saved model settings or `chain:` fallback chains. The agent and its plugins close when the context exits.
 
-    `plugin_settings` maps a built-in's id to settings merged over its stock ones, such as
-    `{'coder': {'sub_agents': False}}`. Unlike in the CLI, `coder`'s `task_control` and `repo_context`'s
-    `global_files` are off: pass `{'coder': {'task_control': True}}` to give the model the task tools and
-    background delegation, or `{'repo_context': {'global_files': True}}` to also load user-global
-    instruction files. Nothing saved for the `pax` CLI applies: no saved or drop-in
-    plugins, no project `.pax/settings.json` (or `.clai/settings.json`), no saved model settings or `chain:` fallback chains.
-    Raises `UserError` when `plugin_settings` names another plugin, and `PluginSettingsError` when a
-    built-in rejects its merged settings.
+    Args:
+        workspace: The directory on this machine the agent works in, unless one of `capabilities` supplies a
+            workspace, such as a sandbox.
+        model: The agent's model. Model names, this one and any a run passes, resolve as in the CLI and get
+            Pax's per-model defaults. Without it, each run must pass one.
+        capabilities: Capabilities bound after the built-ins.
+        plugin_settings: Maps a built-in's id to settings merged over its stock ones, such as
+            `{'coder': {'sub_agents': False}}`. Pass `{'coder': {'task_control': True}}` to give the model the
+            task tools and background delegation, or `{'repo_context': {'global_files': True}}` to also load
+            user-global instruction files.
 
-    The agent and its plugins close when the context exits.
+    Raises:
+        UserError: `plugin_settings` names another plugin.
+        PluginSettingsError: A built-in rejects its merged settings.
     """
     async with open_configured_stock_agent(
         workspace=workspace,
@@ -138,30 +146,48 @@ async def chat(
 
     Esc cancels the current turn; Ctrl+C also clears idle input. Ctrl+D and `/exit` quit.
     Failed and cancelled turns retain their captured history. Resume never replays tools.
-    `resume_from` imports `resume` from Claude Code or Codex instead; an empty `resume` browses its sessions.
-    `project` is the parsed `.pax/settings.json` (or `.clai/settings.json` fallback); layer its overrides into `settings` yourself.
-    `load_plugins=False` loads no built-in, project, saved, or drop-in plugin and turns `/plugins` off for this
-    session only; saved plugin preferences are untouched.
-    `launch_plugins` names plugins to load for this launch even when disabled, as `pax -x NAME` does; nothing
-    saved changes, and `/reload` keeps them. A name no plugin has, one only the project declares, or any with
-    `load_plugins=False` raises `ValueError` before the session starts.
-    `resume` restores a saved conversation (`''` opens the browser); `fork_session` then continues in a copy.
-    `session_id` names the new conversation, or the copy. These follow the CLI's rules: a bad combination,
-    or a `session_id` that is not a UUID, raises `ValueError` before anything is drawn.
-    `worktree` is the checkout `--worktree` opened; its path and branch are shown under the launch banner.
-    `web` is the web UI Pax served before `/update` restarted it: the `web` plugin serves it again, with no
-    browser opening, so its open pages reconnect.
-    `settings_for` gives the settings of a session the web UI opens in another directory, beside that one's
-    project file; without it, such a session starts with `settings`. `/reload` also takes from it each setting
-    saved since the session applied it; without it, the session keeps its own. The terminal shows one session at a
-    time: `/resume` of one the web UI has open shows that one, and the other stays live.
-    `only_plugins` loads only those plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
-    `/plugins add` load more. Nothing is saved for the plugins it leaves off.
-    `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
-    session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
-    `agent_folder` is where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root to; the
-    trust question is about that folder rather than the one `--worktree` or `--resume` moved to. `None` for the
-    stock agent and an agent you pass yourself.
+
+    Args:
+        agent: The agent each turn runs.
+        deps: The dependencies each run gets.
+        plugins: Capabilities the agent runs with, before the plugins Pax loads.
+        usage_limits: Limits each run is held to.
+        console: Where the conversation is drawn; a new `Console` by default.
+        settings: The settings to start with; Pax's defaults with no model override by default.
+        store: Where settings, plugin preferences and trust decisions are saved, with saved conversations and logs
+            beside it; your user config by default.
+        builtin_plugins: The built-in plugins to offer, such as `DEFAULT_PLUGINS`; none by default.
+        project: The parsed `.pax/settings.json` (or `.clai/settings.json` fallback); layer its overrides into
+            `settings` yourself.
+        resume: The ID of a saved conversation to restore; `''` opens the browser.
+        resume_from: Import `resume` from Claude Code or Codex instead; an empty `resume` browses its sessions.
+        load_plugins: `False` loads no built-in, project, saved, or drop-in plugin and turns `/plugins` off for
+            this session only; saved plugin preferences are untouched.
+        session_id: The ID of the new conversation, or of the copy with `fork_session`.
+        fork_session: Continue the `resume`d conversation in a copy.
+        worktree: The checkout `--worktree` opened; its path and branch are shown under the launch banner.
+        web: The web UI Pax served before `/update` restarted it: the `web` plugin serves it again, with no
+            browser opening, so its open pages reconnect.
+        settings_for: Gives the settings of a session the web UI opens in another directory, beside that one's
+            project file; without it, such a session starts with `settings`. `/reload` also takes from it each
+            setting saved since the session applied it; without it, the session keeps its own. The terminal
+            shows one session at a time: `/resume` of one the web UI has open shows that one, and the other
+            stays live.
+        only_plugins: Load only these plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
+            `/plugins add` load more. Nothing is saved for the plugins it leaves off.
+        launch_plugins: Plugins to load for this launch even when disabled, as `pax -x NAME` does; nothing saved
+            changes, and `/reload` keeps them.
+        on_resumable_exit: Called once as `chat` ends, also by an exception, with the ID and directory of the
+            session the terminal showed last. Not called for a session never saved, or when `/update` restarts Pax.
+        agent_folder: Where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root
+            to; the trust question is about that folder rather than the one `--resume` moved to. Set, Pax adds no
+            workspace of its own, so an agent without one runs with none and gets no trust question. `None` for
+            the stock agent and an agent you pass yourself.
+
+    Raises:
+        ValueError: Before anything is drawn, for a combination of `resume`, `fork_session` and `session_id` the
+            CLI rejects or a `session_id` that is not a UUID; before the session starts, for a `launch_plugins`
+            name no plugin has, one only the project declares, or any with `load_plugins=False`.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -192,7 +218,12 @@ async def chat(
         agent_folder=agent_folder,
     )
     with (
-        theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
+        theme.use(
+            lambda: shell.context.settings.theme,
+            background=background.colour,
+            reported=background.reported,
+            diff_blocks=lambda: shell.context.settings.diff_blocks,
+        ),
         transcript.capture(console),
     ):
         await _decide_trust(shell, console=console)
@@ -234,6 +265,7 @@ async def chat(
                     output=console.file if console.is_terminal else None,
                     background=background.colour,
                     reported=background.reported,
+                    diff_blocks=lambda terminal=terminal: (terminal.shown or shell).context.settings.diff_blocks,
                 ):
                     try:
                         # Sessions the web UI opens run beside this one, from the start: plugins may open some.
@@ -623,8 +655,8 @@ def _report_own_plugins(loader: SessionPlugins[DepsT], console: Console) -> None
     for entry in loader.entries():
         if entry.loaded is None or entry.declaration.factory in shipped:
             continue
-        tools = entry.loaded.tool_names()
-        offers = f'tools {", ".join(tools)}' if tools else entry.loaded.summary()
+        tools = plugin_tool_names(entry.loaded)
+        offers = f'tools {", ".join(tools)}' if tools else plugin_summary(entry.loaded)
         console.print(f'Plugin {entry.name}: {offers}', style=theme.color(theme.INFO), markup=False, highlight=False)
 
 

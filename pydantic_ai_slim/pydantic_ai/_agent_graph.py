@@ -63,7 +63,7 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, process_tool_calls
+from pydantic_ai._tool_execution import last_response_index, pending_output, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -253,6 +253,13 @@ or image output it comes from the text or image the model returns in the same re
 Under `'graceful'` and `'exhaustive'`, a structured output (`NativeOutput`/`PromptedOutput` text, or an
 image) returned alongside function tool calls does *not* end the run early: the function tools run and
 the run continues, so their results can inform the model's eventual output. Only `'early'` skips them.
+
+Under every strategy, an output tool result doesn't end the run while `'drain'` work in
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] runs or content is queued for the model: it's refused,
+and the model gives its output again once it has that work's result or content. Under `'graceful'` and
+`'exhaustive'` that includes work a function tool in the same response started; under `'early'` those tools run
+only if the output is refused or fails, as with any failed output. See
+[Output while work or messages are pending](../output.md#output-while-work-is-pending).
 
 The default changed from `'early'` to `'graceful'` in v2. Set `end_strategy='early'` to keep the v1
 behavior where the run ends the instant an output tool succeeds.
@@ -1324,6 +1331,17 @@ def _keep_capability_loads(
         )
         kept_from = kept_from + inserted if index <= kept_from else index + inserted
     return restate_loaded_instructions(original, messages), kept_from
+
+
+def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
+    """Whether a capability of the run can compact for `requested`: one it's scoped to, unless it has a fallback."""
+    if not root._handles_compact_history(ctx):  # pyright: ignore[reportPrivateUsage]
+        return False
+    return (
+        requested.capabilities is None
+        or requested.fallback
+        or root._handles_compaction_for(ctx, requested.capabilities)  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | None:
@@ -5112,9 +5130,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # also covers a batch request waiting for its batch's result: it's a suspended response the step resumes.
         if requested is None or resumed_response(prepared.messages) is not None:
             return
-        if not ctx.deps.root_capability._handles_compact_history(run_context):  # pyright: ignore[reportPrivateUsage]
+        root = ctx.deps.root_capability
+        if not _can_serve(root, run_context, requested):
             # Nothing could serve it, so no compaction starts: a start event would never be followed by an end.
-            # An overflow only gets here when a hook can run (see `_overflow_retry`), so this is a pending request.
+            # An overflow only gets here when a hook can run (see `_overflow_retry`), and any capability may
+            # serve it, so this is a pending request.
             assert pending is not None
             requests.drop_unserved(pending)
             return
@@ -5145,13 +5165,15 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request = CompactionRequest(
             reason=requested.reason,
             focus=requested.focus,
+            capabilities=requested.capabilities,
+            fallback=requested.fallback,
             messages=list(view.messages),
             conversation_request=CompactionModelRequest(
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
         )
         try:
-            result = await ctx.deps.root_capability.compact_history(run_context, request)
+            result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
             # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
             compaction.error = error
@@ -5939,7 +5961,6 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     Listed by tool name and ID, once per answered call. A model can give several calls the same ID; ones that
     also share a tool name are matched to their results in order.
     """
-
     _wrapped_events_iterator: AsyncIterator[_messages.AgentStreamEvent] | None = field(
         default=None, init=False, repr=False
     )
@@ -7150,6 +7171,13 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             raise exceptions.UserError(f'Tool call {tool_call_id!r} already submitted an output with `submit_output`.')
         # Recorded before processing, so a concurrent second submission from the same call is refused too.
         submission = submissions[tool_call_id] = _output.OutputSubmission()
+        if (pending := await pending_output(self.ctx.deps, ctx)) is not None:
+            # Not processed, so an output function with side effects doesn't run for an output that isn't used.
+            # The tool returns as usual, and its return is replaced by the refusal.
+            submission.status = 'refused'
+            submission.refusal = pending.refusal(None)
+            submission.refused_for = pending.refused_for
+            return
 
         target = _output.output_submission_targets(self.ctx.deps.output_schema).get(tool_name)
         try:

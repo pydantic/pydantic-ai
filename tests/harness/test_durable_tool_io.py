@@ -22,6 +22,7 @@ import asyncio
 import json
 import tempfile
 import uuid
+import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
@@ -45,9 +46,19 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
 from ._contracts import CASES, assert_cell_holds, contract_cases
-from ._durable_cases import build_case, counting_requests, installed, journal_breaks, one_call_per_response
+from ._durable_cases import (
+    assert_scenario_cell,
+    build_case,
+    counting_requests,
+    installed,
+    journal_breaks,
+    observe_run,
+    one_call_per_response,
+    scenario_agent,
+    scenario_breaks,
+)
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
 try:
@@ -146,19 +157,23 @@ async def _run_and_recover(
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id):
-        assert await _WORKFLOWS[name]() == 'done'
-    first_run = count_requests()
-    assert first_run == Counter(calls.durable_steps.requests), (
-        f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
-    )
+    with warnings.catch_warnings():
+        if 'dbos' in calls.foreground_under:
+            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+            warnings.filterwarnings('ignore', message=r'.* in the foreground', category=UserWarning)
+        with SetWorkflowID(workflow_id):
+            assert await _WORKFLOWS[name]() == 'done'
+        first_run = count_requests()
+        assert first_run == Counter(calls.durable_steps.requests), (
+            f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
+        )
 
-    steps = await dbos.list_workflow_steps_async(workflow_id)
-    # Re-execute the workflow function from after its last step, the way recovery does. Calling it
-    # again under the same ID is no replay: DBOS returns the stored result without running it.
-    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
-    # The default 1s result poll would add up to a second on top of the internal queue's own poll.
-    assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        # Re-execute the workflow function from after its last step, the way recovery does. Calling it
+        # again under the same ID is no replay: DBOS returns the stored result without running it.
+        handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+        # The default 1s result poll would add up to a second on top of the internal queue's own poll.
+        assert await handle.get_result(polling_interval_sec=0.01) == 'done'
     return first_run, count_requests(), [step['function_name'] for step in steps]
 
 
@@ -178,10 +193,36 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
         prefix=f'{_AGENTS[name].name}__',
         model_request='model.request',
         calls=len(calls.made),
+        follow_ups=calls.follow_ups_under('dbos'),
         expected=calls.durable_steps.dbos,
         engine='dbos',
     )
     assert_cell_holds('dbos', DURABLE_DBOS, name, breaks)
+
+
+def _scenario_workflow(scenario: Scenario) -> Callable[[], Awaitable[list[str]]]:
+    agent = scenario_agent(scenario, DBOSDurability[None]())
+
+    @DBOS.workflow(name=f'{agent.name}_workflow')
+    async def run() -> list[str]:
+        return await observe_run(agent)
+
+    return run
+
+
+_SCENARIO_WORKFLOWS = {scenario: _scenario_workflow(scenario) for scenario in SCENARIO_RUNS}
+
+
+@pytest.mark.parametrize('scenario', sorted(SCENARIO_RUNS))
+async def test_a_scenario_observes_the_same_after_dbos_recovery(scenario: Scenario, dbos: DBOS) -> None:
+    """The events and enqueued messages a run observes come back the same, each once, when recovery re-executes it."""
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        first = await _SCENARIO_WORKFLOWS[scenario]()
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    recovered = await handle.get_result(polling_interval_sec=0.01)
+    assert_scenario_cell('dbos', scenario, scenario_breaks(scenario, first, recovered))
 
 
 # Parametrized, so the browser-use CI job's `-k BrowserUse` selects it.

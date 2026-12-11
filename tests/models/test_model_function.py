@@ -432,6 +432,7 @@ def test_var_args():
             'timestamp': IsStr() & IsNow(iso_string=True, tz=UTC),  # type: ignore[reportUnknownMemberType]
             'outcome': 'success',
             'retry': None,
+            'answered_by': None,
             'part_kind': 'tool-return',
         }
     )
