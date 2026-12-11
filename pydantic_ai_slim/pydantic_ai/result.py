@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Generic, Self, TypeAlias, cast, overload
 import anyio
 from pydantic import ValidationError
 
-from . import _utils, exceptions, messages as _messages, models
+from . import _run_user, _utils, exceptions, messages as _messages, models
 from ._context_size import context_input_tokens
 from ._genai_prices import best_effort_price
 from ._model_request_attempts import response_end_event, response_start_event
@@ -342,6 +342,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         self, message: _messages.ModelResponse, *, allow_partial: bool = False
     ) -> OutputDataT:
         """Validate a structured result message."""
+        # The consumer drives validation, so bind the run's user for the output validators and functions it runs.
+        with _run_user.bind_user_id(self._run_ctx.user_id):
+            return await self._validate_response_output(message, allow_partial=allow_partial)
+
+    async def _validate_response_output(self, message: _messages.ModelResponse, *, allow_partial: bool) -> OutputDataT:
         if not allow_partial and message.state == 'suspended' and self._output_schema.allows_pending_model_response:
             # The stream ended while the provider is still working on the response, as the run was asked to.
             return cast(OutputDataT, PendingModelResponse(response=message))

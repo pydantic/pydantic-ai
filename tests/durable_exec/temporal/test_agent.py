@@ -4633,10 +4633,13 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             '_anchored_evidence',
             '_answered_by',
             '_compaction_requests',
+            '_dispatched_capability',
             '_dispatched_tool_name',
             '_durable_operations',
             '_run_capabilities_by_id',
             '_run_held_toolsets',
+            '_run_span',
+            '_tool_call_span',
             '_tool_name_path',
             'agent',
             'deadline',
@@ -4654,6 +4657,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             'trace_include_content',
             'usage',
             'usage_limits',
+            'user_id',
             'workspace',
         ]
     )

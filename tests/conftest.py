@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -94,6 +95,13 @@ from .function_model_prefix import RequestRecorder, check_function_model_prefix_
 with suppress(ImportError):
     import pandas  # pyright: ignore[reportUnusedImport] # noqa: F401
 
+# `httpx` guesses the content type of each multipart upload through `mimetypes`, whose first use reads
+# `/etc/mime.types` from disk. When that first use happens inside an async test with the detector armed, the
+# read is reported as blocking, and the failed `mimetypes.init()` leaves `mimetypes` uninitialized, so each later
+# upload fails the same way. Initializing it here keeps the read off the event loop:
+# https://github.com/pydantic/pydantic-ai/issues/17383.
+mimetypes.init()
+
 # `openai` reads `aiohttp` package metadata at import (`openai/_vendor/httpx_aiohttp/transport.py`), a disk
 # read the detector reports when the first import happens inside an async test:
 # https://github.com/pydantic/pydantic-ai/issues/7660.
@@ -128,6 +136,7 @@ __all__ = (
     'try_import',
     'SNAPSHOT_BYTES_COLLAPSE_THRESHOLD',
     'strip_logfire_metrics',
+    'approval_decision_events',
     'remove_schema_descriptions',
     'message',
     'message_part',
@@ -184,6 +193,8 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.util.types import AttributeValue
     from pluggy import Result
 
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -275,6 +286,19 @@ def remove_schema_descriptions(schema: JsonSchemaValue) -> JsonSchemaValue:
     if isinstance(schema, list):
         return [remove_schema_descriptions(v) for v in schema]
     return schema
+
+
+def approval_decision_events(
+    spans: Sequence[ReadableSpan], operation_name: str
+) -> list[tuple[str, dict[str, AttributeValue]]]:
+    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`."""
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ]
 
 
 def strip_logfire_metrics(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:

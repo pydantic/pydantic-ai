@@ -32,7 +32,7 @@ import anyio
 from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
@@ -111,6 +111,7 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
+    operation_capability,
     recover_capability,
 )
 from ._engine_support import dump_function_call_args
@@ -161,6 +162,7 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    discovered_fingerprint_of,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
@@ -914,6 +916,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._bound_event_operation: BoundDurableOperation[EventStreamHandlerParams, Any, None] | None = None
         self._bound_capability_operations: dict[tuple[str, str], CapabilityBoundOperation] = {}
         self._capability_declarations: dict[tuple[str, str], CapabilityMethodDeclaration] = {}
+        self._stand_in_capability_ids: frozenset[str] = frozenset()
         self._bound_workspace_operation: BoundDurableOperation[WorkspaceCallParams, Any, WorkspaceCallResult] | None = (
             None
         )
@@ -1125,11 +1128,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _bind_capability_operations(self, agent: AbstractAgent[AgentDepsT, Any]) -> None:
         self._bound_capability_operations = {}
         self._capability_declarations = {}
+        stand_in_capability_ids: set[str] = set()
         backend = self.get_durable_operation_backend()
         for capability in leaf_capabilities(agent.root_capability):
-            declarations = collect_capability_operations(capability)
+            declaring = operation_capability(capability)
+            declarations = collect_capability_operations(declaring)
             if not declarations or (capability_id := _operation_capability_id(capability)) is None:
                 continue
+            if declaring is not capability:
+                stand_in_capability_ids.add(capability_id)
             for operation_name, declaration in declarations.items():
                 key = (capability_id, operation_name)
 
@@ -1199,6 +1206,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
                 self._bound_capability_operations[key] = backend.bind(operation)
                 self._capability_declarations[key] = declaration
+        self._stand_in_capability_ids = frozenset(stand_in_capability_ids)
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this run dispatches the operations of a capability a `WrapperCapability` stands in for.
+
+        Asked inside the durable container as the run installs its dispatchers, before any hook can dispatch, and
+        only when such a wrapper is bound, so other runs record nothing for it. An engine answers `False` for a
+        container recorded while those operations ran inline in it, so it replays as recorded.
+        """
+        return True
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         """Register dispatchers on `RunContext` for worker-side and per-run capability recovery."""
@@ -1222,9 +1239,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 "capability's `id`: it identifies the capability across the run, and persisted "
                 'operation identity and worker-side recovery are built on it.'
             )
+        inline = (
+            self._stand_in_capability_ids
+            if self._stand_in_capability_ids and not self._dispatches_wrapped_capability_operations_in_run(ctx)
+            else frozenset[str]()
+        )
         for capability_id, capability in run_capabilities.items():
             for bound_capability_id, operation_name in self._bound_capability_operations:
-                if capability_id != bound_capability_id:
+                if capability_id != bound_capability_id or capability_id in inline:
                     continue
 
                 async def dispatch(
@@ -1267,7 +1289,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await bind_declaration_body(declaration, capability)(*args, **kwargs)
         if in_durable_unit():
             # The body runs as the capability, as it would in its own unit, so the events it emits
-            # are its own rather than those of the capability whose tool called it.
+            # are its own rather than those of the capability whose tool called it. A wrapper standing in
+            # for the declaring capability is the one named, as it would be inline: it carries the lower
+            # of their authorities.
             args = tuple(_as_capability(value, capability) for value in args)
             kwargs = {key: _as_capability(value, capability) for key, value in kwargs.items()}
             return await bind_declaration_body(declaration, capability)(*args, **kwargs)
@@ -1679,9 +1703,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @contextmanager
     def _durable_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
-        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context."""
+        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context.
+
+        A unit runs outside the run's own context, so the run's `user_id` is bound from the serialized run context: a
+        run the unit starts (a tool, an event handler, a model request through a Gateway-backed model) inherits it.
+        """
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded):
+        with set_current_run_context(guarded), _run_user.bind_user_id(ctx.user_id):
             yield guarded
 
     @asynccontextmanager
@@ -1980,6 +2008,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2140,6 +2169,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2190,7 +2220,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
@@ -2205,7 +2241,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)

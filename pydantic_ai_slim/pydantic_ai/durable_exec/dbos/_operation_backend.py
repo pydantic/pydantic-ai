@@ -489,9 +489,14 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
                     tool_args: dict[str, Any],
                     run_context: RunContext[Any],
                     tool_def: ToolDefinition | None,
+                    discovered_fingerprint: str | None = None,
                 ) -> object:
                     params = DynamicToolsetCallToolParams(
-                        tool_name, tool_args=tool_args, ctx=run_context, tool_def=tool_def
+                        tool_name,
+                        tool_args=tool_args,
+                        ctx=run_context,
+                        tool_def=tool_def,
+                        discovered_fingerprint=discovered_fingerprint,
                     )
                     return operation.result_codec.dump(await operation.handler(cast(ParamsT, params)))
 
@@ -499,7 +504,13 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
 
                 async def dispatch_dynamic_call(step: Callable[..., Any], params: ParamsT) -> ResultT:
                     call_params = cast(DynamicToolsetCallToolParams, params)
-                    payload = await step(call_params.name, call_params.tool_args, call_params.ctx, call_params.tool_def)
+                    payload = await step(
+                        call_params.name,
+                        call_params.tool_args,
+                        call_params.ctx,
+                        call_params.tool_def,
+                        call_params.discovered_fingerprint,
+                    )
                     return operation.result_codec.load(payload)
 
                 dispatch = dispatch_dynamic_call

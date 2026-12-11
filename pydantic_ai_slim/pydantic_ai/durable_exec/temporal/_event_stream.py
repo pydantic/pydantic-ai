@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, Generic, cast
 from weakref import WeakValueDictionary
@@ -23,7 +23,7 @@ from temporalio.service import RPCError
 
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent
+from pydantic_ai.messages import AgentStreamEvent, PartDeltaEvent, ThinkingPartDelta
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -345,7 +345,17 @@ async def _publishing(
     """Yield each event, publishing it first when the topic selects it."""
     async for event in events:
         if topic_publishes(topic, event):
-            topic_handle.publish(event)
+            if (
+                isinstance(event, PartDeltaEvent)
+                and isinstance(event.delta, ThinkingPartDelta)
+                and callable(event.delta.provider_details)
+            ):
+                # A callable `provider_details` can't be serialized into a payload, so it's published as `None`, as
+                # JSON serialization does. Resolving it instead would publish all of the part's details so far with
+                # each delta. The part's final details reach subscribers on its `PartEndEvent`.
+                topic_handle.publish(replace(event, delta=replace(event.delta, provider_details=None)))
+            else:
+                topic_handle.publish(event)
         yield event
 
 

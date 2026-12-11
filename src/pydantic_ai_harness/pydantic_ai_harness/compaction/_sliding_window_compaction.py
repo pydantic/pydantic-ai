@@ -138,7 +138,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         if not any(not _only_bookkeeping(message, standing) for message in dropped):
             return None
         tail = messages[cutoff:]
-        part = CompactionPart(content=self._note(ctx, dropped))
+        part = CompactionPart(content=self._note(ctx, dropped), kind='truncation')
         compacted = [with_part(current_standing(standing, messages, [*head, *tail]), part), *head, *tail]
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
         return handler_result(self.strategy_id, request, compacted, part)
