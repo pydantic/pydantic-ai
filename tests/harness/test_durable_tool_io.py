@@ -62,7 +62,7 @@ from ._durable_cases import (
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo, WorkflowHandleAsync
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
@@ -149,14 +149,13 @@ def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[
     return counting_requests(monkeypatch, tmp_path)
 
 
-async def _fork_after_last_step(dbos: DBOS, workflow_id: str) -> tuple[WorkflowHandleAsync[Any], list[StepInfo]]:
-    """Re-execute the workflow from after its last recorded step, the way recovery does, and the steps it recorded.
+def _after_last_step(steps: list[StepInfo]) -> int:
+    """The `start_step` that re-executes a workflow from after its last recorded step, the way recovery does.
 
     Calling it again under the same ID is no replay: DBOS returns the stored result without running it. A fork reuses
     the steps before `start_step`, so starting past the last one's ID reuses every recorded step.
     """
-    steps = await dbos.list_workflow_steps_async(workflow_id)
-    return await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'] + 1), steps
+    return steps[-1]['function_id'] + 1
 
 
 async def _run_and_recover(
@@ -178,7 +177,8 @@ async def _run_and_recover(
             f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
         )
 
-        handle, steps = await _fork_after_last_step(dbos, workflow_id)
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        handle = await DBOS.fork_workflow_async(workflow_id, _after_last_step(steps))
         # The default 1s result poll would add up to a second on top of the internal queue's own poll.
         assert await handle.get_result(polling_interval_sec=0.01) == 'done'
     return first_run, count_requests(), [step['function_name'] for step in steps]
@@ -226,7 +226,8 @@ async def test_a_scenario_observes_the_same_after_dbos_recovery(scenario: Scenar
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
         first = await _SCENARIO_WORKFLOWS[scenario]()
-    handle, _ = await _fork_after_last_step(dbos, workflow_id)
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, _after_last_step(steps))
     recovered = await handle.get_result(polling_interval_sec=0.01)
     assert_scenario_cell('dbos', scenario, scenario_breaks(scenario, first, recovered))
 
