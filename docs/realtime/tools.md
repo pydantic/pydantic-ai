@@ -101,7 +101,7 @@ says which:
 | --- | --- | --- |
 | `'always'` | OpenAI (GPT-Live and gpt-realtime), Azure OpenAI, xAI, `gemini-3.8-live-extended-thinking` | The model keeps talking; there's no mode that waits |
 | `'optional'` | Gemini native-audio models, `gemini-3.8-live`, `gemini-4-live` | The model waits for the result, unless the session asks otherwise |
-| `'never'` | Other Gemini Live models, ElevenLabs Agents | The model waits for the result |
+| `'never'` | Other Gemini Live models, ElevenLabs Agents, Fish Audio Agents | The model waits for the result |
 
 On an `'optional'` model, set the shared
 [`async_tool_calls`][pydantic_ai.realtime.RealtimeModelSettings.async_tool_calls] setting to `True` to

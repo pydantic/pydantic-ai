@@ -12,7 +12,7 @@ client and the provider:
   path on OpenAI and Azure OpenAI: the browser exchanges media directly with the provider (lowest
   latency) while your backend runs the agent over a control-plane sideband.
 - **[Browser → backend WebSocket relay](#browser-backend-websocket-relay)** — works with every
-  provider, including Gemini Live, xAI, and ElevenLabs Agents: the browser streams audio to your backend, which owns the
+  provider, including Gemini Live, xAI, ElevenLabs Agents, and Fish Audio Agents: the browser streams audio to your backend, which owns the
   media bridge.
 - **[Twilio Media Streams](#twilio-media-streams)** — for phone calls: Twilio streams the call's audio to
   your backend, which bridges it to the session.
@@ -31,7 +31,7 @@ up all of that; prefer one of the setups above.
 For browser voice agents on OpenAI and Azure OpenAI, the browser carries microphone and speaker
 audio directly over WebRTC while the backend attaches a control-plane **sideband** to the same call.
 Media never touches your backend, so latency stays low, while tools, history, dependencies, and
-provider credentials stay on the server. Gemini Live, xAI, and ElevenLabs Agents do not offer this sideband transport —
+provider credentials stay on the server. Gemini Live, xAI, ElevenLabs Agents, and Fish Audio Agents do not offer this sideband transport —
 use the [WebSocket relay](#browser-backend-websocket-relay) there.
 
 ```text
@@ -118,7 +118,7 @@ browser flow. Provider-specific setup (Azure's Microsoft Entra ID and `webrtcfil
 
 ## Browser → backend WebSocket relay {#browser-backend-websocket-relay}
 
-When the browser can't use WebRTC — or the provider is Gemini Live, xAI, or ElevenLabs Agents — build a WebSocket
+When the browser can't use WebRTC — or the provider is Gemini Live, xAI, ElevenLabs Agents, or Fish Audio Agents — build a WebSocket
 endpoint on your backend that accepts the browser's microphone audio and pumps it into
 [`send_audio()`][pydantic_ai.realtime.RealtimeSession.send_audio], while relaying
 [`stream_audio()`][pydantic_ai.realtime.RealtimeSession.stream_audio] output back for playback. Here

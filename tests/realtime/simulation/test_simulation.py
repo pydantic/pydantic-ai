@@ -3341,6 +3341,68 @@ def test_elevenlabs_agents_parallel_tool_calls_are_one_response() -> None:
     run_clean(ElevenLabsAgentsSimulation(), scenario)
 
 
+# --- Fish Audio Agents ------------------------------------------------------------------------------
+
+with try_import() as fishaudio_imports_successful:
+    from ._fishaudio_agents import FishAudioAgentsMachine, FishAudioAgentsOptions, FishAudioAgentsSimulation
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+@pytest.mark.slow(reason='explores 50 randomized sessions of up to 25 steps against the Fish Audio simulator')
+def test_exploration_fishaudio_agents() -> None:
+    test_exploration(FishAudioAgentsMachine)
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+def test_baseline_fishaudio_agents_conversation() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.call_tool()
+        sim.wait_for_reply()
+        sim.finish_tool()
+        sim.speak(chunks=2)
+        sim.finish()
+        sim.send_audio()
+        sim.user_says()
+        sim.speak()
+        sim.finish()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(), scenario)
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+def test_fishaudio_agents_text_only_and_parallel_tools() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.call_tool(count=2)
+        sim.advance_time(0.1)
+        sim.finish_tool(call=0)
+        sim.finish_tool(call=0)
+        sim.speak()
+        sim.finish()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(fishaudio=FishAudioAgentsOptions(text_only=True)), scenario)
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+def test_fishaudio_agents_interrupt_and_drop() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.speak(chunks=2)
+        sim.interrupt(mode='cancel')
+        sim.deliver()
+        sim.send_text()
+        sim.speak()
+        sim.user_says()
+        sim.speak()
+        sim.drop()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(), scenario)
+
+
 def test_scenario_vertex_cut_off_reply_is_taken_for_the_text_that_cut_it() -> None:
     """8763c #3 on Vertex's `gemini-live-2.5-flash`: it cuts a reply off for text, but reports no speech, so the cut-off
     reply can't be told from one the user spoke over: it keeps answering the text, and the wait ends with it."""

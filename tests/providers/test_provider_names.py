@@ -25,6 +25,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
     from pydantic_ai.providers.github import GitHubProvider  # pyright: ignore[reportDeprecated]
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.google import GoogleProvider
@@ -54,6 +55,7 @@ with try_import() as imports_successful:
         ('cloudflare', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
         ('deepseek', DeepSeekProvider, 'DEEPSEEK_API_KEY'),
         ('elevenlabs', ElevenLabsProvider, 'ELEVENLABS_API_KEY'),
+        ('fishaudio', FishAudioProvider, 'FISH_API_KEY'),
         ('openrouter', OpenRouterProvider, 'OPENROUTER_API_KEY'),
         ('vercel', VercelProvider, 'VERCEL_AI_GATEWAY_API_KEY'),
         ('openai', OpenAIProvider, 'OPENAI_API_KEY'),

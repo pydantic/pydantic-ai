@@ -24,7 +24,7 @@ settings = OpenAIRealtimeModelSettings(
 model = OpenAIRealtimeModel('{{ openai:realtime.name }}', settings=settings)
 ```
 
-ElevenLabs Agents and OpenAI GPT-Live own turn-taking server-side, so they ignore a `TurnDetection`'s
+ElevenLabs Agents, Fish Audio Agents, and OpenAI GPT-Live own turn-taking server-side, so they ignore a `TurnDetection`'s
 knobs, and `turn_detection=False` raises [`UserError`][pydantic_ai.exceptions.UserError] before connecting.
 
 Use provider-specific settings only when the shared controls are insufficient:
@@ -96,6 +96,7 @@ Override it with `profile=` for a model whose support differs from its provider'
 | [Gemini Live](gemini.md) | `<system>`-tagged user text, not completing the turn unless `respond=True` |
 | [xAI](xai.md), [Eleven Realtime](elevenlabs.md) | `<system>`-tagged user text (their models don't heed a `system` message) |
 | [ElevenLabs Agents](elevenlabs.md) | A `contextual_update`, `<system>`-tagged; with `respond=True`, `<system>`-tagged user text, as a contextual update never gets a reply |
+| [Fish Audio Agents](fishaudio.md) | `<system>`-tagged `user.message` text; `respond=False` raises [`UserError`][pydantic_ai.exceptions.UserError] because Fish Audio has no non-responding context verb |
 
 History records it as the `SystemPromptPart` it is, in a [`ModelRequest`][pydantic_ai.messages.ModelRequest]
 of its own, so a standard run continuing the conversation sends it as a mid-conversation system prompt (see
@@ -166,7 +167,8 @@ As an alternative, handle barge-in yourself. The signals: providers whose profil
 (OpenAI gpt-realtime, Azure OpenAI, xAI, and Eleven Realtime) emit
 [`RealtimeInputSpeechStartEvent`][pydantic_ai.realtime.RealtimeInputSpeechStartEvent] when user speech begins.
 Gemini and ElevenLabs Agents emit [`RealtimeResponseInterruptedEvent`][pydantic_ai.realtime.RealtimeResponseInterruptedEvent]
-when they interrupt model output instead, and OpenAI GPT-Live reports neither. Read the flag rather than
+when they interrupt model output instead; OpenAI GPT-Live reports neither, and Fish Audio Agents emits no
+server-side voice barge-in event. Read the flag rather than
 waiting on an event a provider never sends.
 
 While playback keeps the single device-paced iterator, staying in control of the trigger costs one
@@ -343,7 +345,7 @@ async def main():
         await session.create_response()
 ```
 
-Gemini, ElevenLabs Agents, and OpenAI GPT-Live do not expose manual turn verbs through Pydantic AI;
+Gemini, ElevenLabs Agents, Fish Audio Agents, and OpenAI GPT-Live do not expose manual turn verbs through Pydantic AI;
 `turn_detection=False` raises [`UserError`][pydantic_ai.exceptions.UserError] before connecting.
 
 ## Checking what the model supports

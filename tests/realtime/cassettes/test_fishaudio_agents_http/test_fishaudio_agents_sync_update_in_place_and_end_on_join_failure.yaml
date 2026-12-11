@@ -1,0 +1,1037 @@
+version: 1
+interactions:
+- request:
+    method: GET
+    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        agent_id: ebeb52dd22d34ea3b046ced8017a2975
+        workspace_id: scrubbed
+        name: pydantic-ai-live-verify
+        description: Temporary test agent for Pydantic AI live verification
+        status: active
+        publication_state: live
+        public_enabled: false
+        allowed_origins: []
+        restrict_origins: false
+        overrides_allowed:
+        - system_prompt
+        - first_message
+        - voice_id
+        - language
+        - asr.model
+        - llm.fallback
+        avatar: null
+        created_at: 2026-12-07T17:39:02.823000Z
+        updated_at: 2026-12-07T17:56:29.501000Z
+  recorded_at: 2026-12-07T17:56:33.021779+00:00
+- request:
+    method: GET
+    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/config
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        agent_id: ebeb52dd22d34ea3b046ced8017a2975
+        config_hash: sha256:d8077e1b4f2dd56e540ec62742b3ffc3725a68ca8e074b78673c4224e37e91a3
+        prompt:
+          system_prompt: Be very concise. Always answer in one short sentence.
+          first_message_mode: prompt
+          first_message: ""
+          first_message_prompt: Greet the caller and ask what you can help with.
+          first_message_start: wait_for_caller
+          first_message_max_wait_ms: 3000
+          first_message_interruptible: true
+        voice:
+          voice_id: clara
+          speaking_language: en
+          expressive: true
+          speed: 1.0
+          tts_model: drama-3
+          engine: live3
+          live3_prompt: null
+          live3_voice: Clara
+          effect: none
+          pronunciation_dictionary_ids: []
+          background_sound:
+            preset: "off"
+            volume: 0.15
+            custom_asset_id: null
+          keyterms: []
+          multilingual_asr: true
+          asr_model: fish_audio:transcribe-stream-2
+        asr:
+          model: fish_audio:transcribe-stream-2
+          multilingual: true
+          strict_language: false
+          keyterms: []
+        conversation:
+          max_duration_seconds: 1800
+          response_wait_ms: 550
+          eagerness: balanced
+          response_max_wait_ms: null
+          interruptible: true
+          interruption_sensitivity: balanced
+          interruption_ignore_phrases: []
+          backchannel:
+            enabled: true
+            strength: null
+          speculative_response: true
+          reengage:
+            enabled: false
+            steps:
+            - after_seconds: 8
+              message: ""
+            - after_seconds: 10
+              message: ""
+            exhausted_action: wait
+            exhausted_after_seconds: 10
+          reengage_enabled: false
+          hangup_after_seconds: 60
+          hangup_farewell_mode: "off"
+          hangup_farewell_message: ""
+          record_audio: true
+          timezone: ""
+          transfer_destinations: []
+          transfer_refuse_questions: true
+          outbound: null
+          echo_guard: null
+          turn_detector:
+            model: fish
+        tools:
+          enabled: true
+          tool_ids:
+          - 6be6a78c8dba42d0aef3f45047534ce1
+          system_tools:
+            hang_up_call: true
+            hang_up_call_farewell_mode: generated
+            hang_up_call_farewell_message: ""
+            hang_up_call_refuse_questions: true
+            press_keys:
+              enabled: false
+          integrations: []
+        webhooks:
+          conversation_init: null
+          post_call: []
+        knowledge_base:
+          enabled: false
+          knowledge_source_ids: []
+        analysis:
+          summary:
+            enabled: true
+            prompt: null
+            language: en
+          data_fields: []
+          criteria: []
+        guardrails:
+          focus: false
+          manipulation: false
+          pre_tool_speech: false
+        context:
+          current_time: true
+        llm:
+          model: openai/gpt-6.1-terra-fast
+          custom: null
+          fallback:
+            mode: platform
+            models: null
+            primary: null
+        variables:
+          defaults: {}
+          on_missing: keep
+        updated_at: 2026-12-07T17:56:29.461000Z
+  recorded_at: 2026-12-07T17:56:33.629751+00:00
+- request:
+    method: GET
+    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/config
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        agent_id: ebeb52dd22d34ea3b046ced8017a2975
+        config_hash: sha256:786ed94a85d7c20f4291e09badb48a39cefc2c6fd34f55eb65e4e6a4682c64fa
+        prompt:
+          system_prompt: Be very concise. Always answer in one short sentence.
+          first_message_mode: prompt
+          first_message: ""
+          first_message_prompt: Greet the caller and ask what you can help with.
+          first_message_start: wait_for_caller
+          first_message_max_wait_ms: 3000
+          first_message_interruptible: true
+        voice:
+          voice_id: clara
+          speaking_language: en
+          expressive: true
+          speed: 1.0
+          tts_model: drama-3
+          engine: live3
+          live3_prompt: null
+          live3_voice: Clara
+          effect: none
+          pronunciation_dictionary_ids: []
+          background_sound:
+            preset: "off"
+            volume: 0.15
+            custom_asset_id: null
+          keyterms: []
+          multilingual_asr: true
+          asr_model: fish_audio:transcribe-stream-2
+        asr:
+          model: fish_audio:transcribe-stream-2
+          multilingual: true
+          strict_language: false
+          keyterms: []
+        conversation:
+          max_duration_seconds: 1800
+          response_wait_ms: 550
+          eagerness: balanced
+          response_max_wait_ms: null
+          interruptible: true
+          interruption_sensitivity: balanced
+          interruption_ignore_phrases: []
+          backchannel:
+            enabled: true
+            strength: null
+          speculative_response: true
+          reengage:
+            enabled: false
+            steps:
+            - after_seconds: 8
+              message: ""
+            - after_seconds: 10
+              message: ""
+            exhausted_action: wait
+            exhausted_after_seconds: 10
+          reengage_enabled: false
+          hangup_after_seconds: 60
+          hangup_farewell_mode: "off"
+          hangup_farewell_message: ""
+          record_audio: true
+          timezone: ""
+          transfer_destinations: []
+          transfer_refuse_questions: true
+          outbound: null
+          echo_guard: null
+          turn_detector:
+            model: fish
+        tools:
+          enabled: true
+          tool_ids:
+          - 6be6a78c8dba42d0aef3f45047534ce1
+          system_tools:
+            hang_up_call: true
+            hang_up_call_farewell_mode: generated
+            hang_up_call_farewell_message: ""
+            hang_up_call_refuse_questions: true
+            press_keys:
+              enabled: false
+          integrations: []
+        webhooks:
+          conversation_init: null
+          post_call: []
+        knowledge_base:
+          enabled: false
+          knowledge_source_ids: []
+        analysis:
+          summary:
+            enabled: true
+            prompt: null
+            language: en
+          data_fields: []
+          criteria: []
+        guardrails:
+          focus: false
+          manipulation: false
+          pre_tool_speech: false
+        context:
+          current_time: true
+        llm:
+          model: openai/gpt-6.1-terra-fast
+          custom: null
+          fallback:
+            mode: platform
+            models: null
+            primary: null
+        variables:
+          defaults: {}
+          on_missing: keep
+        updated_at: 2026-12-07T17:56:34.055000Z
+  recorded_at: 2026-12-07T17:56:34.349265+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/versions/4
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        version_number: 4
+        version_title: Sync client tools from Pydantic AI
+        version_description: null
+        config_hash: sha256:d8077e1b4f2dd56e540ec62742b3ffc3725a68ca8e074b78673c4224e37e91a3
+        published_at: 2026-12-07T17:56:29.501000Z
+        is_live: true
+        config:
+          agent_id: ebeb52dd22d34ea3b046ced8017a2975
+          config_hash: sha256:d8077e1b4f2dd56e540ec62742b3ffc3725a68ca8e074b78673c4224e37e91a3
+          prompt:
+            system_prompt: Be very concise. Always answer in one short sentence.
+            first_message_mode: prompt
+            first_message: ""
+            first_message_prompt: Greet the caller and ask what you can help with.
+            first_message_start: wait_for_caller
+            first_message_max_wait_ms: 3000
+            first_message_interruptible: true
+          voice:
+            voice_id: clara
+            speaking_language: en
+            expressive: true
+            speed: 1.0
+            tts_model: drama-3
+            engine: live3
+            live3_prompt: null
+            live3_voice: Clara
+            effect: none
+            pronunciation_dictionary_ids: []
+            background_sound:
+              preset: "off"
+              volume: 0.15
+              custom_asset_id: null
+            keyterms: []
+            multilingual_asr: true
+            asr_model: fish_audio:transcribe-stream-2
+          asr:
+            model: fish_audio:transcribe-stream-2
+            multilingual: true
+            strict_language: false
+            keyterms: []
+          conversation:
+            max_duration_seconds: 1800
+            response_wait_ms: 550
+            eagerness: balanced
+            response_max_wait_ms: null
+            interruptible: true
+            interruption_sensitivity: balanced
+            interruption_ignore_phrases: []
+            backchannel:
+              enabled: true
+              strength: null
+            speculative_response: true
+            reengage:
+              enabled: false
+              steps:
+              - after_seconds: 8
+                message: ""
+              - after_seconds: 10
+                message: ""
+              exhausted_action: wait
+              exhausted_after_seconds: 10
+            reengage_enabled: false
+            hangup_after_seconds: 60
+            hangup_farewell_mode: "off"
+            hangup_farewell_message: ""
+            record_audio: true
+            timezone: ""
+            transfer_destinations: []
+            transfer_refuse_questions: true
+            outbound: null
+            echo_guard: null
+            turn_detector:
+              model: fish
+          tools:
+            enabled: true
+            tool_ids:
+            - 6be6a78c8dba42d0aef3f45047534ce1
+            system_tools:
+              hang_up_call: true
+              hang_up_call_farewell_mode: generated
+              hang_up_call_farewell_message: ""
+              hang_up_call_refuse_questions: true
+              press_keys:
+                enabled: false
+            integrations: []
+          webhooks:
+            conversation_init: null
+            post_call: []
+          knowledge_base:
+            enabled: false
+            knowledge_source_ids: []
+          analysis:
+            summary:
+              enabled: true
+              prompt: null
+              language: en
+            data_fields: []
+            criteria: []
+          guardrails:
+            focus: false
+            manipulation: false
+            pre_tool_speech: false
+          context:
+            current_time: true
+          llm:
+            model: openai/gpt-6.1-terra-fast
+            custom: null
+            fallback:
+              mode: platform
+              models: null
+              primary: null
+          variables:
+            defaults: {}
+            on_missing: keep
+          updated_at: 2026-12-07T17:56:29.501000Z
+  recorded_at: 2026-12-07T17:56:33.334473+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/versions?page_size=100
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        versions:
+        - version_number: 4
+          version_title: Sync client tools from Pydantic AI
+          version_description: null
+          config_hash: sha256:d8077e1b4f2dd56e540ec62742b3ffc3725a68ca8e074b78673c4224e37e91a3
+          published_at: 2026-12-07T17:56:29.501000Z
+          is_live: true
+        - version_number: 3
+          version_title: Reset tools for cassette recording
+          version_description: null
+          config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
+          published_at: 2026-12-07T17:55:26.015000Z
+          is_live: false
+        - version_number: 2
+          version_title: Sync client tools from Pydantic AI
+          version_description: null
+          config_hash: sha256:c615e90e235801954137837054607611bc165e4bd5e1ea7aa0d6e98b26b27788
+          published_at: 2026-12-07T17:39:06.646000Z
+          is_live: false
+        - version_number: 1
+          version_title: Initial test publish
+          version_description: null
+          config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
+          published_at: 2026-12-07T17:39:03.243000Z
+          is_live: false
+        has_more: false
+        next_cursor: null
+        total: null
+  recorded_at: 2026-12-07T17:56:33.168859+00:00
+- request:
+    method: GET
+    uri: https://api.fish.audio/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        tool_id: 6be6a78c8dba42d0aef3f45047534ce1
+        workspace_id: scrubbed
+        name: get_weather
+        description: Look up the current weather for a city.
+        tool_type: client
+        method: POST
+        url: ""
+        used_by: 1
+        created_at: 2026-12-07T17:56:29.277000Z
+        updated_at: 2026-12-07T17:56:29.277000Z
+        arguments:
+        - name: city
+          description: ""
+        parameters:
+          additionalProperties: false
+          properties:
+            city:
+              type: string
+          required:
+          - city
+          type: object
+        parameter_mode: strict
+        content_type: application/json
+        body_template: ""
+        headers: []
+        timeout_seconds: 30
+        error_handling: passthrough
+        mock_responses: []
+        expects_response: true
+        execution_mode: blocking
+        pre_tool_speech:
+          mode: auto
+          message: ""
+        signing:
+          enabled: false
+          secret_created_at: null
+          previous_secret_expires_at: null
+        warnings: []
+  recorded_at: 2026-12-07T17:56:33.485760+00:00
+- request:
+    method: GET
+    uri: https://api.fish.audio/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1/agents
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        agents:
+        - agent_id: ebeb52dd22d34ea3b046ced8017a2975
+          name: pydantic-ai-live-verify
+        total: 1
+  recorded_at: 2026-12-07T17:56:33.938115+00:00
+- request:
+    method: GET
+    uri: https://api.fish.audio/v1/agent/tools?page_size=100
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        tools:
+        - tool_id: 6be6a78c8dba42d0aef3f45047534ce1
+          workspace_id: scrubbed
+          name: get_weather
+          description: Look up the current weather for a city.
+          tool_type: client
+          method: POST
+          url: ""
+          used_by: 1
+          created_at: 2026-12-07T17:56:29.277000Z
+          updated_at: 2026-12-07T17:56:29.277000Z
+        has_more: false
+        next_cursor: null
+        total: null
+  recorded_at: 2026-12-07T17:56:33.784412+00:00
+- request:
+    method: PATCH
+    uri: https://api.fish.audio/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "302"
+      content-type:
+      - application/json
+      host:
+      - api.fish.audio
+    body:
+      type: json
+      content:
+        name: get_weather
+        description: Look up the current weather forecast for a city.
+        parameters:
+          additionalProperties: false
+          properties:
+            city:
+              type: string
+            unit:
+              default: celsius
+              type: string
+          required:
+          - city
+          type: object
+        parameter_mode: strict
+        expects_response: true
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        tool_id: 6be6a78c8dba42d0aef3f45047534ce1
+        workspace_id: scrubbed
+        name: get_weather
+        description: Look up the current weather forecast for a city.
+        tool_type: client
+        method: POST
+        url: ""
+        used_by: 1
+        created_at: 2026-12-07T17:56:29.277000Z
+        updated_at: 2026-12-07T17:56:34.033000Z
+        arguments:
+        - name: city
+          description: ""
+        - name: unit
+          description: ""
+        parameters:
+          additionalProperties: false
+          properties:
+            city:
+              type: string
+            unit:
+              default: celsius
+              type: string
+          required:
+          - city
+          type: object
+        parameter_mode: strict
+        content_type: application/json
+        body_template: ""
+        headers: []
+        timeout_seconds: 30
+        error_handling: passthrough
+        mock_responses: []
+        expects_response: true
+        execution_mode: blocking
+        pre_tool_speech:
+          mode: auto
+          message: ""
+        signing:
+          enabled: false
+          secret_created_at: null
+          previous_secret_expires_at: null
+        warnings: []
+  recorded_at: 2026-12-07T17:56:34.143429+00:00
+- request:
+    method: POST
+    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/publish
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "151"
+      content-type:
+      - application/json
+      host:
+      - api.fish.audio
+    body:
+      type: json
+      content:
+        expected_config_hash: sha256:786ed94a85d7c20f4291e09badb48a39cefc2c6fd34f55eb65e4e6a4682c64fa
+        version_title: Sync client tools from Pydantic AI
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        version_number: 5
+        version_title: Sync client tools from Pydantic AI
+        version_description: null
+        config_hash: sha256:786ed94a85d7c20f4291e09badb48a39cefc2c6fd34f55eb65e4e6a4682c64fa
+        published_at: 2026-12-07T17:56:34.555000Z
+        is_live: true
+        config:
+          agent_id: ebeb52dd22d34ea3b046ced8017a2975
+          config_hash: sha256:786ed94a85d7c20f4291e09badb48a39cefc2c6fd34f55eb65e4e6a4682c64fa
+          prompt:
+            system_prompt: Be very concise. Always answer in one short sentence.
+            first_message_mode: prompt
+            first_message: ""
+            first_message_prompt: Greet the caller and ask what you can help with.
+            first_message_start: wait_for_caller
+            first_message_max_wait_ms: 3000
+            first_message_interruptible: true
+          voice:
+            voice_id: clara
+            speaking_language: en
+            expressive: true
+            speed: 1.0
+            tts_model: drama-3
+            engine: live3
+            live3_prompt: null
+            live3_voice: Clara
+            effect: none
+            pronunciation_dictionary_ids: []
+            background_sound:
+              preset: "off"
+              volume: 0.15
+              custom_asset_id: null
+            keyterms: []
+            multilingual_asr: true
+            asr_model: fish_audio:transcribe-stream-2
+          asr:
+            model: fish_audio:transcribe-stream-2
+            multilingual: true
+            strict_language: false
+            keyterms: []
+          conversation:
+            max_duration_seconds: 1800
+            response_wait_ms: 550
+            eagerness: balanced
+            response_max_wait_ms: null
+            interruptible: true
+            interruption_sensitivity: balanced
+            interruption_ignore_phrases: []
+            backchannel:
+              enabled: true
+              strength: null
+            speculative_response: true
+            reengage:
+              enabled: false
+              steps:
+              - after_seconds: 8
+                message: ""
+              - after_seconds: 10
+                message: ""
+              exhausted_action: wait
+              exhausted_after_seconds: 10
+            reengage_enabled: false
+            hangup_after_seconds: 60
+            hangup_farewell_mode: "off"
+            hangup_farewell_message: ""
+            record_audio: true
+            timezone: ""
+            transfer_destinations: []
+            transfer_refuse_questions: true
+            outbound: null
+            echo_guard: null
+            turn_detector:
+              model: fish
+          tools:
+            enabled: true
+            tool_ids:
+            - 6be6a78c8dba42d0aef3f45047534ce1
+            system_tools:
+              hang_up_call: true
+              hang_up_call_farewell_mode: generated
+              hang_up_call_farewell_message: ""
+              hang_up_call_refuse_questions: true
+              press_keys:
+                enabled: false
+            integrations: []
+          webhooks:
+            conversation_init: null
+            post_call: []
+          knowledge_base:
+            enabled: false
+            knowledge_source_ids: []
+          analysis:
+            summary:
+              enabled: true
+              prompt: null
+              language: en
+            data_fields: []
+            criteria: []
+          guardrails:
+            focus: false
+            manipulation: false
+            pre_tool_speech: false
+          context:
+            current_time: true
+          llm:
+            model: openai/gpt-6.1-terra-fast
+            custom: null
+            fallback:
+              mode: platform
+              models: null
+              primary: null
+          variables:
+            defaults: {}
+            on_missing: keep
+          updated_at: 2026-12-07T17:56:34.555000Z
+        created: true
+  recorded_at: 2026-12-07T17:56:34.698865+00:00
+- request:
+    method: POST
+    uri: https://api.fish.audio/v1/agent/sessions
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "130"
+      content-type:
+      - application/json
+      host:
+      - api.fish.audio
+    body:
+      type: json
+      content:
+        agent_id: ebeb52dd22d34ea3b046ced8017a2975
+        overrides:
+          system_prompt: Answer in one short sentence.
+        record_audio: false
+  response:
+    status: 201
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        session_id: sess_0d93575e-63bc-4a73-bd94-2d5a43bd1373
+        expires_at: 2026-12-07T18:01:34.931Z
+        max_duration_seconds: 1800
+        transport: livekit
+        livekit_url: wss://livekit.example
+        token: scrubbed
+  recorded_at: 2026-12-07T17:56:35.212582+00:00
+- request:
+    method: POST
+    uri: >-
+      https://api.fish.audio/v1/agent/sessions/sess_0d93575e-63bc-4a73-bd94-2d5a43bd1373/end
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "0"
+      host:
+      - api.fish.audio
+    body:
+      type: none
+  response:
+    status: 204
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-length:
+      - "0"
+      content-type:
+      - text/html
+      expect-ct:
+      - max-age=86400, enforce
+      referrer-policy:
+      - same-origin
+      strict-transport-security:
+      - max-age=2592000
+    body:
+      type: none
+  recorded_at: 2026-12-07T17:56:35.669994+00:00

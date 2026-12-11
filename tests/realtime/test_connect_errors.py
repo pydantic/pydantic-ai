@@ -37,6 +37,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.xai import XaiProvider
@@ -50,6 +51,9 @@ with try_import() as imports_successful:
     from pydantic_ai.realtime.xai import XaiRealtimeModel
 
     from .test_elevenlabs_agents import AGENT_ID, RestRecorder, agent_json
+
+with try_import() as fishaudio_imports_successful:
+    from pydantic_ai.realtime.fishaudio_agents import FishAudioAgentsRealtimeModel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider dependencies not installed')
 
@@ -112,6 +116,12 @@ def _azure_provider(http_client: httpx2.AsyncClient | None = None) -> AzureProvi
 
 def _elevenlabs_agents_model(http_client: httpx2.AsyncClient) -> ElevenLabsAgentsRealtimeModel:
     return ElevenLabsAgentsRealtimeModel(AGENT_ID, provider=ElevenLabsProvider(api_key='k', http_client=http_client))
+
+
+def _fishaudio_agents_model(http_client: httpx2.AsyncClient) -> FishAudioAgentsRealtimeModel:
+    return FishAudioAgentsRealtimeModel(
+        'agent_fish_test', provider=FishAudioProvider(api_key='k', http_client=http_client)
+    )
 
 
 MODELS: dict[str, Callable[[], RealtimeModel]] = {
@@ -498,7 +508,13 @@ async def test_rejected_upgrade(case: UpgradeCase, rejector: Rejector) -> None:
 
 SDP_OFFER = 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'
 
-SignalingCall = Literal['openai_client_secret', 'openai_webrtc_offer', 'azure_hang_up', 'elevenlabs_agents_preflight']
+SignalingCall = Literal[
+    'openai_client_secret',
+    'openai_webrtc_offer',
+    'azure_hang_up',
+    'elevenlabs_agents_preflight',
+    'fishaudio_agents_preflight',
+]
 
 
 @dataclass(frozen=True)
@@ -591,6 +607,38 @@ SIGNALING_CASES = [
             }
         ),
     ),
+    SignalingCase(
+        id='fishaudio-agents-preflight-401',
+        call='fishaudio_agents_preflight',
+        rejection=Rejection(401, b'invalid key'),
+        expected=snapshot(
+            {
+                'class': 'ModelAuthenticationError',
+                'status_code': 401,
+                'provider_error_code': None,
+                'provider_error_type': None,
+                'retry_after': None,
+                'body': 'invalid key',
+                'headers': {'content-length': '11'},
+            }
+        ),
+    ),
+    SignalingCase(
+        id='fishaudio-agents-preflight-429',
+        call='fishaudio_agents_preflight',
+        rejection=Rejection(429, b'slow down', (*RETRY_AFTER_5, *REPEATED_SET_COOKIE)),
+        expected=snapshot(
+            {
+                'class': 'ModelRateLimitError',
+                'status_code': 429,
+                'provider_error_code': None,
+                'provider_error_type': None,
+                'retry_after': 5.0,
+                'body': 'slow down',
+                'headers': {'retry-after': '5', 'set-cookie': 'a=1, b=2', 'content-length': '9'},
+            }
+        ),
+    ),
 ]
 
 
@@ -605,7 +653,21 @@ def platform_cached() -> None:
     platform.platform()
 
 
-@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SIGNALING_CASES])
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(
+            case,
+            id=case.id,
+            marks=(
+                pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+                if case.call == 'fishaudio_agents_preflight'
+                else ()
+            ),
+        )
+        for case in SIGNALING_CASES
+    ],
+)
 async def test_rejected_signaling_request(case: SignalingCase, platform_cached: None) -> None:
     rejection = case.rejection
     transport = httpx2.MockTransport(
@@ -625,6 +687,11 @@ async def test_rejected_signaling_request(case: SignalingCase, platform_cached: 
                     await model.hang_up(WebRTCSession(provider_name='azure', session_id='rtc_x'))
                 case 'elevenlabs_agents_preflight':
                     async with _elevenlabs_agents_model(http_client).connect(
+                        messages=MESSAGES, model_settings=None, model_request_parameters=ModelRequestParameters()
+                    ):
+                        pass  # pragma: no cover
+                case 'fishaudio_agents_preflight':
+                    async with _fishaudio_agents_model(http_client).connect(
                         messages=MESSAGES, model_settings=None, model_request_parameters=ModelRequestParameters()
                     ):
                         pass  # pragma: no cover

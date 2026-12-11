@@ -151,6 +151,9 @@ differences:
   change a tool makes reaches the model from the turn after.
 - On [ElevenLabs Agents](elevenlabs.md#elevenlabs-agents), the change is a contextual update, which the agent
   takes as background information rather than as a change to its prompt.
+- On [Fish Audio Agents](fishaudio.md), Fish Audio has no non-responding context verb, so mid-session
+  instruction changes warn once and keep the instructions the session opened with (explicit
+  `send(..., respond=False)` still raises [`UserError`][pydantic_ai.exceptions.UserError]).
 
 ## Processing seeded history
 
@@ -250,7 +253,7 @@ as a regular run does, so a regular run continuing the session's history has the
 reconnect sends them again. The same goes for a `defer_loading=True` tool that
 [tool search](tools.md#tools-revealed-mid-session) finds.
 
-Other models (Gemini Live, Eleven Realtime, and ElevenLabs Agents) keep the tools the session opened
+Other models (Gemini Live, Eleven Realtime, ElevenLabs Agents, and Fish Audio Agents) keep the tools the session opened
 with, so opening a session there with a `defer_loading=True` capability that contributes tools raises
 [`UserError`][pydantic_ai.exceptions.UserError] before connecting, since accepting it would silently
 provide less than requested. A capability the [seeded](history.md#seeding-a-session) history already

@@ -102,16 +102,18 @@ def websocket_cassettes() -> list[Path]:
     return sorted(path for path in CASSETTES_DIR.glob('*/*.yaml') if _is_websocket(path))
 
 
-# An HTTP recording's top-level interactions are `request`/`response` pairs; a WebSocket one's are
-# frames and closes, whose payloads are indented, so no line of theirs can open like this.
-_HTTP_INTERACTION = re.compile(r'^- request:', re.MULTILINE)
+# An HTTP recording's top-level interactions are `request`/`response` pairs, and a LiveKit transport
+# recording (`tests/realtime/livekit_cassettes.py`) opens with a top-level `local_identity:` key;
+# a WebSocket cassette's frames and closes have indented payloads, so no line of theirs can open like this.
+_NON_WEBSOCKET_CASSETTE = re.compile(r'^(?:- request:|local_identity:)', re.MULTILINE)
 
 
 def _is_websocket(path: Path) -> bool:
-    # Both formats can open with `version:`, so tell them apart by their interactions: HTTP recordings
-    # (e.g. WebRTC signaling) hold `request`/`response` pairs, WebSocket ones hold frames and closes.
+    # All three formats can open with `version:`, so tell them apart by their top-level markers: HTTP
+    # recordings hold `request`/`response` pairs, LiveKit recordings carry `local_identity:`, and
+    # WebSocket ones hold frames and closes.
     # Matched on the text rather than parsed: this runs at collection, in every worker, over every cassette.
-    return _HTTP_INTERACTION.search(path.read_text(encoding='utf-8')) is None
+    return _NON_WEBSOCKET_CASSETTE.search(path.read_text(encoding='utf-8')) is None
 
 
 def _segments(cassette: RealtimeCassette) -> Iterator[tuple[list[dict[str, Any]], CassetteClose | None, int]]:

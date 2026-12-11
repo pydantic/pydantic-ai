@@ -100,8 +100,9 @@ SCRUBBED_JSON_FIELDS = ('access_token', 'id_token', 'refresh_token', 'safety_ide
 # OpenRouter error responses echo the id of the account whose key made the request. Requests keep `user_id`: Z.AI
 # takes the caller's own end-user id there.
 SCRUBBED_RESPONSE_JSON_FIELDS = ('user_id',)
-# ElevenLabs `GET /v1/convai/agents/{id}` bodies carry the workspace owner's identity in `access_info`.
-SCRUBBED_NESTED_JSON_FIELDS = ('creator_email', 'creator_name')
+# ElevenLabs `GET /v1/convai/agents/{id}` carries the workspace owner's identity in `access_info`, and Fish Audio
+# agent/tool responses carry the recording account's `workspace_id` at top level and inside `tools[]`.
+SCRUBBED_NESTED_JSON_FIELDS = ('creator_email', 'creator_name', 'workspace_id')
 SCRUBBED_FORM_FIELDS = (
     'assertion',
     'client_id',
@@ -291,6 +292,9 @@ def scrub_json_body(body: bytes, fields: tuple[str, ...] = SCRUBBED_JSON_FIELDS)
                 parsed[field] = 'scrubbed'
         if isinstance(signed_url := parsed.get('signed_url'), str):
             parsed['signed_url'] = _SIGNED_URL_TOKEN.sub(r'\1=scrubbed', signed_url)
+        if isinstance(parsed.get('livekit_url'), str) and isinstance(parsed.get('token'), str):
+            parsed['livekit_url'] = 'wss://livekit.example'
+            parsed['token'] = 'scrubbed'
     _scrub_nested_fields(parsed)
     return json.dumps(parsed).encode('utf-8')
 

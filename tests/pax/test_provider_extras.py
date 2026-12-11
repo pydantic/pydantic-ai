@@ -25,6 +25,7 @@ EXCLUDED: dict[str, str] = {
     'xai-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'elevenlabs-agents-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'elevenlabs-realtime': 'Speech-to-speech sessions, which Pax does not run.',
+    'fishaudio-agents-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'mcp': 'Installed by default.',
     'mcp-tasks': 'Explicit MCP task execution pulls the FastMCP server stack; Pax does not use it.',
     'evals': 'Pydantic Evals, which Pax does not use.',

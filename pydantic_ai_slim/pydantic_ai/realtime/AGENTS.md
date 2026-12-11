@@ -8,11 +8,12 @@ shared message/part vocabulary from `pydantic_ai.messages`, building ordinary `M
 history, and running the tool loop. The provider-agnostic layout mirrors the request-response side:
 `model.py` holds the `RealtimeModel` ABC and `infer_realtime_model`, `settings.py` the settings
 vocabulary, `profiles.py` the `RealtimeModelProfile` type (per-provider tables live in
-`pydantic_ai/profiles/{google,openai,grok,elevenlabs}.py` as `*_realtime_model_profile` helpers), and
+`pydantic_ai/profiles/{google,openai,grok,elevenlabs,fishaudio}.py` as `*_realtime_model_profile` helpers), and
 `codec.py` the connection layer; concrete providers live in `openai.py` / `azure.py` / `google.py` /
 `xai.py` / `openai_live.py` (OpenAI GPT-Live, a different protocol from the Realtime API rather than another
 model on it, which is why `infer_realtime_model` routes it by model name inside the `openai` prefix) /
-`elevenlabs.py` (Eleven Realtime, on the OpenAI protocol) / `elevenlabs_agents.py` (ElevenLabs Agents). The [models/ guidelines](../models/AGENTS.md) apply in spirit throughout.
+`elevenlabs.py` (Eleven Realtime, on the OpenAI protocol) / `elevenlabs_agents.py` (ElevenLabs Agents) /
+`fishaudio_agents.py` (Fish Audio Hosted Voice Agents). The [models/ guidelines](../models/AGENTS.md) apply in spirit throughout.
 
 ## Policy lives in the shared core, never in the session
 
@@ -32,7 +33,9 @@ model on it, which is why `infer_realtime_model` routes it by model name inside 
 - Parse provider frames through typed SDK models, never ad-hoc `dict` access. OpenAI-protocol event
   types come from the OpenAI SDK; Gemini's from `google-genai`.
 - Azure, xAI, and Eleven Realtime reuse the OpenAI codec (`_openai_protocol.py`). Fix protocol bugs there so all
-  of them benefit; put genuinely provider-specific divergence in the provider's own module.
+  of them benefit; put genuinely provider-specific divergence in the provider's own module. Hosted-agent REST
+  adapters (`elevenlabs_agents.py`, `fishaudio_agents.py`) share REST error mapping, override helpers, and tool
+  reconciliation utilities in `_rest.py`.
 - Capability differences go through `RealtimeModelProfile` flags (resolved defaults → provider →
   user `profile=`), never `isinstance`/provider-name checks at use sites. A change that branches on
   a profile flag needs a test pinning each side of the flag.
@@ -54,7 +57,9 @@ tools given cancelled returns) so history never ends on a dangling `ToolCallPart
 ## Testing
 
 - Realtime WebSocket cassettes live in `tests/realtime/cassettes/` (raw frames, secrets scrubbed,
-  audio truncated); record with `uv run --env-file .env pytest --record-mode=rewrite <test>`. The
+  audio truncated); record with `uv run --env-file .env pytest --record-mode=rewrite <test>`. Fish Audio
+  LiveKit transport cassettes use `tests/realtime/livekit_cassettes.py` under the `_and_http` subdirectory
+  (marked by a top-level `local_identity:` key so WebSocket conformance skips them). The
   cross-provider matrix test is the parity net — extend it when adding provider behavior.
 - Docs examples run against the scripted `MockRealtimeConnection` in `tests/test_examples.py`; an
   agent defining a `check_availability` tool triggers the scripted conversation reserved for the

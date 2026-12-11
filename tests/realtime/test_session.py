@@ -5404,6 +5404,26 @@ async def test_append_voice_instructions_needs_a_voice_model_with_instructions_o
     assert supported.all_messages() == []
 
 
+async def test_send_context_input_requires_profile_support() -> None:
+    """`send(..., respond=False)` is gated on `supports_context_input` before calling the connection.
+
+    Unit test for the flag-off/flag-on session guard without relying on a provider-specific codec raise.
+    """
+    conn = FakeRealtimeConnection([])
+    unsupported = RealtimeSession(conn, _noop_runner, profile={**_profile(), 'supports_context_input': False})
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send('Background note.', respond=False)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(SystemPromptPart('Stay brief.'), respond=False)
+    assert conn.sent == []
+    assert unsupported.all_messages() == []
+
+    supported = RealtimeSession(conn, _noop_runner, profile={**_profile(), 'supports_context_input': True})
+    await supported.send('Background note.', respond=False)
+    assert conn.sent == [TextContext('Background note.')]
+    assert len(supported.all_messages()) == 1
+
+
 async def test_send_respond_sequence_can_lead_with_audio() -> None:
     """Non-last items are sent as context, so audio ahead of the text turn is fine with an explicit `respond`."""
     conn = FakeRealtimeConnection([])

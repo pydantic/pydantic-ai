@@ -147,12 +147,16 @@ For detailed workflows see `.claude/skills/testing-skill/SKILL.md`.
 
 Every cassette must be recorded by its own test. A cassette at `tests/<dir>/cassettes/<file_stem>/<test>.yaml` comes from a `--record-mode=rewrite` run of `<test>` in `tests/<dir>/<file_stem>.py`. Never copy a cassette from another test, and never edit its requests or responses by hand: replay would then test the code against an exchange no provider produced. To replay one recording in several tests, name it with `@pytest.mark.vcr('<name>.yaml')` and say why in the docstring.
 
-### Realtime WebSocket cassettes
+### Realtime WebSocket and LiveKit cassettes
 
 Realtime cassettes live in `tests/realtime/cassettes/<module>/<test>.yaml`. Record them with
 `uv run --env-file .env pytest --record-mode=rewrite <test>`; normal test runs replay them offline.
-Unlike HTTP cassettes, they contain raw WebSocket frames, with secrets scrubbed and audio payloads
-truncated. The testing skill's `parse_cassette.py` is HTTP-only and does not apply to these cassettes.
+Unlike HTTP cassettes, WebSocket cassettes (`tests/realtime/ws_cassettes.py`) contain raw WebSocket
+frames, and Fish Audio LiveKit transport cassettes (`tests/realtime/livekit_cassettes.py`, stored in
+`<module>_and_http` alongside the test's HTTP cassette and identified by a top-level `local_identity:`
+key) contain recorded `_LiveKitTransport` events and outbound sends, both with secrets scrubbed and
+audio payloads truncated. The testing skill's `parse_cassette.py` is HTTP-only and does not apply to
+these cassettes.
 
 ### Asserting what goes out on the wire
 

@@ -97,6 +97,14 @@ class RealtimeModelProfile(TypedDict, total=False):
     delegated backend a developer message. When `False` (the default), the prompt goes out `<system>`-tagged, the
     way any text would: xAI Grok Voice and Eleven Realtime accept a `system` message, but their models don't act
     on it. Set it with `profile=` for a model whose support differs from its provider's."""
+    supports_context_input: bool
+    """Whether the model accepts non-responding context via
+    [`send(..., respond=False)`][pydantic_ai.realtime.RealtimeSession.send] (and mid-session instruction refreshes).
+
+    Defaults to `True`. When `False`, explicit `send(..., respond=False)` raises
+    [`UserError`][pydantic_ai.exceptions.UserError] before calling the connection, and mid-session instruction
+    refreshes warn once and keep the instructions the session opened with instead of ending the live call.
+    Fish Audio Agents sets this to `False` because its `client-event` channel has no non-responding context verb."""
     supports_webrtc: bool
     """Whether the model supports browser WebRTC signaling, ephemeral client secrets, and a server-side
     control-plane sideband via [`answer_webrtc_offer`][pydantic_ai.realtime.RealtimeModel.answer_webrtc_offer],

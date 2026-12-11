@@ -151,6 +151,9 @@ xai-realtime = ["pydantic-ai-slim[xai,openai,realtime]"]
 elevenlabs-agents-realtime = ["pydantic-ai-slim[realtime]"]
 # `openai` supplies the event types of the OpenAI Realtime codec the ElevenLabs realtime model reuses.
 elevenlabs-realtime = ["pydantic-ai-slim[openai,realtime]"]
+# Fish Audio Hosted Voice Agents connect over LiveKit WebRTC (`livekit>=1.2.0` provides `rtc.StreamError`,
+# `RoomOptions.connect_timeout`, `register_text_stream_handler`, and `rtc.Room` text streams; `<2` caps below the next major).
+fishaudio-agents-realtime = ["livekit>=1.2.0,<2"]
 # MCP — `fastmcp-slim[client]` is the lightweight client-only distribution (no Starlette /
 # Uvicorn server stack). Pulls the `mcp` SDK transitively. For an in-process FastMCP server,
 # install the full `fastmcp` package directly alongside `[mcp]`. FastMCP 3 (MCP SDK v1) and
