@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Literal, ParamSpec, TypeVar
@@ -30,7 +30,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall, skip_unless_installed
-from ..capability_cases import SCENARIO_RUNS, Contract, Engine, Scenario
+from ..capability_cases import SCENARIO_RUNS, Contract, Engine, Scenario, refusing_file_downloads
 from ._contracts import CASES, PUBLIC, calls_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
 from .computer_use.display_fakes import ScreenBackend
@@ -173,6 +173,16 @@ class BuiltInEngineSuite(DurableEngineSuite):
     @pytest.fixture
     def count_requests(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], Mapping[str, int]]:
         return counting_requests(monkeypatch, tmp_path)
+
+    @pytest.fixture(autouse=True)
+    def no_file_downloads(self, request: pytest.FixtureRequest) -> Iterator[None]:
+        """A scenario's run, and its recovery, download no file: an attempt fails the cell."""
+        if 'scenario_name' not in request.fixturenames:
+            yield
+            return
+        with refusing_file_downloads() as attempted:
+            yield
+        assert attempted == [], f'the run downloaded {attempted}'
 
     def expected_units(self, name: str) -> Sequence[str] | None:
         calls = CASES[name].calls if name in CASES else None
