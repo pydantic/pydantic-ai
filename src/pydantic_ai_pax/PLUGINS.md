@@ -1812,7 +1812,9 @@ in custom answers, except on Windows, where it steers; it never confirms a choic
 
 `/input` also sets Mac/PC/neutral labels and composer bindings, without detecting
 the remote keyboard. Mac hints say Return, Option, and Cmd for the effective
-bindings, independently of the server OS. `/input test` explicitly captures decoded keys without
+bindings, independently of the server OS. Transcript navigation, task controls, and
+generic dialogs use those labels too. Neutral navigation hints include compact Mac
+alternatives such as Fn+↓ for Page Down. `/input test` explicitly captures decoded keys without
 sending, steering, interrupting, or recording draft/paste contents. Ctrl+G closes
 it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to

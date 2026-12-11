@@ -78,6 +78,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/prompt/screen.py` | `Screen`, what `host.full_screen()` binds to during a prompt |
 | `ui/prompt/line_input.py` | `read_line`: one line pinned under the transcript through the live panel (`run_worker(inline=True)`), for a prompt after printed output such as a sign-in URL, a remote UI's text dialog where Pax has no terminal; `CodexAuth` and `OpenRouterAuth` default to it |
 | `ui/menus/field_menu.py` | the shared field editor (`FieldMenu`, `Runners`, `run_flow`) |
+| `ui/control_hints.py` | typed control actions, decoded bindings and UI contexts; effective composer and keyboard labels, inherited menu keyboard preferences, and complete hints fitted to visible columns |
 | `ui/menus/dialogs.py` | `TerminalDialogs`, `Dialogs` as termflow widgets (multi-line text through `Runners.edit`, `view` as a pager), and `run_settings_menu`, which shows a `SettingsMenu`, and the menus its rows open, under one hold |
 | `ui/menus/set_menu.py` | `/set`: `SettingsSource` over `CommandContext`, and `settings_menu`, the `SettingsMenu` `/set`, `/theme`, and `/spinner` declare as their `Command.menu`; `display.footer_fields` opens the shared footer-layout submenu |
 | `ui/menus/footer_menu.py` | `FooterSource` and `footer_settings_menu`: Show/Hide and Move earlier/later actions for each main-footer field, plus visible layout-only Reset layout, saving through `CommandContext` |
