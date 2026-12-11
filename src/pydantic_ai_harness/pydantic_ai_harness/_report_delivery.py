@@ -81,10 +81,6 @@ class DeliveryTracker(Generic[_KeyT, _ItemT, _ReceiverT]):
         """Whether an item equal to `item` is currently in flight."""
         return any(entry.item == item for entry in self._in_flight.values())
 
-    def in_flight_items(self, key: _KeyT | None = None) -> list[_ItemT]:
-        """Items currently in flight, optionally filtered to `key`."""
-        return [entry.item for entry in self._in_flight.values() if key is None or entry.key == key]
-
     def acknowledge(self, enqueue_id: str) -> tuple[_KeyT, _ItemT] | None:
         """Pop `enqueue_id` once core confirms delivery into message history."""
         entry = self._in_flight.pop(enqueue_id, None)

@@ -485,7 +485,9 @@ class TestShellBackgroundEvents:
             wake=lambda: True,
             poll_min=0.01,
             poll_max=0.01,
-            liveness_check_interval=0.01,
+            liveness_check_interval=10.0,
+            sleep=stepped_sleep,
+            clock=lambda: now,
         )
         agent = Agent(
             _streamed(respond),
@@ -511,7 +513,7 @@ class TestShellBackgroundEvents:
             assert _liveness_calls() == 0
 
             # Polls before `10.0` elapses read only `status.json` (no process spawns).
-            for offset in (1.0, 10.0, 10.0 - 0.1):
+            for offset in (1.0, 5.0, 10.0 - 0.1):
                 now = 100.0 + offset
                 await _step_poll()
             assert _liveness_calls() == 0
@@ -884,6 +886,8 @@ class TestShellJobWatcherAndReports:
             poll_min=0.01,
             poll_max=0.01,
             liveness_check_interval=0.01,
+            sleep=fast_sleep,
+            clock=lambda: now,
         )
 
         async def status_done() -> tuple[bool, int | None]:
@@ -949,11 +953,6 @@ class TestShellJobWatcherAndReports:
 
             watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_vanished))
 
-            # Job settled concurrently before recording completion does not queue.
-            async def status_that_settles() -> tuple[bool, int | None]:
-                watcher.on_job_collected('d' * 32, conversation_id='conv-a')
-                return False, 0
-
             settle_calls = 0
 
             async def counting_status_that_settles() -> tuple[bool, int | None]:
@@ -993,6 +992,9 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: 'conv-a',
             can_wake=lambda: True,
             wake=wake,
+            poll_min=0.01,
+            poll_max=0.01,
+            sleep=fast_sleep,
         )
         async with watcher.opened():
             # Job that polls once then finishes, and duplicate `job_id` is ignored.

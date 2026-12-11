@@ -33,6 +33,7 @@ from pydantic_ai_harness.shell._events import (
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
     EXIT_CODE_METADATA_KEY,
+    POLL_MAX,
     POLL_MIN,
     Job,
     past_secrets,
@@ -324,7 +325,7 @@ async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: f
         pause = min(interval, timeout - waited)
         await anyio.sleep(pause)
         waited += pause
-        interval = POLL_MIN if emitted else min(interval * 2, 60.0)
+        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
 
 
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
@@ -347,7 +348,7 @@ async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: 
         if not running or left <= 0:
             return
         await anyio.sleep(min(interval, left))
-        interval = POLL_MIN if emitted else min(interval * 2, 60.0)
+        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
 
 
 async def _stop_failed_call(job: Job, error: BaseException) -> None:
