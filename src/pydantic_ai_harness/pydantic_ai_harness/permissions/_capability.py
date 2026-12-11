@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable, MutableSet, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -24,8 +25,20 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
-from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
+from pydantic_ai_harness.file_system._events import FileOperation
+from pydantic_ai_harness.file_system._tool_kinds import (
+    COPY_FILE_KIND,
+    CREATE_DIRECTORY_KIND,
+    DELETE_FILE_KIND,
+    EDIT_FILE_KIND,
+    MOVE_FILE_KIND,
+    WRITE_FILE_KIND,
+    WRITE_TOOL_KINDS,
+    written_paths,
+)
+from pydantic_ai_harness.file_system._toolset import FileSystemToolset, creates_parents, parents_to_create
 from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
@@ -74,6 +87,13 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     person_only: bool = False
+    operation: FileOperation | None = None
+    creates: tuple[str, ...] | None = None
+    """The directories the call creates, which an approval of `subject` alone doesn't cover.
+
+    `None` when the call can't create any that a `create_directory` rule covers: no `create_parents`, or no such rule.
+    Then an approval records nothing about directories, as before `create_parents` existed.
+    """
 
 
 class _Decision(NamedTuple):
@@ -93,6 +113,8 @@ class _AskedMetadata(BaseModel):
 
 class _Answered(BaseModel):
     remember: bool
+    creates: tuple[str, ...] | None = None
+    """The directories the approved request said a file write creates; `None` for a command."""
 
 
 class _AnsweredMetadata(BaseModel):
@@ -114,6 +136,7 @@ class _ReviewedMetadata(BaseModel):
 class _Remembered(BaseModel):
     conversation_id: str | None
     subject: str
+    creates: tuple[str, ...] = ()
 
 
 class _RememberedMetadata(BaseModel):
@@ -134,6 +157,9 @@ class RememberedApproval(NamedTuple):
     subject: str
     """The command, or the path written, approved."""
 
+    creates: tuple[str, ...] = ()
+    """The directories the call creates, as `PermissionRequest.creates`: the approval holds only for those."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class PermissionRequest:
@@ -146,7 +172,9 @@ class PermissionRequest:
     """Whether the call runs a command or writes a file."""
 
     subject: str
-    """The command, or the path written."""
+    """The command, or the path written: `'"source" -> "destination"'`, each quoted as a JSON string, for a move,
+    which removes its source, and for a copy, whose content comes from it. Followed by `creates`, as in
+    `'out/report.txt (creates "out")'`, when the call creates directories."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -155,6 +183,17 @@ class PermissionRequest:
     """Only a person may approve this call: an `ApprovalReviewer` skips it and no session approval covers it.
 
     `Permissions` sets it for a call that changes one of its `protected_paths` or runs one of its `protected_commands`.
+    """
+
+    operation: FileOperation | None = None
+    """The change a `'write'` makes, such as `'delete'`, `'move'` or `'copy'`, so a prompt can name it; `None` for a
+    command."""
+
+    creates: tuple[str, ...] = ()
+    """The missing parent directories a write creates, when a `create_directory` rule asks about them.
+
+    An approval answered through `ask_permissions` covers only these: if the call needs to create another by the
+    time it runs, it is asked about again. A remembered approval holds only for the same file and directories.
     """
 
 
@@ -190,9 +229,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
     holds it, and `'deny'` refuses it with a `ToolReturnPart` whose `outcome` is `'denied'`, even when it was
     approved. Calls no rule matches follow the mode.
 
-    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`,
-    recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
-    `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
+    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, `create_directory`, and the
+    opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind whatever they are named,
+    and commands, the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, as the
+    `Shell` tools that take a command do. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
@@ -334,29 +374,42 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return decision
         person_only = asked is not None and asked.person_only
         if ctx.tool_call_approved:
-            if person_only and _reviewed(ctx.tool_call_metadata):
-                # An `ApprovalReviewer` approved a protected call whose request did not say so: ask a person.
-                return decision
-            if (
-                asked is not None
-                and not person_only
-                and not ctx.durability.active
-                and _remember(ctx.tool_call_metadata)
-            ):
-                self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
-            return decision._replace(verdict='allow', source='approved')
+            return self._settle_approved(ctx, tool_name, decision)
         # A protected change is approved one call at a time: no remembered approval covers it.
-        if asked is not None and not person_only and self._remembered(ctx, tool_name, asked.subject):
+        if asked is not None and not person_only and self._remembered(ctx, tool_name, asked):
             return decision._replace(verdict='allow', source='remembered')
         return decision
 
-    def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
+    def _settle_approved(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
+        """Allow an approved call asked about, remembering it if asked to, unless the approval doesn't cover it."""
+        asked = decision.asked
+        person_only = asked is not None and asked.person_only
+        if person_only and _reviewed(ctx.tool_call_metadata):
+            # An `ApprovalReviewer` approved a protected call whose request did not say so: ask a person.
+            return decision
+        answered = _answered(ctx.tool_call_metadata)
+        shown = None if answered is None else answered.creates
+        if asked is not None and shown is not None and not set(asked.creates or ()) <= set(shown):
+            # The call now creates a directory the person wasn't shown, such as one removed meanwhile.
+            return decision
+        if (
+            asked is not None
+            and not person_only
+            and not ctx.durability.active
+            and answered is not None
+            and answered.remember
+        ):
+            self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates or ()))
+        return decision._replace(verdict='allow', source='approved')
+
+    def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, asked: _Asked) -> bool:
         if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
-            return _remembered_in(
-                ctx.messages, _Remembered(conversation_id=ctx.conversation_id, subject=subject), tool_name
+            remembered = _Remembered(
+                conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates or ()
             )
-        return RememberedApproval(ctx.conversation_id, tool_name, subject) in self.remembered
+            return _remembered_in(ctx.messages, remembered, tool_name)
+        return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates or ()) in self.remembered
 
     async def after_tool_execute(
         self,
@@ -368,7 +421,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
-        if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
+        answered = _answered(ctx.tool_call_metadata)
+        if not (ctx.tool_call_approved and ctx.durability.active and answered is not None and answered.remember):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or asked.person_only or _nests_tool_return(result):
@@ -378,25 +432,62 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not isinstance(existing, dict) or 'permissions' in existing:
             return tool_return
         remembered = _RememberedMetadata(
-            permissions=_Remembered(conversation_id=ctx.conversation_id, subject=asked.subject)
+            permissions=_Remembered(
+                conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates or ()
+            )
         )
-        return replace(tool_return, metadata={**existing, **remembered.model_dump()})
+        dumped = remembered.model_dump(mode='json', exclude_defaults=True)
+        return replace(tool_return, metadata={**existing, **dumped})
 
     async def _decide(
         self, ctx: RunContext[AgentDepsT], mode: PermissionMode, *, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> _Decision:
         """Whether the rules, protected paths or mode allow, ask about or deny this call, before approvals and memory."""
-        rule, command, subject, posix = await self._rule(ctx, tool_def=tool_def, args=args)
+        rule, command, subject, posix, creates = await self._rule(ctx, tool_def=tool_def, args=args)
         if rule is not None and rule.verdict == 'deny':
             return _Decision('deny', 'rule', reason=rule.reason, action=None if subject is None else subject[0])
-        if mode != 'full' and (protected := await self._protected(ctx, subject, posix=posix)) is not None:
+        if (
+            mode != 'full'
+            and (protected := await self._protected(ctx, tool_def, args, subject, creates, posix=posix)) is not None
+        ):
             return _Decision('ask', 'protected', protected, protected.reason)
         if rule is not None and rule.verdict == 'ask':
-            return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
-        asked = self._mode_asks(mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
+            return _Decision('ask', 'rule', _rule_asks(rule, subject, tool_def, creates), rule.reason)
+        asked = self._mode_asks(
+            mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None, creates=creates
+        )
         if asked is not None:
             return _Decision('ask', 'mode', asked, asked.reason)
         return _Decision('allow', 'mode') if rule is None else _Decision('allow', 'rule', reason=rule.reason)
+
+    async def _parent_rule(
+        self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, args: dict[str, Any], *, posix: bool
+    ) -> tuple[PermissionRule[AgentDepsT] | None, list[str]] | None:
+        """The rule that denies or asks about creating a missing parent of the file a write, move or copy makes.
+
+        With `create_parents`, `FileSystem` creates those directories without a `create_directory` call, so that
+        tool's rules are applied to each of them here, with a reason naming the directory. Returns the rule, if one
+        denies or asks, and the parents the call would create; `None` when the check doesn't apply: no
+        `create_parents`, or no such rule. The workspace is only checked when it does.
+        """
+        name = _PARENT_CREATING_ARGS.get(tool_def.tool_kind)
+        if name is None or not isinstance(path := args.get(name), str):
+            return None
+        if (found := _calling_file_system(ctx, tool_def)) is None:
+            return None
+        file_system, directory_def = found
+        if not creates_parents(file_system):
+            return None
+        rules = [
+            rule
+            for rule in self.rules
+            if rule.verdict != 'allow' and await matches_tool_selector(rule.tools, ctx, directory_def)
+        ]
+        if not rules:
+            return None
+        # Only the parents `FileSystem` would create: none without `create_parents`, or for a path it refuses.
+        parents = await parents_to_create(file_system, ctx.workspace, path)
+        return _strictest_parent_rule(rules, parents, posix=posix), parents
 
     async def _protected_asks(
         self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
@@ -404,32 +495,72 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """What to ask a person about a call that changes a protected path, unless a rule denies the call."""
         if not (self.protected_paths or self.protected_commands) or self.mode_for(ctx) == 'full':
             return None
-        rule, _, subject, posix = await self._rule(ctx, tool_def=tool_def, args=args)
+        rule, _, subject, posix, creates = await self._rule(ctx, tool_def=tool_def, args=args)
         if rule is not None and rule.verdict == 'deny':
             # Left to `before_tool_execute`, which refuses it.
             return None
-        return await self._protected(ctx, subject, posix=posix)
+        return await self._protected(ctx, tool_def, args, subject, creates, posix=posix)
 
     async def _rule(
         self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> tuple[PermissionRule[Any] | None, str | None, tuple[PermissionAction, str] | None, bool]:
-        """The rule deciding this call, its shell command, its subject, and whether the workspace is POSIX."""
+    ) -> tuple[
+        PermissionRule[Any] | None, str | None, tuple[PermissionAction, str] | None, bool, tuple[str, ...] | None
+    ]:
+        """The rule deciding this call, its shell command, its subject, whether the workspace is POSIX, and more.
+
+        The last is the parent directories the call creates, when a `create_directory` rule applies to them, and
+        `None` when the call can't create any such rule covers.
+        """
         command = shell_command(tool_def, args)
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
         rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
-        return rule, command, _subject(tool_def, args, command), posix
+        if (endpoint := _strictest_endpoint_rule(rules, tool_def, args, posix=posix)) is not None and (
+            rule is None or _VERDICT_RANK[endpoint.verdict] > _VERDICT_RANK[rule.verdict]
+        ):
+            rule = endpoint
+        creates: tuple[str, ...] | None = None
+        if (parent := await self._parent_rule(ctx, tool_def, args, posix=posix)) is not None:
+            # Whichever rule decides, the directories are part of what is asked about, so an approval of the file
+            # alone, or of other directories, doesn't cover them.
+            parent_rule, creates = parent[0], tuple(parent[1])
+            if parent_rule is not None and (
+                rule is None or _VERDICT_RANK[parent_rule.verdict] > _VERDICT_RANK[rule.verdict]
+            ):
+                rule = parent_rule
+        return rule, command, _subject(tool_def, args, command), posix, creates
 
     async def _protected(
-        self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
+        self,
+        ctx: RunContext[AgentDepsT],
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        subject: tuple[PermissionAction, str] | None,
+        creates: tuple[str, ...] | None,
+        *,
+        posix: bool,
     ) -> _Asked | None:
-        if subject is None or not await self._protects(ctx, subject, posix=posix):
+        if subject is None or not await self._protects(ctx, tool_def, args, subject, posix=posix):
             return None
         action, text = subject
-        return _Asked(action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True)
+        operation = _OPERATIONS.get(tool_def.tool_kind) if action == 'write' else None
+        return _Asked(
+            action=action,
+            subject=text,
+            reason=_PROTECTED_REASONS[action],
+            person_only=True,
+            operation=operation,
+            creates=creates,
+        )
 
     async def _protects(
-        self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
+        self,
+        ctx: RunContext[AgentDepsT],
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        subject: tuple[PermissionAction, str],
+        *,
+        posix: bool,
     ) -> bool:
         """Whether a file write or command changes one of `protected_paths` or runs one of `protected_commands`."""
         action, text = subject
@@ -444,7 +575,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return False
         durable = ctx.durability.active
         if action == 'write':
-            return matches_any(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+            # Each path the call changes: both ends of a move, which removes its source, and a copy's destination.
+            for path in written_paths(tool_def.tool_kind, args) or ():
+                if matches_any(await write_locations(ctx.workspace, path), self.protected_paths, posix=posix):
+                    return True
+            return False
         cwd = await working_dir(ctx.workspace)
         # Inside a durable run, expanding `~` or a variable from this process's environment could decide
         # differently on replay: such a command counts as protected.
@@ -461,15 +596,22 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         command: str | None,
         allowed: bool,
+        creates: tuple[str, ...] | None,
     ) -> _Asked | None:
         """What the mode asks about a call; a rule's allow skips read-only's blanket ask, not `ask_commands`."""
         if mode == 'full':
             return None
         if tool_def.tool_kind in WRITE_TOOL_KINDS:
             # The file tools only reach files inside their root, so `'auto'` lets them write.
-            path = args.get('path')
-            if mode == 'read-only' and not allowed and isinstance(path, str):
-                return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')
+            subject = _written(tool_def, args)
+            if mode == 'read-only' and not allowed and subject is not None:
+                return _Asked(
+                    action='write',
+                    subject=subject,
+                    reason='Read-only mode asks before every file write.',
+                    operation=_OPERATIONS.get(tool_def.tool_kind),
+                    creates=creates,
+                )
             return None
         if command is None:
             return None
@@ -485,24 +627,152 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return None
 
 
+_PARENT_CREATING_ARGS: dict[str | None, str] = {
+    WRITE_FILE_KIND.id: 'path',
+    MOVE_FILE_KIND.id: 'destination',
+    COPY_FILE_KIND.id: 'destination',
+}
+"""The argument naming the file written, for each `FileSystem` tool that can create missing parent directories."""
+
+_TRANSFER_ARGS: dict[str | None, tuple[str, str]] = {
+    MOVE_FILE_KIND.id: ('source', 'destination'),
+    COPY_FILE_KIND.id: ('source', 'destination'),
+}
+"""The arguments naming the two files a move or copy touches, which ask and deny rules on `path` also cover."""
+
+_VERDICT_RANK: dict[PermissionVerdict, int] = {'allow': 0, 'ask': 1, 'deny': 2}
+
+_OPERATIONS: dict[str | None, FileOperation] = {
+    WRITE_FILE_KIND.id: 'write',
+    EDIT_FILE_KIND.id: 'edit',
+    CREATE_DIRECTORY_KIND.id: 'create_directory',
+    DELETE_FILE_KIND.id: 'delete',
+    MOVE_FILE_KIND.id: 'move',
+    COPY_FILE_KIND.id: 'copy',
+}
+"""The change each `FileSystem` write tool makes, for the approval prompt."""
+
+
+def _strictest_endpoint_rule(
+    rules: Sequence[PermissionRule[AgentDepsT]], tool_def: ToolDefinition, args: dict[str, Any], *, posix: bool
+) -> PermissionRule[AgentDepsT] | None:
+    """The ask or deny rule on `path` that applies to either file a move or copy touches; `None` for another call.
+
+    Such a rule protects a file from the tools that take a `path`, and would otherwise match neither `source` nor
+    `destination`, so a copy could read the file and a move replace it. An allow rule isn't applied this way:
+    allowing a `path` doesn't allow moving or copying it.
+    """
+    names = _TRANSFER_ARGS.get(tool_def.tool_kind, ())
+    path_rules = [rule for rule in rules if rule.verdict != 'allow' and 'path' in rule.args]
+    paths = [path for name in names if isinstance(path := args.get(name), str)]
+    return _strictest_path_rule(path_rules, paths, posix=posix, doing='') if path_rules else None
+
+
+def _strictest_parent_rule(
+    rules: Sequence[PermissionRule[AgentDepsT]], parents: Sequence[str], *, posix: bool
+) -> PermissionRule[AgentDepsT] | None:
+    """The first rule denying any of `parents`, else the first asking about one, with a reason naming it."""
+    return _strictest_path_rule(rules, parents, posix=posix, doing='creating ')
+
+
+def _strictest_path_rule(
+    rules: Sequence[PermissionRule[AgentDepsT]], paths: Sequence[str], *, posix: bool, doing: str
+) -> PermissionRule[AgentDepsT] | None:
+    """The first rule denying any of `paths`, each matched as `path`, else the first asking about one, naming it."""
+    asked: PermissionRule[AgentDepsT] | None = None
+    for path in paths:
+        rule = decide(rules, command=None, command_arg=None, args={'path': path}, posix=posix)
+        if rule is None:
+            continue
+        rule = replace(rule, reason=rule.reason or f'A permission rule applies to {doing}{path!r}.')
+        if rule.verdict == 'deny':
+            return rule
+        asked = asked or rule
+    return asked
+
+
+def _shown(asked: _Asked) -> str:
+    """The subject a request shows: `asked.subject`, naming the directories the call creates too."""
+    if not asked.creates:
+        return asked.subject
+    created = ', '.join(json.dumps(parent, ensure_ascii=False) for parent in asked.creates)
+    return f'{asked.subject} (creates {created})'
+
+
+def _calling_file_system(
+    ctx: RunContext[Any], tool_def: ToolDefinition
+) -> tuple[FileSystemToolset[Any], ToolDefinition] | None:
+    """The `FileSystem` toolset handling a call, with its own `create_directory` tool; `None` for another tool.
+
+    That tool, whatever it is named, not another `FileSystem`'s: its rules are the ones for the directories the
+    call creates. A `FileSystem` without one gets a definition named `create_directory`.
+    """
+    tools = {} if ctx.tool_manager is None else ctx.tool_manager.tools or {}
+    if (calling := tools.get(tool_def.name)) is None or (file_system := _file_system_of(calling)) is None:
+        return None
+    directory_def = next(
+        (
+            tool.tool_def
+            for tool in tools.values()
+            if tool.tool_def.tool_kind == CREATE_DIRECTORY_KIND.id and _file_system_of(tool) is file_system
+        ),
+        ToolDefinition(name='create_directory', tool_kind=CREATE_DIRECTORY_KIND.id),
+    )
+    return file_system, directory_def
+
+
+def _file_system_of(tool: ToolsetTool[Any]) -> FileSystemToolset[Any] | None:
+    """The `FileSystem` toolset a tool comes from, through any wrapper, such as a prefix; `None` for another tool."""
+    found: list[FileSystemToolset[Any]] = []
+
+    def visit(toolset: AbstractToolset[Any]) -> None:
+        if isinstance(toolset, FileSystemToolset):
+            found.append(toolset)
+
+    tool.toolset.apply(visit)
+    return found[0] if found else None
+
+
 def _subject(
     tool_def: ToolDefinition, args: dict[str, Any], command: str | None
 ) -> tuple[PermissionAction, str] | None:
     """Whether a call runs a command or writes a file, and which; `None` for any other call."""
     if command is not None:
         return 'command', command
-    path = args.get('path')
-    if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
-        return 'write', path
+    if (written := _written(tool_def, args)) is not None:
+        return 'write', written
     return None
 
 
-def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:
+def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
+    """The path a file write changes, or `'"source" -> "destination"'` for a move or copy; `None` for any other call.
+
+    A copy's source is part of it, so a remembered copy doesn't approve copying another file to the same path.
+    """
+    paths = written_paths(tool_def.tool_kind, args)
+    if paths is None:
+        return None
+    if tool_def.tool_kind == COPY_FILE_KIND.id and isinstance(source := args.get('source'), str):
+        paths = (source, *paths)
+    if len(paths) == 1:
+        return paths[0]
+    # Quoted as JSON strings, so no two moves or copies share a subject, and with it a remembered approval, even
+    # when a path holds ` -> `.
+    return ' -> '.join(json.dumps(path, ensure_ascii=False) for path in paths)
+
+
+def _rule_asks(
+    rule: PermissionRule[Any],
+    subject: tuple[PermissionAction, str] | None,
+    tool_def: ToolDefinition,
+    creates: tuple[str, ...] | None,
+) -> _Asked | None:
     """What a rule asks about a call that runs a command or writes a file; `None` for any other call."""
     if subject is None:
         return None
     reason = rule.reason or f'A permission rule asks before this {_WHAT[subject[0]]}.'
-    return _Asked(action=subject[0], subject=subject[1], reason=reason)
+    operation = _OPERATIONS.get(tool_def.tool_kind) if subject[0] == 'write' else None
+    return _Asked(action=subject[0], subject=subject[1], reason=reason, operation=operation, creates=creates)
 
 
 def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
@@ -588,11 +858,12 @@ def _reviewed(metadata: object) -> bool:
         return False
 
 
-def _remember(metadata: object) -> bool:
+def _answered(metadata: object) -> _Answered | None:
+    """How `ask_permissions` answered a call, from its approval metadata; `None` for an approval given otherwise."""
     try:
-        return _AnsweredMetadata.model_validate(metadata).permissions.remember
+        return _AnsweredMetadata.model_validate(metadata).permissions
     except ValidationError:
-        return False
+        return None
 
 
 def permission_requests(requests: DeferredToolRequests) -> list[PermissionRequest]:
@@ -607,12 +878,22 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
             PermissionRequest(
                 call=call,
                 action=asked.action,
-                subject=asked.subject,
+                subject=_shown(asked),
                 reason=asked.reason,
                 person_only=asked.person_only,
+                operation=asked.operation,
+                creates=asked.creates or (),
             )
         )
     return found
+
+
+def _asked_creates(requests: DeferredToolRequests, call_id: str) -> tuple[str, ...] | None:
+    """The directories the held call `call_id` was asked about creating.
+
+    `None` when it can't create any a rule covers.
+    """
+    return _AskedMetadata.model_validate(requests.metadata[call_id]).permissions.creates
 
 
 async def ask_permissions(requests: DeferredToolRequests, approver: Approver) -> DeferredToolResults | None:
@@ -634,8 +915,12 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
             approvals[call_id] = ToolDenied(denial_message(request, reason=decision.reason))
             continue
         approvals[call_id] = ToolApproved()
-        if decision.remember:
-            metadata[call_id] = _AnsweredMetadata(permissions=_Answered(remember=True)).model_dump()
+        # A file write that could create directories a rule covers records the ones it was shown, so the call
+        # creates no others. Any other approval records nothing about directories, as before `create_parents`.
+        creates = _asked_creates(requests, call_id)
+        if decision.remember or creates is not None:
+            answered = _AnsweredMetadata(permissions=_Answered(remember=decision.remember, creates=creates))
+            metadata[call_id] = answered.model_dump(mode='json', exclude_defaults=True)
     return DeferredToolResults(approvals=approvals, metadata=metadata)
 
 

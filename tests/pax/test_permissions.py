@@ -5,6 +5,7 @@ import io
 import re
 import warnings
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import get_args
 
@@ -30,7 +31,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE, DenyUnanswered
-from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.file_system import FileOperation, FileSystem
 from pydantic_ai_harness.permissions import (
     Approver,
     PermissionDecision,
@@ -256,6 +257,27 @@ def test_approval_question_offers_the_three_choices() -> None:
     assert approval_question(request('write', 'a.py')).questions[0].question == 'Asks. Write a.py?'
     long = approval_question(request(subject='x' * 600)).questions[0].question
     assert len(long) == 500 and long.endswith('…')
+
+
+@pytest.mark.parametrize(
+    ('operation', 'subject', 'question'),
+    [
+        ('delete', 'report.txt', 'Asks. Delete report.txt?'),
+        ('move', '"a.txt" -> "b.txt"', 'Asks. Move "a.txt" -> "b.txt"?'),
+        ('copy', '"a.txt" -> "b.txt"', 'Asks. Copy "a.txt" -> "b.txt"?'),
+        ('edit', 'a.py', 'Asks. Write a.py?'),
+    ],
+)
+def test_approval_question_names_the_file_change(operation: FileOperation, subject: str, question: str) -> None:
+    """A delete must not be put to the user as a write."""
+    held = replace(request('write', subject), operation=operation)
+    assert approval_question(held).questions[0].question == question
+
+
+def test_approval_question_escapes_what_a_path_would_hide() -> None:
+    """Dropped, a zero-width space would make a different file read as `result.txt`."""
+    held = request('write', 'result\u200b.txt\u00a0\t\nx y')
+    assert approval_question(held).questions[0].question == 'Asks. Write result\\u200b.txt\\xa0\\t\\nx y?'
 
 
 def test_call_approval_question_offers_approve_or_deny() -> None:

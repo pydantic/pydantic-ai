@@ -83,6 +83,9 @@ where it can't run commands, they walk its files instead, as `find_files` and
 | `file_info` | Metadata for a file or directory: size, type, whether a file is binary, a text file's line count and hash, and symlink target, where the workspace provides them. A file over 64 MiB reports its size only. |
 | `list_files` | Opt-in, ripgrep-backed: files under a directory, recursively, sorted by path, with an optional `glob`. |
 | `grep` | Opt-in, ripgrep-backed: content search with `glob`, `file_type`, `ignore_case`, `literal`, and `context` (0 to 20) options; a `path` may name a file or a directory. Starts with a count of matching lines and files. |
+| `delete_file` | Opt-in: delete a file. Optional `expected_hash`. |
+| `move_file` | Opt-in: move or rename a file from `source` to `destination`, replacing a file there. Optional `expected_hash` for the source. |
+| `copy_file` | Opt-in: copy a file from `source` to `destination`, replacing a file there. |
 
 An explicitly unavailable run workspace fails at run start with its configured reason, rather than advice to attach a local workspace.
 
@@ -102,7 +105,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 
 ### Tool selection and the ripgrep tools
 
-`tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES`. The default,
+`tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES` and `FILE_MANAGEMENT_TOOL_NAMES`. The default,
 `DEFAULT_TOOL_NAMES`, is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
@@ -126,6 +129,45 @@ ripgrep prints goes through the same containment and pattern checks as the other
 walkers before it is shown. Ripgrep output over 8 MiB is cut, and the search
 is reported as truncated. `read_only=True` keeps only the tools in
 `READ_ONLY_TOOL_NAMES` from whatever `tools` selects.
+
+### Deleting, moving and copying files
+
+`delete_file`, `move_file` and `copy_file` (`FILE_MANAGEMENT_TOOL_NAMES`) are opt-in by name, so an agent without
+`Shell` can clean up, rename and duplicate files. `FILE_SYSTEM_TOOL_NAMES` leaves them out, so selecting it never
+adds a tool that deletes:
+
+```python
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FILE_MANAGEMENT_TOOL_NAMES, FileSystem
+
+FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES])
+```
+
+They go through the same path checks as `write_file`. A source that is read-only or denied can't be deleted or
+moved, and the destination of a move or copy is checked as a write. A copy only reads its source, so a
+read-only file can be copied somewhere writable, but not a denied one. They work on files, not directories, so a
+file in a directory can't be moved past the patterns with the directory. A file at the destination is replaced
+unconditionally: a move's `expected_hash` guards its source, not the file it replaces, and `copy_file` takes no
+hash. A move or copy onto its own source is refused. So is a source that is
+itself a symlink: the workspace would move or copy the link, which can lead somewhere else from its new
+place. A move or copy that a listener approves is refused as a conflict if its source or destination
+changed while the listener decided. They call the workspace's
+`remove`, `move` and `copy`
+([workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#moving-and-copying)), so on a local workspace a move is an atomic rename within one
+filesystem and a copy replaces the destination at once.
+
+### Creating missing parent directories
+
+By default `write_file` refuses a file whose parent directory doesn't exist, and the model has to call
+`create_directory` first. `create_parents=True` creates the missing directories instead, for `write_file` and
+for the destination of `move_file` and `copy_file`. Every missing directory passes the same path checks as
+`create_directory`, all of them before any is created, and each is announced to listeners as a
+`create_directory` change before the file's own change, so a listener can still refuse it. Each directory is
+created as soon as its own change is approved, before the file's change is announced, so a listener that approves
+the directory and then refuses the file leaves an empty directory behind. `Permissions` asks about the file and the
+directories it creates as one request, so it doesn't.
+The parents are created by the file tool's own call, so a guardrail or approval wrapper on the `create_directory`
+tool doesn't apply to them; `Permissions`' `create_directory` rules do. Leave `create_parents` off if only
+`create_directory` may create directories.
 
 ### Long lines and match counts
 
@@ -168,7 +210,7 @@ path to read or search the rest.
 
 `content_hashes=False` drops the hash from `read_file` headers and from
 `write_file`/`edit_file` results, and removes the `expected_hash` parameter from
-those two tools. The hashes give a model optimistic concurrency control over a
+those two tools and from `delete_file` and `move_file`. The hashes give a model optimistic concurrency control over a
 workspace that something else may also be editing; for a single-writer coding
 agent they only add tokens to every read and write. Events still carry
 `content_hash` either way.
@@ -206,7 +248,7 @@ namespace, named after the tool: `read_file` has the kind
 `file_system.read_file`, exported as `READ_FILE_KIND`, and likewise
 `WRITE_FILE_KIND`, `EDIT_FILE_KIND`, `LIST_DIRECTORY_KIND`, `SEARCH_FILES_KIND`,
 `FIND_FILES_KIND`, `CREATE_DIRECTORY_KIND`, `FILE_INFO_KIND`, `LIST_FILES_KIND`,
-and `GREP_KIND`. The kind is part of the tool's definition rather than its name,
+`GREP_KIND`, `DELETE_FILE_KIND`, `MOVE_FILE_KIND` and `COPY_FILE_KIND`. The kind is part of the tool's definition rather than its name,
 so another capability or a history processor can recognize these tools by kind
 instead of comparing tool names. Each kind declares the shape of its tool's
 arguments (`ReadFileArgs`, `WriteFileArgs`, and so on), and a call whose
@@ -274,12 +316,15 @@ lands, without parsing tool arguments:
 
 | Event | Dispatch | Operation | Payload |
 |---|---|---|---|
-| `FileChangeRequestedEvent` | immediate | `write_file`, `edit_file`, `create_directory` | `path`, `root_dir`, `operation`, `diff`, `truncated`; `cancel(reason)` |
+| `FileChangeRequestedEvent` | immediate | `write_file`, `edit_file`, `create_directory`, `delete_file`, `move_file`, `copy_file` | `path`, `root_dir`, `operation`, `diff`, `truncated`, `source` (for a move or copy, the file it comes from; `path` is the file written); `cancel(reason)` |
 | `FileReadEvent` | stream | `read_file` | `path`, `root_dir`, `content_hash` |
 | `DirectoryListedEvent` | stream | `list_directory` | `path`, `root_dir`, `entry_count` |
 | `FileWrittenEvent` | stream | `write_file` | `path`, `root_dir`, `content_hash` |
 | `FileEditedEvent` | stream | `edit_file` | a `FileWrittenEvent` plus `diff`, `truncated` |
-| `DirectoryCreatedEvent` | stream | `create_directory` | `path`, `root_dir` |
+| `DirectoryCreatedEvent` | stream | `create_directory`, and a file tool with `create_parents` | `path`, `root_dir` |
+| `FileDeletedEvent` | stream | `delete_file` | `path`, `root_dir` |
+| `FileMovedEvent` | stream | `move_file` | `path` (the new path), `root_dir`, `source` |
+| `FileCopiedEvent` | stream | `copy_file` | `path` (the copy), `root_dir`, `source` |
 | `FilesSearchedEvent` | stream | `search_files`, `find_files`, `list_files`, `grep` | `path`, `root_dir`, `pattern`, `search_kind` (`grep` or `find`), `match_count`, `truncated` |
 
 `FileChangeRequestedEvent` is a decision; the other events are notifications.
@@ -290,7 +335,15 @@ lands, without parsing tool arguments:
   `expected_hash` for a file that exists, or a directory that collides with a
   file emits no request, so a listener cannot approve what the policy or the
   filesystem refuses. A `create_directory` on a directory that already exists
-  changes nothing and emits nothing.
+  changes nothing and emits nothing. With `create_parents`, each missing parent
+  is announced as a `create_directory` change before the file's own change.
+  A `move_file` or `copy_file` is announced as the write it makes: `path` is the
+  destination and `source` the file it comes from (which a move also
+  removes), so a path-based listener checks both. The diff runs from what the
+  destination holds to the source's content, or is the headers alone for a
+  source a move can't read, which is moved without a content check. Both paths are resolved, through their symlinks,
+  and checked again after the parents' announcements, before the source is
+  read for the diff, and once the listener returns, before the move or copy.
 - **Re-check after the listener**: a listener may take a while (a human
   approving the diff, say), so once the request returns the path is resolved
   and checked again, and a write or edit re-reads the file just before writing
@@ -522,7 +575,8 @@ FileSystem(
     max_find_results=1000,         # cap for find_files and list_files
     read_only=False,               # keep only READ_ONLY_TOOL_NAMES
     content_hashes=True,           # report hashes and accept expected_hash
-    tools=DEFAULT_TOOL_NAMES,      # which tools to register (add 'list_files', 'grep')
+    tools=DEFAULT_TOOL_NAMES,      # which tools to register (add 'list_files', 'grep', 'delete_file', ...)
+    create_parents=False,          # whether write_file, move_file and copy_file create missing parent directories
     max_retries=None,              # consecutive retries per tool before the run fails (None = the agent's budget)
 )
 ```

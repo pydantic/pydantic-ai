@@ -31,6 +31,7 @@ from pydantic_ai_harness import (
     ToolOutputLimits,
     WrapUpAtLimits,
 )
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FILE_MANAGEMENT_TOOL_NAMES
 from pydantic_ai_harness.require_verification import CompletionUnverifiedEvent, VerificationRequiredPart
 from pydantic_ai_harness.tool_output_limits import Band, Summarize
 from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
@@ -148,6 +149,37 @@ class TestRequireVerification:
         result = await _agent(tmp_path, _write(path), 'Done.').run('Update the docs')
 
         assert result.output == 'Done.'
+
+    @pytest.mark.parametrize(
+        ('call', 'needs_verification'),
+        [
+            (ToolCallPart('delete_file', {'path': 'app.py'}), True),
+            (ToolCallPart('copy_file', {'source': 'README.md', 'destination': 'main.py'}), True),
+            (ToolCallPart('move_file', {'source': 'app.py', 'destination': 'NOTES.md'}), True),
+            (ToolCallPart('move_file', {'source': 'README.md', 'destination': 'app.py'}), True),
+            (ToolCallPart('move_file', {'source': 'README.md', 'destination': 'NOTES.md'}), False),
+            (ToolCallPart('delete_file', {'path': 'README.md'}), False),
+        ],
+    )
+    async def test_deleting_moving_and_copying_are_edits(
+        self, tmp_path: Path, call: ToolCallPart, needs_verification: bool
+    ) -> None:
+        """Like `mv`, `cp` and `rm` commands; a move is exempt only when both its paths are."""
+        (tmp_path / 'app.py').write_text('x = 1\n')
+        (tmp_path / 'README.md').write_text('# App\n')
+        agent = Agent[None, str](
+            _scripted(call, 'Done.'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                RequireVerification(),
+            ],
+        )
+
+        result = await agent.run('Tidy up')
+
+        assert bool(_attempts(result.new_messages())) is needs_verification
 
     async def test_custom_exempt_paths(self, tmp_path: Path) -> None:
         capability = RequireVerification[None](exempt_paths=['notes/*'])

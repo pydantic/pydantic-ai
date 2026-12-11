@@ -148,6 +148,32 @@ def _present_create_directory(args: Mapping[str, object]) -> ToolCallPresentatio
     return ToolCallPresentation(kind='other', title=f'Create directory {path}', locations=(_location(path),))
 
 
+def _present_delete(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    path = _nonempty_str(args, 'path')
+    if path is None:
+        return None
+    return ToolCallPresentation(kind='delete', title=f'Delete {path}', locations=(_location(path),))
+
+
+def _transfer_presenter(
+    kind: schema.ToolKind, verb: str
+) -> Callable[[Mapping[str, object]], ToolCallPresentation | None]:
+    """Present a `move_file` or `copy_file` call at both its paths, source first."""
+
+    def present(args: Mapping[str, object]) -> ToolCallPresentation | None:
+        source = _nonempty_str(args, 'source')
+        destination = _nonempty_str(args, 'destination')
+        if source is None or destination is None:
+            return None
+        return ToolCallPresentation(
+            kind=kind,
+            title=f'{verb} {source} to {destination}',
+            locations=(_location(source), _location(destination)),
+        )
+
+    return present
+
+
 def _present_list_directory(args: Mapping[str, object]) -> ToolCallPresentation | None:
     # `list_directory` takes only an optional `path`, so it is matched by name alone.
     path = _nonempty_str(args, 'path')
@@ -219,6 +245,10 @@ _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | Non
     'edit_file': _present_edit,
     'write_file': _present_write,
     'create_directory': _present_create_directory,
+    'delete_file': _present_delete,
+    'move_file': _transfer_presenter('move', 'Move'),
+    # ACP has no copy kind: a copy writes its destination.
+    'copy_file': _transfer_presenter('edit', 'Copy'),
     'list_directory': _present_list_directory,
     'list_files': _present_list_files,
     'search_files': _present_grep,

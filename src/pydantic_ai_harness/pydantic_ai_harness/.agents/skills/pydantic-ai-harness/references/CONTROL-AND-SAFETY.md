@@ -437,7 +437,8 @@ Holds the `FileSystem` writes and `Shell` commands a permission mode asks about 
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
-A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved. An ask or deny rule that
+globs `path` also matches `move_file`'s and `copy_file`'s `source` and `destination`; an allow rule doesn't.
 `parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
 Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
 argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
@@ -1103,7 +1104,7 @@ agent = Agent('test', retries={'output': 3}, capabilities=[Goal(goal='Migrate th
 
 ## RequireVerification
 
-When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call, matched by tool kind, or a
+When a run would end after an edit (a `FileSystem` `write_file`/`edit_file`/`delete_file`/`move_file`/`copy_file` call, matched by tool kind, or a
 shell command matching `edit_commands`) and the latest run of every check since then (a shell command
 matching `verification_commands`) did not pass, adds an instruction telling the model to run its checks or
 explain the blocker. Up to `max_attempts=2` times per run; after that the run ends and emits a
@@ -1118,7 +1119,7 @@ from pydantic_ai_harness import FileSystem, RequireVerification, Shell
 agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()])
 ```
 
-- Any edit makes every earlier check stale. `write_file`/`edit_file` edits to `exempt_paths` (`*.md`, `*.mdx`,
+- Any edit makes every earlier check stale. `FileSystem` edits to `exempt_paths` (`*.md`, `*.mdx`,
   `*.rst`) don't count; shell edit commands always count, since the file they touch isn't known.
 - Commands come from tools whose metadata sets `code_arg_language='shell'` and `code_arg_name`, as
   `Shell`'s do. A check is an `&&`-joined step of the last `;`/newline statement that starts with a
@@ -1132,7 +1133,7 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   `git checkout`/`stash`/..., `mv`/`cp`/`rm`, `sh -c`/`python -c`/`node -e`, and `>` except `->`, `>&`, `/dev/null`).
 - The redirect is a `VerificationRequiredPart` (an `InstructionCapabilityPart` from
   `pydantic_ai_harness.require_verification`, with `attempt`); find it by `isinstance`, never by text.
-- State is per run (`for_run`); a run resumed after a deferred-tool pause recovers earlier `write_file`/`edit_file`
+- State is per run (`for_run`); a run resumed after a deferred-tool pause recovers earlier `FileSystem`
   and shell edits of the turn from history (not check results). An answer to a redirect with no tool call ends the redirects
   and emits the event. Hooks run in workflow code under Temporal, DBOS, and Prefect. Skipped like
   `RefineOutput`: deferred or pending output, output from no model request, and `run_stream()`.

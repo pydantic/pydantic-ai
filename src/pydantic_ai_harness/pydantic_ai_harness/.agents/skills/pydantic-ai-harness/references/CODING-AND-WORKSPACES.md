@@ -212,7 +212,10 @@ new sandbox per message (no ref in the web protocol); the CLI keeps one per sess
 Path-scoped file tools. `tools=` defaults to `read_file`, `write_file`, `edit_file`, `list_directory`,
 `search_files`, `find_files`, `create_directory`, `file_info`. Opt-in ripgrep tools `list_files` and
 `grep` must be named in `tools` (a sandbox image needs its own `rg`, else a POSIX git/grep/find
-fallback runs).
+fallback runs). So must `delete_file`, `move_file` and `copy_file` (`FILE_MANAGEMENT_TOOL_NAMES`): files only,
+with `write_file`'s path checks (a read-only or denied source can't be deleted or moved, a copy may read a
+read-only source, every destination is checked as a write, and a symlink source is refused). `create_parents=True` lets `write_file`,
+`move_file` and `copy_file` create a missing parent directory, announced as a `create_directory` change.
 
 ```python
 from pydantic_ai import Agent
@@ -237,8 +240,9 @@ Tool arguments (scripted tests need them; `expected_hash` exists only with `cont
 `read_file(path, offset=1, limit=None)`, `write_file(path, content, expected_hash=None)`,
 `edit_file(path, old_text=None, new_text=None, replacements=None, expected_hash=None)`,
 `list_directory(path='.')`, `search_files(pattern, path='.', include_glob=None)`,
-`find_files(pattern, path='.')`, `create_directory(path)`, `file_info(path)`; `list_files` and `grep`
-as under Coder.
+`find_files(pattern, path='.')`, `create_directory(path)`, `file_info(path)`,
+`delete_file(path, expected_hash=None)`, `move_file(source, destination, expected_hash=None)`,
+`copy_file(source, destination)`; `list_files` and `grep` as under Coder.
 
 `read_file` returns `[header, BinaryContent]` up to `max_media_bytes` (5 MB by default) for an image (PNG, JPEG, GIF, WebP), PDF or
 video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP), detected from its leading bytes, not its extension. A

@@ -87,7 +87,12 @@ from pydantic_ai_harness.experimental.acp._serialize import (
     chunk_text,
 )
 from pydantic_ai_harness.experimental.acp._session import SessionState
-from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.file_system import (
+    FILE_MANAGEMENT_TOOL_NAMES,
+    FILE_SYSTEM_TOOL_NAMES,
+    FileSystemToolset,
+    FileWrittenEvent,
+)
 from pydantic_ai_harness.shell import SHELL_TOOL_NAMES, CommandFinishedEvent, CommandOutputEvent
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
@@ -1124,7 +1129,7 @@ class TestPermission:
 
         assert response.stop_reason == 'end_turn'
         assert len(client.permission_requests) == 1
-        assert client.permission_requests[0].title == 'delete_file'
+        assert client.permission_requests[0].title == 'Delete x'
         assert executed == ['x']
 
     async def test_reject_once_skips_the_tool(self) -> None:
@@ -1150,10 +1155,10 @@ class TestPermission:
         # when rejected, goes straight to `failed` without an intervening `in_progress`. One start,
         # no duplicate on resume, and the tool never ran.
         [(_id, title, start_status)] = client.tool_starts()
-        assert (title, start_status) == ('delete_file', 'pending')
+        assert (title, start_status) == ('Delete x', 'pending')
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
-            ('tool_call', 'delete_file'),
+            ('tool_call', 'Delete x'),
             ('tool_call_update', 'failed'),
         ]
         assert executed == []
@@ -1172,10 +1177,10 @@ class TestPermission:
         # The lifecycle moves forward only: `pending` while awaiting approval, `in_progress`
         # once the client approves, then `completed`.
         [(_id, title, start_status)] = client.tool_starts()
-        assert (title, start_status) == ('delete_file', 'pending')
+        assert (title, start_status) == ('Delete x', 'pending')
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
-            ('tool_call', 'delete_file'),
+            ('tool_call', 'Delete x'),
             ('tool_call_update', 'in_progress'),
             ('tool_call_update', 'completed'),
         ]
@@ -1199,7 +1204,7 @@ class TestPermission:
         assert start_status == 'in_progress'  # the pre-run scan could not flag this tool
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
-            ('tool_call', 'delete_file'),
+            ('tool_call', 'Delete x'),
             ('tool_call_update', 'pending'),
             ('tool_call_update', 'failed'),
         ]
@@ -1219,7 +1224,7 @@ class TestPermission:
         # Corrected to `pending` before the dialog, then promoted once approved, then completed.
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
-            ('tool_call', 'delete_file'),
+            ('tool_call', 'Delete x'),
             ('tool_call_update', 'pending'),
             ('tool_call_update', 'in_progress'),
             ('tool_call_update', 'completed'),
@@ -1241,7 +1246,7 @@ class TestPermission:
 
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
-            ('tool_call', 'delete_file'),
+            ('tool_call', 'Delete x'),
             ('tool_call_update', 'pending'),
             ('tool_call_update', 'failed'),
         ]
@@ -1262,7 +1267,7 @@ class TestPermission:
         assert start_status == 'in_progress'  # the tool did start, so it is never shown as pending
         tool_events = [event for event in client.events() if event[0] in ('tool_call', 'tool_call_update')]
         assert tool_events == [
-            ('tool_call', 'delete_file'),
+            ('tool_call', 'Delete x'),
             ('tool_call_update', 'failed'),
         ]
         # The side effect ran before the approval question, exactly as the docs describe.
@@ -2268,7 +2273,7 @@ class TestEntryPoints:
 
         assert response.stop_reason == 'end_turn'
         assert len(client.permission_requests) == 1
-        assert client.permission_requests[0].title == 'delete_file'
+        assert client.permission_requests[0].title == 'Delete a'
 
     async def test_cancel_notification_over_the_wire(self) -> None:
         """A real `session/cancel` notification mid-prompt yields a cancelled stop reason over the wire."""
@@ -2374,7 +2379,7 @@ class TestDefaultCodingPresenter:
     def test_handler_names_match_the_filesystem_and_shell_tools(self) -> None:
         # Recognition couples to tool names, so a rename in those capabilities would silently
         # degrade rich rendering to generic JSON. This fails loudly instead.
-        filesystem = FileSystem[None](tools=FILE_SYSTEM_TOOL_NAMES).get_toolset()
+        filesystem = FileSystem[None](tools=[*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]).get_toolset()
         assert isinstance(filesystem, FileSystemToolset)
         fs_tools = set(filesystem.tools)
         shell_tools = set(Shell[None](tools=SHELL_TOOL_NAMES).get_toolset().tools)
@@ -2425,6 +2430,24 @@ class TestDefaultCodingPresenter:
         assert presentation.kind == 'other'
         assert presentation.title == 'Create directory pkg'
         assert [loc.path for loc in presentation.locations] == ['pkg']
+
+    @pytest.mark.parametrize(
+        ('name', 'args', 'kind', 'title', 'paths'),
+        [
+            ('delete_file', {'path': 'a.py'}, 'delete', 'Delete a.py', ['a.py']),
+            ('move_file', {'source': 'a.py', 'destination': 'b.py'}, 'move', 'Move a.py to b.py', ['a.py', 'b.py']),
+            ('copy_file', {'source': 'a.py', 'destination': 'b.py'}, 'edit', 'Copy a.py to b.py', ['a.py', 'b.py']),
+        ],
+    )
+    def test_file_management_tools_yield_their_kind_title_and_paths(
+        self, name: str, args: dict[str, str], kind: str, title: str, paths: list[str]
+    ) -> None:
+        presentation = default_coding_presenter(_tool_call(name, args))
+        assert presentation is not None
+        assert presentation.kind == kind
+        assert presentation.title == title
+        assert [loc.path for loc in presentation.locations] == paths
+        assert default_coding_presenter(_tool_call(name, {})) is None
 
     def test_run_command_yields_execute_kind_without_location(self) -> None:
         presentation = default_coding_presenter(_tool_call('run_command', {'command': 'ls'}))

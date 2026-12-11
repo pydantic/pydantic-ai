@@ -552,11 +552,21 @@ class TestWorkspaceMount:
             (ToolGuardrail[None](hidden=['grep']), 'read-write'),
             (ToolGuardrail[None](guard=allow, tools=['write_file', 'edit_file']), 'read-only'),
             (ToolGuardrail[None](guard=allow, tools=['run_code']), 'read-only'),
+            (ToolGuardrail[None](guard=allow, tools=['delete_file']), 'read-only'),
             (ToolGuardrail[None](hidden=['shell']), 'read-only'),
             (ToolGuardrail[None](result_guard=allow, tools=['read_file']), None),
             (ToolGuardrail[None](guard=allow), None),
         ],
-        ids=['other_tool', 'other_hidden', 'writes', 'run_code', 'hidden_shell', 'reads', 'every_tool'],
+        ids=[
+            'other_tool',
+            'other_hidden',
+            'writes',
+            'run_code',
+            'file_management',
+            'hidden_shell',
+            'reads',
+            'every_tool',
+        ],
     )
     def test_guardrails_limit_the_mount(self, guardrail: ToolGuardrail[None], expected: str | None) -> None:
         """`pathlib` on a mount bypasses a guardrail as it bypasses `FileSystem`'s own checks."""

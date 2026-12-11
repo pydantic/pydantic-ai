@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Harness 0.x: `FileOperation` gains `'delete'`, `'move'` and `'copy'` for the new opt-in `delete_file`, `move_file` and `copy_file` tools. A `FileChangeRequestedEvent` only carries them when one of those tools is registered, so agents on the default tools see the same operations as before; code that matches `FileOperation` exhaustively needs a case for them to keep type-checking.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15600"
+}
