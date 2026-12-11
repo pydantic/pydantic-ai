@@ -481,7 +481,8 @@ def test_validate_args_unique_items_does_not_compare_objects_pairwise(monkeypatc
     from jsonschema import _utils
 
     comparisons = 0
-    equal: Callable[[Any, Any], bool] = _utils.equal  # pyright: ignore[reportUnknownMemberType]
+    # Through `vars`, as `jsonschema._utils` has no type information for `equal`.
+    equal: Callable[[Any, Any], bool] = vars(_utils)['equal']
 
     def counting_equal(one: Any, two: Any) -> bool:  # pragma: no cover
         nonlocal comparisons
