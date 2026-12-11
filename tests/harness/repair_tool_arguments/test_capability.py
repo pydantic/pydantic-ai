@@ -15,7 +15,15 @@ from pydantic_core import from_json
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, RawToolArgs
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelResponse,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -27,7 +35,6 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
-from pydantic_ai_harness.repair_tool_arguments._capability import _decode, _Schemas  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsStr
 
 
@@ -776,7 +783,7 @@ class TestRepairToolArguments:
         ] == ['retried']
         json.dumps([call.args_as_dict() for call in calls], allow_nan=False)
 
-    def test_decoding_does_not_scan_the_schema_properties_for_each_object(self) -> None:
+    async def test_decoding_does_not_scan_the_schema_properties_for_each_object(self) -> None:
         """The work follows the arguments, not schema size times object count, as a client-supplied schema may be huge."""
         scanned: list[str] = []
 
@@ -800,14 +807,132 @@ class TestRepairToolArguments:
 
         data: dict[str, object] = {f'p{i}': {'type': 'string'} for i in range(1000)}
         data['group'] = {'type': 'object', 'properties': {'name': {'type': 'string'}}}
-        properties = CountingProperties(data)
-        schema = {'type': 'array', 'items': {'type': 'object', 'properties': properties}}
-        value = [{'group': '{"name": "x"}'} for _ in range(100)]
+        schema = {
+            'type': 'object',
+            'properties': {
+                'groups': {'type': 'array', 'items': {'type': 'object', 'properties': CountingProperties(data)}}
+            },
+        }
+        received: list[object] = []
 
-        decoded = _decode(value, schema, _Schemas({}))
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'groups': [{'group': '{"name": "x"}'}] * 100})])
+            return ModelResponse(parts=[TextPart('done')])
 
-        assert decoded == [{'group': {'name': 'x'}}] * 100
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+
+        assert received == [{'groups': [{'group': {'name': 'x'}}] * 100}]
         assert scanned == []
+
+    @pytest.mark.parametrize(
+        'schema',
+        [
+            pytest.param({'type': 'object', 'properties': None}, id='properties-null'),
+            pytest.param(
+                {'type': 'object', 'properties': {'group': {'$ref': '#/$defs/G'}}, '$defs': []}, id='defs-list'
+            ),
+        ],
+    )
+    async def test_a_malformed_schema_leaves_the_arguments_as_they_are(self, schema: dict[str, object]) -> None:
+        """A client-supplied schema, like a frontend tool's, can give a node a shape JSON Schema doesn't: no repair."""
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'group': '{"name": "x"}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+
+        assert received == [{'group': '{"name": "x"}'}]
+
+    async def test_decoded_arguments_too_deep_for_history_are_left_as_they_are(self) -> None:
+        """An object and a JSON string inside it can each be shallow enough, but together too deep for history to save."""
+        defs = {
+            'Node': {'type': 'object', 'properties': {'n': {'anyOf': [{'$ref': '#/$defs/Node'}, {'type': 'null'}]}}}
+        }
+        schema = {'type': 'object', 'properties': {'n': {'$ref': '#/$defs/Node'}}, '$defs': defs}
+
+        def nested(depth: int, leaf: object = None) -> object:
+            value = leaf
+            for _ in range(depth):
+                value = {'n': value}
+            return value
+
+        arguments = {'n': nested(150, json.dumps(nested(150)))}
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        result = await agent.run('Go')
+
+        assert received == [arguments]
+        ModelMessagesTypeAdapter.dump_json(result.all_messages())
+
+    async def test_arguments_an_earlier_hook_supplied_that_json_cant_carry_are_left_as_they_are(self) -> None:
+        """A value JSON has no type for, like `bytes` another hook added, doesn't abort the run: no decoding."""
+
+        class AddBytes(AbstractCapability[object]):
+            async def before_tool_validate(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+            ) -> RawToolArgs:
+                assert isinstance(args, dict)
+                return {**args, 'blob': b'secret'}
+
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'group': '{"name": "x"}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        schema = {
+            'type': 'object',
+            'properties': {'group': {'type': 'object', 'properties': {'name': {'type': 'string'}}}, 'blob': {}},
+        }
+        agent = Agent(
+            model_for(respond),
+            capabilities=[AddBytes(), RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+
+        assert received == [{'group': '{"name": "x"}', 'blob': b'secret'}]
 
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:

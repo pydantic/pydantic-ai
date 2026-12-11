@@ -14,7 +14,7 @@ except ImportError as _import_error:
         'or `pydantic-ai-harness[repair-tool-arguments]` to use `RepairToolArguments` on its own.'
     ) from _import_error
 
-from pydantic_core import from_json
+from pydantic_core import from_json, to_json
 
 from pydantic_ai import RunContext
 from pydantic_ai._utils import is_str_dict
@@ -62,10 +62,11 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
             schema = tool_def.parameters_json_schema
             try:
                 decoded = _decode(parsed, schema, _Schemas(schema.get('$defs', {})))
-                # Writing the decoded arguments to history must not break its serialization: `1e400` decodes to
-                # `inf`, which JSON can't carry, so the original is left for validation to reject.
-                text = json.dumps(decoded, ensure_ascii=False, allow_nan=False) if decoded is not parsed else ''
-            except (ValueError, RecursionError):  # also nested deeper than the decoder can walk
+                text = _serialized(decoded) if decoded is not parsed else ''
+            # Left for validation to reject: arguments nested deeper than the decoder can walk, decoded arguments
+            # history can't carry, and a client-supplied schema whose nodes aren't the shapes JSON Schema gives them,
+            # like `"properties": null`.
+            except (ValueError, RecursionError, TypeError, AttributeError):
                 decoded, text = parsed, ''
             if decoded is not parsed:
                 with ctx.tracer.start_as_current_span('repair_tool_arguments'):
@@ -76,6 +77,17 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         if repaired is not args:
             _write_back(call, original=args, repaired=repaired)
         return current
+
+
+def _serialized(decoded: object) -> str:
+    """*decoded* as the JSON text of the arguments, raising `ValueError` if history couldn't carry it.
+
+    History is serialized by Pydantic, whose depth limit is lower than the decoder's: an object and a JSON string
+    inside it can each be shallow enough while together they aren't. `1e400` decodes to `inf`, which JSON can't carry.
+    A value JSON has no type for, like `bytes` an earlier hook put in the arguments, raises `TypeError`.
+    """
+    to_json(decoded)
+    return json.dumps(decoded, ensure_ascii=False, allow_nan=False)
 
 
 def _load(args: RawToolArgs) -> object:
