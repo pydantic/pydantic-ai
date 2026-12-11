@@ -218,12 +218,10 @@ class _Output(BaseModel):
 async def test_anthropic_output_mode_when_the_request_thinks(
     allow_model_requests: None, provider: AnthropicProvider, request_capture: RequestCapture
 ):
-    """A request that thinks can't force the output tool, so automatic structured output goes native.
-
-    Each model's default, without any thinking setting, is recorded in `test_output.py`.
-    """
+    """A request that thinks can't force the output tool, so automatic structured output goes native."""
     budget: AnthropicModelSettings = {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}}
     cases: dict[str, tuple[str, AnthropicModelSettings, type[_Output] | ToolOutput[_Output]]] = {
+        'thinks only when asked, unset': ('claude-opus-4-6', {}, _Output),
         'unified adaptive': ('claude-opus-4-6', {'thinking': 'high'}, _Output),
         'unified budget': ('claude-sonnet-4-5', {'thinking': 'high'}, _Output),
         'cannot force a tool': ('claude-fable-5-1', {'thinking': 'high'}, _Output),
@@ -245,6 +243,11 @@ async def test_anthropic_output_mode_when_the_request_thinks(
 
     assert sent == snapshot(
         {
+            'thinks only when asked, unset': {
+                'tools': ['final_result'],
+                'tool_choice': {'type': 'any'},
+                'native': False,
+            },
             'unified adaptive': {'tools': [], 'tool_choice': None, 'native': True},
             'unified budget': {'tools': [], 'tool_choice': None, 'native': True},
             'cannot force a tool': {'tools': [], 'tool_choice': None, 'native': True},
