@@ -18,6 +18,7 @@ from typing import (
     TypeGuard,
 )
 
+from pydantic_ai._history_data import PartLabel
 from pydantic_ai._token_estimate import (
     collect_message_text,
     count_segments,
@@ -606,6 +607,15 @@ def _split_legacy_part(part: ModelRequestPart) -> list[ModelRequestPart]:
     if group:
         parts.append(replace(part, content=group))
     return parts
+
+
+def describe_harness_data(
+    part: ModelRequestPart | ModelResponsePart,
+) -> PartLabel | None:
+    """The label `render_history_as_data` gives user-channel content a harness capability added: data, never the user's."""
+    if isinstance(part, UserPromptPart) and (origin := harness_data_origin(part)) is not None:
+        return PartLabel(role='data', authority='none', attributes={'origin': origin})
+    return None
 
 
 def is_harness_data(part: ModelRequestPart) -> bool:

@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import (
@@ -29,7 +30,6 @@ from pydantic_ai.tools import (
 )
 
 from .._judge import (
-    TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
     SerializableToolSelector,
     ask_claimed,
@@ -164,7 +164,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_REVIEWER_INSTRUCTIONS.format(
                 question=self.question,
-                transcript_format=f'\n\n{TRANSCRIPT_FORMAT_NOTE}' if self.include_conversation else '',
+                transcript_format=f'\n\n{HISTORY_AS_DATA_NOTE}' if self.include_conversation else '',
             ),
             output_type=JudgeAnswer,
         )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, replace
@@ -264,7 +264,7 @@ def _split_unaccepted_files(
         if _is_text_bytes(item):
             # Decoded where it is inlined: that costs nothing, so it isn't described or cached.
             continue
-        identity = _identity(item)
+        identity = file_identity(item)
         if identity in descriptions or identity in pending:
             continue
         if (found := recorded.get(identity)) is not None:
@@ -302,7 +302,7 @@ def _str_dict(value: object) -> dict[str, str]:
 
 def _identities(message: ModelMessage) -> set[str]:
     """The identities of the files in `message`."""
-    return {_identity(item) for item in _file_content([message]) if isinstance(item, SendableFile)}
+    return {file_identity(item) for item in _file_content([message]) if isinstance(item, SendableFile)}
 
 
 def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict[str, str]) -> ModelMessage:
@@ -330,11 +330,24 @@ def _text_for(content: _T, profile: ModelProfile, descriptions: dict[str, str]) 
     if _is_text_bytes(item):
         description = item.data.decode('utf-8')
     else:
-        description = descriptions[_identity(item)]
+        description = descriptions[file_identity(item)]
     return format_inlined_text_file(description, media_type=media_type, identifier=item.identifier)
 
 
-def _identity(item: SendableFile) -> str:
+def recorded_file_descriptions(messages: Sequence[ModelMessage]) -> dict[str, str]:
+    """Every description or text any `FileUnderstanding` recorded in `messages`, by file identity.
+
+    For a reader of the history, such as `render_history_as_data`, which shows them in place of the files.
+    """
+    recorded: dict[str, str] = {}
+    for message in messages:
+        if isinstance(message, ModelRequest) and message.metadata:
+            for by_identity in _own_namespace(message.metadata).values():
+                recorded.update(_str_dict(by_identity))
+    return recorded
+
+
+def file_identity(item: SendableFile) -> str:
     """What makes two items one file: a URL is identified by itself, bytes by their content and media type.
 
     The media type is part of the identity, not a label on it: the same bytes are described when they are an

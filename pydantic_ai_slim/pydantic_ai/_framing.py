@@ -145,6 +145,16 @@ def _tag_openers(*tags: str) -> re.Pattern[str]:
     return re.compile(rf'<(?=\s*(?:/\s*)?(?:{names})(?=[\s/>]|$))', re.IGNORECASE)
 
 
+def _json_tag_openers(*tags: str) -> re.Pattern[str]:
+    r"""The `<` of an opening or closing tag among `tags` whose name is followed by `"` or `\`, which `_tag_openers` doesn't see.
+
+    In a JSON string, as a structured tool result is written, that's the end of the string or the start of an escape
+    such as `\n`, either of which a reader may take as the tag's end. A closer may have backslashes before its slash.
+    """
+    names = '|'.join(re.escape(tag) for tag in tags)
+    return re.compile(rf'<(?=\s*(?:\\*/\s*)?(?:{names})["\\])', re.IGNORECASE)
+
+
 _BUILTIN_TAGS: Final[tuple[FramingTag | FrameworkTag, ...]] = (
     *get_args(FramingTag),
     *DATA_FRAME_TAGS,
@@ -190,6 +200,8 @@ _registration_lock: Final = threading.Lock()
 _registered_tags: tuple[RegisteredTag, ...] = ()
 _data_tag_openers: re.Pattern[str] = _tag_openers(*_BUILTIN_TAGS)
 """Matches every framing tag, built-in and registered. Rebuilt, under the lock, only when a new tag is registered."""
+_json_data_tag_openers: re.Pattern[str] = _json_tag_openers(*_BUILTIN_TAGS)
+"""`_data_tag_openers`' spellings inside a JSON string. Rebuilt with it."""
 _VOICE_TAG_OPENERS: Final = _tag_openers(SYSTEM_TAG)
 
 
@@ -223,7 +235,7 @@ def register_tag(name: str) -> RegisteredTag:
         UserError: If `name` isn't lowercase snake_case, or is one of Pydantic AI's own tags: a
             [`DataTag`][pydantic_ai.framing.DataTag], which `wrap` already takes as it is, or `'system'`.
     """
-    global _registered_tags, _data_tag_openers
+    global _registered_tags, _data_tag_openers, _json_data_tag_openers
 
     if error := model_visible_name_error(name, what='Framing tag names'):
         raise UserError(error)
@@ -235,6 +247,7 @@ def register_tag(name: str) -> RegisteredTag:
             return tag
         tags = (*_registered_tags, tag)
         _data_tag_openers = _tag_openers(*_BUILTIN_TAGS, *tags)
+        _json_data_tag_openers = _json_tag_openers(*_BUILTIN_TAGS, *tags)
         _registered_tags = tags
     return tag
 
@@ -250,6 +263,15 @@ def neutralize_tags(text: str) -> str:
     [`wrap`][pydantic_ai.framing.wrap], such as a value interpolated into a statement that a later step wraps.
     """
     return _data_tag_openers.sub('&lt;', text)
+
+
+def neutralize_json_tags(text: str) -> str:
+    r"""Escape the `<` of every framing tag, built-in or registered, that a JSON string spells with `"` or `\` after its name.
+
+    `neutralize_tags` leaves those, since outside JSON they aren't tags. For text that is JSON, such as a structured
+    tool result, call both.
+    """
+    return _json_data_tag_openers.sub('&lt;', text)
 
 
 def neutralize_voice_tag(text: str) -> str:
@@ -299,6 +321,20 @@ def close_tag(tag: FramingTag | RegisteredTag | FrameworkTag) -> str:
     """Core's [`close_tag`][pydantic_ai.framing.close_tag], which also takes the `'system'` voice tag."""
     _require_known(tag)
     return f'</{tag}>'
+
+
+def refuse_framework_tag(tag: str) -> None:
+    """Raise unless `tag` is one a capability may render: not the voice tag, and not one of the framework's own."""
+    if tag == SYSTEM_TAG:
+        raise UserError(
+            "`'system'` is the framework's voice tag, which only Pydantic AI renders: put instructions you wrote in a "
+            '`SystemPromptPart`, and frame other content in a data tag.'
+        )
+    if tag.lower().startswith(FRAMEWORK_TAG_PREFIX):
+        raise UserError(
+            f"{tag!r} is one of the framework's own tags, which only Pydantic AI renders: "
+            f'tags starting with {FRAMEWORK_TAG_PREFIX!r} are reserved for it.'
+        )
 
 
 def wrap(tag: FramingTag | RegisteredTag | FrameworkTag, body: str, /, **attrs: str | None) -> str:

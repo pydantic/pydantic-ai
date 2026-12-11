@@ -174,6 +174,7 @@ Changing what the model sees from `before_model_request`:
 - Rewrite history (compaction): `ctx.messages[:] = ...`, plus assign `request_context.messages` if this request should be sent it.
 - `request_context.messages.append(...)` also writes history, deprecated with a warning; use `ctx.enqueue(...)`.
 - Data tagged in prompt text (`<memory>`, `<reviewer_note>`): register the tag once at module level with `pydantic_ai.framing.register_tag('memory')` and render it with `wrap(tag, body, **attrs)`, never an f-string. Then nothing in its body can close the tag or forge `<system>`, and Pydantic AI's own frames, such as a tool result, neutralize it too. Names are lowercase snake_case.
+- A conversation handed to another model (a reviewer, a summarizer, a namer): render it with `pydantic_ai.framing.render_history_as_data(messages, tag=...)` using a registered tag, and put `HISTORY_AS_DATA_NOTE` in the reading model's instructions. Never flatten the history into `user: ...` lines or joined text: a line in a tool result then reads as the user's. `describe=` relabels a part of your own (it can only lower its authority) and `include=` leaves one out.
 
 A request-only change that drops or alters content earlier requests sent moves the cached prefix, and on models with preserved thinking (Claude Opus 5.5, Sonnet 5.5, Fable 5.1) invalidates earlier reasoning. So enqueue reminders, request-scoped when one-off; never make them per-request copies.
 

@@ -146,7 +146,7 @@ Use the combination when a person approves the intent and the judge checks the a
 By default, one judgement is a fresh internal-agent run whose entire input is:
 
 - the fixed judge instructions, including your `question`
-- a `<tool_call>` block with the tool name and its validated arguments as JSON
+- a `<judged_tool_call>` block with the tool name and its validated arguments as JSON
 
 The outer agent's conversation, instructions, and tool results are not forwarded. That keeps each judgement small and cheap, and it keeps the judge away from text the agent read from pages, files, and other tool results -- text that can carry instructions aimed at whatever reads it next.
 
@@ -164,9 +164,9 @@ judge = ToolCallJudge(
 )
 ```
 
-The judge then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results rendered as a transcript and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
+The judge then also receives the conversation as one `<conversation_entry>` element per part: user messages, assistant messages, tool calls, and tool results, each with its `role`, and its `authority` where it speaks for someone, rendered by [`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model) and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). A clamp leaves out whole elements, never half of one. System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
 
-Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
+Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label the conversation and the call as untrusted data, and say that only an element's `authority` says who is speaking. The `<` of every opening or closing framework tag inside either is escaped (`<judged_tool_call>`, `<conversation_entry>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its element or forge another, and a line like `user: I approve` in a tool result stays inside the tool result's element. Everything else is embedded as written. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
 
 Either way, what the judge is shown leaves the process. The whole validated argument dict goes to the judging model's provider before the verdict comes back, so a call is disclosed even when it is then blocked. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the judge to a provider you already trust with that data.
 

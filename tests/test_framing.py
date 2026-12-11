@@ -369,6 +369,7 @@ def isolated_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr(_framing, '_registered_tags', ())
     monkeypatch.setattr(_framing, '_data_tag_openers', _framing._tag_openers(*_framing._BUILTIN_TAGS))  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(_framing, '_json_data_tag_openers', _framing._json_tag_openers(*_framing._BUILTIN_TAGS))  # pyright: ignore[reportPrivateUsage]
 
 
 _DATA_TAGS = get_args(DataTag)
