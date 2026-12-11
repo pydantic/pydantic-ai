@@ -154,18 +154,28 @@ class Selection:
 
         Each row ends its line unless the next one wraps on from it, as `joins` says.
         """
-        span = self.span(frame, rows=rows, joins=joins)
-        width = frame.width
-        last = (span.stop - 1) // width
-        text = line = ''
-        for row in range(span.start // width, last + 1):
-            cells = ''.join(frame.chars[max(span.start, row * width) : min(span.stop, (row + 1) * width)])
-            if row < last and _joined(joins, row + 1):
-                line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
-            else:
-                text += (line + cells).rstrip() + '\n'
-                line = ''
-        return text.rstrip('\n')
+        return cells_text(frame, self.span(frame, rows=rows, joins=joins), joins=joins)
+
+
+def whole_words(frame: ScreenBuffer, span: range, *, rows: int, joins: Sequence[bool]) -> range:
+    """`span` widened to the words its ends are in, as a double-click widens them."""
+    start = _reach(frame, span.start, -1, rows=rows, joins=joins, within=_in_word)
+    return range(start, _reach(frame, span.stop - 1, 1, rows=rows, joins=joins, within=_in_word) + 1)
+
+
+def cells_text(frame: ScreenBuffer, span: range, *, joins: Sequence[bool]) -> str:
+    """The characters at `span`, one line per row unless the next row wraps on from it, as `joins` says."""
+    width = frame.width
+    last = (span.stop - 1) // width
+    text = line = ''
+    for row in range(span.start // width, last + 1):
+        cells = ''.join(frame.chars[max(span.start, row * width) : min(span.stop, (row + 1) * width)])
+        if row < last and _joined(joins, row + 1):
+            line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
+        else:
+            text += (line + cells).rstrip() + '\n'
+            line = ''
+    return text.rstrip('\n')
 
 
 @dataclass(frozen=True, kw_only=True)

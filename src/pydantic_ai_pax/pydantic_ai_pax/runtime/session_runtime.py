@@ -37,7 +37,7 @@ from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
@@ -92,9 +92,11 @@ from pydantic_ai_pax.plugins import (
     SessionEndReason,
     SessionStart,
     TaskProgress,
+    TranscriptSelection,
     TurnEnd,
     TurnStart,
     bare_screen,
+    transcript_block,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
@@ -1073,6 +1075,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1797,6 +1800,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return False
         self._mid_turn_commands.send_nowait(text)
         return True
+
+    def select(self, spans: Sequence[tuple[TextPart, int, int]]) -> None:
+        """Tell plugins which assistant text the user selected; see `Plugin.on_selection`.
+
+        Called from the input reader callback, so it spawns a task, with or without a turn running.
+        """
+        if not self.loader.handles(TranscriptSelection):
+            return
+        messages = self.session.messages
+        for part, start, end in spans:
+            if block := transcript_block(part, messages):
+                event = TranscriptSelection(block=block, start=start, end=end)
+                task = asyncio.create_task(self.loader.fire(event))
+                self._selections.add(task)
+                task.add_done_callback(self._selections.discard)
 
     async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
         async with commands, create_task_group() as menus:

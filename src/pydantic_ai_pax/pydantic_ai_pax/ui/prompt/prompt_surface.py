@@ -13,6 +13,7 @@ from termflow.ansi.utils import visible_length
 from termflow.live import Rect, ScreenBuffer, render_diff
 from termflow.tui.layout import truncate
 
+from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.config.input_bindings import KeyboardLabels
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.control_hints import ControlHints, scrolled_hint
@@ -22,12 +23,15 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
     WHEEL_UP,
     PaintedLink,
     Selection,
+    cells_text,
     link_at,
     mouse_report,
     paint_row,
     url_at,
+    whole_words,
 )
-from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer, TranscriptDecoder
+from pydantic_ai_pax.ui.prompt.source_span import source_span
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
@@ -293,6 +297,44 @@ class PromptSurface(io.StringIO):
                 self._dirty = True
         self._paint_soon()
         return None
+
+    def selected_spans(self) -> list[tuple[TextPart, int, int]]:
+        """For each assistant text part under the selection, the part and the selected range of its source.
+
+        A part whose selected words cannot be found in its source, or that is still streaming, is left out.
+        """
+        with self._lock:
+            if self._frame is None:
+                return []
+            width = self._frame.width
+            joins = self._selection_joins()
+            span = self.selection.span(self._frame, rows=self._transcript_rows, joins=joins)
+            if not span:
+                return []
+            span = whole_words(self._frame, span, rows=self._transcript_rows, joins=joins)
+            shown = self.view.shown[: self._transcript_rows]
+            frame_rows: dict[int, list[int]] = {}
+            for row in range(span.start // width, min((span.stop - 1) // width + 1, len(shown))):
+                frame_rows.setdefault(shown[row][0], []).append(row)
+            spans: list[tuple[TextPart, int, int]] = []
+            for item, rows in frame_rows.items():
+                part = self.transcript.part(item)
+                if part is None:
+                    continue
+                top = next(row for row, (shown_item, _) in enumerate(shown) if shown_item == item)
+                start, stop = max(span.start, rows[0] * width), min(span.stop, (rows[-1] + 1) * width)
+                above = self.transcript.rows(item, width=self.view.width)[: shown[top][1]]
+                preceding = [TranscriptDecoder().decode_line(row).plain for row in above]
+                if start > top * width:
+                    preceding.append(cells_text(self._frame, range(top * width, start), joins=joins))
+                found = source_span(
+                    part.content,
+                    selected=cells_text(self._frame, range(start, stop), joins=joins),
+                    preceding='\n'.join(preceding),
+                )
+                if found is not None:
+                    spans.append((part, *found))
+            return spans
 
     def _selection_joins(self) -> tuple[bool, ...]:
         """Pinned rows never wrap on, and neither does a row the scroll hint covers."""
