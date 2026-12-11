@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import second_model_prompt
@@ -65,7 +65,7 @@ class ApprovalDecision:
     tool_name: str
     """Name of the tool whose call the person decided on."""
 
-    args: dict[str, Any]
+    args: Mapping[str, object]
     """The call's arguments, as the person was shown them."""
 
     approved: bool
@@ -345,7 +345,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         body = '\n'.join(
             json.dumps(
                 {
-                    'arguments': decision.args,
+                    'arguments': dict(decision.args),
                     'decision': 'approved' if decision.approved else 'denied',
                     **({'reason': decision.reason} if decision.reason else {}),
                 },
