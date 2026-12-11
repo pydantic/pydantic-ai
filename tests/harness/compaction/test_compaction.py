@@ -5010,7 +5010,7 @@ class TestPinning:
         summarized = await compacted(comp, [loaded[0], _assistant('a'), _user('b'), _assistant('c')])
         assert _pinned_texts(summarized) == ['tool-fact', 'model-fact']
 
-        work_log = WorkLog[Any](InMemoryWorkLogStore())
+        work_log = WorkLog[None](InMemoryWorkLogStore())
         reset = ResetCompaction(work_log=work_log, keep_messages=1)
         reset_result = await Agent(
             FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('ok')])),
