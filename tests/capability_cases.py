@@ -1128,7 +1128,7 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
     'BackgroundTools.survives_approval_wait': {
         'temporal': Support('supported'),
         'dbos': Support('limited', f'{_DBOS_NO_IN_FLIGHT}, so no call is in flight across the wait'),
-        'prefect': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'prefect': Support('supported'),
         'aws_lambda': Support('limited', f'{_FOREGROUND}, so no call is in flight across the wait'),
         'absurd': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
         'pgtask': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
