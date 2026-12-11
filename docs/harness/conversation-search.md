@@ -174,7 +174,7 @@ The instruction `ConversationSearch` adds follows `search_when`:
 - `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.
 - `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
 
-For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting. [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off: the `'always'` line costs more per task. Turn off `ConversationSearch`'s own instruction and send both lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
+For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting. [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off: the `'always'` line costs more per task. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
 
 ```python {run_agent="agent"}
 from pydantic_ai import Agent
@@ -184,10 +184,14 @@ from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersiste
 
 store = InMemoryStepStore()
 when_needed = (
-    'The `search_conversation_history` tool searches earlier turns and past runs of this conversation. '
-    'Search them when the task depends on earlier work.'
+    'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context. Search them when the task depends on earlier work. '
+    "Even when a task looks fully specified, check first if it names someone or something there's history with."
 )
-always = 'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation.'
+always = (
+    'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context, for what earlier work taught you.'
+)
 
 agent = Agent(
     'test',
