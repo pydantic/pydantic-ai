@@ -688,6 +688,29 @@ def test_go_serves_a_run_refuseless_cannot_serve(
     assert review_env.read_text(encoding='utf-8') == 'engine=opencode\n'
 
 
+def test_rejected_refuseless_key_warns_in_the_job_log(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A key Refuseless rejects moves the run to Go and annotates the job, naming the plan and secret but no key."""
+    failed = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'message': 'bad key', 'status': 401}}]
+    fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    douwebot_opencode_run.main()
+    out = capsys.readouterr().out
+    assert (
+        '::warning::Refuseless rejected its key, so the run moved to OpenCode Go. Check the `REFUSELESS_API_KEY` secret.'
+    ) in out
+    assert 'bad key' not in out
+
+
+def test_refuseless_quota_handover_does_not_warn(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A quota handover is routine and stays out of the job annotations."""
+    fake_opencode(monkeypatch, (QUOTA_REFUSED, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    douwebot_opencode_run.main()
+    assert '::warning::' not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('refuseless_key', [None, ''])
 def test_default_chain_without_a_refuseless_key_runs_go_alone(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, refuseless_key: str | None

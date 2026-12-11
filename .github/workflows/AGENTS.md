@@ -522,7 +522,8 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 - The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
   answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
   403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A Refuseless link hands
-  its `provider.auth` over too. A Go or Mistral link's `provider.auth` still fails the run: it means a wrong or
+  its `provider.auth` over too, and the job log adds a warning annotation that names the plan and its secret, never the key,
+  so a rejected `REFUSELESS_API_KEY` shows in the run summary. A Go or Mistral link's `provider.auth` still fails the run: it means a wrong or
   missing key.
 - A Mistral or Refuseless link rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
