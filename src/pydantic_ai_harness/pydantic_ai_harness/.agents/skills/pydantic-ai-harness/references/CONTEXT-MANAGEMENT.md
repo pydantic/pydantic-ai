@@ -755,6 +755,7 @@ its `id`. Not supported with durable execution. To deliver some other way, use
 
 ```python
 from pydantic_ai import Agent
+
 from pydantic_ai_harness import Annotations
 
 agent = Agent('test', capabilities=[Annotations()])
