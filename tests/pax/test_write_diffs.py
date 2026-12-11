@@ -150,6 +150,10 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
         },
     }
     assert returns['opaque'].metadata == 'keep'
+    write_diffs.unstamp(list(result.all_messages()))
+    assert returns['dict'].metadata == {'other': 1}
+    assert returns['none'].metadata is None
+    assert returns['opaque'].metadata == 'keep'
 
 
 async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: Path) -> None:
@@ -207,7 +211,7 @@ async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: 
     assert refused_metadata is None or WRITE_DIFF not in refused_metadata
     bare.unstamp(stamped)
     kept_after = parts['w1'].metadata
-    assert kept_after is None or WRITE_DIFF not in kept_after
+    assert kept_after is None
 
 
 async def test_empty_side_store_entries_leave_history_unstamped() -> None:

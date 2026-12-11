@@ -70,7 +70,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
@@ -1294,25 +1294,24 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
         sessions.close()
 
 
-def test_session_without_a_conversation_store_has_no_write_diff_store() -> None:
-    """An unsaved session has no side store to bind or load, and adopts history unstamped when no `clean` is given."""
+async def test_unsaved_session_adopts_history_unstamped_and_clear_resets_write_diffs() -> None:
+    """An unsaved session adopts history unstamped through `replace_messages`, and `clear` resets the recorder."""
     session = Session(
         Agent(TestModel()),
         deps=None,
         message_history=[ModelRequest(parts=[UserPromptPart('hi')])],
     )
-    assert session._conversation_database() is None  # pyright: ignore[reportPrivateUsage]
-    assert session._write_diff_store() is None  # pyright: ignore[reportPrivateUsage]
-    assert session._write_diff_store_for('anywhere') is None  # pyright: ignore[reportPrivateUsage]
-    session._bind_write_diff_store(load=True)  # pyright: ignore[reportPrivateUsage]
-    session._rebind_write_diff_store_to('a', 'b', copied=[])  # pyright: ignore[reportPrivateUsage]
+    session.write_diffs = WriteDiffs()
+    session.write_diffs.seed_committed({'w1': ('a.py', '-a\n+b', False)})
     part = ToolReturnPart(
         tool_name='write_file',
         tool_call_id='w1',
         content='ok',
-        metadata={WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}},
+        metadata={WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}, 'exit_code': 0},
     )
-    adopted = session._adopt_history([ModelRequest(parts=[part])])  # pyright: ignore[reportPrivateUsage]
-    assert len(adopted) == 1
-    [adopted_part] = [p for p in adopted[0].parts if isinstance(p, ToolReturnPart)]
-    assert adopted_part.metadata is None or WRITE_DIFF not in adopted_part.metadata
+    session.replace_messages([ModelRequest(parts=[part])])
+    [adopted_part] = [p for p in session.messages[0].parts if isinstance(p, ToolReturnPart)]
+    assert adopted_part.metadata == {'exit_code': 0}
+    await session.clear(notify=False)
+    assert session.write_diffs.committed_entries() == {}
+    assert session.messages == []
