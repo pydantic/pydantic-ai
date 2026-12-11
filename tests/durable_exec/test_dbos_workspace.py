@@ -8,8 +8,10 @@ adds what only DBOS has.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from contextvars import Context
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,11 +36,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
 
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, StepReservation, WorkflowHandleAsync
 
     from pydantic_ai.durable_exec.dbos import (
         DBOSDurability,
@@ -571,6 +574,79 @@ async def test_dbos_submit_output_is_refused_in_a_unit(dbos: DBOS) -> None:
         UserError, match=r'cannot be called from a tool call that runs in a durable unit.*sequential=True'
     ):
         await submit_workflow()
+
+
+async def test_dbos_a_unit_recovered_before_its_run_reaches_it_waits_to_be_handed_its_work(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A unit DBOS starts before its run dispatches it waits for the run's work, and the run attaches to it."""
+    body_runs.clear()
+    provider.reset()
+    run_unit = dbos_durability.run_unit
+    unit_body = concurrent_units._unit_body  # pyright: ignore[reportPrivateUsage]
+    waiting: dict[str, anyio.Event] = {}
+    attached: list[str] = []
+    retrieve = DBOS.retrieve_workflow_async
+
+    def waits_for_its_work(unit_id: str) -> asyncio.Future[Callable[[], Awaitable[Any]]]:
+        if DBOS.workflow_id == unit_id:
+            waiting[unit_id].set()
+        return unit_body(unit_id)
+
+    async def recovered_first(
+        workflow: Callable[[str], Coroutine[Any, Any, Any]],
+        unit_id: str,
+        reservation: StepReservation,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+    ) -> object:
+        # Started outside the run's workflow, as DBOS recovery starts it, before the run hands the work over.
+        waiting[unit_id] = anyio.Event()
+        run_workflow_id = DBOS.workflow_id
+        assert run_workflow_id is not None
+
+        async def recover() -> None:
+            with SetWorkflowID(unit_id):
+                await DBOS.start_workflow_async(workflow, run_workflow_id)
+
+        await asyncio.create_task(recover(), context=Context())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await waiting[unit_id].wait()
+        return await run_unit(workflow, unit_id, reservation, name, body)
+
+    async def retrieve_workflow(workflow_id: str) -> WorkflowHandleAsync[Any]:
+        attached.append(workflow_id)
+        return await retrieve(workflow_id)
+
+    monkeypatch.setattr(concurrent_units, '_unit_body', waits_for_its_work)
+    monkeypatch.setattr(dbos_durability, 'run_unit', recovered_first)
+    monkeypatch.setattr(DBOS, 'retrieve_workflow_async', retrieve_workflow)
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await unit_workflow() == 'done'
+    # Each body ran once, in the unit's own workflow, which the run attached to.
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    assert sorted(attached) == sorted(waiting)
+    assert len(waiting) == 3
+    assert concurrent_units._unit_bodies == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_dbos_a_unit_whose_run_has_ended_fails_instead_of_waiting(dbos: DBOS) -> None:
+    """A unit DBOS recovers after its run's workflow ended won't be handed its work, so it fails."""
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await unit_workflow() == 'done'
+    durability = DBOSDurability.from_agent(unit_agent)
+    assert durability is not None
+    workflow = durability._concurrent_unit_workflow  # pyright: ignore[reportPrivateUsage]
+    assert workflow is not None
+    orphan_id = f'{workflow_id}-unit-orphan'
+    with SetWorkflowID(orphan_id):
+        handle = await DBOS.start_workflow_async(workflow, workflow_id)
+    with pytest.raises(RuntimeError, match='that started this unit has ended'):
+        await handle.get_result(polling_interval_sec=0.01)
+    assert orphan_id not in concurrent_units._unit_bodies  # pyright: ignore[reportPrivateUsage]
 
 
 # --- The replay-stable workspace create token ---------------------------------------------------
