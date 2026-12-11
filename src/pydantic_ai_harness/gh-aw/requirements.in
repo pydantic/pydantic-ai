@@ -3,8 +3,8 @@
 # `uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`.
 #
 # Pax's published `-p` command is the headless interface the engine runs, both at `engine.version`.
-pydantic-ai-harness[coder]==0.79.0
-pydantic-ai-pax==0.79.0
+pydantic-ai-harness[coder]==0.81.0
+pydantic-ai-pax==0.81.0
 # The agent hooks and MCP composition require Pydantic AI 2.54, and the engine's
 # GITHUB_COPILOT_INTEGRATION_ID requires 2.59.
 pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0
