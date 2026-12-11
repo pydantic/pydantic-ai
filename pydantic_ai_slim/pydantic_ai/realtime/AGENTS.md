@@ -72,9 +72,10 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
 - History follows the order of the provider's own conversation, and a message appears in `all_messages()` only once
   everything before it is final (#9612). What is already visible doesn't move, except that a tool return sits right
   after the response that made the call. Recorded messages are replaced by copies, never edited in place.
-- When the session knows the playback position (`interrupt(played_bytes=...)`, `handle_barge_in=True`, or a provider
-  that reports it), a reply the user cut off is recorded as interrupted where playback stopped, even when it had
-  finished generating (#10466, #10723, #10948).
+- A reply the user cut off is recorded as interrupted where playback stopped, even when it had finished generating, as
+  long as the session learns the position: from `interrupt(played_bytes=...)`, from `handle_barge_in=True` (with a
+  single `stream_audio()` iterator, on a model that reports when speech starts), or from the provider (#10466, #10723,
+  #10739, #10948).
 - [Restarting from any point](../AGENTS.md#message-history-invariant-restart-from-any-point) applies to sessions:
   what the model was told mid-call (changed instructions, revealed tools) is recorded where it was sent (#11930,
   #12440). State a connection keeps only in memory, such as a resumption handle or held audio, may improve a
@@ -92,15 +93,16 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
   `synthesizes_turn_boundary`.
 - A batch of parallel tool results asks for one reply (#8765). On the OpenAI-protocol providers, an automatic
   follow-up to tool results that was held back is skipped when nothing joined the conversation since the last request
-  (#15555). A request for new input, or an explicit `create_response()`, is always sent.
+  (#15555). A request for new input, or an explicit `create_response()`, is never skipped for that reason, though a
+  barge-in can drop any request still held back.
 
 ### Tools
 
 - A tool that raises an unhandled exception sends a fixed generic failure, never the exception's message, so the model
   answers it on every provider; the exception is also raised to the application (#11086). `ModelRetry` and
   `ToolFailed` send their own text, as in a standard run.
-- Nothing is sent for a call the provider cancelled, one a usage limit stopped, or one whose result couldn't be sent.
-  The connection is told, so it stops waiting (`_tool_call_unanswered`).
+- No result is sent for a call the provider cancelled. When a usage limit stops a running call, or neither its result
+  nor the generic failure can be sent, the session calls the connection's `_tool_call_unanswered` so it stops waiting.
 - `ToolCallsAbandoned` (the model moved on, the tool keeps running) and `ToolCallCancelled` (the tool is stopped)
   are different events (#10793).
 - Changed instructions and revealed tools go out ahead of the result that asks for the next response.
@@ -182,7 +184,7 @@ A reviewer of a PR that touches the area verifies:
 4. **Failed sends.** If `send()` raises, history, usage, the queue and `wait_for_reply()` agree with what the provider
    received.
 5. **Waits.** Every path that asks for a response ends in one answer, or settles the wait without one. Every tool
-   call is answered once, or the connection is told that no answer is coming.
+   call is answered once, cancelled by the provider, or settled through `_tool_call_unanswered`.
 6. **Providers.** No provider branch in `_session.py` or `_core.py`. A claim about a protocol has a cassette, a live
    check or SDK types behind it, and shared OpenAI-protocol changes were checked for Azure, xAI and Eleven Realtime.
 7. **Simulator.** A new `Finding` has evidence and a tracked cause; none was added to hide a regression.
