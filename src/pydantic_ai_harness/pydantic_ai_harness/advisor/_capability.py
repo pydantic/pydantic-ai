@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     durable_operation,
 )
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
@@ -516,6 +517,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                     conversation_id=ctx.conversation_id,
                     usage=ctx.usage,
                     usage_limits=limits,
+                    capabilities=parent_instrumentation(ctx),
                 ),
                 ctx.usage_limits,
                 ctx.usage,

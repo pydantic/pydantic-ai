@@ -1932,6 +1932,22 @@ class TestIncludeSelf:
         with pytest.raises(ValueError, match='must be at least 1; got 0'):
             SubAgents[None](max_depth=0)
 
+    async def test_combining_per_run_copies_gives_the_merged_roster_its_own_toolset(self) -> None:
+        """A run's layer is combined before `for_run`, but `combine` still handles copies that already resolved."""
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+        first = await SubAgents[None](
+            agents=[SubAgent(Agent(TestModel(), name='first'))], agent_folders=['agents']
+        ).for_run(ctx)
+        second = await SubAgents[None](
+            agents=[SubAgent(Agent(TestModel(), name='second'))], agent_folders=['agents']
+        ).for_run(ctx)
+
+        merged = SubAgents[None].combine([first, second])
+
+        assert isinstance(merged, SubAgents)
+        assert merged._run_toolset is not None  # pyright: ignore[reportPrivateUsage]
+        assert merged._run_toolset is not first._run_toolset  # pyright: ignore[reportPrivateUsage]
+
     def test_combining_keeps_self(self) -> None:
         worker = Agent(TestModel(), name='worker')
         merged = SubAgents.combine(

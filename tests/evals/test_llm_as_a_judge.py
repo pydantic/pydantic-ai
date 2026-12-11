@@ -20,11 +20,21 @@ with try_import() as imports_successful:
         ToolCallPart,
         UserPromptPart,
     )
+    from pydantic_ai.models.decision import (
+        ChoiceAnswer,
+        ChoiceQuestion,
+        DecisionModel,
+        DecisionModelSettings,
+        DecisionQuestion,
+        DecisionRequest,
+        DecisionResponse,
+    )
     from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.models.wrapper import WrapperModel
     from pydantic_ai.settings import ModelSettings
+    from pydantic_ai.usage import RequestUsage
     from pydantic_evals.evaluators.llm_as_a_judge import (
         GEvalOutput,
         GradingOutput,
@@ -290,6 +300,8 @@ async def test_judge_g_eval_without_text_support():
                             {'const': 3, 'description': '4: an intermediate score between the worst and best.'},
                             {'const': 4, 'description': '5: the best score according to the evaluation criteria.'},
                         ],
+                        'minimum': 0,
+                        'maximum': 4,
                     }
                 },
                 'required': ['score'],
@@ -298,6 +310,64 @@ async def test_judge_g_eval_without_text_support():
             }
         ]
     )
+
+
+@pytest.mark.parametrize('shape', ['bare', 'fallback', 'wrapped'])
+async def test_judge_g_eval_asks_a_range_wider_than_the_judge_scores_as_a_pick_one(
+    shape: Literal['bare', 'fallback', 'wrapped'], allow_model_requests: None
+):
+    """A decision model that scores at most 10 levels is asked a 15-level range as a pick-one, not refused.
+
+    Not a VCR test: the judge is an in-memory decision model, and what is checked is the question it is asked.
+    """
+    questions: list[DecisionQuestion] = []
+
+    class TenLevelJudge(DecisionModel[None]):
+        max_score_levels = 10
+
+        @property
+        def model_name(self) -> str:
+            return 'ten-level-judge'
+
+        @property
+        def system(self) -> str:
+            return 'test-decisions'
+
+        @property
+        def base_url(self) -> str:
+            return 'https://example.test/decisions'
+
+        async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+            question = request.questions['score']
+            questions.append(question)
+            assert isinstance(question, ChoiceQuestion)
+            # The top level, which only a question carrying every level can offer.
+            choice = list(question.criteria)[-1]
+            return DecisionResponse(
+                answers={'score': ChoiceAnswer(choice=choice, confidence=1, probabilities={choice: 1.0})},
+                model_name=self.model_name,
+                usage=RequestUsage(),
+            )
+
+    async def never(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('the first model answers')  # pragma: no cover
+
+    judge = TenLevelJudge()
+    model = {
+        'bare': judge,
+        # A model with no limit of its own leaves the lowest limit among the others.
+        'fallback': FallbackModel(judge, FunctionModel(never, profile={'supports_text_output': False})),
+        'wrapped': WrapperModel(judge),
+    }[shape]
+    result = await _judge_g_eval(
+        'Clear output.', 'clarity', ['Read it.'], score_range=(1, 15), model=model, allow_reasonless=True
+    )
+
+    assert result.score == 15
+    [question] = questions
+    assert isinstance(question, ChoiceQuestion)
+    # Every one of the 15 levels is offered, as positions from 0 that map back onto the range from 1.
+    assert list(question.criteria) == [str(level) for level in range(15)]
 
 
 async def test_judge_g_eval_without_text_support_rejects_an_invalid_score():
