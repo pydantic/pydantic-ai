@@ -2995,6 +2995,7 @@ def _tool_call_search_queries(response: GenerateContentResponse) -> set[str]:
         for part in candidate.content.parts or []
         if part.tool_call and part.tool_call.tool_type == ToolType.GOOGLE_SEARCH_WEB
         # `args` is untyped provider JSON, so `queries` may be missing, null or not a list.
+        # Pyright can't type the list's items; `isinstance(query, str)` checks each one.
         for queries in [(part.tool_call.args or {}).get('queries')]
         if isinstance(queries, list)
         for query in queries  # pyright: ignore[reportUnknownVariableType]

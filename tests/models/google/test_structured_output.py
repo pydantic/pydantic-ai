@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RequestUsage
+from pydantic_ai import Agent
 from pydantic_ai.capabilities import ImageGeneration, NativeTool
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import NativeOutput, ToolOutput
+from pydantic_ai.usage import RequestUsage
 
 from ..._inline_snapshot import snapshot
 from ...conftest import IsDatetime, IsList, IsStr, RequestCapture, try_import
