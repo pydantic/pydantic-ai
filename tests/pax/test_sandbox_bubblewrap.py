@@ -47,7 +47,6 @@ from pydantic_ai_pax.runtime.session import (
     ShellLineWorkspace,
     runs_unwrapped,
     shell_line_workspace,
-    unreachable_workspace,
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -479,27 +478,36 @@ async def test_a_conversation_workspace_that_supplies_none_runs_shell_lines_here
     assert (folder / 'ran').exists()
 
 
-def test_a_group_that_supplies_the_workspace_is_where_shell_lines_cannot_run() -> None:
-    """A group counts loaded or not, as for `supplies_workspace`, and only when it's the first supplier."""
-    group = RemoteGroup([])
-    deferred = RemoteGroup([], defer_loading=True)
-    assert unreachable_workspace([deferred], []) is deferred
-    # A capability function passed to the run is known only once it starts, so the group after it still counts.
+def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
+    """A capability function, whose workspace is known only once a run starts."""
+    return None
 
-    def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
-        return None
 
-    assert unreachable_workspace([later, group], []) is group
-    # The run takes its workspace from the first supplier, so a local one before the group lets the line run.
-    assert unreachable_workspace([LocalWorkspace(Path.cwd()), group], []) is None
+@pytest.mark.parametrize(
+    ('extra', 'refused'),
+    [
+        pytest.param([RemoteGroup([], defer_loading=True)], True, id='deferred-group'),
+        pytest.param([later, RemoteGroup([])], True, id='capability-function-then-group'),
+        pytest.param([LocalWorkspace(Path.cwd()), RemoteGroup([])], False, id='local-workspace-then-group'),
+    ],
+)
+async def test_the_first_workspace_supplier_decides_where_a_shell_line_runs(
+    folder: Path, tmp_path: Path, extra: list[AgentCapability[None]], refused: bool
+) -> None:
+    """A group counts loaded or not, as for `supplies_workspace`; a capability function is passed over; a local
+    workspace first keeps the line here."""
+    shell, output = bang_shell(load(folder), folder, tmp_path, extra=extra)
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    refusal = "This conversation's commands run in RemoteGroup, which `!` lines cannot reach. Nothing ran."
+    assert (refusal in output.getvalue()) is refused
+    assert (folder / 'ran').exists() is not refused
 
 
 async def test_a_capability_function_first_does_not_let_a_shell_line_run_here(folder: Path, tmp_path: Path) -> None:
     """A capability function's workspace is known only once a run starts; the `SSHWorkspace` after it still refuses."""
-
-    def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
-        return None
-
     agent = Agent(
         TestModel(),
         deps_type=type(None),
@@ -511,7 +519,10 @@ async def test_a_capability_function_first_does_not_let_a_shell_line_run_here(fo
         shell.send_input(line)
     assert await shell.run() == 'exit'
 
-    assert 'Nothing ran.' in output.getvalue()
+    assert (
+        "This conversation's commands run in SSHWorkspace, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
     assert not (folder / 'ran').exists()
 
 
