@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import inspect
 import time
+import warnings
 import weakref
 from collections import Counter, deque
 from collections.abc import (
@@ -135,6 +136,7 @@ from ._deferred_capabilities import (
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
+from ._durable_replay import in_replay_scope, replaying
 from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
@@ -159,7 +161,7 @@ from ._run_context import (
 from ._telemetry import current_run_span
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
-from .exceptions import ToolRetryError
+from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -1543,6 +1545,42 @@ class GraphAgentState:
             feedback.retry = dataclasses.replace(feedback.retry, attempt=attempt, max_retries=max_output_retries)
 
 
+def _warn_near_default_request_limit(deps: GraphAgentDeps[Any, Any], usage: _usage.RunUsage) -> None:
+    """Warn, once per run, when a run with the default `usage_limits` is about to make its request at 80% of the limit.
+
+    There's no `stacklevel` that points at user code: this runs inside the agent graph, possibly in a task
+    the caller didn't start.
+
+    In a durable run, a request the engine replays already warned when it first ran, so it doesn't warn again, where
+    the engine can tell (Temporal can; DBOS, Prefect and AWS Lambda can't, so a resumed run may warn again). And a
+    filter that turns the warning into an error is dropped under Temporal and the harness's AWS Lambda engine (the
+    ones that install `replay_scope()`): an error raised in Temporal workflow code fails the workflow task, which is
+    retried forever, so the run would hang instead of failing. Under DBOS, Prefect and the other engines it's
+    raised as usual.
+    """
+    if not deps.warn_near_request_limit:
+        return
+    request_limit = deps.usage_limits.request_limit
+    assert request_limit is not None, 'The default `UsageLimits` has a `request_limit`'
+    threshold = request_limit * 4 // 5
+    if usage.requests + 1 < threshold:
+        return
+    deps.warn_near_request_limit = False
+    if replaying():
+        return
+    try:
+        warnings.warn(
+            f'This run is about to make model request {usage.requests + 1} of the {request_limit} the default '
+            f'`UsageLimits(request_limit={request_limit})` allows, and will raise `UsageLimitExceeded` at the limit. '
+            'For long agentic runs, pass a higher limit, e.g. `usage_limits=UsageLimits(request_limit=200)`.',
+            RequestLimitApproachingWarning,
+            stacklevel=2,
+        )
+    except RequestLimitApproachingWarning:
+        if not in_replay_scope():
+            raise
+
+
 @dataclasses.dataclass(kw_only=True)
 class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     """Dependencies/config passed to the agent graph."""
@@ -1563,6 +1601,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     enter_model: Callable[[models.Model], Awaitable[None]]
     get_model_settings: Callable[[RunContext[DepsT]], StepModelSettings]
     usage_limits: _usage.UsageLimits
+    warn_near_request_limit: bool = False
+    """Whether the run has the default `usage_limits` and hasn't yet warned that it's near their `request_limit`."""
     max_output_retries: int
     end_strategy: EndStrategy
     get_instructions: Callable[
@@ -4520,6 +4560,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # At the start of the step, before `wrap_model_request`: a step a wrapper answers from a
         # cache still counts in `usage.requests`, so it must not get past `request_limit` either.
         ctx.deps.usage_limits.check_before_request(ctx.state.usage)
+        _warn_near_default_request_limit(ctx.deps, ctx.state.usage)
         return request_context, run_context
 
     async def _resolve_step_instructions(
@@ -4635,6 +4676,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx.state.appended_messages.start(ctx.state.message_history)
         # At the start of the step, before `wrap_model_request`, as in `_prepare_request`.
         ctx.deps.usage_limits.check_before_request(ctx.state.usage)
+        _warn_near_default_request_limit(ctx.deps, ctx.state.usage)
         return request_context, run_context
 
     async def _apply_before_model_request(
