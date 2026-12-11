@@ -297,6 +297,8 @@ def _registry(request: httpx.Request) -> httpx.Response:
 def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: the endpoint's answer is pinned to show what Pax reads and what it keeps for the banner."""
     monkeypatch.setattr(display, 'known_coding_agent', lambda: 'codex')
+    # The installer depends on how the test environment was installed, and would sit between Pax and the agent.
+    monkeypatch.setattr(version_check, '_installer', lambda: None)
     seen: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -309,7 +311,7 @@ def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monke
     assert str(request.url) == VERSION_CHECK_URL
     pax = f'pydantic-ai-pax/{running().version}'
     assert request.headers['user-agent'].startswith('pydantic-ai/')
-    # Pax's own product goes before the coding agent's, which always ends the header.
+    # Pax is named because it's installed, last of the products, and the coding agent always ends the header.
     assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']
     # The banner reads what Pax found, and counts Pax's request as the day's check.
     cache = json.loads(announced.read_text(encoding='utf-8'))
@@ -1486,7 +1488,7 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_cli_execs_the_new_build_with_resolved_agent_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A relative `--agent` spec path is resolved at launch so `/update` finds it from a `--worktree` checkout."""
+    """A relative `--agent` spec path is resolved at launch so `/update` finds it from another folder."""
     spec = tmp_path / 'agent.yml'
     spec.write_text('model: test\n', encoding='utf-8')
     other = tmp_path / 'worktree'

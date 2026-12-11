@@ -36,7 +36,9 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _agent_graph,
 )
+from pydantic_ai._compaction_requests import RequestedCompaction
 from pydantic_ai.agent import AgentRunResult
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -46,6 +48,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     Hooks,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -858,6 +861,251 @@ async def test_merged_requests_keep_both_focuses():
     )
     # The same focus twice is kept once.
     assert await compacted_with(('manual', 'the decisions'), ('manual', 'the decisions')) == ('manual', 'the decisions')
+
+
+# --- Requests scoped to a handler ---
+
+
+@dataclass
+class RequestFor(AbstractCapability[Any]):
+    """Requests compaction from `before_model_request` on the first step, once per `(handler, fallback)` pair."""
+
+    requests: list[tuple[AbstractCapability[Any] | None, bool]]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            for handler, fallback in self.requests:
+                ctx.request_compaction(reason='threshold', capability=handler, fallback=fallback)
+        return request_context
+
+
+@dataclass
+class Scoped(AbstractCapability[Any]):
+    """Records being asked and the names of the handlers the request was for, and leaves it to the next capability."""
+
+    name: str
+    asked: list[tuple[str, tuple[str, ...] | None, bool]]
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        handlers = (
+            None if request.capabilities is None else tuple(getattr(h, 'name', '?') for h in request.capabilities)
+        )
+        self.asked.append((self.name, handlers, request.fallback))
+        return None
+
+
+def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_a_scoped_request_is_served_only_by_its_capability():
+    """Only the scoped capability compacts, even after a capability ahead of it that would; the record names it."""
+    asked: list[str] = []
+    second = Ordered('second', asked)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[RequestFor([(second, False)]), Ordered('first', asked), second, Ordered('third', asked)],
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    result = await agent.run('hi')
+    # Requested before the first of the run's two model requests only, so compacted once.
+    assert asked == ['second']
+    assert [record.handler for record in result.compactions] == ['second']
+    assert result.usage.requests == 2
+
+
+async def test_a_capability_that_is_not_loaded_does_not_serve_a_scoped_request():
+    """A deferred capability not loaded yet isn't asked, as a fallback either, and a request for it is dropped."""
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    compacted: list[str] = []
+    deferred = Ordered('deferred', compacted, id='deferred', defer_loading=True)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(scoped, True)]), deferred, scoped, Ordered('after', compacted)],
+    )
+    await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), True)]
+    assert compacted == ['after']
+
+    compacted.clear()
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(deferred, False)]), deferred, Ordered('other', compacted)],
+    )
+    with pytest.warns(UserWarning, match=r'for Ordered only, but no capability of this run is or holds it'):
+        result = await agent.run('hi')
+    assert compacted == []
+    assert result.compactions == []
+
+
+async def test_a_scoped_request_the_handler_declines_leaves_the_history():
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    other: list[str] = []
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(scoped, False)]), scoped, Ordered('other', other)])
+    result = await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), False)]
+    assert other == []
+    assert result.compactions == []
+
+
+async def test_a_scoped_request_with_a_fallback_goes_to_the_others_after_its_handler():
+    """The handler is asked first, then the others in capability order, the ones ahead of it included."""
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    compacted: list[str] = []
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(scoped, True)]), Scoped('before', asked), scoped, Ordered('after', compacted)],
+    )
+    result = await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), True), ('before', ('scoped',), True)]
+    assert compacted == ['after']
+    assert [record.handler for record in result.compactions] == ['after']
+
+
+@pytest.mark.parametrize(
+    ('requests', 'asked', 'scope', 'fallback'),
+    [
+        pytest.param([('a', False), (None, False)], ['before', 'a', 'b', 'after'], None, False, id='then-unscoped'),
+        pytest.param([(None, False), ('a', False)], ['before', 'a', 'b', 'after'], None, False, id='after-unscoped'),
+        pytest.param([('b', False), ('a', False)], ['a', 'b'], ('b', 'a'), False, id='two-handlers'),
+        pytest.param([('a', False), ('a', False)], ['a'], ('a',), False, id='one-handler-twice'),
+        pytest.param(
+            [('a', False), ('b', True)], ['a', 'b', 'before', 'after'], ('a', 'b'), True, id='either-falls-back'
+        ),
+    ],
+)
+async def test_merged_scoped_requests(
+    requests: list[tuple[str | None, bool]], asked: list[str], scope: tuple[str, ...] | None, fallback: bool
+):
+    """A request for any capability makes the merged one for any. Requests for different handlers make one for
+    all of them, served in capability order, with a fallback when either had one."""
+    seen: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    capabilities = {name: Scoped(name, seen) for name in ('before', 'a', 'b', 'after')}
+    request_for = RequestFor([(None if name is None else capabilities[name], fb) for name, fb in requests])
+    await Agent(FunctionModel(_done), capabilities=[request_for, *capabilities.values()]).run('hi')
+    assert [name for name, _, _ in seen] == asked
+    assert {(handlers, fb) for _, handlers, fb in seen} == {(scope, fallback)}
+
+
+async def test_a_fallback_needs_a_capability():
+    with pytest.raises(
+        UserError, match='`fallback=True` only applies to a compaction request scoped to a `capability`'
+    ):
+        await Agent(FunctionModel(_done), capabilities=[RequestFor([(None, True)]), Summarize()]).run('hi')
+    agent = Agent(FunctionModel(_done), capabilities=[Summarize()])
+    async with agent.iter('hi') as run:
+        with pytest.raises(UserError, match='`fallback=True` only applies'):
+            run.request_compaction(fallback=True)
+    with pytest.raises(UserError, match=r'`CompactionThreshold\.fallback` only applies with a `capability`'):
+        CompactionThreshold(fallback=True)
+
+
+async def test_a_request_for_a_capability_the_run_does_not_have_is_dropped():
+    asked: list[str] = []
+    stranger = Ordered('stranger', asked)
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(stranger, False)]), Ordered('member', asked)])
+    with pytest.warns(UserWarning, match=r'requested \(reason .threshold.\) for Ordered only, but no capability'):
+        result = await agent.run('hi')
+    assert asked == []
+    assert result.compactions == []
+
+    # With a fallback, the run's own capabilities serve it.
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(stranger, True)]), Ordered('member', asked)])
+    result = await agent.run('hi')
+    assert asked == ['member']
+
+
+async def test_a_request_for_a_wrapped_capability_is_served_by_its_wrapper():
+    asked: list[str] = []
+    inner = Ordered('inner', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(inner, False)]), Ordered('before', asked), WrapperCapability(inner)],
+    )
+    await agent.run('hi')
+    assert asked == ['inner']
+
+
+async def test_a_request_for_a_wrapper_is_served_by_everything_it_wraps():
+    asked: list[str] = []
+    wrapper = WrapperCapability(CombinedCapability([Decline('first', asked), Ordered('second', asked)]))
+    agent = Agent(
+        FunctionModel(_done), capabilities=[RequestFor([(wrapper, False)]), Ordered('before', asked), wrapper]
+    )
+    await agent.run('hi')
+    assert asked == ['first', 'second']
+
+
+async def test_a_request_for_a_combined_capability_is_served_by_its_children():
+    """A combined capability is flattened into the agent's, so the capabilities it bundles serve the request."""
+    asked: list[str] = []
+    bundle = CombinedCapability([Decline('first', asked), Ordered('second', asked)])
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(bundle, False)]), Ordered('before', asked), bundle])
+    await agent.run('hi')
+    assert asked == ['first', 'second']
+
+
+async def test_a_scoped_threshold_requests_compaction_by_its_handler():
+    """A threshold with a handler has no default id, so a threshold for any capability doesn't replace it."""
+    asked: list[str] = []
+    handler = Ordered('handler', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[
+            CompactionThreshold(tokens=1, capability=handler),
+            CompactionThreshold(tokens=1_000_000),
+            Ordered('first', asked),
+            handler,
+        ],
+    )
+    result = await agent.run('hi', message_history=[ModelRequest(parts=[UserPromptPart('earlier')]), _reply_ok()])
+    assert asked == ['handler']
+    assert [(record.handler, record.reason) for record in result.compactions] == [('handler', 'threshold')]
+
+
+def _reply_ok() -> ModelResponse:
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+def test_a_scoped_threshold_keeps_an_id_passed_explicitly():
+    """Only the default id is left off a scoped threshold; the same id passed explicitly is kept."""
+    handler = Ordered('handler', [])
+    assert CompactionThreshold().id == 'compaction_threshold'
+    assert CompactionThreshold(capability=handler).id is None
+    assert CompactionThreshold(capability=handler, id='compaction_threshold').id == 'compaction_threshold'
+    assert CompactionThreshold(id=None).id is None
+
+
+async def test_a_scoped_threshold_with_the_default_id_passed_explicitly_is_replaced_by_a_later_one():
+    asked: list[str] = []
+    handler = Ordered('handler', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[
+            CompactionThreshold(tokens=1, capability=handler, id='compaction_threshold'),
+            # Same id, so it replaces the scoped one, and doesn't compact.
+            CompactionThreshold(tokens=1_000_000),
+            handler,
+        ],
+    )
+    result = await agent.run('hi', message_history=[ModelRequest(parts=[UserPromptPart('earlier')]), _reply_ok()])
+    assert asked == []
+    assert result.compactions == []
 
 
 async def test_history_written_while_the_compacted_attempt_ran_is_kept():
@@ -3002,3 +3250,91 @@ async def test_an_unserved_compaction_requested_again_later_in_the_run_doesnt_wa
     assert events.events == []
     assert result.compactions == []
     assert len([warning for warning in caught if 'compact_history' in str(warning.message)]) == 1
+
+
+def test_stored_run_state_keeps_an_unscoped_pending_request_but_not_a_scoped_one():
+    """A restarted run gets a pending request for any capability back. One scoped with `capability=` isn't stored: its
+    capabilities are live objects, and restored unscoped, one it was kept from could serve it."""
+    adapter = pydantic.TypeAdapter(_agent_graph.GraphAgentState)
+
+    def restored(requested: RequestedCompaction) -> RequestedCompaction | None:
+        state = _agent_graph.GraphAgentState()
+        state.compaction_requests.request(requested)
+        state.compaction_requests.warned_unserved = True
+        state.compaction_requests.warned_unserved_capabilities = True
+        loaded = adapter.validate_json(adapter.dump_json(state)).compaction_requests
+        assert loaded.warned_unserved and loaded.warned_unserved_capabilities
+        return loaded.requested
+
+    assert restored(RequestedCompaction(reason='manual', focus='the decisions')) == RequestedCompaction(
+        reason='manual', focus='the decisions'
+    )
+    assert restored(RequestedCompaction(reason='threshold', capabilities=(Summarize(),))) is None
+    # A state stored before requests had handlers loads too.
+    old = adapter.dump_python(_agent_graph.GraphAgentState(), mode='json')
+    old['compaction_requests'] = {'requested': {'reason': 'manual'}}
+    assert adapter.validate_python(old).compaction_requests.requested == RequestedCompaction(reason='manual')
+
+
+async def test_a_dropped_request_for_a_handler_does_not_silence_the_warning_that_nothing_compacts():
+    """Each warning is given once per run, apart: one about a missing handler, one about a run that can't compact."""
+
+    @dataclass
+    class RequestTwice(AbstractCapability[Any]):
+        stranger: AbstractCapability[Any]
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.request_compaction(reason='threshold', capability=self.stranger if ctx.run_step == 1 else None)
+            return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[RequestTwice(Ordered('stranger', []))])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    with pytest.warns(UserWarning) as warned:
+        await agent.run('hi')
+    assert [str(warning.message).split(',')[0] for warning in warned] == [
+        "Compaction was requested (reason 'threshold') for Ordered only",
+        "Compaction was requested (reason 'threshold')",
+    ]
+
+
+async def test_a_request_for_a_capability_dropped_on_every_step_warns_once():
+    """A run warns once about requests for a capability that isn't its own, however many it drops."""
+
+    @dataclass
+    class RequestEveryStep(AbstractCapability[Any]):
+        stranger: AbstractCapability[Any]
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.request_compaction(reason='threshold', capability=self.stranger)
+            return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[RequestEveryStep(Ordered('stranger', []))])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    with pytest.warns(UserWarning) as warned:
+        result = await agent.run('hi')
+    assert result.output == 'done'
+    assert [str(warning.message).split(',')[0] for warning in warned] == [
+        "Compaction was requested (reason 'threshold') for Ordered only"
+    ]

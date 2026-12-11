@@ -294,6 +294,21 @@ def get_agent_run_baggage_attributes() -> dict[str, Any]:
     return attrs
 
 
+def run_metadata_span_attributes(
+    settings: InstrumentationSettings, metadata: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Return `pydantic_ai.run.metadata.<key>` span attributes for the `settings.span_metadata_keys` found in `metadata`."""
+    if not metadata:
+        return {}
+    return {
+        f'pydantic_ai.run.metadata.{key}': value
+        if isinstance(value, str | int | float | bool)
+        else safe_to_json(serialize_any(redact_binary_content(value, settings))).decode()
+        for key in settings.span_metadata_keys
+        if (value := metadata.get(key)) is not None
+    }
+
+
 _top_level_conversation_id: ContextVar[str | None] = ContextVar('pydantic_ai.top_level_conversation_id', default=None)
 """The top-level run's `conversation_id`, while an instrumented agent run is running.
 
@@ -1104,16 +1119,26 @@ def record_exception(
     if include_content:
         span.record_exception(error, attributes=attributes, escaped=escaped)
         return
-    error_type = type(error)
-    type_name = (
-        f'{error_type.__module__}.{error_type.__qualname__}'
-        if error_type.__module__ != 'builtins'
-        else error_type.__qualname__
-    )
     # The SDK stringifies `escaped`, so match its shape rather than mixing attribute types.
     span.add_event(
-        'exception', attributes={'exception.type': type_name, 'exception.escaped': str(escaped), **(attributes or {})}
+        'exception',
+        attributes={
+            'exception.type': exception_type_name(error),
+            'exception.escaped': str(escaped),
+            **(attributes or {}),
+        },
     )
+
+
+def exception_type_name(error: BaseException) -> str:
+    """`error`'s type as `module.QualName`, or just the name for a builtin.
+
+    The form OTel's `exception.type` and `error.type` use.
+    """
+    error_type = type(error)
+    if error_type.__module__ == 'builtins':
+        return error_type.__qualname__
+    return f'{error_type.__module__}.{error_type.__qualname__}'
 
 
 def set_error_status(span: Span, error: BaseException, *, include_content: bool) -> None:
@@ -1185,6 +1210,7 @@ def open_model_request_span(
     *,
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
+    run_metadata: Mapping[str, Any] | None = None,
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1200,6 +1226,7 @@ def open_model_request_span(
     isn't re-serialized in full each time; the agent flow passes one, one-off requests pass `None`.
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
+    `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
@@ -1209,6 +1236,7 @@ def open_model_request_span(
     attributes: dict[str, AttributeValue] = {
         'gen_ai.operation.name': operation,
         **get_agent_run_baggage_attributes(),
+        **run_metadata_span_attributes(settings, run_metadata),
     }
     prepared_request_context: ModelRequestContext | None = None
 

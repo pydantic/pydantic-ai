@@ -80,6 +80,8 @@ next to `Shell()`. Use the workspace capability instead to set its `env`,
 workspace as well fails at its start rather than picking one. A read-only
 workspace can't run commands, so `Shell` offers no tools for that run.
 
+[Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 ## Tools
 
 `Shell` contributes four tools by default, plus the opt-in persistent `shell` tool:
@@ -274,6 +276,15 @@ A background command is not tied to the run: a conversation spans several
 runs, so a later run on the same workspace can check or stop it by its ID. It
 keeps running until it exits, `stop_command` stops it, or the workspace ends.
 
+Each job a run starts, with `start_command` or the `shell` tool, is listed on the run's
+[in-flight work](../capabilities/custom.md#in-flight-work) as `'detach'` work of kind `'shell_job'`,
+under its command ID, so a UI or capability can show it. A `shell` job's command ID is the name of its job
+directory, the parent folder of the `Output:` and `Status:` paths in the result. The run never waits for it
+or cancels it. The entry settles when `check_command` or a foreground `shell` call sees the job exit, or when `stop_command`
+stops it. A job checked or stopped by a later run isn't settled on the earlier run's list, and a `shell` job
+still running when its call returns stays listed until the run ends. Nothing is listed when the tool runs
+inside a durable unit, such as a Temporal activity, or anywhere else `ctx.in_flight` isn't available.
+
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
@@ -380,6 +391,13 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
+`ShellToolset.shell` returns a [`ToolReturn[str]`][pydantic_ai.messages.ToolReturn] whose `metadata` is
+`{'exit_code': ...}`: the command's exit code, as `CommandFinishedEvent` reports it, or `None` while it is still
+running. It is kept on the saved [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] and not
+sent to the model, so a UI can show a reloaded command's outcome without parsing its text. Hooks (`after_tool_execute`,
+`wrap_tool_execute`) and result guards see the `ToolReturn[str]`; read the text from `.return_value`. For text result
+guards, wrap a text detector with [`for_tool_result_text`](guardrails.md#tool-calls) so `metadata` survives redaction.
+
 ## Working directory
 
 By default each command runs in the workspace's working directory and `cd` has
@@ -479,6 +497,12 @@ workspace capability in Python).
 ## Durable execution
 
 `Shell` works under Temporal, DBOS, and Prefect, including background jobs and `persist_cwd`, and runs its `shell` tool under [Azure Durable Task](azure-durable-task.md) and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, so a new worker continues in the same directory. A retried `start_command` or `shell` call reattaches to its job instead of starting a second process. If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call with an error rather than asking the model to call the tool again (Temporal retries the activity under its retry policy); once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`. On Temporal a command runs within its activity's timeout, 300 seconds for `run_command` and `shell`; see [command timeouts](../durable_execution/temporal.md#harness-command-timeouts) to raise it. A foreground `shell` call returns the command's handles before that timeout, and when Temporal gives up on an attempt that timed out or whose worker shut down and its retry policy has an attempt left, the command keeps running and the retry reattaches to it. Cancelling the run stops the command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
+
+## Telemetry
+
+`Shell` emits no spans of its own. Each of its tool calls (`shell`, `run_command`, `start_command`, `check_command`, `stop_command`) is recorded in core's tool spans, and a command's duration, output limits, and failures are in its result. A command the policy denies reaches the model as a retry. A background command outlives the call that started it, and its progress after the call ends is not traced.
+
+Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). The events carry command text and command output.
 
 ## Further reading
 
