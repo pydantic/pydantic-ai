@@ -349,7 +349,7 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
     store.put('other', StdioServer(type='stdio', command=command))
     assert (await run('/mcp start other')).startswith('Could not start other')
     assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
-    assert 'was not found in an absolute PATH directory' in await run('/mcp logs other')
+    assert f'`{command}` was not found in an absolute PATH directory' in await run('/mcp logs other')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')
