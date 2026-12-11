@@ -192,6 +192,11 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked
     assert set_up.path_authority[str(real / 'x/AGENTS.md')] == 'none'
 
 
+def test_an_agents_workspace_at_its_own_authority_is_left_as_is(tmp_path: Path) -> None:
+    """Unit-tested: Pax sets up only a workspace left at the default authority."""
+    assert agent_workspace([LocalWorkspace[None](tmp_path, authority='user')], tmp_path) is None
+
+
 def test_an_agents_lowered_workspace_keeps_its_authority_ceiling(tmp_path: Path) -> None:
     """Unit-tested: a session's probe can't see the ceiling `with_authority` puts on what the workspace enqueues."""
     own = LocalWorkspace[None](tmp_path).with_authority('none')

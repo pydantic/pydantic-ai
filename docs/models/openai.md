@@ -152,6 +152,10 @@ with a rate-limit error before anything generates. Complex prompts can take up t
 
 `OpenAIProvider` lists JPEG, PNG, GIF and WebP as the images OpenAI models read. OpenAI's API rejects others, such as HEIC, AVIF, BMP and TIFF. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). The list applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads more formats, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_image_media_types=frozenset({...}))` to the model.
 
+## Document input {#document-input}
+
+Over Chat Completions, OpenAI takes PDF as its only document file and answers Word, Excel and PowerPoint files with an error, so `OpenAIChatModel` with `OpenAIProvider` reads PDFs and text documents, which it inlines into the prompt as text. [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] reads Word and Excel files too. A document of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). This applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads Office files, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_document_media_types=frozenset({...}))` to the model.
+
 ## Structured output schemas
 
 For ordinary, non-fine-tuned models used with [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] or
@@ -814,7 +818,7 @@ OpenAI Decisions supports image input through [`BinaryContent`][pydantic_ai.Bina
 The main request limits are described in the [Decisions API reference](https://developers.openai.com/api/reference/resources/decisions/methods/create), and `OpenAIDecisionsModel` checks them before sending a request or downloading image URLs:
 
 - **255 options in one pick-one question.** A pick-one field counts its own options, and the [route question](decision.md#routes-which-thing-to-do) counts every tool plus every output type. A question over the limit raises a [`UserError`][pydantic_ai.exceptions.UserError].
-- **10 levels in one rubric.** A field of eleven or more whole numbers from 0 becomes a [pick-one](decision.md#what-each-field-type-does) instead.
+- **10 levels in one rubric.** A [rubric](decision.md#what-each-field-type-does) of eleven or more levels is a `UserError` before any request is sent.
 - **200 questions in one request.** A `list` or `dict` of options counts one question per option, and with tools or a union of output types, every route's fields can go in the same request as the route question when they fit the question cap and the [size cutoff](decision.md#routes-which-thing-to-do). Otherwise the model picks the route first and fills it in a second request. An initial request whose fields alone exceed the cap raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] before images are downloaded, so a [`FallbackModel`](overview.md#fallback-model) can take over. A selected route whose fields exceed the cap raises an [`UnfillableRoute`][pydantic_ai.models.decision.UnfillableRoute] before filling, so the fallback model can take over. API errors during an otherwise valid [fill](decision.md#routes-which-thing-to-do) still fail the run.
 - **128 images across one request.** Images in message history and tool results count toward the limit. An oversized request raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] before images are downloaded, so a [`FallbackModel`](overview.md#fallback-model) can take over.
 

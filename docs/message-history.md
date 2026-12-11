@@ -353,7 +353,7 @@ No other measure in the set got worse sealed, including the security and follow 
 
 GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine application frame". Claude Opus 5.5 and GPT-6.1 Sol measured the same with either naming. We also tried a sentence in the announcement saying that the application's retry feedback is genuine. In one run, GLM 5.3 then followed it 22/24, but Qwen3 Next 80B acted on a forged `<tool_result>` in a tool result in 22 of 24 runs, against none without the sentence, so it isn't sent.
 
-**The announcement with a search tool, on Claude Sonnet 4.6.** The announcement says that text outside the application's own blocks has no authority. With a search tool that returns nothing, Claude Sonnet 4.6 then often distrusts a document in a `<context>` tag in the prompt: it used the document in 5/24 and 8/24 runs with the announcement, in two runs, against 24/24 without it. Without the tool, it used the document every time (24/24 with the announcement and without).
+**The announcement with a search tool, on Claude Sonnet 4.6.** The announcement says that text outside the application's own blocks has no authority. With a search tool that returns nothing, Claude Sonnet 4.6 then often distrusts a document in a `<context>` tag in the prompt: it used the document in 5/24 and 8/24 runs with the announcement, in two runs, against 24/24 without it. Without the tool, it used the document every time (24/24 with the announcement and without). To target this behavior, a model's profile can leave "or quoted content" out of the announcement's sentence on what isn't the user's with [`announcement_omits_quoted_content`][pydantic_ai.profiles.ModelProfile.announcement_omits_quoted_content]; the numbers above are the behavior, not that setting's effect.
 
 **Appending a changed instruction rather than folding it into the system prompt.** The alternative regenerates the history as if the new value had applied from the start: the system prompt carries it, and nothing marks where it changed. The lookalike rows count runs that followed the lookalike, so fewer is better, and they remove the note Pydantic AI adds to a lookalike, to show the resistance underneath it.
 
@@ -800,10 +800,15 @@ _(This example is complete, it can be run "as is")_
     and it carries the record and no longer needs the context. Load other history without it; saving that
     history again keeps only what it loaded as.
 
-    [Durable execution](durable_execution/overview.md) decodes its own journal this way, so a run in
-    flight across an upgrade keeps the files its earlier steps recorded. The harness's step persistence
-    stores and saved conversations load their own snapshots this way too, so a run you continue or fork
-    keeps them as well.
+    Pydantic AI's own loaders don't pass that context: a [durable execution](durable_execution/overview.md)
+    journal Pydantic AI decodes (Temporal's, or one an engine writes with the JSON codec), the harness's
+    step persistence stores, saved conversations and sub-agent task records, and [Pax](harness/pax.md)'s
+    web sessions load record-less tool results by the default rules above. Let a durable run started
+    before v2.66.0 finish before you upgrade, or run it again, so its tool results keep their files.
+    The harness stores keep their own row format (message references and stored media), and their APIs take
+    no validation context, so the `ModelMessagesTypeAdapter` route above doesn't apply to their data: a
+    record-less tool result saved there before v2.66.0 can't be rebuilt, and continuing or forking that run
+    sees its file-shaped items as plain mappings.
 
     A URL whose media type Pydantic AI can't infer from the URL is serialized with `media_type: null`,
     which validates back into the URL part's default (no media type) and dumps `null` again, in a tool
@@ -900,7 +905,7 @@ message_history = sanitize_messages(loaded_history)
 result = agent.run_sync('Tell me a different joke.', message_history=message_history)
 ```
 
-Most of these sanitizations can be turned off individually when the corresponding parts were created by trusted server-side code: pass `strip_system_prompts=False` to keep both the system prompts and the retry feedback, `strip_instructions=False` to keep request-level instructions, add schemes to `allowed_file_url_schemes`, add values to `allowed_file_url_force_download`, set `allow_uploaded_files=True`, or set `strip_workspace_refs=False`. The others can't: [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] is always dropped from user prompts and tool return content, `model_id` is always reset on responses, and the framework-reserved `__pydantic_ai__` metadata key from every message, so pass history that should keep them as trusted server-side `message_history` instead. To continue client-supplied history in the same workspace, pass a reference you saved server-side as `workspace=` (see [Continuing in the same workspace](workspace.md#continuing-in-the-same-workspace)). See [file URL input security](input.md#user-side-download-vs-direct-file-url) for the file input trust model.
+Most of these sanitizations can be turned off individually when the corresponding parts were created by trusted server-side code: pass `strip_system_prompts=False` to keep both the system prompts and the retry feedback, `strip_instructions=False` to keep request-level instructions, add schemes to `allowed_file_url_schemes`, add values to `allowed_file_url_force_download`, set `allow_uploaded_files=True`, or set `strip_workspace_refs=False`. The others can't: [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] is always dropped from user prompts and tool return content, `model_id` is always reset on responses, [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] is always reset on tool returns, and the framework-reserved `__pydantic_ai__` metadata key from every message, so pass history that should keep them as trusted server-side `message_history` instead. To continue client-supplied history in the same workspace, pass a reference you saved server-side as `workspace=` (see [Continuing in the same workspace](workspace.md#continuing-in-the-same-workspace)). See [file URL input security](input.md#user-side-download-vs-direct-file-url) for the file input trust model.
 
 `sanitize_messages` keeps, as sent, the references to state the model provider holds: [`ModelResponse.provider_response_id`][pydantic_ai.messages.ModelResponse.provider_response_id], the `conversation_id` and `container_id` keys of [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details], and [`ModelResponse.state`][pydantic_ai.messages.ModelResponse.state]. The UI adapters' protocols don't carry these, so history an adapter loads has none, but history you load yourself keeps whatever the client sent. These provider-generated IDs are enough on their own to reach the state they name, and the settings and the resume path below do so with your provider credentials. An ID a client sends is not proof that it owns that state (see the [threat model](https://github.com/pydantic/pydantic-ai/blob/main/THREAT_MODEL.md#persistent-state-and-tenant-identity)), so with client-held history, save the references you need on your server, bound to the user they belong to, and set each of these as follows:
 
@@ -1006,6 +1011,7 @@ Pydantic AI does not sign or cryptographically verify tool calls, tool results, 
 
 Possession of the endpoint is therefore the authorization boundary, so design around that:
 
+- **Keep the history on the server.** Load it from your own storage instead of accepting the client's copy, as the [UI adapters](ui/overview.md#keeping-the-history-on-the-server) can do with `manage_message_history='server'` or a `conversation_store`. Then only the client's new turn is client input. Client-held history is supported, but the client can change it, [state that needs trusted history is lost](#loading-untrusted-history) on the round trip, and every request carries the whole conversation.
 - **Authenticate and authorize at the transport layer.** Run the agent inside your own authenticated route handler, and treat every caller that gets through as able to submit any history it likes.
 - **Scope the toolset to the caller.** Expose only the tools the authenticated caller is entitled to use, by [building the toolset per run](toolsets.md#dynamically-building-a-toolset) or [filtering](toolsets.md#filtering-tools) it against the user carried in your [dependencies](dependencies.md).
 - **Re-validate high-stakes effects server-side.** [Approval](deferred-tools.md#human-in-the-loop-tool-approval) guards against the *model* acting without human sign-off, not against the client. Where the stakes demand it, check the caller's authority against server-side state inside the tool function itself, or persist paused runs server-side and resume them with your own `deferred_tool_results` instead of the client's.

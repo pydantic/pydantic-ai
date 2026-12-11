@@ -5,7 +5,7 @@ description: "Build your own coding agent in Python with Pydantic AI: start from
 
 # Build your own coding agent in Python
 
-Build your own coding agent in Python with [Pydantic AI](index.md) and [Pydantic AI Harness](harness/index.md): an agent that reads your code, edits files, runs commands and tests, works with any model that can call tools, and is yours to change down to the last tool. Pydantic AI is the agent framework; Pydantic AI Harness is its library of [capabilities](capabilities/overview.md), plus complete agents built from them, such as [`Coder`](harness/coder.md). A *harness* is everything around the model that turns it into an agent: the loop, the tools, the workspace, and the context management.
+Build your own coding agent in Python with [Pydantic AI](index.md) and [Pydantic AI Harness](harness/index.md): an agent that reads your code, edits files, runs commands and tests, works with any model that can call tools, and is yours to change down to the last tool. Pydantic AI is the agent framework; Pydantic AI Harness is its [capability](capabilities/overview.md) SDK, plus complete agents built from those capabilities, such as [`Coder`](harness/coder.md). A *harness* is everything around the model that turns it into an agent: the loop, the tools, the workspace, and the context management.
 
 This guide starts from `Coder` in a few lines, takes it apart into the capabilities it is made of, swaps and adds pieces, and then runs the result where you use coding agents: the terminal, your editor, a web UI, and CI.
 
