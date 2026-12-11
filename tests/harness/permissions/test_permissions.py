@@ -36,7 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved, ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -1407,11 +1407,7 @@ async def _held(
     )
     with pytest.MonkeyPatch.context() as patch:
         if spoof_durable:
-
-            def in_durable_context(ctx: RunContext[None]) -> bool:
-                return True
-
-            patch.setattr('pydantic_ai_harness.permissions._capability.in_durable_context', in_durable_context)
+            patch.setattr(RunDurability, 'active', property(lambda self: True))
         await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]
