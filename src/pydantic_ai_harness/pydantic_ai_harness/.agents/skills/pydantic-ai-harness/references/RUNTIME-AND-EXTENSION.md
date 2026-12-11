@@ -752,9 +752,10 @@ connection). Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent over dual-stack ACP v1/v2, each session rooted at the folder the client opens and every file
-write and command sent to the client for approval.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax over
+dual-stack ACP v1/v2 with each session rooted at the folder the client opens. User plugins load by
+default (`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells
+go to the client for approval, while other plugin tools run without a prompt.
 
 ## GitHub Agentic Workflows
 
