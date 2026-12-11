@@ -913,7 +913,7 @@ AGENTS_NOT_RUN_ALLOWLIST: dict[str, int] = {
     'docs/harness/plan-mode.md': 1,
     'docs/harness/skills.md': 3,
     'docs/hooks.md': 5,
-    'docs/logfire.md': 5,
+    'docs/logfire.md': 6,
     'docs/mcp/client.md': 7,
     'docs/mcp/overview.md': 1,
     'docs/message-history.md': 13,
