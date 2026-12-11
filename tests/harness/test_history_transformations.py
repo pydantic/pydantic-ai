@@ -85,6 +85,7 @@ from ..append_only import ui_imports_successful
 from ..capability_cases import Calls
 from ..conftest import try_import
 from ..manifests import Exempt, assert_classified
+from ._contracts import calls_marks
 from .capability_runs import CASES, PROBES, PUBLIC, RouteRun, case_calls, run_native
 
 with try_import():
@@ -273,7 +274,7 @@ def _ag_ui_exempt() -> dict[str, Exempt]:
         'https://github.com/pydantic/pydantic-ai/issues/16674',
         checks=frozenset({'kept_unchanged', 'nothing_new'}),
     )
-    return dict.fromkeys(('ComputerUse', 'DeduplicateFileReads', 'FileSystem', 'IPythonCodeMode'), known)
+    return dict.fromkeys(('Coder', 'ComputerUse', 'DeduplicateFileReads', 'FileSystem', 'RepoContext'), known)
 
 
 async def _ag_ui(native: NativeRun, directory: Path) -> list[ModelMessage]:
@@ -425,8 +426,8 @@ def _matrix(check: Check) -> Iterator[ParameterSet]:
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason))
             if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
                 marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
-            if calls.moves_cache_prefix is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
+            # Running the calls rewrites earlier history, or launches a kernel, as the case says.
+            marks.extend(calls_marks(calls, runs_calls=True))
             yield pytest.param(name, transformation, marks=marks, id=f'{name}-{transformation}')
 
 
