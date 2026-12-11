@@ -453,13 +453,20 @@ async def test_attributed_to_refuses_a_tool_stamped_for_a_capability_the_run_can
     def lookup() -> str:
         return 'ok'  # pragma: no cover
 
-    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), tool_name='lookup')
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = RunContext[object](
+        deps=None, model=TestModel(), usage=RunUsage(), tool_name='lookup', tracer=provider.get_tracer('test')
+    )
     tools = await toolset.get_tools(ctx)
     tools['lookup'] = replace(tools['lookup'], tool_def=replace(tools['lookup'].tool_def, capability_id=stamp))
     ctx.tool_manager = ToolManager(toolset=toolset, ctx=ctx, tools=tools)
 
     if allowed:
-        assert ctx.attributed_to(TraceBeforeRun())._capability is not None  # pyright: ignore[reportPrivateUsage]
+        ctx.attributed_to(TraceBeforeRun(id='prep')).instrumentation.record_decision('example decided')
+        [span] = exporter.get_finished_spans()
+        assert (span.attributes or {})['pydantic_ai.capability.id'] == 'prep'
     else:
         with pytest.raises(UserError, match="already belongs to capability 'gone'"):
             ctx.attributed_to(TraceBeforeRun())
