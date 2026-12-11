@@ -26,7 +26,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
 )
 
 SearchWhen = Literal['when_needed', 'always']
-"""How readily the model is told to search past runs."""
+"""How readily the model is told to search earlier turns and past runs."""
 
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
@@ -140,14 +140,14 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     Applies to a `HistorySource` only."""
 
     add_instructions: bool = True
-    """Emit a short instruction telling the model when to search past runs."""
+    """Emit a short instruction telling the model when to search earlier turns and past runs."""
 
     _: KW_ONLY
     search_when: SearchWhen = 'when_needed'
-    """How readily the model is told to search past runs.
+    """How readily the model is told to search earlier turns and past runs.
 
     `when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
-    specified, to check first if it names someone or something there is history with. `always` tells it to search
+    specified, to check first if it names someone or something there's history with. `always` tells it to search
     before acting, which costs more per task. Has no effect when `add_instructions` is `False`.
     """
 
@@ -223,7 +223,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        """Tell the model when to search past runs, unless `add_instructions` is false.
+        """Tell the model when to search earlier turns and past runs, unless `add_instructions` is false.
 
         The wording follows `scope` so it never describes a corpus narrower than the
         one configured.
@@ -231,19 +231,18 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         if not self.add_instructions:
             return None
         runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
-        where = 'of this conversation'
         if self.effective_scope == 'all':
-            where += f' and {runs} persisted in the same store'
+            sources = f'earlier turns of this conversation and {runs} persisted in the same store'
         else:
-            where = f'and {runs} {where}'
-        corpus = f'earlier turns {where}, including what compaction dropped from your context'
+            sources = f'earlier turns and {runs} of this conversation'
+        corpus = f'{sources}, including what compaction dropped from your context'
         if self.search_when == 'when_needed':
             return (
                 f'The `search_conversation_history` tool searches {corpus}. Search them when the task '
                 'depends on earlier work. Even when a task looks fully specified, check first if it names someone '
-                'or something there is history with.'
+                "or something there's history with."
             )
         elif self.search_when == 'always':
-            return f'Before acting, use `search_conversation_history` to search {corpus}, for what they taught you.'
+            return f'Before acting, use `search_conversation_history` to search {corpus}, for what earlier work taught you.'
         else:
             assert_never(self.search_when)

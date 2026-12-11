@@ -868,8 +868,8 @@ class TestConversationSearch:
         store_wide = ConversationSearch(source, scope='all').get_instructions()
         assert (scoped, store_wide) == snapshot(
             (
-                'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
-                'The `search_conversation_history` tool searches earlier turns of this conversation and past runs persisted in the same store, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
+                "The `search_conversation_history` tool searches earlier turns and past runs of this conversation, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
+                "The `search_conversation_history` tool searches earlier turns of this conversation and past runs persisted in the same store, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
             )
         )
 
@@ -907,8 +907,8 @@ class TestConversationSearch:
         ).get_instructions()
         assert (generic, named) == snapshot(
             (
-                'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, including what compaction dropped from your context, for what they taught you.',
-                'Before acting, use `search_conversation_history` to search earlier turns of this conversation and past customer support runs persisted in the same store, including what compaction dropped from your context, for what they taught you.',
+                'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, including what compaction dropped from your context, for what earlier work taught you.',
+                'Before acting, use `search_conversation_history` to search earlier turns of this conversation and past customer support runs persisted in the same store, including what compaction dropped from your context, for what earlier work taught you.',
             )
         )
 
