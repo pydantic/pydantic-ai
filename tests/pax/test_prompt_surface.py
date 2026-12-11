@@ -30,6 +30,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
     open_in_browser,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -1377,3 +1378,7 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
     screen.surface.release(turn_running=True)
     assert screen.terminal.alternate
     assert screen.lines()[0] == 'streamed'
+
+
+def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
+    assert TranscriptView(TranscriptBuffer()).joins() == (False,)

@@ -268,8 +268,7 @@ class LivePrompt:
             del items[index]
         self._submissions.clear()
         self._submissions.extend(items)
-        if items:
-            self._submitted.set()
+        self._submitted.set()
 
     def _move(self, items: list[_Submission], entry: QueuedPrompt) -> None:
         """Move `entry`, rewritten so it now runs ahead or no longer does, as `requeue_index` says."""

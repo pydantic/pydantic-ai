@@ -200,7 +200,10 @@ the prompt refuses the fork, and `on_turn_end` runs when the fork finishes.
 Codex token-refresh failures show `/login openai-codex` recovery advice, including
 when the SDK wraps them as connection errors. This changes only the terminal
 message: `TurnEnd.error` still contains the original exception and its chain.
-Headless runs show the same advice on stderr and exit with code 1.
+Headless runs show the same advice on stderr and exit with code 1. Other
+connection failures similarly append the model, transport phase, and underlying
+transport cause to the terminal and stderr message while leaving `TurnEnd.error`
+unchanged.
 
 ### Hook into the agent run: return a `Hooks` capability
 
@@ -1395,7 +1398,8 @@ the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
-(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, ...): that raises
+(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, `deepinfra`,
+`orcarouter`, `refuseless`, `synthetic`, ...): that raises
 `ValueError` during activation. Only a name with a colon is looked up, so a bare
 `my-service` is never routed to the plugin. When two plugins register one prefix, the later one
 wins. Unloading the plugin removes the prefix; a saved model under it stays in
@@ -1749,7 +1753,7 @@ A `LiveSession` is one live session:
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
 | `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
-| `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions automatically |
+| `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and its built-in approval prompts automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
 | `queued` | how many inputs wait for its running turn or command to end |
@@ -1765,8 +1769,8 @@ A `LiveSession` is one live session:
 
 Process-scoped plugins can read `waiting_for` through `host.live.listing()`, `get(id)`, or
 `current()`. `host.live.subscribe()` notifies them when a wait starts or ends. Pax reports
-`ask_user` waits automatically; a plugin can mark another user interaction without depending
-on a concrete runtime class:
+`ask_user` waits and its built-in approval prompts automatically; a plugin can mark another
+user interaction without depending on a concrete runtime class:
 
 ```python
 from collections.abc import Awaitable, Callable
