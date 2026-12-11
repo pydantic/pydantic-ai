@@ -468,8 +468,9 @@ def _steering_parts(
     byte and the prompt cache holds.
 
     A judge `lowered` below `'operator'` (`with_authority`) can't speak in the application's voice, so it sends no
-    steering note telling the model to follow its feedback, and no scope line: the feedback goes alone, with the data note every kind
-    without a note of its own gets, saying the trajectory judge wrote it and that it has no authority.
+    steering note telling the model to follow its feedback, and no scope line: the feedback goes alone, with the
+    data note every kind without a note of its own gets, saying the trajectory judge wrote it and that it has no
+    authority.
     """
     feedback = JudgeFeedbackPart(content=message, source=_JUDGE_SOURCE, judge=judge, ref=ref)
     if lowered:
