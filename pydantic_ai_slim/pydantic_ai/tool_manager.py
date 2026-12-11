@@ -920,10 +920,8 @@ class ToolManager(Generic[AgentDepsT]):
         execute: Callable[[dict[str, Any]], Awaitable[Any]],
     ) -> Any:
         """Run `before_tool_execute`, execution with `on_tool_execute_error`, then `after_tool_execute`."""
-        executed_args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
-        if executed_args != args:
-            record_executed_tool_args(ctx, executed_args)
-        args = executed_args
+        args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+        record_executed_tool_args(ctx, args)
 
         try:
             tool_result = await execute(args)

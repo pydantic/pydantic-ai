@@ -876,6 +876,9 @@ class Instrumentation(AbstractCapability[Any]):
             # Identity, not content, so it's recorded whatever `include_content` says.
             attributes['pydantic_ai.approval.answered_by'] = answered_by
 
+        def serialize_args(tool_args: dict[str, Any]) -> str:
+            return safe_to_json(redact_binary_content(tool_args, self.settings)).decode()
+
         async def call_with_bound_span(span: Span) -> Any:
             if ctx.tool_call_approved:
                 # The call runs because a deferred approval was granted, so the span
@@ -883,15 +886,14 @@ class Instrumentation(AbstractCapability[Any]):
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
-
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
+            recorded_args = serialize_args(args) if self.settings.include_content and span.is_recording() else None
+
             def record_executed_args(executed_args: dict[str, Any]) -> None:
-                if self.settings.include_content:
-                    span.set_attribute(
-                        self._instrumentation_names.tool_arguments_attr,
-                        safe_to_json(redact_binary_content(executed_args, self.settings)).decode(),
-                    )
+                # Compared by value before and after the hooks: a hook can edit `args` in place.
+                if recorded_args is not None and (serialized := serialize_args(executed_args)) != recorded_args:
+                    span.set_attribute(self._instrumentation_names.tool_arguments_attr, serialized)
 
             with bind_tool_call_span(
                 span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=record_executed_args

@@ -230,15 +230,21 @@ async def test_annotate_tool_call_in_a_tool_hook_and_body_is_the_calls_execute_t
 
 @dataclass
 class RedactSecret(AbstractCapability[object]):
+    in_place: bool = False
+
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
+        if self.in_place:
+            args['url'] = 'https://example.com/[redacted]'
+            return args
         return {**args, 'url': 'https://example.com/[redacted]'}
 
 
+@pytest.mark.parametrize('in_place', [False, True])
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_execute_tool_span_records_the_arguments_a_hook_left_for_the_tool(
-    instrumented: Instrumented, include_content: bool
+    instrumented: Instrumented, include_content: bool, in_place: bool
 ):
     """Regression for #17254: the span's arguments are the tool's, so a redaction by `before_tool_execute` holds."""
     instrumentation, exporter = instrumented(include_content)
@@ -255,7 +261,7 @@ async def test_execute_tool_span_records_the_arguments_a_hook_left_for_the_tool(
             else ModelResponse(parts=[TextPart('done')])
         )
     )
-    await Agent(model, tools=[fetch], capabilities=[RedactSecret(), instrumentation]).run('go')
+    await Agent(model, tools=[fetch], capabilities=[RedactSecret(in_place=in_place), instrumentation]).run('go')
 
     assert ran_with == ['https://example.com/[redacted]']
     attributes = next(s.attributes or {} for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch')
