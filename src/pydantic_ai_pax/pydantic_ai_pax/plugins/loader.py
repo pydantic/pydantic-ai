@@ -43,6 +43,7 @@ from pydantic_ai_pax.plugins import (
     ForkInfo,
     FullScreen,
     HostEvent,
+    KeyBinding,
     LoadedPlugin,
     ModelProvider,
     NoSettings,
@@ -525,6 +526,26 @@ class SessionPlugins(Generic[DepsT]):
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""
         return [segment for loaded in self._loaded.values() for segment in loaded.status_segments]
+
+    def key_bindings(self) -> list[tuple[str, KeyBinding]]:
+        """Plugins' key bindings with their `plugin.action` ids, in load order."""
+        return [
+            (f'{name}.{binding.name}', binding)
+            for name, loaded in self._loaded.items()
+            for binding in loaded.key_bindings
+        ]
+
+    async def run_key_binding(self, action: str) -> None:
+        """Run the action a key named, if its plugin is still loaded, as this session's."""
+        for found, binding in self.key_bindings():
+            if found == action:
+                with handling(self.live_session):
+                    try:
+                        await binding.run()
+                    except Exception as exc:  # noqa: BLE001 -- a plugin's action must not take the shell down.
+                        name = action.partition('.')[0]
+                        self._console.print(str(PluginError(name, exc)), style=theme.color(theme.ERROR), markup=False)
+                        telemetry.handled_error('Plugin {plugin!r} failed handling a key', exc, plugin=name)
 
     def spinners(self) -> list[Spinner]:
         """Plugin spinners, in load order, so a later plugin wins a name collision."""

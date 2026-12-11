@@ -30,7 +30,7 @@ with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
-`get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
+`get_model_providers`, `get_key_bindings`, and `get_side_panels` (pages the web UI shows beside the
 chat); `configure` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The

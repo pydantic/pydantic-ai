@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 InputAction = Literal['send', 'steer', 'newline', 'question', 'queue']
 KeyboardLabels = Literal['neutral', 'mac', 'pc']
+BINDING_ACTIONS: tuple[InputAction, ...] = get_args(InputAction)
 QuestionSubmit = Literal['ask', 'answer', 'follow-up']
 QuestionPlacement = Literal['picker', 'composer']
 BusyDelivery = Literal['after-turn', 'next-checkpoint']
@@ -55,6 +56,14 @@ def canonical_key(key: str) -> str:
             f'Choose a decoded key from: {", ".join(BINDABLE_KEYS)}. Ctrl+J inserts a newline, or steers on Windows.'
         )
     return key
+
+
+def plugin_key(key: str) -> str:
+    """Validate a key for a plugin's action: a bindable key, or `ctrl-x` followed by a letter or digit."""
+    prefix, _, second = key.lower().partition(' ')
+    if prefix == 'ctrl-x' and len(second) == 1 and second.isascii() and second.isalnum():
+        return f'ctrl-x {second}'
+    return canonical_key(key)
 
 
 class InputBindings(BaseModel):

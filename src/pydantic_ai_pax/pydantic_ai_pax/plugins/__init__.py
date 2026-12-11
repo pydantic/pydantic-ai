@@ -31,6 +31,7 @@ from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config.input_bindings import plugin_key
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
 from pydantic_ai_pax.plugins.menus import (
@@ -97,6 +98,7 @@ __all__ = (
     'FullScreen',
     'HostEvent',
     'InstallProgress',
+    'KeyBinding',
     'KeyReference',
     'KeySlot',
     'LiveSession',
@@ -1657,6 +1659,23 @@ def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[s
     return declared
 
 
+@dataclass(frozen=True, kw_only=True)
+class KeyBinding:
+    """A key that runs one of a plugin's actions at the prompt; the user can rebind it in `/input`."""
+
+    name: str
+    """The action's name, unique within the plugin: lowercase letters, digits, and hyphens."""
+    key: str
+    """The default key: one `/input` offers, or `ctrl-x` and a letter or digit, such as `ctrl-x a`."""
+    description: str
+    run: Callable[[], Awaitable[None]]
+    """What the key does, on the shell's event loop; a failure is reported and Pax carries on."""
+
+    def __post_init__(self) -> None:
+        _require_name('Key binding', self.name)
+        object.__setattr__(self, 'key', plugin_key(self.key))
+
+
 class Plugin(Generic[SettingsT, DepsT]):
     """A Pax plugin, declared by overriding what it contributes, as an `AbstractCapability` is.
 
@@ -1733,6 +1752,14 @@ class Plugin(Generic[SettingsT, DepsT]):
 
     def get_commands(self) -> Sequence[Command]:
         """Slash commands, registered while the plugin is loaded."""
+        return ()
+
+    def get_key_bindings(self) -> Sequence[KeyBinding]:
+        """Keys that run this plugin's actions at the prompt, while the plugin is loaded.
+
+        A key Pax or an `/input` action already uses keeps that meaning, and of two plugins asking for
+        one key, the later loaded gets it.
+        """
         return ()
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
@@ -1900,6 +1927,7 @@ class LoadedPlugin(Generic[DepsT]):
     commands: Commands
     status_segments: tuple[StatusSegment, ...]
     spinners: tuple[Spinner, ...]
+    key_bindings: tuple[KeyBinding, ...]
     model_providers: tuple[ModelProvider, ...]
     logins: tuple[PluginLogin, ...]
     side_panels: tuple[SidePanel, ...]
@@ -1957,6 +1985,7 @@ def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
         commands=commands,
         status_segments=tuple(plugin.get_status_segments()),
         spinners=tuple(replace(spinner, source='plugin') for spinner in plugin.get_spinners()),
+        key_bindings=tuple(plugin.get_key_bindings()),
         model_providers=tuple(plugin.get_model_providers()),
         logins=tuple(plugin.get_logins()),
         side_panels=tuple(plugin.get_side_panels()),

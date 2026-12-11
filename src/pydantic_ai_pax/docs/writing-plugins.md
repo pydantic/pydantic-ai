@@ -93,6 +93,7 @@ contributes nothing:
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_logins()` | sign-ins added to `/login` |
+| `get_key_bindings()` | `KeyBinding`s that run the plugin's actions at the prompt; see [Key bindings](../PLUGINS.md#key-bindings) |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
 | `configure()` | a terminal-only menu, only for one `settings_menu()` can't declare |

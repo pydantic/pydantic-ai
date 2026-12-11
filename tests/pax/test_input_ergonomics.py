@@ -272,6 +272,7 @@ async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_t
     runtime, _ = runtime_over(process, tmp_path / 'project')
     chosen = {
         'input.bindings': '{"send": "ctrl-s"}',
+        'input.plugin_bindings': '{"annotations.select": "alt-s"}',
         'input.keyboard_labels': 'mac',
         'input.question_submit': 'answer',
         'input.questions': 'composer',

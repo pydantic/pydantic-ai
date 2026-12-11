@@ -3522,6 +3522,27 @@ tool output, or a part still streaming, and not text the compact view folded int
 Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
 the Markdown source is not reported. The selection is copied to the clipboard either way.
 
+### Key bindings
+
+Return `KeyBinding`s from `get_key_bindings()` to run an action from a key at the prompt. The key
+is one `/input` offers, or `ctrl-x` followed by a letter or digit, and the user can change it in
+`/input`. A key that a Pax shortcut or an `/input` action uses keeps that meaning, and of two
+plugins asking for one key, the later loaded gets it.
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai_pax.plugins import KeyBinding, Plugin
+
+
+class Hello(Plugin):
+    def get_key_bindings(self) -> Sequence[KeyBinding]:
+        return (KeyBinding(name='greet', key='ctrl-x g', description='Greet', run=self.greet),)
+
+    async def greet(self) -> None:
+        self.host.console.print('hello')
+```
+
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin

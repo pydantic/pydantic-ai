@@ -6,6 +6,7 @@ from functools import partial
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.input_bindings import BINDABLE_KEYS, InputAction, InputBindings, canonical_key
+from pydantic_ai_pax.plugins import KeyBinding
 from pydantic_ai_pax.plugins.menus import CloseMenu, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 
@@ -23,9 +24,10 @@ _ACTION_DESCRIPTIONS: dict[InputAction, str] = {
 class InputSource(SettingsSource):
     """Existing scalar settings plus one row per binding and an explicit test action."""
 
-    def __init__(self, context: CommandContext) -> None:
+    def __init__(self, context: CommandContext, *, plugin_bindings: Sequence[tuple[str, KeyBinding]]) -> None:
         super().__init__(context, keys=INPUT_SETTINGS, title='Input setup (labels do not detect terminal keys)')
         self.context = context
+        self.plugin_bindings = dict(plugin_bindings)
 
     def rows(self) -> list[FieldRow]:
         return [
@@ -39,6 +41,10 @@ class InputSource(SettingsSource):
                 )
                 for action in _ACTIONS
             ),
+            *(
+                FieldRow(key=action, label=action, description=binding.description, default='')
+                for action, binding in self.plugin_bindings.items()
+            ),
             FieldRow(
                 key='test',
                 label='Test a key',
@@ -50,11 +56,16 @@ class InputSource(SettingsSource):
     def current(self, row: FieldRow) -> str:
         if row.key in _ACTIONS:
             return self.context.settings.input_bindings.key(row.key)
+        if binding := self.plugin_bindings.get(row.key):
+            return self.context.settings.plugin_bindings.get(row.key, binding.key)
         return '' if row.key == 'test' else super().current(row)
 
     def reset(self, row: FieldRow) -> str:
         if row.key in _ACTIONS:
             return ' '.join(_rebind(self.context, row.key, InputBindings().key(row.key)))
+        if row.key in self.plugin_bindings:
+            kept = {action: key for action, key in self.context.settings.plugin_bindings.items() if action != row.key}
+            return self.context.set_setting(['input.plugin_bindings', json.dumps(kept)])
         return 'No captured key is saved.' if row.key == 'test' else super().reset(row)
 
 
@@ -88,18 +99,45 @@ async def choose_binding(dialogs: Dialogs, *, context: CommandContext, action: I
     return _rebind(context, action, chosen)
 
 
+async def choose_plugin_binding(
+    dialogs: Dialogs, *, context: CommandContext, action: str, binding: KeyBinding
+) -> Sequence[str]:
+    """Save the key the user chose for a plugin's action."""
+    current = context.settings.plugin_bindings.get(action, binding.key)
+    keys = dict.fromkeys((binding.key, current, *BINDABLE_KEYS))
+    chosen = await dialogs.choose(
+        title=f'Key for {action}',
+        options=tuple(Option(value=key, label=key) for key in keys),
+        current=current,
+        description=binding.description,
+    )
+    if chosen is None:
+        return ()
+    saved = {**context.settings.plugin_bindings, action: chosen}
+    return (context.set_setting(['input.plugin_bindings', json.dumps(saved)]),)
+
+
 async def test_key(dialogs: Dialogs, *, start: Callable[[], None]) -> Sequence[str]:
     """Return input ownership to the composer before capturing keys."""
     start()
     return CloseMenu(['Test a key now. Ctrl+G closes; Ctrl+J is the newline fallback.'])
 
 
-def input_menu(context: CommandContext, *, start_test: Callable[[], None]) -> SettingsMenu:
+def input_menu(
+    context: CommandContext,
+    *,
+    start_test: Callable[[], None],
+    plugin_bindings: Sequence[tuple[str, KeyBinding]] = (),
+) -> SettingsMenu:
     """Expose setup, remapping, calibration and per-row reset in one reachable menu."""
     return SettingsMenu(
-        source=InputSource(context),
+        source=InputSource(context, plugin_bindings=plugin_bindings),
         actions={
             **{action: partial(choose_binding, context=context, action=action) for action in _ACTIONS},
+            **{
+                action: partial(choose_plugin_binding, context=context, action=action, binding=binding)
+                for action, binding in plugin_bindings
+            },
             'test': partial(test_key, start=start_test),
         },
     )

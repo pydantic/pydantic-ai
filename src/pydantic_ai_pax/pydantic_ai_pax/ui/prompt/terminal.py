@@ -181,6 +181,7 @@ class Terminal(Generic[DepsT, OutputT]):
             run_now=lambda text: self._shown().run_now(text),
             selected=lambda spans: self._shown().select(spans),
             transcript=self.transcript,
+            plugin_chords=lambda: self._shown().plugin_chords(),
             chords={
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),
                 'ctrl-b': lambda: self._shown().tasks.promote(),

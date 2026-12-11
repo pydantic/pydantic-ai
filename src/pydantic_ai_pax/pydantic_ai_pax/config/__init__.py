@@ -183,6 +183,10 @@ class Settings(BaseModel):
         default=InputBindings(),
         description='Decoded send, steer, newline, question and queue keys. /input test checks your terminal.',
     )
+    plugin_bindings: dict[str, str] = Field(
+        default={},
+        description="Keys the user chose for plugins' actions, by `plugin.action`; `/input` edits them.",
+    )
     keyboard_labels: KeyboardLabels = Field(
         default='neutral',
         description='Keyboard labels only: neutral, mac or pc. Does not detect SSH keys.',
@@ -521,6 +525,7 @@ SETTING_FIELDS = {
     'workspace.untrusted_paths': 'workspace_untrusted_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
     'input.bindings': 'input_bindings',
+    'input.plugin_bindings': 'plugin_bindings',
     'input.keyboard_labels': 'keyboard_labels',
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
@@ -534,6 +539,7 @@ SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
 USER_ONLY_SETTINGS = frozenset(
     {
         'input_bindings',
+        'plugin_bindings',
         'keyboard_labels',
         'question_submit',
         'question_placement',

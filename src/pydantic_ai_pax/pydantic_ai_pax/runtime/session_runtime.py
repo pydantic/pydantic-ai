@@ -74,6 +74,7 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
 )
+from pydantic_ai_pax.config.input_bindings import BINDING_ACTIONS, canonical_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
@@ -1075,7 +1076,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
-    _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
+    _key_tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1477,7 +1478,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return '\n'.join(self.context.reset_setting(key) for key in SETTING_FIELDS if key.startswith('input.'))
         if args:
             raise ValueError('Usage: /input [test|reset]')
-        return '\n'.join(await run_settings_menu(input_menu(self.context, start_test=self.test_input_key)))
+        return '\n'.join(
+            await run_settings_menu(
+                input_menu(self.context, start_test=self.test_input_key, plugin_bindings=self.loader.key_bindings())
+            )
+        )
 
     async def tasks_command(self, args: list[str]) -> str:
         if not args:
@@ -1801,6 +1806,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._mid_turn_commands.send_nowait(text)
         return True
 
+    def plugin_chords(self) -> dict[str, Callable[[], str]]:
+        """The keys that run loaded plugins' actions, leaving out keys `/input` actions use."""
+        settings = self.context.settings
+        taken = {canonical_key(settings.input_bindings.key(action)) for action in BINDING_ACTIONS}
+        return {
+            key: partial(self._run_key_binding, action)
+            for action, binding in self.loader.key_bindings()
+            if (key := settings.plugin_bindings.get(action, binding.key)) not in taken
+        }
+
+    def _run_key_binding(self, action: str) -> str:
+        """Start the action from the input reader callback, which runs outside any task."""
+        task = asyncio.create_task(self.loader.run_key_binding(action))
+        self._key_tasks.add(task)
+        task.add_done_callback(self._key_tasks.discard)
+        return ''
+
     def select(self, spans: Callable[[], Sequence[tuple[TextPart, int, int]]]) -> None:
         """Tell plugins which assistant text the user selected; see `Plugin.on_transcript_selection`.
 
@@ -1815,8 +1837,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             if block := transcript_block(part, messages):
                 event = TranscriptSelection(block=block, start=start, end=end)
                 task = asyncio.create_task(self.loader.fire(event))
-                self._selections.add(task)
-                task.add_done_callback(self._selections.discard)
+                self._key_tasks.add(task)
+                task.add_done_callback(self._key_tasks.discard)
 
     async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
         async with commands, create_task_group() as menus:

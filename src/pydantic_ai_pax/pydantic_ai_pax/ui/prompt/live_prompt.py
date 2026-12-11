@@ -103,6 +103,7 @@ class LivePrompt:
         input_changed: Callable[[], bool] = lambda: False,
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
+        plugin_chords: Callable[[], Mapping[str, Callable[[], str]]] = lambda: {},
         selected: Callable[[Callable[[], Sequence[tuple[TextPart, int, int]]]], None] = lambda _: None,
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
@@ -128,6 +129,7 @@ class LivePrompt:
         self.run_now = run_now
         self.clock = clock
         self.selected = selected
+        self.plugin_chords = plugin_chords
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
         self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
@@ -749,16 +751,17 @@ class LivePrompt:
 
     def _chord(self, key: str) -> bool:
         """Consume a chord prefix or its completion; any other second key acts on its own."""
-        if key in self.chords:
-            self.notice = self.chords[key]()
+        chords = {**self.plugin_chords(), **self.chords}
+        if key in chords:
+            self.notice = chords[key]()
             return True
         if self._chord_prefix:
             chord, self._chord_prefix = f'{self._chord_prefix} {key}', ''
-            if chord in self.chords:
-                self.notice = self.chords[chord]()
+            if chord in chords:
+                self.notice = chords[chord]()
                 return True
             return False
-        if any(chord.startswith(f'{key} ') for chord in self.chords):
+        if any(chord.startswith(f'{key} ') for chord in chords):
             self._chord_prefix = key
             return True
         return False
