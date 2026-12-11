@@ -32,7 +32,7 @@ _EVENT = TypeAdapter(dict[str, object])
 _TOKENS = TypeAdapter(dict[str, float | dict[str, float]])
 # The shape of every error type OpenCode 2.2.5 sets, such as `provider.auth` or `unknown`.
 ERROR_TYPE = re.compile(r'[a-z][a-z.-]*')
-# The shape of a provider's own error code, such as Z.AI's `1302` request-rate limit or Mistral's `2304` Vibe budget.
+# The shape of a provider's own error code, such as Mistral's `1300` rate limit or `2304` Vibe budget.
 PROVIDER_CODE = re.compile(r'[0-9]{1,6}')
 # The shape of an OpenCode Go usage window's name, such as `5 hour`, `weekly` or `monthly`.
 GO_LIMIT_NAME = re.compile(r'(?:[0-9]{1,3} )?[a-z]{1,10}')
@@ -67,9 +67,8 @@ class Provider:
 
 
 # OpenCode 2.2.5 types a spent OpenCode Go usage window `provider.go-limit`, and a quota it cannot name
-# `provider.quota`. It also types any 402, and a Z.AI 429 whose message names a plan, quota or balance limit, such as
-# codes 1308, 1309 and 1310, `provider.quota`. It retries any other 429, such as 1302 rate limits and 1305 overload,
-# and types one that outlasts its retries `provider.rate-limit`: `classify` in
+# `provider.quota`. It also types any 402, and a 429 whose message names a quota, balance, usage or budget limit,
+# `provider.quota`. It retries any other 429 and types one that outlasts its retries `provider.rate-limit`: `classify` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts
 OPENCODE_GO = Provider(
     'opencode-go',
@@ -83,32 +82,6 @@ OPENCODE_GO = Provider(
 )
 # A second OpenCode Go subscription, which only a configured chain runs.
 OPENCODE_GO_2 = replace(OPENCODE_GO, secret_variable='OPENCODE_API_KEY_2', plan='OpenCode Go 2')
-# The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only. A configured
-# chain's next link takes a run the Coding Plan's quota or rate limit refused, and restarts a run it rate-limited after
-# steps.
-ZAI = Provider(
-    'zai-coding-plan',
-    'zai-coding-plan/glm-5.4',
-    'ZHIPU_API_KEY',
-    'ZAI_API_KEY',
-    'the Coding Plan',
-    'opencode-zai',
-    frozenset({'provider.quota', 'provider.rate-limit'}),
-    restart_on_rate_limit=True,
-    declares_model=True,
-)
-# The entry a run's config declares for a model, when its provider declares the model. OpenCode 2.2.5's bundled catalog
-# lacks GLM-5.4 and gives a declared model it lacks a 200,000-token context and a 32,000-token output limit, so this
-# entry restores the limits https://models.dev/api.json lists for `zai-coding-plan/glm-5.4`. Its settings are the ones
-# OpenCode 2.2.5 spells for the `low` variant of a Coding Plan model (`zaiChat` in packages/core/src/variant.ts), which
-# send Z.AI `reasoning_effort: "low"`. Set on the model rather than chosen as a variant, they also reach the agents
-# that title, compact and summarize the run.
-MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
-    'zai-coding-plan/glm-5.4': {
-        'limit': {'context': 1_000_000, 'output': 131_072},
-        'settings': {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoningEffort': 'low'},
-    },
-}
 # OpenCode Zen's free models, with no key: OpenCode 2.2.5 then sends Zen the key `public`. Zen reports a spent free
 # allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`: `toSessionError` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
@@ -144,18 +117,20 @@ MISTRAL = Provider(
 )
 # A second Mistral Pro subscription, which only a configured chain runs.
 MISTRAL_2 = replace(MISTRAL, secret_variable='MISTRAL_API_KEY_2', plan='Mistral Vibe 2')
-# Refuseless's OpenAI-compatible API, which only a configured chain runs. Its 402 codes `insufficient_credits`,
+# Refuseless's OpenAI-compatible API, the default chain's first link. Its 402 codes `insufficient_credits`,
 # `insufficient_credits_for_hold`, `key_budget_exceeded` and `key_daily_budget_exceeded` come out of OpenCode 2.2.5 as
 # `provider.quota`. Its 429 codes `rate_limit_exceeded`, `model_busy` and `model_warming` come out as
 # `provider.rate-limit` once they outlast OpenCode's retries. See https://docs.refuseless.com/guides/errors.md
+# OpenCode Go backs it up when it cannot serve at all: before a run's first step, OpenCode 2.2.5 typed a refused
+# connection `provider.transport`, a 502 or 503 `provider.internal`, and a 401 or 403 `provider.auth`.
 REFUSELESS = Provider(
     'refuseless',
     'refuseless/deepseek-v4.1-flash-fast',
     'REFUSELESS_API_KEY',
     'REFUSELESS_API_KEY',
     'Refuseless',
-    'opencode',
-    frozenset({'provider.quota', 'provider.rate-limit'}),
+    'opencode-refuseless',
+    frozenset({'provider.auth', 'provider.internal', 'provider.quota', 'provider.rate-limit', 'provider.transport'}),
     restart_on_rate_limit=True,
     restart_on_failure=True,
     declares_model=True,
@@ -171,11 +146,11 @@ PROVIDER_DECLARATIONS: dict[str, dict[str, object]] = {
 }
 # The links a `PR_REVIEW_MODEL_CHAIN` entry can name, by provider and the secret the entry names. An entry changes
 # only the model, so it can hand a key only to the provider that key belongs to, and only Zen runs without a key.
-# douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
-# its own `ReviewEngine` before douwebot runs a configured chain.
+# douwebot passes no configured chain, so its receipt names only a default-chain link's `review_engine`. Give each served
+# model its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
     (provider.name, provider.secret_variable): provider
-    for provider in (OPENCODE_GO, OPENCODE_GO_2, ZAI, OPENCODE_ZEN_FREE, MISTRAL, MISTRAL_2, REFUSELESS)
+    for provider in (OPENCODE_GO, OPENCODE_GO_2, OPENCODE_ZEN_FREE, MISTRAL, MISTRAL_2, REFUSELESS)
 }
 
 
@@ -220,7 +195,7 @@ class Attempt:
     error_type: str | None = None
     status: int | None = None
     code: str | None = None
-    """The provider's own error code from the response body, such as Z.AI's `1302` or Mistral's `1300`."""
+    """The provider's own error code from the response body, such as Mistral's `1300`."""
     limit_name: str | None = None
     """The OpenCode Go usage window that refused the run with `provider.go-limit`, such as `5 hour`."""
     retry_after_ms: int | None = None
@@ -429,8 +404,7 @@ def read_only_config(*, agent: str, provider: Provider, steps: int | None = None
     }
     if provider.declares_model:
         # An empty entry leaves a model the catalog already has as it is.
-        declaration = MODEL_DECLARATIONS.get(provider.model, {})
-        models = {provider.model.partition('/')[2]: declaration}
+        models: dict[str, object] = {provider.model.partition('/')[2]: {}}
         provider_declaration = PROVIDER_DECLARATIONS.get(provider.name, {})
         if provider_declaration:
             provider_declaration = provider_declaration | {'env': [provider.key_variable]}
@@ -647,7 +621,7 @@ def _opencode_failure(attempt: Attempt, output: Path) -> tuple[object, object, s
     except ValidationError:
         body = {}
     try:
-        # Z.AI's response body is `{"error": {"code": "1302", "message": ...}}`.
+        # An OpenAI-compatible body, such as Refuseless's, is `{"error": {"code": ..., "message": ...}}`.
         code = str(_EVENT.validate_python(body.get('error')).get('code'))
     except ValidationError:
         # A flat body is `{"code": "1300", "message": ..., ...}`, as Mistral's API answers.
@@ -820,7 +794,7 @@ def run_with_fallback(
     validate: Callable[[T], object] = lambda result: None,
     correct: Callable[[list[str], dict[str, str], TextIO, T, AnswerInvalid], T] | None = None,
 ) -> tuple[T, Provider]:
-    """Launch OpenCode on Go, then on the Z.AI Coding Plan, while Go refuses the run.
+    """Launch OpenCode on Refuseless, then on Go, while Refuseless refuses the run.
 
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
@@ -941,9 +915,10 @@ def run_with_fallback(
     keyed = _keyed_links(configured_chain) if configured_chain else []
     if not keyed:
         # Every workflow that runs the default chain passes Go's key, so an empty one is a broken secret binding.
+        # Not every one passes Refuseless's, which gh-aw threat detection lacks.
         if not _has_key(OPENCODE_GO):
             raise ValueError(f'{OPENCODE_GO.secret_variable} is empty')
-        keyed = [link for link in (OPENCODE_GO, ZAI) if _has_key(link)]
+        keyed = [link for link in (REFUSELESS, OPENCODE_GO) if _has_key(link)]
     # Run numbers count up within a workflow, so a burst of runs, and the checks of one matrix, take turns.
     turn = int(os.environ['GITHUB_RUN_NUMBER']) + matrix_index
     chain: list[Provider] = []
@@ -960,6 +935,8 @@ def run_with_fallback(
             if (handover := _handover(attempts[-1], restart_errors)) is None:
                 raise
             print(f'{handover} on {successor.model} on {successor.plan}.')
+            if attempts[-1].error_type == 'provider.auth' and provider.secret_variable:
+                print(f'::warning::{provider.plan} rejected its key, so the run moved to {successor.plan}.')
     return run_on(chain[-1], lambda result: None)
 
 
