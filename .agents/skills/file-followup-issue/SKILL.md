@@ -41,6 +41,7 @@ If a gate fails, do the alternative and **stop** — don't file:
    title=$(cat <path to the title file you wrote>)
    gh issue create --title "$title" --body-file <path to the body file you wrote>
    ```
+   Meet the [create-time checks](#create-time-checks).
    Apply the [maintainer routing mechanics](#maintainer-routing-mechanics) for a maintainer's selected route.
 
 4. **Log the deferral** in `pr-decisions.md` so the current PR's reviewers see *why* this was parked rather than fixed:
@@ -74,9 +75,9 @@ EOF
 
 ## Create-time checks
 
-Every issue that a maintainer, or an agent working for one, files needs all three:
+Every issue that a maintainer, a maintainer's agent or pydanty files needs all three:
 
-- The `area:` labels that the PR skill's [label rules](../pushing-commits-to-the-repo/SKILL.md#keep-labels-current-with-the-title-and-body) give its subject.
+- The `area:` labels that the PR skill's [label rules](../pushing-commits-to-the-repo/SKILL.md#keep-labels-current-with-the-title-and-body) give its subject. They give some subjects none.
 - A milestone, or a sentence in the body that says why it has none.
 - An assignee, or the `pool` label.
 
@@ -84,6 +85,7 @@ Every issue that a maintainer, or an agent working for one, files needs all thre
 
 For issues filed on a maintainer's behalf, honor their chosen route; otherwise ask which route they want.
 Combine this choice with draft approval when both are needed. This routing also applies to non-follow-up issues.
+Every route meets the [create-time checks](#create-time-checks).
 Confirm labels against the [checked-in catalog](../pushing-commits-to-the-repo/labels.tsv) before using them; a missing label fails the command.
 
 - **General queue:** create with `--label pool` and without `--assignee` or `pydanty:skip`, then run
