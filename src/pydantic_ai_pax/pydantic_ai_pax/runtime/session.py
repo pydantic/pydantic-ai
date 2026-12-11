@@ -52,6 +52,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     CompactionReason,
     DeferredToolRequestsEvent,
+    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1252,6 +1253,8 @@ class Session(Generic[DepsT, OutputT]):
         """Whether a `pending_deferred` row may exist for the current conversation, so clears can skip the table."""
         self._gating_ids: frozenset[str] | None = None
         """Call IDs the gate restored this run; a re-emitted pause for them must not re-checkpoint (reset per turn)."""
+        self._checkpoint_ids: frozenset[str] = frozenset()
+        """Call IDs of the checkpoint this run saved; settled at `DeferredToolResultsEvent` (reset per turn)."""
         self._tracking_deferred = False
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self._auxiliary_lock = Lock()
@@ -1469,6 +1472,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = []
             self._pending_deferred = None
             self._pending_checkpoint = False
+            self._checkpoint_ids = frozenset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
@@ -1533,6 +1537,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = copied
             self._pending_deferred = None
             self._pending_checkpoint = False
+            self._checkpoint_ids = frozenset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1590,8 +1595,8 @@ class Session(Generic[DepsT, OutputT]):
         self._running = True
         try:
             await self._persist_messages(messages)
-            if self.pending_deferred_store is not None:
-                await self.pending_deferred_store.delete(self.summary.id)
+            if self._pending_checkpoint and self.pending_deferred_store is not None:
+                await self._delete_pending_checkpoint()
             self._pending_deferred = None
         finally:
             self._running = False
@@ -2349,6 +2354,7 @@ class Session(Generic[DepsT, OutputT]):
             finally:
                 self._tracking_deferred = False
                 self._gating_ids = None
+                self._checkpoint_ids = frozenset()
                 self._accepting_steering = False
                 self.unread_steering = self._unread_steering()
                 self._run_context = self._last_context = None
@@ -2531,9 +2537,11 @@ class Session(Generic[DepsT, OutputT]):
         return reported
 
     async def _record_deferred(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
-        """Checkpoint pending deferred requests at `DeferredToolRequestsEvent`, unless the gate already handled the pause."""
+        """Checkpoint pending deferred requests, and drop them once the inline answer settles them."""
         assert self.pending_deferred_store is not None
-        if isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
+        if isinstance(event, DeferredToolResultsEvent):
+            await self._settle_saved_checkpoint(event)
+        elif isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
             # Checkpoint only when every call in the paused response is itself pending: a sibling that
             # already ran has no saved return yet, so resuming would silently re-execute it. Mixed
             # batches keep the interrupted-history fallback (no automatic tool replay).
@@ -2553,3 +2561,19 @@ class Session(Generic[DepsT, OutputT]):
                 self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
             )
             self._pending_checkpoint = True
+            self._checkpoint_ids = frozenset(pending_ids)
+
+    async def _settle_saved_checkpoint(self, event: DeferredToolResultsEvent) -> None:
+        """Delete a first-run checkpoint once its inline answer settles every saved call.
+
+        The batch `DeferredToolResultsEvent` reaches this observer before core executes the settled
+        calls, so a strict delete here is the pre-execution barrier for approved calls and removes
+        the row for denied/failed ones that never reach `wrap_tool_execute`. A partial settle
+        leaves the row for the still-pending calls.
+        """
+        if not self._pending_checkpoint:
+            return
+        settled = {*event.results.approvals, *event.results.calls}
+        if self._checkpoint_ids and self._checkpoint_ids <= settled:
+            await self._delete_checkpoint_row()
+            self._checkpoint_ids = frozenset()

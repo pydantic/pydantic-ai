@@ -304,8 +304,8 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert ran == []
         assert 'denied' in output.getvalue().lower()
         assert 'too risky' in output.getvalue()
-        # A denied call never reaches the gate's pre-execution delete; its row is removed only by the
-        # post-turn clear, so pin that here too — a surviving row would re-ask a call already denied.
+        # A denied call never reaches `wrap_tool_execute`; its row is removed when the deferred
+        # results settle it, so pin that here too — a surviving row would re-ask a call already denied.
         store = resumed.session.pending_deferred_store
         assert store is not None
         assert await store.get(conversation_id) is None
@@ -837,6 +837,7 @@ async def test_fork_delete_clear_commit_and_headless_handle_pending_safely(
         requests=DeferredToolRequests(approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='c1')]),
         messages=[ModelRequest(parts=[UserPromptPart('hi')])],
     )
+    deleter.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
     await deleter.session.commit_messages([ModelRequest(parts=[UserPromptPart('committed')])])
     assert await store.get(deleter.session.summary.id) is None
 
@@ -1567,6 +1568,74 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     around = _GateAroundGroup[object](gate=gate, wrapped=_Group())
     assert await around.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args={}, handler=handler) == 'ok'
     assert order == ['delete', 'group-before', 'handler', 'group-after']
+
+
+@pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
+async def test_first_run_settled_call_checkpoint_gone_before_crash(tmp_path: Path, approved: bool) -> None:
+    """A first-run approval settled inline deletes its checkpoint before execution.
+
+    The run checkpoints at `DeferredToolRequestsEvent`, the user answers inline, and only then
+    does the run carry on. Once answered, the row must be gone even if the process dies before
+    the turn completes, so resume neither re-asks the call nor replaces the newer snapshot.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    db_dir = tmp_path / 'before'
+    crash_dir = tmp_path / 'after'
+    crash_dir.mkdir()
+    ran: list[str] = []
+    tool_done = anyio.Event()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            tool_done.set()
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+        return ModelResponse(parts=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1')])
+
+    def run_command(command: str) -> str:
+        ran.append(command)
+        return f'ran {command}'
+
+    first = Agent(
+        streamed(respond),
+        deps_type=type(None),
+        tools=[Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})],
+    )
+
+    async def decide(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=approved, reason=None if approved else 'too risky')
+
+    shell, _ = _shell(workspace, db_dir, first, plugins=(approval_handler(decide),))
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('clean up')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await tool_done.wait()
+        _snapshot_database(db_dir / 'sessions.db', crash_dir / 'sessions.db')
+        shell.interrupts.cancel(exit_on_repeat=False)
+        shell.send_input('/exit')
+    await shell.close('exit')
+    assert ran == ([COMMAND] if approved else [])
+
+    asked_after: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked_after.append(held)
+        return PermissionDecision(approved=True)
+
+    resumed, output = _shell(workspace, crash_dir, _removing_agent(ran), plugins=(approval_handler(approve),))
+    ran.clear()
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+
+    assert asked_after == []
+    assert ran == []
+    assert 'Pending approval will be re-asked.' not in output.getvalue()
+    assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
 async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(tmp_path: Path) -> None:
