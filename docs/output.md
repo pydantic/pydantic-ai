@@ -638,6 +638,7 @@ Values aren't converted: the output holds exactly the JSON the model sent, so `"
 - [Streamed](#streaming-structured-output) partial outputs aren't checked, since a partial object rarely meets the schema yet; the final output is.
 - References inside the schema are resolved, but a remote `$ref` is never fetched.
 - `pattern` and `patternProperties` are checked with a linear-time regex engine, so crafted output can't stall a run. Up to v2.78.0, validating against a schema with a top-level `$schema` and a `$ref` to its own root (`'$ref': '#'`) checked the patterns it reached through that reference with Python's backtracking `re` instead. A pattern that uses lookarounds or backreferences, which that engine doesn't support, raises a `UserError` when the `StructuredDict` is created, as do `unevaluatedProperties` combined with `patternProperties`, and a `$schema` in a subschema.
+- `unevaluatedItems` and `unevaluatedProperties` are checked in time linear in the size of the array or object. Up to v2.80.0, they took time quadratic in its size, so an array of 40,000 items took seconds to check.
 
 Along with the JSON schema, you can optionally pass `name` and `description` arguments to provide additional context to the model:
 
