@@ -509,6 +509,8 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     assert not Path(mine.locate('c')).exists()
     await here.dispatch(ConversationDeleted(conversation_id='c'))
     assert await mine.append('c', work_log_record('4')) == 1
+    # A host without a settings database has no file to delete.
+    await make_plugin(strategy='reset').dispatch(ConversationDeleted(conversation_id='c'))
 
 
 def reads_then_recalls(reads: list[str], *, tools: list[list[str]] | None = None) -> FunctionModel:
@@ -710,6 +712,19 @@ async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_pat
 
     await restarted.dispatch(ConversationDeleted(conversation_id=session.conversation_id))
     assert [str(path) for path in work_logs.iterdir()] == [logs.locate('background')]
+
+
+async def test_a_finished_task_leaves_its_work_log_where_it_started(tmp_path: Path) -> None:
+    transcript = Transcript(conversation_id='started')
+    loaded = make_plugin(transcript, tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    task = listed_task()
+    await loaded.dispatch(TaskProgress(task=task))
+    log = logs.locate(task.id)
+    assert log is not None and Path(log).parent.name == hashlib.sha256(b'started').hexdigest()
+    transcript.conversation_id = 'shown'
+    await loaded.dispatch(TaskProgress(task=replace(task, status='finished', outcome='ok')))
+    assert logs.locate(task.id) == log
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
@@ -1777,8 +1792,7 @@ def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
 
     transcript = Transcript()
     transcript.step_store = StepsOnly()  # pyright: ignore[reportAttributeAccessIssue]
-    capabilities = make_plugin(transcript, search_history=True).capabilities
-    assert not any(isinstance(capability, ConversationSearch) for capability in capabilities)
+    assert len(make_plugin(transcript, search_history=True).capabilities) == 5
 
 
 @pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')
