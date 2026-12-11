@@ -54,6 +54,7 @@ from pydantic_ai import (
     ToolReturn,
     UserPromptPart,
 )
+from pydantic_ai._framing import CapabilityFrames
 from pydantic_ai._instrumentation import (
     ContentPolicy,
     MessageJsonCache,
@@ -321,6 +322,18 @@ def test_the_operator_tags_are_withheld_from_the_inferred_request_parameters_wit
     assert isinstance(with_content, str) and isinstance(without_content, str)
     assert 'status_report' in with_content
     assert 'status_report' not in without_content
+
+
+@pytest.mark.usefixtures('native_tool_type_without_schema')
+def test_the_capability_frames_are_withheld_from_the_inferred_request_parameters_without_content() -> None:
+    """The inferred shape ignores `Field(exclude=True)`, so the redaction drops the capability frames too."""
+    frames = CapabilityFrames(owners={'plan_reminder': frozenset({'planning-sentinel'})}, tool_owners={})
+    parameters = ModelRequestParameters(native_tools=[CodeExecutionTool()], _capability_frames=frames)
+    with_content = model_request_parameters_attributes(parameters)['model_request_parameters']
+    without_content = model_request_parameters_attributes(parameters, include_content=False)['model_request_parameters']
+    assert isinstance(with_content, str) and isinstance(without_content, str)
+    assert 'planning-sentinel' in with_content
+    assert 'planning-sentinel' not in without_content
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:
