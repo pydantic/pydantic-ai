@@ -572,6 +572,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     ) -> ModelResponse:
         return await self.wrapped.wrap_model_request(ctx, request_context=request_context, handler=handler)
 
+    async def _compact_history_pass(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest, last: bool
+    ) -> CompactionResult | None:
+        if type(self).compact_history is not WrapperCapability.compact_history:
+            return await super()._compact_history_pass(ctx, request, last)
+        return await self.wrapped._compact_history_pass(ctx, request, last)
+
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         return await self.wrapped.compact_history(ctx, request)
 

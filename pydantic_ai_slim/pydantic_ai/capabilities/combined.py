@@ -4,6 +4,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequenc
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from itertools import product
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from pydantic import ValidationError
@@ -923,9 +924,17 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         # In dispatch order: the first capability that compacts wins, and the ones after it are its fallbacks.
+        for last in (False, True):
+            if (result := await self._compact_history_pass(ctx, request, last)) is not None:
+                return result
+        return None
+
+    async def _compact_history_pass(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest, last: bool
+    ) -> CompactionResult | None:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None and (
-                result := await capability.compact_history(cap_ctx, request)
+                result := await capability._compact_history_pass(cap_ctx, request, last)
             ) is not None:
                 return result
         return None
@@ -949,10 +958,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 others.append((capability, cap_ctx))
             elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
                 return result
-        if request.fallback:
-            for capability, cap_ctx in others:
-                if (result := await capability.compact_history(cap_ctx, request)) is not None:
-                    return result
+        for last, (capability, cap_ctx) in product((False, True), others if request.fallback else ()):
+            if (result := await capability._compact_history_pass(cap_ctx, request, last)) is not None:
+                return result
         return None
 
     # --- Tool validate lifecycle hooks ---

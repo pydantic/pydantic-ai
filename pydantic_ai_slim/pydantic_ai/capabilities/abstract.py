@@ -586,6 +586,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._handles_compact_history(ctx) and _serves_compaction_for(self, scope)
 
+    _compacts_last: ClassVar[bool] = False
+
+    async def _compact_history_pass(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest, last: bool
+    ) -> CompactionResult | None:
+        return await self.compact_history(ctx, request) if self._compacts_last == last else None
+
     async def _compact_history_for(
         self, ctx: RunContext[AgentDepsT], request: CompactionRequest
     ) -> CompactionResult | None:

@@ -443,7 +443,7 @@ the model should plan around its budget.
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain next to `Coder`:
+To compact like Pax, bind the chain next to `Coder`. `Coder`'s own `ClearToolResults` answers a threshold that names no capability last, so the chain compacts first wherever you list it:
 
 ```python
 from pydantic_ai import Agent

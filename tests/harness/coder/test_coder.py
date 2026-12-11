@@ -43,7 +43,7 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
 from pydantic_ai_harness import coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
-from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, SummarizingCompaction
+from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, FallbackCompaction, SummarizingCompaction
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -780,3 +780,75 @@ async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
     assert result.output == 'done'
     assert summaries == (['called'] if summarizes else [])
     assert [record.handler for record in result.compactions] == (['summarizing'] if summarizes else [])
+
+
+class _Declines(AbstractCapability[None]):
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        return None
+
+
+async def compactions_past_85_percent(tmp_path: Path, *capabilities: AbstractCapability[None]) -> list[str]:
+    """The handlers of a run of lookups on a 100k window, the later requests reporting 90k tokens."""
+    steps = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal steps
+        steps += 1
+        if steps > 10:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=90_000 if steps > 6 else 1_000)
+        )
+
+    agent = Agent[None](
+        FunctionModel(respond, profile=ModelProfile(context_window=100_000)),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), *capabilities],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found ' * 100
+
+    # An earlier turn long enough that a summary of it is smaller.
+    earlier = [ModelRequest(parts=[UserPromptPart('earlier ' * 2_000)]), ModelResponse(parts=[TextPart('ok')])]
+    result = await agent.run('go', message_history=earlier)
+    assert result.output == 'done'
+    return sorted({record.handler for record in result.compactions})
+
+
+def _summarizer() -> FallbackCompaction[None]:
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    return FallbackCompaction[None](
+        fallback_chain=[SummarizingCompaction[None](FunctionModel(summarize), keep_messages=1)]
+    )
+
+
+@pytest.mark.parametrize('wrapped', [False, True], ids=['plain', 'wrapped'])
+async def test_a_chain_listed_after_coder_compacts_past_its_unscoped_threshold(tmp_path: Path, wrapped: bool) -> None:
+    """Past an unscoped threshold, Coder's `ClearToolResults` is the last resort: the chain listed after `Coder()`
+    compacts first, in the README's order, whether or not `Coder` is wrapped."""
+    coder = Coder[None](repo_context=False, detect_loops=False, wrap_up_at_limits=False)
+    handlers = await compactions_past_85_percent(
+        tmp_path,
+        coder.prefix_tools('x') if wrapped else coder,
+        CompactionThreshold(fraction=0.85),
+        _summarizer(),
+    )
+    assert handlers == ['summarizing']
+
+
+@pytest.mark.parametrize('declines', [False, True], ids=['no-chain', 'declining-chain'])
+async def test_coder_still_clears_past_an_unscoped_threshold_when_nothing_else_compacts(
+    tmp_path: Path, declines: bool
+) -> None:
+    """With no other strategy, or one that declines, Coder's `ClearToolResults` answers the unscoped request."""
+    handlers = await compactions_past_85_percent(
+        tmp_path,
+        Coder[None](repo_context=False),
+        CompactionThreshold(fraction=0.85),
+        *([_Declines()] if declines else []),
+    )
+    assert handlers == ['clear_tool_results']

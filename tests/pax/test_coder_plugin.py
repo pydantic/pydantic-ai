@@ -36,7 +36,12 @@ from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wr
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource, DelegateModel
-from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import (
+    CompactionPlugin,
+    CompactionSettings,
+    build_chain,
+    build_threshold,
+)
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -44,7 +49,8 @@ from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
+from tests.harness.coder.test_coder import compactions_past_85_percent
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -530,3 +536,14 @@ async def test_coder_plugin_threshold_leaves_the_compaction_plugins_summary_to_i
 
     assert result.output == 'done'
     assert summarized_after == [2]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_coder_before_compaction_still_compacts_with_the_compaction_chain(tmp_path: Path) -> None:
+    """In Pax's default plugin order, `coder` before `compaction`, past the unscoped threshold the chain compacts
+    and `Coder`'s `ClearToolResults` is only the last resort."""
+    settings = CompactionSettings(strategy='truncation', protected_tokens=0)
+    handlers = await compactions_past_85_percent(
+        tmp_path, Coder[None](repo_context=False), build_threshold(settings), build_chain(settings)
+    )
+    assert handlers and 'clear_tool_results' not in handlers

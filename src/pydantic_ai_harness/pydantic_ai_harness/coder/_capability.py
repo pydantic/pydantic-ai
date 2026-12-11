@@ -137,6 +137,10 @@ and discards its work.
 """
 
 
+class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
+    _compacts_last = True
+
+
 @dataclass
 class _CoderGuidance(AbstractCapability[AgentDepsT]):
     """Literal coding guidance, with the delegate text chosen when this run is a delegate.
@@ -389,7 +393,7 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
-        clear_tool_results = ClearToolResults[AgentDepsT]()
+        clear_tool_results = _CoderClearToolResults[AgentDepsT]()
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
             # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
