@@ -59,7 +59,13 @@ if TYPE_CHECKING:
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
-    from .file_system import FILE_SYSTEM_TOOL_NAMES, READ_ONLY_TOOL_NAMES, RIPGREP_TOOL_NAMES, FileSystem
+    from .file_system import (
+        FILE_MANAGEMENT_TOOL_NAMES,
+        FILE_SYSTEM_TOOL_NAMES,
+        READ_ONLY_TOOL_NAMES,
+        RIPGREP_TOOL_NAMES,
+        FileSystem,
+    )
     from .firecrawl import FirecrawlSearch
     from .github import GitHub
     from .goal import Goal, GoalVerifier
@@ -213,6 +219,7 @@ __all__ = [
     'ExaAgent',
     'ExaSearch',
     'FallbackCompaction',
+    'FILE_MANAGEMENT_TOOL_NAMES',
     'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
     'FirecrawlSearch',
@@ -389,6 +396,7 @@ _LAZY_EXPORTS = {
     'ExaAgent': 'exa',
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
+    'FILE_MANAGEMENT_TOOL_NAMES': 'file_system',
     'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
     'FirecrawlSearch': 'firecrawl',

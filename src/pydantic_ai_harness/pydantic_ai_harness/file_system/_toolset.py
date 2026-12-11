@@ -2876,7 +2876,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """
         paths = scope.paths
         parent = await scope.workspace.realpath(paths.dirname(resolved))
-        if paths.join(parent, paths.basename(resolved)) != await scope.workspace.realpath(resolved):
+        # Compared case-folded where the platform folds case: Windows resolves the name to its case on disk, which
+        # a model may not have used.
+        unlinked = paths.normcase(paths.join(parent, paths.basename(resolved)))
+        if unlinked != paths.normcase(await scope.workspace.realpath(resolved)):
             raise ModelRetry(f'Path {path!r} is a symlink; {tool} only works on regular files.')
 
     async def file_info(self, path: str, *, workspace: WorkspaceBackend) -> str:

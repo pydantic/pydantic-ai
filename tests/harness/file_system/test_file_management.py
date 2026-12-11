@@ -1,4 +1,8 @@
-"""The opt-in `delete_file`, `move_file` and `copy_file` tools, and `create_parents`."""
+"""The opt-in `delete_file`, `move_file` and `copy_file` tools, and `create_parents`.
+
+The tests that call `FileSystemToolset` methods with `workspace=` directly cover that public API outside a run,
+which no recorded model request reaches; the rest drive the tools as a run calls them.
+"""
 
 from __future__ import annotations
 
