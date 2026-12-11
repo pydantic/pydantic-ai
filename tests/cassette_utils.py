@@ -629,3 +629,8 @@ class CassetteContext:
                 f'but expected after index {last_index} (ordering violation)'
             )
             last_index = current_index
+
+
+def sse_event(event: str, data: dict[str, Any]) -> str:
+    """One server-sent event, as a mock transport streams it."""
+    return f'event: {event}\ndata: {json.dumps(data)}\n\n'

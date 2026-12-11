@@ -416,7 +416,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes title and $schema fields
     """
 
-    removed_keywords: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
+    _lost_keywords: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
     """The schema keywords whose information `transform_schema()` removed in the last `strict=True` walk, sorted."""
 
     def walk(self) -> JsonSchema:
@@ -434,7 +434,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
-            self.removed_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
+            self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
             return transformed_schema
         else:
             return schema
@@ -528,7 +528,7 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
                 finally:
                     _COUNTING_STRICT_SCHEMAS.reset(token)
                 transformed = final.walk()
-                self.removed_keywords = final.removed_keywords
+                self._lost_keywords = final._lost_keywords
                 return transformed
 
         return super().walk()

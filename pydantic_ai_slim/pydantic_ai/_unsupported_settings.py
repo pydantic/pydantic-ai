@@ -74,7 +74,8 @@ def raise_warnings() -> Generator[None]:
 
 
 PREPARE_WARNINGS_SUPPRESSED: ContextVar[bool] = ContextVar('prepare_warnings_suppressed', default=False)
-"""Whether a model doesn't emit the warnings about the request it prepares, set by `suppress_warnings()` without arguments.
+"""Whether a model doesn't emit the warnings about the request it prepares, set by `suppress_warnings()` without
+arguments.
 
 These are `DeprecatedModelWarning` and the strict-schema warning of `AnthropicModel`.
 """
@@ -86,7 +87,8 @@ def suppress_warnings(settings: Iterable[ModelSettingName] | None = None) -> Gen
 
     Without `settings`, don't emit any warning `prepare_request` emits: about each of the `GUARANTEE_SETTINGS` a model
     may ignore, about `thinking` and `thinking_summary`, which a provider-specific setting from the model's `settings`
-    may take precedence over, and about a model its provider deprecated.
+    may take precedence over, about a model its provider deprecated, and about the constraints Anthropic's strict-schema
+    transformation removes from a tool.
 
     For framework code that prepares a request without sending it (to resolve the output mode, count its tokens, or
     describe it on a span, possibly in a Temporal workflow), so a request warns once, when the model that sends it

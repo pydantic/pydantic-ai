@@ -16,10 +16,11 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.tools import ToolDefinition
 
+from ...cassette_utils import sse_event
 from ...conftest import try_import
 
 with try_import() as imports_successful:
-    from anthropic import AsyncAnthropic, transform_schema
+    from anthropic import AsyncAnthropic, AsyncAnthropicBedrock, AsyncAnthropicVertex, transform_schema
 
     from pydantic_ai.models import anthropic as anthropic_models
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -82,27 +83,25 @@ _MESSAGE: dict[str, JsonValue] = {
 }
 
 
-def _sse(event: str, data: dict[str, JsonValue]) -> str:
-    return f'event: {event}\ndata: {json.dumps(data)}\n\n'
-
-
 _STREAM = ''.join(
     [
-        _sse('message_start', {'type': 'message_start', 'message': {**_MESSAGE, 'content': [], 'stop_reason': None}}),
-        _sse(
+        sse_event(
+            'message_start', {'type': 'message_start', 'message': {**_MESSAGE, 'content': [], 'stop_reason': None}}
+        ),
+        sse_event(
             'content_block_start',
             {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
         ),
-        _sse(
+        sse_event(
             'content_block_delta',
             {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'done'}},
         ),
-        _sse('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
-        _sse(
+        sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+        sse_event(
             'message_delta',
             {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 1}},
         ),
-        _sse('message_stop', {'type': 'message_stop'}),
+        sse_event('message_stop', {'type': 'message_stop'}),
     ]
 ).encode()
 
@@ -186,6 +185,32 @@ async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constrain
     assert isinstance(order_id, dict)
     assert 'pattern' not in order_id
     assert '^ORD-[0-9]{6}$' in str(order_id['description'])
+
+
+@pytest.mark.parametrize('client_name', ['bedrock', 'vertex'])
+async def test_warning_names_a_lossy_tool_on_a_cloud_client(allow_model_requests: None, client_name: str):
+    """The warning fires for the clients whose profile has the plain Anthropic transformer, not the Claude API one.
+
+    A mock transport rather than a recording: the claim is the warning, and the response is a stub.
+    """
+    async with _http_client([]) as http_client:
+        client = {
+            'bedrock': lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1', http_client=http_client),
+            'vertex': lambda: AsyncAnthropicVertex(
+                project_id='p', region='us-east5', access_token='x', http_client=http_client
+            ),
+        }[client_name]()
+        model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client))
+        agent = Agent(
+            model,
+            toolsets=[ExternalToolset([_lookup('lookup_order', True)])],
+            output_type=[str, DeferredToolRequests],
+            model_settings={'max_tokens': 256},
+        )
+        with pytest.warns(UserWarning, match="Tool 'lookup_order': .*`pattern`"):
+            result = await agent.run('Reply briefly.')
+
+    assert result.output == 'done'
 
 
 class _Invoice(BaseModel):
@@ -354,12 +379,23 @@ def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warnin
             "Tool 'lookup': .*`oneOf`",
             id='one-of-beside-any-of',
         ),
+        pytest.param(
+            {'type': 'array', 'items': {'type': 'string'}, 'minItems': 2},
+            "Tool 'lookup': .*`minItems`",
+            id='min-items-above-one',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'x': {'type': 'string', 'format': 'x-custom'}}},
+            "Tool 'lookup': .*`format`",
+            id='unsupported-format',
+        ),
     ],
 )
-def test_lost_keyword_outside_an_sdk_rewrite_warns(schema: JsonSchema, expected_warning: str):
-    """The SDK replaces only an object's `additionalProperties` and rewrites `oneOf` only without an `anyOf`.
+def test_lost_keyword_is_reported(schema: JsonSchema, expected_warning: str):
+    """A keyword the SDK moves into the description or drops is reported.
 
-    Elsewhere the keyword is moved into the description or dropped, so its loss is reported.
+    The SDK replaces only an object's `additionalProperties` and rewrites `oneOf` only without an `anyOf`, so their
+    loss elsewhere is reported, as is that of `minItems` above 1 and of an unsupported string `format`.
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
@@ -383,7 +419,7 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
         tools = [_lookup(name, True) for name in names]
         model.customize_request_parameters(ModelRequestParameters(function_tools=tools))
 
-    with warnings.catch_warnings(record=True) as record:
+    with pytest.warns(UserWarning) as record:
         warnings.simplefilter('default')
         prepare(*(f'lookup_{index}' for index in range(20)))
         prepare('lookup_0', 'lookup_1')
@@ -433,11 +469,11 @@ def test_transformer_records_the_keywords_it_removed():
     """
     strict = AnthropicJsonSchemaTransformer(_ORDER_SCHEMA, strict=True)
     strict.walk()
-    assert strict.removed_keywords == ('pattern',)
+    assert strict._lost_keywords == ('pattern',)  # pyright: ignore[reportPrivateUsage]
 
     not_strict = AnthropicJsonSchemaTransformer(_ORDER_SCHEMA, strict=None)
     not_strict.walk()
-    assert not_strict.removed_keywords == ()
+    assert not_strict._lost_keywords == ()  # pyright: ignore[reportPrivateUsage]
 
 
 def test_moved_definitions_keep_their_removed_keywords():
@@ -459,7 +495,7 @@ def test_moved_definitions_keep_their_removed_keywords():
     }
     transformer = _ClaudeAPIJsonSchemaTransformer(schema, strict=True)
     assert '$defs' in transformer.walk()
-    assert transformer.removed_keywords == ('pattern',)
+    assert transformer._lost_keywords == ('pattern',)  # pyright: ignore[reportPrivateUsage]
 
 
 def test_warning_escapes_control_characters_in_keywords():
