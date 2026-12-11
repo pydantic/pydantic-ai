@@ -2,7 +2,7 @@
 
 `scan_role_sites` parses the library's source and finds each place that creates model-visible text in the system or
 developer voice. `ROLE_SITES` lists them with the reason each is safe. A new site fails
-`test_every_role_site_is_listed` until it is listed with a reason, which a reviewer checks. See "Voice and
+`test_role_sites_are_classified` until it is listed with a reason, which a reviewer checks. See "Voice and
 authority" in `agent_docs/capability-conformance.md`.
 
 These are unit tests: the scan reads the library's source, so no provider request and no VCR cassette is involved.
@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import pytest
 
+from .manifests import Exempt, assert_classified
 from .role_sites import (
     ROLE_LITERAL,
     SYSTEM_CHANNEL,
     SYSTEM_FRAME,
     SYSTEM_PART,
     Site,
-    scan_role_site_lines,
     scan_role_sites,
     scan_source,
     scan_source_lines,
@@ -327,7 +327,13 @@ ROLE_SITES: dict[Site, str] = {
 }
 """Every site the scan finds, with the reason it is safe, which a reviewer can check against the code.
 
-A function with several sites of one kind lists them as `function`, `function#2`, `function#3`, in source order.
+A function with several sites of one kind lists them as `function`, `function#2`, `function#3`, in source order, so when
+one gains a `#N` entry the ordinals shifted: recheck every reason listed for that function against the code.
+
+A new site fails `test_role_sites_are_classified` until it is listed. Before listing it, confirm that only the operator's
+own text, or text the framework wrote, can reach it: anything lower must arrive as framed data or on the tool channel,
+never in this voice. A function that builds the message from a `SystemPromptPart` a capability rendered earlier belongs
+in the list with that reason.
 
 A reason says which text reaches the site and why only the operator's does, or what else makes it harmless. Start
 it with `KNOWN: <issue>` for a site where text below `'operator'` is known to reach the system voice, and with
@@ -335,33 +341,13 @@ it with `KNOWN: <issue>` for a site where text below `'operator'` is known to re
 """
 
 
-def test_every_role_site_is_listed():
-    lines = scan_role_site_lines()
-    unlisted = sorted(lines.keys() - ROLE_SITES.keys())
-    assert not unlisted, (
-        'These places build a system or developer message and are not in `ROLE_SITES` (tests/test_role_sites.py). '
-        "First confirm that only the operator's own text, or text the framework wrote, can reach each one; "
-        'anything lower must arrive as framed data or on the tool channel, never in this voice. Then add the site '
-        'with a one-line reason a reviewer can check. A function that builds the message from a `SystemPromptPart` '
-        'a capability rendered earlier belongs in the list with that reason. Repeat sites in one function are '
-        'numbered `#2`, `#3` in source order, so when one gains a `#N` entry, the ordinals shifted: recheck every '
-        'reason listed for that function against the code at the lines below.\n'
-        + '\n'.join(
-            f'  {path}:{lines[(path, function, kind)]} :: {function} [{kind}]' for path, function, kind in unlisted
-        )
+def test_role_sites_are_classified():
+    assert_classified(
+        scan_role_sites(),
+        {site: Exempt(reason) for site, reason in ROLE_SITES.items()},
+        complete_walk=True,
+        table_name='ROLE_SITES',
     )
-
-
-def test_no_role_site_is_stale():
-    stale = sorted(ROLE_SITES.keys() - scan_role_sites())
-    assert not stale, (
-        'These `ROLE_SITES` entries no longer match any site (moved, renamed or removed). Update or delete them.\n'
-        + '\n'.join(f'  {path} :: {function} [{kind}]' for path, function, kind in stale)
-    )
-
-
-def test_every_role_site_has_a_reason():
-    assert [site for site, reason in ROLE_SITES.items() if len(reason.strip()) < 20] == []
 
 
 @pytest.mark.parametrize(
