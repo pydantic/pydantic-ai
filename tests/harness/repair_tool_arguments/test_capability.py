@@ -609,8 +609,9 @@ class TestRepairToolArguments:
                 return ModelResponse(parts=[ToolCallPart('take', arguments)])
             return ModelResponse(parts=[TextPart('done')])
 
+        # The tool is only here for its schema: the too-deep arguments never reach the function.
         def take(**kwargs: object) -> str:
-            return 'ok'
+            return 'ok'  # pragma: no cover
 
         agent = Agent(
             model_for(respond),
@@ -732,7 +733,8 @@ class TestRepairToolArguments:
         scanned: list[str] = []
 
         class CountingProperties(dict[str, object]):
-            def items(self) -> ItemsView[str, object]:
+            # The decoder must not scan the properties, so this is never reached; reaching it fails the assertion below.
+            def items(self) -> ItemsView[str, object]:  # pragma: no cover
                 scanned.extend(self)
                 return super().items()
 
