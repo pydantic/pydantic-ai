@@ -462,7 +462,7 @@ When a workflow changes business data, such as issuing a refund or updating a re
 
 As long as no agent is given a tool that writes, no model call can change data, so a misread input produces a wrong plan that your code can reject, log, or show to a person, rather than a half-finished set of writes made from inside an agent loop. It also replaces chains of narrow agents that each write part of the result with one typed plan that is applied in a single place.
 
-```python {title="extract_decide_write.py" test="skip"}
+```python {title="extract_decide_write.py"}
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal
@@ -556,6 +556,16 @@ async def handle_email(store: Store, message_id: str, email: str) -> RefundPlan 
     if plan is not None:
         await apply(store, plan, idempotency_key=f'refund:{message_id}')  # (6)!
     return plan
+
+
+async def main():
+    store = Store(orders={'A-1001': Order('A-1001', total=Decimal('80.00'))})
+    email = 'Order A-1001 arrived with a cracked screen.'
+    plan = await handle_email(store, message_id='msg-1', email=email)
+    print(plan)
+    #> order_id='A-1001' amount=Decimal('80.00') order_version=1
+    print(store.orders['A-1001'].refunded)
+    #> 80.00
 ```
 
 1. Stands in for your database: the orders, the idempotency keys of the plans already applied, and a lock that serializes writes.
@@ -575,7 +585,7 @@ When a parent agent delegates several steps of one task and the results of earli
 - Each delegate agent has a typed `output_type`, and the tool that calls it stores the output on the case file.
 - The tool returns a short summary to the parent model: enough to decide the next step, while the full typed result stays available to later tools and to your code after the run.
 
-```python {title="shared_typed_state.py" test="skip"}
+```python {title="shared_typed_state.py"}
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -676,6 +686,24 @@ async def handle_dispute(case: CaseFile) -> str:
     if case.disputed and case.eligibility and case.eligibility.eligible:  # (7)!
         ...  # open the chargeback for case.disputed.charge_ids
     return result.output
+
+
+async def main():
+    case = CaseFile(
+        complaint='Acme Coffee charged me twice for the same order.',
+        charges=[
+            Charge(charge_id='ch_1', amount=Decimal('4.50'), merchant='Acme Coffee'),
+            Charge(charge_id='ch_2', amount=Decimal('4.50'), merchant='Acme Coffee'),
+            Charge(charge_id='ch_3', amount=Decimal('12.00'), merchant='Corner Books'),
+        ],
+    )
+    reply = await handle_dispute(case)
+    print(case.disputed)
+    #> charge_ids=['ch_2']
+    print(case.eligibility)
+    #> eligible=True reason='A duplicate of ch_1.'
+    print(reply)
+    #> We have opened a dispute for the duplicate Acme Coffee charge.
 ```
 
 1. The case file is the run's shared state. Your code creates it, the parent's tools fill it in, and your code reads it after the run.
