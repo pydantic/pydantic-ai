@@ -47,11 +47,13 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness._warn import warn_default_changed
+from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
-    SUMMARY_PREFIX,
     HistorySource,
     SearchableHistorySource,
-    message_hash,
+    delta_keys,
+    inherited_count,
+    part_hashes,
 )
 
 _DESCRIPTION_INTRO = """\
@@ -303,25 +305,6 @@ class _RunSection:
     def display_line(self, index: int, terms: frozenset[str]) -> str:
         """The numbered excerpt line for `messages[index]`."""
         return _display_line(self.messages[index], self.first_index + index, terms)
-
-
-def _adds_instruction_change(message: ModelMessage, earlier: ModelMessage) -> bool:
-    """Whether `message` carries an instruction change that `earlier`, its hash-equal copy, lacks."""
-    return isinstance(message, ModelRequest) and any(
-        isinstance(part, InstructionDeltaPart) and part not in earlier.parts for part in message.parts
-    )
-
-
-def _inherited_prefix(messages: list[ModelMessage], hashes: list[str], seen: dict[str, ModelMessage]) -> int:
-    """How many leading `messages` are in `seen` without an instruction change the copy there lacks."""
-    inherited = 0
-    while (
-        inherited < len(hashes)
-        and hashes[inherited] in seen
-        and not _adds_instruction_change(messages[inherited], seen[hashes[inherited]])
-    ):
-        inherited += 1
-    return inherited
 
 
 def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[_RunSection], int]:
@@ -603,21 +586,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
         loaded: list[tuple[str, list[ModelMessage], int]] = []
-        # A run started with `message_history` persists that history again as the head of its
-        # own record, so without this each inherited message would be indexed once per later
-        # run, crowding `max_matches` with copies. Runs arrive in `started_at` order, so only
-        # the leading messages an earlier run already holds are left out; everything from the
-        # first new message on stays, repeats included. The hash ignores instruction changes, so
-        # an inherited request that core gave a new one in this run counts as new, and is indexed
-        # whole: its other parts repeat once. `seen` keeps each hash's latest copy, so a run that
-        # branches from before a change, followed by one continuing past it, re-indexes from the
-        # changed request onward once more.
-        seen: dict[str, ModelMessage] = {}
+        # Without this, each inherited message would be indexed once per later run, crowding `max_matches` with
+        # copies. An inherited request that core gave a new instruction change in this run counts as new, and is
+        # indexed whole: its other parts repeat once.
+        seen: set[str] = set()
         for run in runs:
             messages = await source.run_history(run_id=run.run_id)
-            hashes = [message_hash(message) for message in messages]
-            inherited = _inherited_prefix(messages, hashes, seen)
-            seen.update(zip(hashes, messages))
+            inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
             messages = messages[inherited:]
             if not messages:
                 continue

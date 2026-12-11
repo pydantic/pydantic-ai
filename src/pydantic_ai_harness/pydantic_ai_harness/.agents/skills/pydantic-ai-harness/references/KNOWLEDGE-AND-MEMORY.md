@@ -32,7 +32,7 @@ history (after the latest compaction boundary). History stays append-only: earli
 a later one for the same memory supersedes them, and a
 change made during a run (including `write_memory`) reaches the model with the next user prompt,
 not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
-it mid tool loop). It is only added before the model's first response in a run, so a deferred `Memory`
+it mid tool loop; harness strategies keep it as pinned content, provider-native compaction drops it). It is only added before the model's first response in a run, so a deferred `Memory`
 loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
 `pydantic_ai_harness.memory`, `<memory>` frame, `scope_hash` and `memory_id` fields); find them by type. List
 compaction before `Memory`.
@@ -218,6 +218,7 @@ on the same store instance via `SnapshotHistorySource`.
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 
 from pydantic_ai_harness import (
     ConversationSearch,
@@ -233,7 +234,8 @@ agent = Agent(
     capabilities=[
         StepPersistence(store=store),
         ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        SlidingWindowCompaction(max_messages=80, keep_messages=40),
+        CompactionThreshold(fraction=0.8),
+        SlidingWindowCompaction(keep_messages=40),
     ],
 )
 ```

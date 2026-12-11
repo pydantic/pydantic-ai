@@ -40,7 +40,7 @@ def editor_command(*, default: str = '') -> list[str]:
     return shlex.split(os.environ.get('VISUAL') or os.environ.get('EDITOR') or default)
 
 
-def launch_editor(command: Sequence[str]) -> int:  # pragma: no cover -- needs a real terminal.
+def launch_editor(command: Sequence[str]) -> int:
     """Clear the screen and run `command` in the terminal, returning its exit code; `OSError` when it cannot start."""
     print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
     return subprocess.call(list(command))

@@ -71,6 +71,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     ```python
     from pydantic_ai import Agent
+    from pydantic_ai.capabilities import CompactionThreshold
     from pydantic_ai_harness.compaction import SlidingWindowCompaction
     from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
     from pydantic_ai_harness.step_persistence import SqliteStepStore, StepPersistence
@@ -81,7 +82,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         capabilities=[
             StepPersistence(store=store),
             ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-            SlidingWindowCompaction(max_messages=40),
+            CompactionThreshold(fraction=0.8),
+            SlidingWindowCompaction(keep_messages=40),
         ],
     )
 

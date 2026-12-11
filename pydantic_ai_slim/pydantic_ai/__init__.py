@@ -1,7 +1,7 @@
 from importlib.metadata import version as _metadata_version
 
 from ._cancel import CancellationToken
-from ._json_schema import UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings
 from .agent import (
     Agent,
     AgentModelSettings,
@@ -127,6 +127,8 @@ from .messages import (
     ContentCitationAnchor,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentCitationSource,
@@ -241,6 +243,7 @@ from .output import (
     NativeOutput,
     PendingModelResponse,
     PromptedOutput,
+    Rubric,
     StructuredDict,
     TextOutput,
     ToolOutput,
@@ -435,6 +438,8 @@ __all__: tuple[str, ...] = (
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',
+    'DeferredToolCallsWaitEndEvent',
+    'DeferredToolCallsWaitStartEvent',
     'DeferredToolResultsEvent',
     'FinalResultEvent',
     'FinishReason',
@@ -519,6 +524,7 @@ __all__: tuple[str, ...] = (
     'ToolApproved',
     'ToolDenied',
     'UseEnumMemberDocstrings',
+    'UseAsRubric',
     # toolsets
     'AbstractToolset',
     'AgentToolset',
@@ -564,6 +570,7 @@ __all__: tuple[str, ...] = (
     'StructuredDict',
     'Choice',
     'Choices',
+    'Rubric',
     'BoolCriteria',
     # template
     'TemplateStr',

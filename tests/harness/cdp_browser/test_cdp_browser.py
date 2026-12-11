@@ -122,6 +122,24 @@ async def launched(capability: CDPBrowser[object]) -> AsyncGenerator[None]:
         yield
 
 
+class WaitedCondition(anyio.Condition):
+    """A profile lock that tells when a run blocks on it: a launching run on its peers, or a run on a closing launch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited = anyio.Event()
+
+    async def wait(self) -> None:
+        self.waited.set()  # the waiter of this event resumes only once the wait below blocks
+        await super().wait()
+
+
+def watched_profile_lock(monkeypatch: pytest.MonkeyPatch, profile: Path) -> WaitedCondition:
+    lock = WaitedCondition()
+    monkeypatch.setitem(client_module.PROFILE_LOCKS, profile.resolve(), lock)
+    return lock
+
+
 class TestCDPBrowser:
     async def test_each_run_gets_its_own_browser(self, chrome: FakeChrome):
         agent = Agent(
@@ -275,7 +293,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_instructions_name_a_non_default_reach(self, chrome: FakeChrome):
@@ -291,7 +310,9 @@ class TestCDPBrowser:
         assert seen[0] is not None
         assert seen[0].splitlines()[-1] == snapshot(
             'Hosts the browser may reach: example.com (and their subdomains) (allowlist bounds subresource) '
-            '(private/internal addresses blocked). A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            '(private/internal addresses blocked). '
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_every_target_is_guarded(self, chrome: FakeChrome):
@@ -417,7 +438,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com, other.org (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_malformed_messages_are_ignored(self, chrome: FakeChrome):
@@ -1682,10 +1704,14 @@ class TestCDPBrowserProfile:
         assert 'Runtime.evaluate' not in commands(chrome, 'session-TAB-1')
         assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-2')
 
-    async def test_a_cancelled_launching_run_closes_chrome_without_waiting(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_cancelled_launching_run_closes_chrome_without_waiting(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """Its peer then leaves the launch it counted in, so a Chrome launched since closes without waiting for it."""
         profile = tmp_path / 'shared'
-        peer_attached, release = anyio.Event(), anyio.Event()
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        cancelled = anyio.Event()
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1695,29 +1721,32 @@ class TestCDPBrowserProfile:
         async def launch(scope: anyio.CancelScope) -> None:
             with scope:
                 async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    started.set()
                     await peer_attached.wait()
+            cancelled.set()
 
         scope = anyio.CancelScope()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch, scope)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
                 assert 'Browser.close' not in commands(chrome, None)
                 scope.cancel()
-                await anyio.wait_all_tasks_blocked()
+                await cancelled.wait()
                 assert 'Browser.close' in commands(chrome, None)
                 async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
                     release.set()
         assert len(chrome.launches) == 2
 
     async def test_a_run_starting_while_its_launch_closes_launches_its_own_chrome(
-        self, chrome: FakeChrome, tmp_path: Path
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """A closing launch takes no new peers, so the launching run waits only for the ones it had."""
         profile = tmp_path / 'shared'
-        peer_attached, release = anyio.Event(), anyio.Event()
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1726,24 +1755,30 @@ class TestCDPBrowserProfile:
 
         async def launch() -> None:
             async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
                 await peer_attached.wait()
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
+                lock.waited = anyio.Event()  # the launching run is blocked already, so the late run sets the next one
                 tg.start_soon(Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'c')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
                 assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
                 release.set()
         assert len(chrome.launches) == 2
 
-    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """Its peers cannot use a Chrome that has exited, so its close returns without them."""
         profile = tmp_path / 'shared'
-        peer_attached, release, closed = anyio.Event(), anyio.Event(), anyio.Event()
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        closed = anyio.Event()
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1752,15 +1787,16 @@ class TestCDPBrowserProfile:
 
         async def launch() -> None:
             async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
                 await peer_attached.wait()
             closed.set()
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
                 assert not closed.is_set()
                 await chrome.connections[0].close()
                 try:

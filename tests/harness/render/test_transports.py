@@ -842,3 +842,40 @@ def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> Non
     assert_restored(
         compact_transport.load(compact_transport.dump(compact), runtime=None).request_context.model_request_parameters
     )
+
+
+async def test_only_dynamic_tool_call_payloads_carry_the_discovered_fingerprint() -> None:
+    """A function tool call's payload has no `discovered_fingerprint` key, so it's what it was before the key existed.
+
+    A dynamic tool call's payload recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    from pydantic_ai.durable_exec import DynamicToolsetCallToolParams, ToolsetCallToolParams
+    from pydantic_ai.toolsets import DynamicToolset
+
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    agent = Agent(TestModel(), name='fingerprint-transport', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transports = runtime.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[None]([double], id='tools')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+    tool = (await toolset.get_tools(ctx))['double']
+
+    function_payload = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert 'discovered_fingerprint' not in function_payload
+
+    dynamic_transport = transports.dynamic_call(DynamicToolset[None](lambda ctx: toolset, id='dynamic'))
+    dynamic_payload = dynamic_transport.dump(
+        DynamicToolsetCallToolParams(
+            'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+        )
+    )
+    assert dynamic_transport.load(dynamic_payload, runtime=None).discovered_fingerprint == 'fingerprint'
+
+    del dynamic_payload['discovered_fingerprint']
+    assert dynamic_transport.load(dynamic_payload, runtime=None).discovered_fingerprint is None

@@ -17,6 +17,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.commands import config_command
@@ -158,7 +159,7 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
     shell, probe = agent_shell(launch, store, LocalWorkspace(pinned))
     try:
         assert shell.session.trust is None
-        # What Pax derives from the launch directory, such as a `/sandbox` copy of it, keeps your decision there.
+        # What Pax derives from the launch directory, such as a `/workspace` copy of it, keeps your decision there.
         with shell.session.shell_line_scope():
             assert run_folder_authority() == 'none'
         await _decide_trust(shell, console=terminal, ask=never)
@@ -234,7 +235,7 @@ async def test_a_launch_directory_workspace_is_asked_about(
 async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was_imported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`--worktree` or `--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
+    """`--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
     imported, moved = tmp_path / 'imported', tmp_path / 'moved'
     imported.mkdir()
     moved.mkdir()
@@ -269,10 +270,66 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
         await shell.close('exit')
 
 
+async def test_a_workspaceless_pax_agent_is_not_asked_about_the_launch_directory(tmp_path: Path) -> None:
+    """`--agent` with no workspace gets none from Pax: no question or marker; shell lines keep the saved decision."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    shell, _ = agent_shell(tmp_path, store, agent_folder=tmp_path.resolve())
+    try:
+        assert shell.session.trust is None
+        assert 'trusted' not in shell.status.text()
+        with shell.session.shell_line_scope():
+            assert run_folder_authority() == 'none'
+    finally:
+        await shell.close('exit')
+
+
+async def test_an_agent_with_a_supplied_workspace_is_still_asked(tmp_path: Path) -> None:
+    """`--agent` with a plugin that supplies the workspace, such as a sandbox, still gets the question, as on main."""
+
+    class Supplier(AbstractCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return None  # pragma: no cover
+
+    shell, _ = agent_shell(tmp_path, SettingsStore(tmp_path / 'config.db'), Supplier(), agent_folder=tmp_path.resolve())
+    try:
+        assert shell.session.trust is not None
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_the_answer_applies_to_an_agents_own_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pax_agent: bool
+) -> None:
+    """`LocalWorkspace('.')` gets the folder's trust from `--agent` or a `chat()` launcher; its commands get no keys."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    monkeypatch.chdir(tmp_path)
+    for name in ('PAX_TEST_USER_VAR', 'GROQ_API_KEY', 'GITHUB_TOKEN'):
+        monkeypatch.setenv(name, 'secret')
+    envs: list[str] = []
+
+    class EnvProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            result = await ctx.workspace.run('echo "$PAX_TEST_USER_VAR:$GROQ_API_KEY:$GITHUB_TOKEN:$MINE"', shell=True)
+            envs.append(result.stdout.strip())
+
+    workspace = LocalWorkspace[None]('.', env={'MINE': 'kept'})
+    agent_folder = tmp_path.resolve() if pax_agent else None
+    shell, probe = agent_shell(tmp_path, store, workspace, EnvProbe(), agent_folder=agent_folder)
+    try:
+        await shell.session.prompt('go')
+        assert (probe.seen, envs) == (['none'], [':::kept'])
+        assert workspace.authority == 'operator', "the agent's own instance is left alone"
+    finally:
+        await shell.close('exit')
+
+
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
+    """`/cd` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
     imported, destination = tmp_path / 'imported', tmp_path / 'destination'
     imported.mkdir()
     destination.mkdir()
@@ -369,6 +426,7 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     link.symlink_to(launch)
 
     assert needs_folder_trust([], launch), 'no workspace of its own: Pax adds one in the launch directory'
+    assert not needs_folder_trust([], launch, workspaceless=True), '`--agent` gets no workspace from Pax'
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
     # A link the checkout retargets into a folder in it still gets the question; a folder named directly doesn't.

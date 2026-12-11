@@ -10,8 +10,8 @@ import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
+from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
 from typing import Generic, Literal, TypeVar, cast
@@ -19,7 +19,15 @@ from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
 
-from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext, capture_run_messages
+from pydantic_ai import (
+    Agent,
+    AgentModelSettings,
+    AgentRunResult,
+    AgentStreamEvent,
+    CompactionRunResult,
+    RunContext,
+    capture_run_messages,
+)
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
@@ -35,9 +43,11 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
+    CompactionReason,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -47,10 +57,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext, infer_model
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -79,6 +88,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.processes import git_executable
@@ -86,7 +96,14 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    folder_pax_picked,
+    local_workspace_roots,
+    registered_capabilities,
+    registered_local_workspaces,
+    works_in,
+)
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -119,6 +136,22 @@ _FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None
 absolute paths its `untrusted_paths_authority` lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
+_SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
+"""The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
+copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
+"""
+
+
+@contextmanager
+def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
+    # A one-turn override naming part of the session selection keeps the bound fallback off for the
+    # parent run, so its steps never fall back onto the rest of the selection; a non-stock run has
+    # no session fallback at all (`SessionModels` resolves the override's first model only).
+    token = _SUPPRESSED_FALLBACK.set(_SUPPRESSED_FALLBACK.get() | suppressed)
+    try:
+        yield
+    finally:
+        _SUPPRESSED_FALLBACK.reset(token)
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -151,7 +184,7 @@ def folder_lowered_paths() -> dict[str, Authority]:
 def run_folder_authority() -> Authority:
     """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
 
-    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    For a workspace made from the session's folder, such as a `/workspace` copy of it, which takes the folder's trust.
     """
     folder = _FOLDER_AUTHORITY.get()
     return 'operator' if folder is None else folder[1]
@@ -225,15 +258,45 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
         return await super().before_model_request(ctx, request_context)
 
 
+def _sole_group(capabilities: Sequence[AgentCapability[DepsT]]) -> CombinedCapability[DepsT] | None:
+    """The run's only capability, when it is a `CombinedCapability` subclass that core would flatten under appends (#16708)."""
+    if len(capabilities) != 1:
+        return None
+    sole = capabilities[0]
+    if isinstance(sole, CombinedCapability):
+        group = cast('CombinedCapability[DepsT]', sole)
+        if type(group) is not CombinedCapability and not group.defer_loading:
+            return group
+    return None
+
+
 def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
-    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
-    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
-        return False
-    sole = cast('AbstractCapability[DepsT]', capabilities[0])
-    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
+    return _sole_group(capabilities) is not None
 
 
-def _supplies_workspace(
+def _refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stock: bool) -> None:
+    """Refuse an override turn whose run's only capability is a sole workspace-supplying group.
+
+    Evaluated before any turn state is saved. A stock agent binds its plugins into `self.agent`
+    and runs with no run-level capabilities, so an override never appends beside the group there.
+    """
+    group = _sole_group(plugins)
+    if stock or group is None or not _group_supplies(group):
+        return
+    raise UserError(
+        "Per-prompt model overrides aren't available with this agent's capabilities; switch with `/model` instead."
+    )
+
+
+def _group_supplies(capability: AbstractCapability[DepsT]) -> bool:
+    """Whether `capability` is a `CombinedCapability` subclass that supplies the workspace itself."""
+    return (
+        isinstance(capability, CombinedCapability)
+        and type(capability).get_workspace is not CombinedCapability.get_workspace
+    )
+
+
+def supplies_workspace(
     plugins: Sequence[AgentCapability[DepsT]],
     *,
     include_dynamic: bool = True,
@@ -250,10 +313,7 @@ def _supplies_workspace(
         if isinstance(plugin, AbstractCapability):
             capability = cast('AbstractCapability[DepsT]', plugin)
             # `apply` visits a group's members, not a group subclass that supplies the workspace itself.
-            if (
-                isinstance(capability, CombinedCapability)
-                and type(capability).get_workspace is not CombinedCapability.get_workspace
-            ):
+            if _group_supplies(capability):
                 return True
             capability.apply(leaves.append)
         elif include_dynamic:
@@ -312,16 +372,28 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         return None
 
     def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
-        """What wraps the session's directory wherever Pax attaches it, such as a bubblewrap wrapper; `None` for nothing.
+        """What wraps the session's directory, such as a bubblewrap wrapper; `None` for nothing.
+
+        It wraps Pax's own workspace there, and the agent's own `LocalWorkspace` in the folder Pax picked
+        (`agent_workspace`), with that workspace's `id`, `env` and root, which under `--agent` is the agent's folder.
 
         Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
-        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        while the wrapper changes how commands run there. `!` lines run in it too (`local_shell_line_workspace`).
         """
         return None
 
+    def local_shell_line_workspace(self, local: WorkspaceBackend) -> 'ShellLineWorkspace':
+        """Where a `!command` line runs while `local_wrapper` wraps the session's directory: `local`, wrapped alike.
+
+        `local` is the workspace the run's commands get there, unwrapped. Raises `UserError` unless overridden,
+        so a `!` line never runs outside the wrapper.
+        """
+        raise UserError("This folder's commands run in a wrapper that does not run `!` lines. Nothing ran.")
+
 
 LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
-"""Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
+"""Wraps the capability that supplies the session's directory or the agent's own `LocalWorkspace` in the folder Pax
+picked, such as in harness `BubblewrappedWorkspace`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -350,15 +422,42 @@ def shell_line_workspace(
     return None
 
 
+def wrapped_shell_line_workspace(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    directory: str | Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    attaches: bool = True,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+) -> ShellLineWorkspace | None:
+    """Where a `!command` line runs while a `ConversationWorkspace.local_wrapper` wraps the folder; `None` when none does.
+
+    It's the workspace a run's commands get, wrapped the same way: the agent's own `LocalWorkspace` in `folder`,
+    the folder Pax picked, with its root and `env`, else Pax's own at `directory` when Pax attaches it (`attaches`,
+    false for `--agent`). `None` too where the wrapper wraps no workspace of the run's, as for an `--agent` that brings
+    none, so the line runs on this machine as it did before. Resolves links, so call it off the event loop.
+    """
+    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
+    if not wrapping:
+        return None
+    if (own := _promotable(configured, folder, run_level)) is not None:
+        local: WorkspaceBackend = LocalWorkspaceBackend(own.working_dir, env=own.env)
+    elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        local = LocalWorkspaceBackend(directory, env=command_env())
+    else:
+        return None
+    place = wrapping[0].local_shell_line_workspace(local)
+    for supplier in wrapping[1:]:
+        place = supplier.local_shell_line_workspace(place.workspace)
+    return place
+
+
 def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
     """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
-    leaves: list[AbstractCapability[DepsT]] = []
-    for plugin in plugins:
-        if isinstance(plugin, AbstractCapability):
-            cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
     return [
         supplier
-        for leaf in leaves
+        for leaf in registered_capabilities(plugins)
         if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
     ]
 
@@ -368,15 +467,95 @@ def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['Local
     return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
 
 
-def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
-    """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
+def runs_unwrapped(
+    configured: Sequence[AgentCapability[DepsT]],
+    messages: Sequence[ModelMessage],
+    *,
+    folder: Path | None = None,
+    attaches: bool = True,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    linked: str | None = None,
+) -> bool:
+    """Whether a run continuing `messages` runs its commands straight on this machine, as the footer says.
 
-    True when Pax attaches the directory and nothing wraps it, and when only a capability function might
-    supply the workspace instead, since what it supplies is known only once the run starts.
+    True when Pax attaches the directory (`attaches`, false for `--agent`) and nothing wraps it, and when only a
+    capability function might supply the workspace instead, since what it supplies is known only once the run
+    starts. When the agent brings the workspace, true when it takes it first from a bare `LocalWorkspace` that
+    `agent_workspace` leaves unwrapped for `folder`, the folder Pax picked, or from a capability function the agent
+    keeps a bare one beside. Read on every footer paint, so it resolves no links: a root through a link counts
+    when it is `linked`, the root the last run's setup found leads into `folder`.
     """
-    return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
-        configured
+    if not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        return attaches and not _local_wrappers(configured)
+    if _conversation_supplies(configured, messages):
+        return False
+    bare = _bare_local_workspaces(configured)
+    first = _first_workspace_provider(configured)
+    if isinstance(first, DynamicCapability):
+        return bool(bare)
+    return any(first is workspace for workspace in bare) and not (
+        _local_wrappers(configured)
+        and folder is not None
+        and _promotable(configured, folder, run_level, resolve=False, linked=linked) is not None
     )
+
+
+def _conversation_supplies(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a `ConversationWorkspace` supplies the workspace of a run continuing `messages`."""
+    return any(supplier.supplies(messages) for supplier in _conversation_workspaces(configured))
+
+
+def _first_workspace_provider(configured: Sequence[AgentCapability[DepsT]]) -> AbstractCapability[DepsT] | None:
+    """The leaf, loaded up front, a run takes its workspace from first; a capability function counts."""
+    return next(
+        (
+            leaf
+            for leaf in registered_capabilities(configured)
+            if not leaf.defer_loading and _overrides_get_workspace(leaf, include_dynamic=True, messages=())
+        ),
+        None,
+    )
+
+
+def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
+    enclosed: set[int] = set()
+    for capability in registered_capabilities(configured):
+        if isinstance(capability, WrapperCapability):
+            capability.wrapped.apply(lambda inner: enclosed.add(id(inner)))
+    return [
+        workspace
+        for registered_as, workspace in registered_local_workspaces(configured)
+        if registered_as is workspace and id(workspace) not in enclosed
+    ]
+
+
+def _promotable(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    *,
+    resolve: bool = True,
+    linked: str | None = None,
+) -> LocalWorkspace[DepsT] | None:
+    """The agent's bare `LocalWorkspace` in `folder` that a run takes its workspace from first, with an `id` to replace.
+
+    Not one in `run_level`, the capabilities passed to the run, where a wrapped replacement would clash with it.
+    Only the first: a run-level workspace is asked before the agent's, so promoting another would change which one
+    the run uses. None beside a group subclass that supplies the workspace itself: adding a replacement would
+    make core flatten it (#16708). With `resolve`, it follows links, so call it off the event loop; without, a
+    root counts when it is `folder` or `linked` as written.
+    """
+    groups = [cast('AbstractCapability[DepsT]', c) for c in configured if isinstance(c, CombinedCapability)]
+    if any(_group_supplies(group) and not group.defer_loading for group in groups):
+        return None
+    first = _first_workspace_provider(configured)
+    own = next((workspace for workspace in _bare_local_workspaces(configured) if workspace is first), None)
+    if own is None or own.id is None or any(own is leaf for leaf in registered_capabilities(run_level)):
+        return None
+    if works_in(own, folder) if resolve else os.path.normpath(own.working_dir) in (str(folder), linked):
+        return own
+    return None
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
@@ -417,7 +596,7 @@ class _WindowsFallback(_LocalFallback[DepsT], WindowsWorkspace[DepsT]):
     """`_LocalFallback` on Windows."""
 
 
-def _requested_model(ctx: RunContext[DepsT]) -> str:
+def requested_model(ctx: RunContext[DepsT]) -> str:
     """The name a request's model goes by: what it was selected as, or its own name for an instance."""
     return ctx.model_id or ctx.model.model_name
 
@@ -439,7 +618,7 @@ class ModelDefaults(AbstractCapability[DepsT]):
         return CapabilityOrdering(position='outermost', wraps=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[DepsT]], ModelSettings]:
-        return lambda ctx: self.defaults(_requested_model(ctx)) or ModelSettings()
+        return lambda ctx: self.defaults(requested_model(ctx)) or ModelSettings()
 
 
 @dataclass
@@ -459,11 +638,32 @@ class SavedContextWindows(AbstractCapability[DepsT]):
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        name = request_context.model_id or _requested_model(ctx)
+        name = request_context.model_id or requested_model(ctx)
         window = await to_thread.run_sync(self.window, name, abandon_on_cancel=True)
         if window is None:
             return request_context
         return replace(request_context, model=ContextWindowModel(request_context.model, window=window))
+
+
+def _merge_settings_over(
+    saved: AgentModelSettings[DepsT] | None, own: AgentModelSettings[DepsT] | None
+) -> AgentModelSettings[DepsT] | None:
+    """`own` over `saved`: this turn's settings ride on the target model's saved ones."""
+    if saved is None:
+        return own
+
+    def merged(ctx: RunContext[DepsT]) -> ModelSettings:
+        low = saved(ctx) if callable(saved) else saved
+        high = own(ctx) if callable(own) else own
+        return (
+            merge_model_settings(
+                ModelSettings(**low) if isinstance(low, dict) else low,
+                ModelSettings(**high) if isinstance(high, dict) else high,
+            )
+            or ModelSettings()
+        )
+
+    return merged
 
 
 @dataclass
@@ -494,6 +694,10 @@ class SelectionFallback(ModelFallback[DepsT]):
     """
 
     selection: frozenset[str]
+    _reselect: object = field(repr=False, compare=False)
+    """Fresh per `__init__`, shared with the per-run `for_run` copies core makes (`replace_no_init` copies
+    subclass fields). The session fallback's token keys its one-turn suppression."""
+
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: int | None = field(repr=False)
@@ -503,9 +707,17 @@ class SelectionFallback(ModelFallback[DepsT]):
         # Every model, the first included: an inherited model may be any of them, and core skips the ones tried.
         super().__init__(*models)
         self.selection = frozenset(models)
+        self._reselect = object()  # token: unique per instance, shared with for_run copies
         self._ran_as = []
         self._judged_step = None
         self._on_selection = False
+
+    def suppression_token(self, models: Sequence[str]) -> object | None:
+        """This fallback's token when any of `models` is in the selection, else `None`.
+
+        The session suppresses this fallback for an override run naming part of its selection (`_reselect_for_override`).
+        """
+        return self._reselect if any(m in self.selection for m in models) else None
 
     def get_model(self) -> None:
         """None: the session passes or binds its selection as the model itself."""
@@ -522,15 +734,18 @@ class SelectionFallback(ModelFallback[DepsT]):
         name = request_context.model_id or known
         if self._judged_step != ctx.run_step:
             self._judged_step = ctx.run_step
-            self._on_selection = name in self.selection
+            self._on_selection = name in self.selection and (
+                self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None
+            )
+        if known is None and name is not None:
+            # Recorded even off-selection: a delegated task inherits this instance and is named by it.
+            self._ran_as[:] = [(ref, ran_as) for ref, ran_as in self._ran_as if ref() is not None]
+            self._ran_as.append((weakref.ref(_unwrapped(request_context.model)), name))
         if not self._on_selection or name is None:
             return request_context
         if request_context.model_id is None:
             # A model passed as an instance, as a delegated task inherits it: named so core skips it when moving on.
             request_context = replace(request_context, model_id=name)
-        if known is None:
-            self._ran_as[:] = [(ref, ran_as) for ref, ran_as in self._ran_as if ref() is not None]
-            self._ran_as.append((weakref.ref(_unwrapped(request_context.model)), name))
         return await super().prepare_model_request(ctx, request_context)
 
     async def on_model_request_error(
@@ -578,17 +793,13 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
         return None
 
 
-def _command_env() -> dict[str, str]:
+def command_env() -> dict[str, str]:
     """The environment clai's commands get: this process's, minus LLM API keys.
 
     clai is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
-    return {
-        name: value
-        for name, value in os.environ.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
+    return without_api_keys(os.environ)
 
 
 def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
@@ -729,7 +940,7 @@ def local_workspace(
     the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
     the local one defers to it.
     """
-    if _supplies_workspace(configured, include_dynamic=False, messages=messages):
+    if supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
     local, fallback_type = (
         (LocalWorkspace[DepsT], _LocalFallback[DepsT])
@@ -743,13 +954,70 @@ def local_workspace(
             capability = wrapper(capability)
         return capability
 
-    if _supplies_workspace(configured):
+    if supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
         fallback = wrapped(
-            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
+            fallback_type(directory, env=command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
+    return wrapped(local(directory, env=command_env(), authority=authority, path_authority=path_authority))
+
+
+def agent_workspace(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    authority: Authority = 'operator',
+    path_authority: Mapping[str, Authority] | None = None,
+) -> AbstractCapability[DepsT] | None:
+    """The agent's own `LocalWorkspace` in `folder`, set up as Pax sets up its own there, to replace it under its `id`.
+
+    Left at the default authority, it gets `authority`, and `path_authority` beneath its own entries; its `env` stays
+    as the agent set it. It's in what each `ConversationWorkspace.local_wrapper` wraps it in, with its own `id`,
+    `env` and root. At the default authority it's always a copy, even an unchanged one, so `linked_root` learns its
+    root. `None` when Pax leaves it as is, or when a `ConversationWorkspace` supplies the workspace of a run
+    continuing `messages`. Resolves links, so call it off the event loop.
+    """
+    if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
+        return None
+    set_up: AbstractCapability[DepsT] = own
+    if own.authority == 'operator':
+        own_paths = _absolute(own.path_authority, Path(own.working_dir))
+        paths: dict[str, Authority] = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
+        # A copy, not `replace`, which would drop a `with_authority` ceiling.
+        set_up = promoted = shallow_copy(own)
+        promoted.authority = authority
+        promoted.path_authority = paths or None
+        promoted.__post_init__()
+    for wrapper in _local_wrappers(configured):
+        set_up = wrapper(set_up)
+    return None if set_up is own else set_up
+
+
+_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
+def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Authority]:
+    """`paths` made absolute under `root`; two spellings of one path keep the lower level."""
+    merged: dict[str, Authority] = {}
+    for path, level in (paths or {}).items():
+        key = os.path.normpath(root / path)
+        merged[key] = min(level, merged.get(key, level), key=_RANK.__getitem__)
+    return merged
+
+
+def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -> dict[str, Authority]:
+    """`granted` with each level kept at most that of the longest entry of `limits` containing it, links resolved."""
+    real = {limit: _resolved(Path(limit)) or Path(limit) for limit in limits}
+    capped: dict[str, Authority] = {}
+    for path, level in granted.items():
+        target = _resolved(Path(path)) or Path(path)
+        if within := [limit for limit in limits if target.is_relative_to(real[limit])]:
+            level = min(level, limits[max(within, key=lambda limit: len(real[limit].parts))], key=_RANK.__getitem__)
+        capped[path] = level
+    return capped
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -839,15 +1107,15 @@ def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | Non
     return response.workspace_ref if response is not None else None
 
 
-def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
-    """Whether the history's latest response names a local directory other than `workspace`.
+def _stale_local_workspace(messages: Sequence[ModelMessage], roots: set[str]) -> bool:
+    """Whether the history's latest response names a local directory that isn't one of `roots`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
     ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
-    return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
+    return ref is not None and ref.provider == local and ref.id not in roots
 
 
 def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[int], None]) -> None:
@@ -933,7 +1201,12 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.agent_folder: Path | None = None
-        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to."""
+        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
+
+        Set, Pax adds no workspace of its own: the agent's runs use only the one it supplies.
+        """
+        self._set_up_root: tuple[Path, str] | None = None
+        """The folder the last run set up the agent's own workspace for, and its root as written."""
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -970,6 +1243,8 @@ class Session(Generic[DepsT, OutputT]):
         callable is resolved before every model request, so it can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
+        self._running: bool = False
+        """Whether a prompt is running; a second one is refused instead of closing the first turn's models."""
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
@@ -982,7 +1257,7 @@ class Session(Generic[DepsT, OutputT]):
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
         self.folder_trust: WorkspaceTrust | None = None
-        """The saved trust in `workspace` for what Pax derives from it, such as a `/sandbox` copy, when `trust` is `None`."""
+        """The saved trust in `workspace` for what Pax derives from it, such as a `/workspace` copy, when `trust` is `None`."""
         self.untrusted_paths: Callable[[], Sequence[str]] = lambda: ()
         """The `workspace.untrusted_paths` setting: paths, beside the defaults and git submodules, lowered to `'none'`."""
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
@@ -1008,17 +1283,21 @@ class Session(Generic[DepsT, OutputT]):
         self._models_lock = Lock()
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
+        self.saved_model_settings: Callable[[str], AgentModelSettings[DepsT] | None] | None = None
+        """The saved settings for a model name, which a one-turn `model=` run sends instead of the session model's."""
+        self.saved_model_defaults: Callable[[str], FamilyDefaults] | None = None
+        """Family defaults for a selected model name, like `model_defaults`, for a one-turn `model=` run."""
         self.agent = agent
         self._base_agent = agent
         self._bound_plugins: tuple[AgentCapability[DepsT], ...] = ()
         self._bound_model: str | None = None
         self._bound_selection: tuple[bool, tuple[str, ...]] = (False, ())
+        self._bound_fallback: SelectionFallback[DepsT] | None = None
         self.deps = deps
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
         self.on_stream_event = on_stream_event
         self._messages: list[ModelMessage] = list(message_history)
-        self._running = False
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
@@ -1252,23 +1531,78 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._messages = list(messages)
 
+    async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
+        if self.conversations is not None:
+            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
+            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            self._unsaved_turn = False
+        self._messages = list(messages)
+
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._running = True
         try:
-            if self.conversations is not None:
-                summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-                self.summary = await self.conversations.save(
-                    summary=await self._with_checkout(summary), messages=messages
-                )
-                self._unsaved_turn = False
-            self._messages = list(messages)
+            await self._persist_messages(messages)
         finally:
             self._running = False
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+
+    async def compact_history(
+        self,
+        *,
+        focus: str | None = None,
+        reason: CompactionReason = 'manual',
+        capabilities: Sequence[AgentCapability[DepsT]] = (),
+    ) -> CompactionRunResult:
+        """Compact the retained history through the session's agent, committing only when compacted.
+
+        Mirrors `prompt` setup (model resolution, settings, instructions, workspace, and bound delegations) so
+        compaction sees the same request context as a turn. Commits and persists the result only when at least
+        one capability compacts (`result.compactions` is non-empty).
+        """
+        if self._running:
+            raise RuntimeError('Cannot compact a running conversation')
+        self._running = self._in_turn = True
+        committed = False
+        try:
+            with (
+                session_context(self.summary.id),
+                self._folder_authority(),
+                self.delegations.bind() if self.delegations is not None else nullcontext(),
+            ):
+                models = await self._models()
+                run_model, run_capabilities = self._bind(models)
+                await self._add_local_workspace(run_capabilities)
+                run_capabilities.extend(capabilities)
+                result = await self.agent.compact_history(
+                    self._messages,
+                    focus=focus,
+                    reason=reason,
+                    conversation_id=self.summary.id,
+                    model=run_model,
+                    instructions=self._user_instructions if self.agent is self._base_agent else None,
+                    deps=self.deps,
+                    model_settings=self._run_settings(models),
+                    usage_limits=self.usage_limits,
+                    capabilities=run_capabilities,
+                )
+                if result.compactions:
+                    await self._persist_messages(result.all_messages())
+                    committed = True
+        except Exception as exc:
+            self._report_setup_errors(exc)
+            raise
+        finally:
+            self._running = False
+            await self._end_turn_models()
+        if committed:
+            if self.on_usage_changed is not None:
+                self.on_usage_changed()
+            release_freed_memory_soon()
+        return result
 
     async def resume(
         self,
@@ -1475,33 +1809,68 @@ class Session(Generic[DepsT, OutputT]):
         model = self.resolve_model(self.model)
         return await model if isinstance(model, Awaitable) else model
 
-    def _run_settings(self, models: Sequence[str]) -> AgentModelSettings[DepsT] | None:
-        """`model_settings` for requests on this session's model only: any of `models`, else the agent's own."""
-        settings = self.model_settings
+    def _run_settings(
+        self,
+        models: Sequence[str],
+        *,
+        model_settings: AgentModelSettings[DepsT] | None = None,
+        override_active: bool = False,
+        turn_model: str | None = None,
+    ) -> AgentModelSettings[DepsT] | None:
+        """`model_settings` for requests on this turn's model only: any of `models`, else the agent's own.
+
+        A run on another model sends that model's own saved settings (when the shell wired
+        `saved_model_settings`), keyed on `turn_model` (the name the user typed, a chain or pool
+        included), with this turn's `model_settings` over them. On the session model, this turn's
+        `model_settings` ride over the session's instead of replacing them, so a bare `+EFFORT`
+        turn keeps the session model's other saved fields.
+        """
+        base = self._turn_base_settings(models, override_active=override_active, turn_model=turn_model)
+        settings = base if model_settings is None else _merge_settings_over(base, model_settings)
         own = self.agent.model
         names = set(models) or ({own if isinstance(own, str) else own.model_name} if own is not None else set())
         if settings is None or not names:
             return settings
 
         def for_own_model(ctx: RunContext[DepsT]) -> ModelSettings:
-            if _requested_model(ctx) not in names:
+            if requested_model(ctx) not in names:
                 return ModelSettings()
             return settings(ctx) if callable(settings) else settings
 
         return for_own_model
 
-    async def _models(self) -> Sequence[str]:
-        """What the selected model runs on, in order, as `expand_model` lists it; none for the agent's own."""
-        if self.model is None:
+    def _turn_base_settings(
+        self, models: Sequence[str], *, override_active: bool, turn_model: str | None
+    ) -> AgentModelSettings[DepsT] | None:
+        """The saved settings this turn rides on: the target model's own on an override, else the session's."""
+        if not override_active:
+            return self.model_settings
+        lookup = turn_model if turn_model is not None else (models[0] if models else None)
+        if self.saved_model_settings is None or lookup is None:
+            return None
+        return self.saved_model_settings(lookup)
+
+    async def _models(self, *, model: str | None = None) -> Sequence[str]:
+        """What `model` (default: the selected model) runs on, in order, as `expand_model` lists it."""
+        selected = self.model if model is None else model
+        if selected is None:
             return ()
-        models = self.expand_model(self.model)
+        models = self.expand_model(selected)
         return await models if isinstance(models, Awaitable) else models
 
-    def _bind(self, models: Sequence[str]) -> tuple[str | None, list[AgentCapability[DepsT]]]:
+    def _bind(
+        self,
+        models: Sequence[str],
+        *,
+        override_models: Sequence[str] = (),
+        override_active: bool = False,
+        turn_model: str | None = None,
+    ) -> tuple[str | None, list[AgentCapability[DepsT]]]:
         """The model to pass to the next run and its run-level capabilities, rebinding a stock agent first.
 
-        The run starts on the first of `models`, from `_models`, and falls back through the rest with a
-        `SelectionFallback`. A stock agent binds it with `SessionModels`, so delegated tasks fall back too.
+        The run starts on the first of `override_models` (if set) or `models`, and falls back through the
+        rest with a `SelectionFallback`. A stock agent keeps the session's selection bound so delegated
+        tasks keep its fallback and a one-turn override never leaks into later turns.
         """
         selected = models[0] if models else None
         selection: list[AgentCapability[DepsT]] = []
@@ -1512,32 +1881,87 @@ class Session(Generic[DepsT, OutputT]):
         run_model = selected
         capabilities = [*self.plugins, *selection]
         if isinstance(self._base_agent, StockAgent):
-            # Pax's default is the agent's own model, so a capability that selects one wins.
-            agent_model = None if self.model_chosen else selected
-            if agent_model is not None:
-                run_model = None
-            # What `selection` binds: `SessionModels` for any selection, and the chain behind its fallback.
-            bound_selection = (selected is not None, tuple(models) if len(models) > 1 else ())
-            if (
-                agent_model != self._bound_model
-                or bound_selection != self._bound_selection
-                or len(self.plugins) != len(self._bound_plugins)
-                or any(new is not old for new, old in zip(self.plugins, self._bound_plugins))
-            ):
-                instructions = Capability[DepsT](instructions=self._user_instructions)
-                self.agent = self._base_agent.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
-                self._bound_plugins = tuple(self.plugins)
-                self._bound_model = agent_model
-                self._bound_selection = bound_selection
+            bound_model = self._bind_stock_selection(self._base_agent, selection, models, selected)
+            run_model = None if bound_model is not None else run_model
             # Already bound to the stock agent, including delegation and guardrails.
             capabilities = []
-        return run_model, [*capabilities, *self._per_run_capabilities()]
+        if override_models:
+            run_model, capabilities = self._apply_override_selection(
+                capabilities, selected=selected, override_models=override_models
+            )
+        return run_model, [
+            *capabilities,
+            *self._per_run_capabilities(override_active=override_active, turn_model=turn_model),
+        ]
 
-    def _per_run_capabilities(self) -> list[AgentCapability[DepsT]]:
+    def _bind_stock_selection(
+        self,
+        stock: StockAgent[DepsT, OutputT],
+        selection: list[AgentCapability[DepsT]],
+        models: Sequence[str],
+        selected: str | None,
+    ) -> str | None:
+        """Bind the session selection into a stock agent once it changes; return the agent's bound model name."""
+        # Pax's default is the agent's own model, so a capability that selects one wins.
+        agent_model = None if self.model_chosen else selected
+        # What `selection` binds: `SessionModels` for any selection, and the chain behind its fallback.
+        bound_selection = (selected is not None, tuple(models) if len(models) > 1 else ())
+        if (
+            agent_model != self._bound_model
+            or bound_selection != self._bound_selection
+            or len(self.plugins) != len(self._bound_plugins)
+            or any(new is not old for new, old in zip(self.plugins, self._bound_plugins))
+        ):
+            instructions = Capability[DepsT](instructions=self._user_instructions)
+            self.agent = stock.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
+            self._bound_plugins = tuple(self.plugins)
+            self._bound_model = agent_model
+            self._bound_selection = bound_selection
+            self._bound_fallback = next(
+                (cast('SelectionFallback[DepsT]', c) for c in selection if isinstance(c, SelectionFallback)), None
+            )
+        return agent_model
+
+    def _apply_override_selection(
+        self,
+        capabilities: list[AgentCapability[DepsT]],
+        *,
+        selected: str | None,
+        override_models: Sequence[str],
+    ) -> tuple[str, list[AgentCapability[DepsT]]]:
+        """Swap run-level model resolution and fallback for a one-turn override without rebinding `self.agent`.
+
+        `prompt()` refuses the turn ahead of `_bind_prompt` when the run's only capability is a
+        workspace-supplying group (see `_refuse_override_if_group`), so appending beside one
+        cannot happen here. Preserving the group while composing is core's job (#16708).
+        """
+        additions: list[AgentCapability[DepsT]] = []
+        is_stock = isinstance(self._base_agent, StockAgent)
+        if not is_stock or selected is None:
+            additions.append(SessionModels[DepsT](self._resolve_model_id))
+        if len(override_models) > 1:
+            additions.append(SelectionFallback[DepsT](*override_models))
+        if not additions:
+            return override_models[0], capabilities
+        base = capabilities if is_stock else [*self.plugins]
+        return override_models[0], [*base, *additions]
+
+    def _per_run_capabilities(
+        self, *, override_active: bool = False, turn_model: str | None = None
+    ) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
         capabilities: list[AgentCapability[DepsT]] = []
-        if self.model_defaults is not None:
-            capabilities.append(ModelDefaults[DepsT](self.model_defaults))
+        # `override_active` is passed per run, not kept on the session, so runs beside a turn keep the session defaults.
+        # A turn on another model gets that model's own family defaults through `saved_model_defaults`.
+        defaults: FamilyDefaults | None = self.model_defaults
+        if override_active:
+            defaults = (
+                self.saved_model_defaults(turn_model)
+                if self.saved_model_defaults is not None and turn_model is not None
+                else None
+            )
+        if defaults is not None:
+            capabilities.append(ModelDefaults[DepsT](defaults))
         if self.saved_context_window is not None:
             capabilities.append(SavedContextWindows[DepsT](self.saved_context_window))
         if (project_instructions := self.project_instructions()) is not None:
@@ -1726,20 +2150,48 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
+        The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
+        `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
+        authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.
         """
         configured = self.configured_capabilities
         authority = self._authority()
-        path_authority = await to_thread.run_sync(
+
+        async def path_authority_in(working_dir: Path | str) -> dict[str, Authority] | None:
+            return await to_thread.run_sync(
+                partial(
+                    workspace_path_authority,
+                    self.global_instruction_files(),
+                    self.untrusted_paths(),
+                    working_dir=working_dir,
+                    authority=authority,
+                )
+            )
+
+        session_paths = await path_authority_in(self.workspace)
+        set_folder_authority(self.workspace, authority, session_paths)
+        folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
+        path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
+        own = await to_thread.run_sync(
             partial(
-                workspace_path_authority,
-                self.global_instruction_files(),
-                self.untrusted_paths(),
-                working_dir=self.workspace,
+                agent_workspace,
+                configured,
+                folder,
+                self._messages,
+                run_level=self.plugins,
                 authority=authority,
+                path_authority=path_authority,
             )
         )
-        set_folder_authority(self.workspace, authority, path_authority)
+        self._set_up_root = None
+        if own is not None:
+            capabilities.append(own)
+            inner = own
+            while isinstance(inner, WrapperCapability):
+                inner = inner.wrapped
+            self._set_up_root = folder, os.path.normpath(cast('LocalWorkspace[DepsT]', inner).working_dir)
+        if self.agent_folder is not None:
+            return False
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
@@ -1748,6 +2200,10 @@ class Session(Generic[DepsT, OutputT]):
             return False
         capabilities.append(local)
         return True
+
+    def linked_root(self, folder: Path) -> str | None:
+        """The root of the agent's own workspace the last run set up for `folder`, which the footer can't resolve."""
+        return self._set_up_root[1] if self._set_up_root and self._set_up_root[0] == folder else None
 
     def _take_monty_notes(self) -> list[str]:
         """The notes for cells run in this conversation since the last prompt; others are dropped."""
@@ -1764,16 +2220,28 @@ class Session(Generic[DepsT, OutputT]):
         return content
 
     async def _bind_prompt(
-        self, text: str | None, previous: Sequence[ModelMessage], models: Sequence[str]
-    ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
+        self,
+        text: str | None,
+        previous: Sequence[ModelMessage],
+        *,
+        model: str | None = None,
+        override_active: bool = False,
+    ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
-        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
-        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
-        would make core flatten its overrides (#16708).
+        The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
+        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
+        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
+        appending the fallback would make core flatten its overrides (#16708).
         """
-        run_model, capabilities = self._bind(models)
+        session_models = await self._models()
+        override_models = await self._models(model=model) if model is not None else ()
+        run_model, capabilities = self._bind(
+            session_models,
+            override_models=override_models,
+            override_active=override_active,
+            turn_model=model,
+        )
         if self.delegations is not None:
             capabilities.append(
                 DelegationReports(
@@ -1783,97 +2251,194 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
-        if await self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
+        roots: set[str] | None = None
+        if await self._add_local_workspace(capabilities):
+            roots = {self.workspace}
+        elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
+            roots = local_workspace_roots(self.configured_capabilities)
+        if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
             capabilities.append(_FallbackWrapUp[DepsT]())
-        return run_model, capabilities, workspace
+        return run_model, override_models or session_models, capabilities, workspace
 
-    async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
-        """Execute the complete native agent loop, including tool calls."""
+    async def prompt(
+        self,
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent] = (),
+        model: str | None = None,
+        model_settings: AgentModelSettings[DepsT] | None = None,
+    ) -> AgentRunResult[OutputT]:
+        """Execute the complete native agent loop, including tool calls.
+
+        `model` runs this one turn on another model, chain, pool or group, with a `SelectionFallback`
+        through its members, sending that model's own saved settings and family defaults (when the
+        shell wired `saved_model_settings`/`saved_model_defaults`) instead of the session model's
+        (`_run_settings`, `_per_run_capabilities`); `model_settings` rides over those. A turn on the
+        session model sends the session's `model_settings`.
+        """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
-        content = self._prompt_content(text, images)
-        submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+        # Set synchronously: an await here would open a window where a second prompt, `clear()` or
+        # `fork()` also sees no turn running and starts beside this one.
         self._running = self._in_turn = True
-        self._accepting_steering = True
-        with session_context(self.summary.id), self._folder_authority():
-            try:
-                previous = self._messages
-                run_id = str(uuid4())
-                candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-                if self.conversations is not None:
-                    if self.summary.revision == 0:
-                        candidate = replace(candidate, title=_first_title(text))
-                    accepted: list[ModelMessage] = [*previous, *submitted]
-                    self.summary = await self.conversations.save(
-                        summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+        try:
+            if model is not None:
+                _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
+            content = self._prompt_content(text, images)
+            submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+            self._accepting_steering = True
+            with session_context(self.summary.id), self._folder_authority():
+                return await self._execute_prompt_turn(
+                    text,
+                    previous=self._messages,
+                    submitted=submitted,
+                    content=content,
+                    model=model,
+                    override_active=model is not None,
+                    model_settings=model_settings,
+                )
+        finally:
+            # The teardown owner: `_running` clears only here, together with the models settle, so a
+            # second prompt cannot enter its models while this turn's stack is still closing. Held
+            # steering was already named for close in `_execute_prompt_turn`'s finally.
+            self._accepting_steering = False
+            self._run_context = self._last_context = None
+            self._pending_steering.clear()
+            self._running = False
+            await self._end_turn_models()
+            # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
+            release_freed_memory_soon()
+
+    async def _execute_prompt_turn(
+        self,
+        text: str | None,
+        *,
+        previous: Sequence[ModelMessage],
+        submitted: list[ModelRequest],
+        content: str | Sequence[UserContent] | None,
+        model: str | None,
+        override_active: bool,
+        model_settings: AgentModelSettings[DepsT] | None,
+    ) -> AgentRunResult[OutputT]:
+        """Save and run one submitted turn; `prompt` owns turn setup and the teardown `finally`."""
+        try:
+            run_id = str(uuid4())
+            candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
+            if self.conversations is not None:
+                if self.summary.revision == 0:
+                    candidate = replace(candidate, title=_first_title(text))
+                accepted: list[ModelMessage] = [*previous, *submitted]
+                self.summary = await self.conversations.save(
+                    summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+                )
+                # `accepted` holds every earlier turn, one left unsaved by a locked database included.
+                self._unsaved_turn = False
+                self._messages = accepted
+            with (
+                capture_run_messages() as messages,
+                self.delegations.bind() if self.delegations is not None else nullcontext(),
+            ):
+                try:
+                    # The first save titles a new conversation. Inside the handlers below, so a
+                    # failed or cancelled observer still finalizes the `running` head saved above.
+                    await self._publish()
+                    run_model, active_models, capabilities, workspace = await self._bind_prompt(
+                        text, previous, model=model, override_active=override_active
                     )
-                    # `accepted` holds every earlier turn, one left unsaved by a locked database included.
-                    self._unsaved_turn = False
-                    self._messages = accepted
-                with (
-                    capture_run_messages() as messages,
-                    self.delegations.bind() if self.delegations is not None else nullcontext(),
-                ):
+                    result = await self._run_prompt_turn(
+                        content,
+                        previous=previous,
+                        run_model=run_model,
+                        active_models=active_models,
+                        model=model,
+                        override_active=override_active,
+                        model_settings=model_settings,
+                        run_id=run_id,
+                        capabilities=capabilities,
+                        workspace=workspace,
+                    )
+                    self._accepting_steering = False
+                    self._messages = result.all_messages()
+                    await self._save_completed_turn()
+                    return result
+                except get_cancelled_exc_class() as cancelled:
+                    self._accepting_steering = False
+                    # Core captures partial responses and tool results during cleanup.
+                    # If cancellation precedes graph startup, retain at least the prompt.
+                    self._messages = messages or [*previous, *submitted]
+                    self._mark_interrupted()
                     try:
-                        # The first save titles a new conversation. Inside the handlers below, so a
-                        # failed or cancelled observer still finalizes the `running` head saved above.
-                        await self._publish()
-                        models = await self._models()
-                        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
-                        result = await self.agent.run(
-                            content,
-                            deps=self.deps,
-                            model=run_model,
-                            model_settings=self._run_settings(models),
-                            # Run-level, not a capability: composing one more would split a plugin group that
-                            # supplies the workspace into its members. A rebuilt stock agent has them bound already.
-                            instructions=self._user_instructions if self.agent is self._base_agent else None,
-                            retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
-                            message_history=previous,
-                            conversation_id=self.summary.id,
-                            run_id=run_id,
-                            capabilities=capabilities,
-                            workspace=workspace,
-                            usage_limits=self.usage_limits,
-                            event_stream_handler=self._stream,
-                        )
-                        self._accepting_steering = False
-                        self._messages = result.all_messages()
-                        await self._save_completed_turn()
-                        return result
-                    except get_cancelled_exc_class() as cancelled:
-                        self._accepting_steering = False
-                        # Core captures partial responses and tool results during cleanup.
-                        # If cancellation precedes graph startup, retain at least the prompt.
-                        self._messages = messages or [*previous, *submitted]
+                        with move_on_after(5, shield=True):
+                            await self._save_turn(outcome='cancelled')
+                    except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+                        cancelled.add_note(f'Could not save cancelled turn: {exc}')
+                        logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+                    raise
+                except Exception as exc:
+                    self._accepting_steering = False
+                    self._report_setup_errors(exc)
+                    if self.conversations is not None:
+                        self._messages = messages or self._messages
                         self._mark_interrupted()
-                        try:
-                            with move_on_after(5, shield=True):
-                                await self._save_turn(outcome='cancelled')
-                        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
-                            cancelled.add_note(f'Could not save cancelled turn: {exc}')
-                            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
-                        raise
-                    except Exception as exc:
-                        self._accepting_steering = False
-                        self._report_setup_errors(exc)
-                        if self.conversations is not None:
-                            self._messages = messages or self._messages
-                            self._mark_interrupted()
-                            await self._save_turn(outcome='failed')
-                        raise
-            finally:
-                self._accepting_steering = False
-                self.unread_steering = self._unread_steering()
-                self._run_context = self._last_context = None
-                self._pending_steering.clear()
-                self._running = False
-                await self._end_turn_models()
-                # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
-                release_freed_memory_soon()
+                        await self._save_turn(outcome='failed')
+                    raise
+        finally:
+            # Name held steering for close while pending and the last run context are still
+            # readable; `prompt`'s teardown clears them after this.
+            self.unread_steering = self._unread_steering()
+
+    def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
+        """The bound fallback's reselect token when an override run names part of its selection.
+
+        Decided from the override's expanded members, not the raw override word: `$chain:other` expands
+        to members that may share the session selection even though the word itself never appears in it.
+        The bound fallback then stays off for the parent run (see `_SUPPRESSED_FALLBACK`), so a chain
+        override whose members all fail never falls back onto a session model the prompt never named.
+        Delegated tasks keep it: they run under a child id, where the suppression does not apply.
+        """
+        return self._bound_fallback.suppression_token(active_models) if self._bound_fallback is not None else None
+
+    async def _run_prompt_turn(
+        self,
+        content: str | Sequence[UserContent] | None,
+        *,
+        previous: Sequence[ModelMessage],
+        run_model: str | None,
+        active_models: Sequence[str],
+        model: str | None,
+        override_active: bool,
+        model_settings: AgentModelSettings[DepsT] | None,
+        run_id: str,
+        capabilities: list[AgentCapability[DepsT]],
+        workspace: Literal['new'] | None,
+    ) -> AgentRunResult[OutputT]:
+        """Run one turn, suppressing the bound session fallback while an override runs."""
+        suppressed: frozenset[object] = frozenset()
+        if model is not None and (token := self._reselect_for_override(active_models)) is not None:
+            suppressed = frozenset({token})
+        with _suppressed_fallback(suppressed):
+            return await self.agent.run(
+                content,
+                deps=self.deps,
+                model=run_model,
+                model_settings=self._run_settings(
+                    active_models, model_settings=model_settings, override_active=override_active, turn_model=model
+                ),
+                # Run-level, not a capability: composing one more would split a plugin group that
+                # supplies the workspace into its members. A rebuilt stock agent has them bound already.
+                instructions=self._user_instructions if self.agent is self._base_agent else None,
+                retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
+                message_history=previous,
+                conversation_id=self.summary.id,
+                run_id=run_id,
+                capabilities=capabilities,
+                workspace=workspace,
+                usage_limits=self.usage_limits,
+                event_stream_handler=self._stream,
+            )
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
@@ -1897,7 +2462,7 @@ class Session(Generic[DepsT, OutputT]):
     async def _context_window(self, ctx: RunContext[DepsT]) -> int | None:
         """The streamed request's window: the one `/model settings` saved for its model, else its profile's."""
         if self.saved_context_window is not None:
-            name = _requested_model(ctx)
+            name = requested_model(ctx)
             if saved := await to_thread.run_sync(self.saved_context_window, name, abandon_on_cancel=True):
                 return saved
         return ctx.model.context_window
