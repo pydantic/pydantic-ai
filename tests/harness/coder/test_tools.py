@@ -909,11 +909,11 @@ Available sub-agents:
         calls: list[str] = []
 
         class ProbeFreeWorkspace(AuthorityWorkspace):
-            async def working_dir(self) -> str:
+            async def working_dir(self) -> str:  # pragma: no cover
                 calls.append('working_dir')
                 raise AssertionError('`for_run` must not probe the workspace')
 
-            async def authority_of(self, path: str) -> Authority:
+            async def authority_of(self, path: str) -> Authority:  # pragma: no cover
                 calls.append('authority_of')
                 raise AssertionError('`for_run` must not probe the workspace')
 
