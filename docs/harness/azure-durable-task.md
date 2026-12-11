@@ -384,6 +384,12 @@ Async function tools can also opt out with the engine-neutral [`durable=False`](
 which works on every engine and wins over `resolve_tool_options`; an `'azure_durable_task'` key on
 the same tool wins over it.
 
+A `DynamicToolset`'s factory is re-resolved in each activity that lists or calls its tools, with that
+activity's run context. If the tool it returns for a call has a different argument schema or `kind`
+than the one it listed, such as one that needs approval when the listed one didn't, the call raises a
+`UserError` instead of running the tool. What a `prepare_tools` or other wrapper changes in the listed
+tool doesn't count.
+
 ## Configuration
 
 In addition to the retry and inline-tool options in [Retries and inline tools](#retries-and-inline-tools),
