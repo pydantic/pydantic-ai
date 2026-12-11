@@ -229,6 +229,14 @@ try:
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
     from pydantic_ai.durable_exec.temporal._transports import _EventStreamHandlerTransport
 
+    from .main_recorded_wrapped_hook import (
+        MAIN_RECORDED_WRAPPED_HOOK_HISTORY,
+        MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID,
+        HouseStyleReminder,
+        MainRecordedWrappedHookWorkflow,
+        main_recorded_wrapped_hook_agent,
+    )
+
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
@@ -3826,6 +3834,118 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
             task_queue=TASK_QUEUE,
         )
     assert output == 'agent__operation_from_tool__toolset__operation_from_tool__call_tool'
+
+
+# --- A durable hook behind a `WrapperCapability` ---
+
+_WRAPPED_HOOKS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
+
+
+def _patch_ids(history: WorkflowHistory) -> list[str]:
+    return [
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.HasField('marker_recorded_event_attributes')
+        and event.marker_recorded_event_attributes.marker_name == 'core_patch'
+    ]
+
+
+def _wrapped_hook_replayer(*workflows: type) -> Replayer:
+    return Replayer(workflows=workflows, plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner())
+
+
+async def test_a_wrapped_hook_recorded_inline_replays(monkeypatch: pytest.MonkeyPatch):
+    """A history in which a wrapped capability's durable hook ran inline, before it was dispatched, replays.
+
+    The history was recorded on `main` at c1a36a7e0b with `main_recorded_wrapped_hook.py`, not with this code, which
+    a history recorded in the test itself would be. Without the patch gate, the replay would schedule the hook's
+    activity where the history has the model request's.
+    """
+    history = WorkflowHistory.from_json(
+        MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID, MAIN_RECORDED_WRAPPED_HOOK_HISTORY.read_text()
+    )
+    assert scheduled_activity_types(history) == ['agent__temporal_main_recorded_wrapped_hook__model_request']
+    assert _WRAPPED_HOOKS_PATCH not in _patch_ids(history)
+
+    replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(history)
+    assert replay.replay_failure is None
+
+    def ungated(self: TemporalDurability[None], ctx: RunContext[None]) -> bool:
+        return True
+
+    monkeypatch.setattr(TemporalDurability, '_dispatches_wrapped_capability_operations_in_run', ungated)
+    replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(
+        history, raise_on_replay_failure=False
+    )
+    assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+async def test_a_wrapped_hook_dispatches_to_its_activity_and_replays(client: Client):
+    """A workflow started with this code runs the wrapped hook in its activity, behind the patch marker."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MainRecordedWrappedHookWorkflow],
+        plugins=[AgentPlugin(main_recorded_wrapped_hook_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            MainRecordedWrappedHookWorkflow.run,
+            args=['Write the release notes'],
+            id=f'wrapped-hook-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'read 2 prompts'
+    history = await handle.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__temporal_main_recorded_wrapped_hook__capability__house_style_reminder__before_model_request',
+            'agent__temporal_main_recorded_wrapped_hook__model_request',
+        ]
+    )
+    assert _WRAPPED_HOOKS_PATCH in _patch_ids(history)
+    replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+_unwrapped_hook_agent = Agent(
+    FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+    name='unwrapped_hook',
+    deps_type=type(None),
+    capabilities=[HouseStyleReminder(), TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UnwrappedHookWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _unwrapped_hook_agent.run(prompt)).output
+
+
+async def test_an_unwrapped_hook_records_no_wrapped_hooks_patch_marker(client: Client):
+    """A run with no wrapper standing in for a capability with durable operations isn't asked the patch."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnwrappedHookWorkflow],
+        plugins=[AgentPlugin(_unwrapped_hook_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            UnwrappedHookWorkflow.run, args=['Hello'], id=f'unwrapped-hook-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    history = await handle.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__unwrapped_hook__capability__house_style_reminder__before_model_request',
+            'agent__unwrapped_hook__model_request',
+        ]
+    )
+    assert _WRAPPED_HOOKS_PATCH not in _patch_ids(history)
 
 
 # --- Durability outside workflow (transparent passthrough) ---

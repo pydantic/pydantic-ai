@@ -115,6 +115,9 @@ _MAX_DELIVERY_ROUNDS = 100
 _RECORD_WRAPPER_TOOLSET_LEAVES_PATCH = 'pydantic_ai:record_wrapper_toolset_leaves'
 """`workflow.patched()` ID marking histories in which a capability's `get_wrapper_toolset` leaves ran in activities."""
 
+_DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
+"""`workflow.patched()` ID marking histories in which a capability behind a `WrapperCapability` ran its durable operations in activities."""
+
 _REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
 """`workflow.patched()` ID marking histories in which an `ensure` that may create an environment drew its create token."""
 
@@ -693,6 +696,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _record_wrapper_toolset_leaves_in_run(self) -> bool:
         return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(_DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH)
 
     def _returns_cancelled_stream_output(self) -> bool:
         # Only for a workflow that waits for the result (see `_keep_partial`), and for a cancellation it requested: a
