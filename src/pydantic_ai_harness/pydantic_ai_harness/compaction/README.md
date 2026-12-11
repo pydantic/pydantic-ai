@@ -1517,10 +1517,9 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
   only: the receipt is in the application's voice, so any other handle is left out of its text. Only
   the shape is checked, not where the handle came from: an identifier-shaped handle, such as a
   client's thread ID used as the `run_id`, is stated as is. A handle is recorded on the span event
-  only when trace content capture is on. The handle points to
-  the persisted *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
-  the **compacted** history and does not recover what was dropped. A store keeping per-step
-  snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run`
+  only when trace content capture is on. The handle points to the persisted *run*, not a pristine
+  transcript: compaction's edits persist, so the run's latest snapshot holds the **compacted**
+  history and does not recover what was dropped. A store keeping per-step snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run`
   on the shipped stores); check it before promising an agent it can read the original.
 - **Attribution.** The receipt's `by` attribution uses the bridge prefix's coarse family heuristic,
   with [the same approximations](#anchored-incremental-summarization-and-the-cross-model-bridge).

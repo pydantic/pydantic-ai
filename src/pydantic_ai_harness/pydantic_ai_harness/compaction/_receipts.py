@@ -77,15 +77,13 @@ def discover_transcript_handle(ctx: RunContext[AgentDepsT]) -> str | None:
     own but is held to the ceiling of what holds it.
     """
     lowered_ids = {
-        id(descendant)
+        id(lowered)
         for capability in ctx.capabilities.values()
         if isinstance(capability, AbstractCapability) and capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
-        for descendant in _descendants(capability)
+        for lowered in (capability, *_descendants(capability))
     }
     for capability in ctx.capabilities.values():
-        if id(capability) in lowered_ids or (
-            isinstance(capability, AbstractCapability) and capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
-        ):
+        if id(capability) in lowered_ids:
             continue
         if isinstance(capability, TranscriptHandleProvider):
             handle = capability.compaction_transcript_handle()
