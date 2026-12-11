@@ -45,15 +45,15 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 ### What a client may send, and what is stripped
 
-- Client history is untrusted, whoever wrote the frontend. `UIAdapter.sanitize_messages()` is the one place it is cleaned, for every protocol (#5228, #6169). Caller-supplied `message_history` is trusted and is not sanitized.
+- Client history is untrusted, whoever wrote the frontend. Every protocol cleans it in `UIAdapter.sanitize_messages()`, not in its own loader (#5228, #6169). Sanitizing doesn't authenticate the client, or prove that a tool call or approval came from a real paused run. With server-held history, only the client's new turn is sanitized. Caller-supplied `message_history` is trusted and is not sanitized.
 - `sanitize_messages()` runs last. Any step that drops or merges client messages goes before it in `_run_message_history()`, because it strips the unanswered tool calls at the end of the history and has to see the final end.
-- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s and URLs that name a provider-stored file (#6232, #16480); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the full list; this one names the sources.
+- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s and URLs that name a provider-stored file (#6232, #16480); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
 - Trusting more is opt-in, one named flag per decision, with the secure value as the default. A new flag is a `UIAdapter` field that `from_request()` and `dispatch_request()` accept, and the `test_*_visible_in_base_adapter_signatures` tests in `tests/test_ui.py` get a sibling.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
 - Client metadata and side-channel payloads are claims. A malformed one degrades to the plain part, or to no part, instead of failing the run (#13367, #10650). Validation in the payload helpers is shape hygiene, not a security check. An open gap is tracked in #17453. Undecodable file content does raise (#15939).
 - A client error is answered as one: 415 for the content type, 422 for an invalid body, and a protocol error event once the stream has started (#8396, #15332, #15605). Open gaps: #15351, #15939.
-- Request bodies must be `application/json`. This is a CSRF control, not content negotiation, so it stays an allowlist (#7382, #8396).
+- Request bodies must be `application/json`. That forces a CORS preflight, so it narrows which cross-site requests reach the adapter. It stays an allowlist, not content negotiation (#7382, #8396). It isn't the application's CSRF protection: an application that uses cookie authentication still needs its own CSRF policy.
 - `user_id` and `conversation_scope` come from the application's own authentication, never from the request (#15986, #12326).
 - Client `state` reaches `deps` only through a `StateHandler`. Without one it is ignored with a warning.
 
@@ -70,7 +70,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - The new turn is the client's requests after its last response. A resubmitted user message, matched by its UI message id, cuts the stored history just before that message. Regenerating a message the server doesn't have is rejected (#11431).
 - Only a user message can be a cut point. Tool results stored beside it stay, so the client can't answer those calls again (#11431).
 - A client tool result is kept only for a call the history waits on, and is rebuilt from the stored call, so the client can't rename the tool (#15865).
-- The store is keyed by an id the client picks. The scope check is what isolates tenants: another scope's conversation answers like a missing one, with a 404 (#12326).
+- The store is keyed by an id the client picks. With `conversation_scope` set from the application's own authentication, the adapter only loads and saves that scope's conversations, and another scope's conversation answers like a missing one, with a 404 (#12326). Isolating tenants is the application's job: with no scope set, any conversation saved without one is reachable by its id.
 - A save that loses to a concurrent writer is not retried. The client is told to reload (#12326).
 - A UI message id lives in the reserved metadata so `dump_messages()` returns it on the message the client will resend (#8632, #13161). Activity messages never take it.
 
@@ -220,13 +220,14 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - Every message field has a decided client policy: `tests/test_sanitize_messages.py::test_every_message_field_has_a_sanitize_policy`. A new field fails it until someone decides.
 - Trust defaults at the adapter: the `test_sanitize_messages_*` and `test_server_message_history_*` tests, `test_adapter_server_mode_*`, and `test_from_request_rejects_cross_origin_forgeable_content_type` in `tests/test_ui.py`.
 - Real clients: `tests/ui_roundtrip/test_ui_roundtrip.py` (`test_load`, `test_message_ids`, `test_wire_request`, `test_server_held_history_wire_request`). A known loss is an exact diff in `known_gaps/`, so fixing one or changing one fails the suite. `test_server_held_history_has_none_of_the_client_round_trip_gaps` keeps server-held history free of them.
+- Fields kept from the client: `tests/test_vercel_ai.py::test_adapter_dump_load_roundtrip_with_message_metadata` and `::test_event_stream_emits_message_metadata`, and `tests/test_ag_ui.py::test_dump_load_roundtrip_drops_message_level_recovery_metadata`. They pin message metadata and what a round trip drops, not every left-out field in both protocols.
 - Approvals: `test_server_message_history_rejects_an_approval_for_a_call_not_pending` in `tests/test_ag_ui.py` and `tests/test_vercel_ai.py`, `tests/test_ag_ui.py::test_resume_conflicting_answers_for_one_interrupt_fail_the_whole_run`, `tests/test_vercel_ai.py::test_server_history_conflicting_answers_for_one_tool_call_fail_the_request`, `::test_tool_approval_rejects_coercible_approved`.
 - AG-UI versions: `tests/test_ag_ui.py::test_client_protocol_version_decides_1_0_outcomes`, the `test_build_run_input_skips_unknown_*` and `test_retired_binary_part_*` tests, and CI's `test-lowest-versions` job for the 0.1.10 floor.
 - Stream lifecycle: `test_event_stream_*` and `test_run_stream_close_*` in `tests/test_ui.py`, `test_on_complete_run_error_ends_stream` and `test_agent_multiple_responses_use_distinct_parent_message_ids` in `tests/test_ag_ui.py`.
 - Tool visibility, both protocols: `tests/test_ui_tool_visibility.py`.
 - Web chat UI: the `test_host_validation_*` tests and `test_chat_rejects_non_json_content_type` in `tests/test_ui_web.py`.
 
-No test checks that the stream and `dump_messages()` write the same fields in general (the round trips cover the scenarios listed there), that our Vercel AI types match the AI SDK's, or that versions between the AG-UI floor and the lock work. Review covers those.
+No test checks the full list of fields that must not reach the client, that the stream and `dump_messages()` write the same fields in general (the round trips cover the scenarios listed there), that our Vercel AI types match the AI SDK's, or that versions between the AG-UI floor and the lock work. Review covers those.
 
 ## This check
 
