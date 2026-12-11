@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import shutil
@@ -307,6 +308,45 @@ class TestSkills:
 
         # The directory tells the model where `references/guide.md` is; reading it is up to the model's tools.
         assert run.loaded == _loaded(tmp_path.resolve() / 'skills', 'portable', 'Follow the portable workflow.')
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_agent_run_span_records_each_skill_and_whether_it_was_loaded(
+        self, tmp_path: Path, include_content: bool
+    ) -> None:
+        """A skill's name comes from a workspace directory, so it is recorded only with content."""
+        _write_skill(tmp_path / 'skills', 'review')
+        _write_skill(tmp_path / 'skills', 'deploy')
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent: Agent[None, str] = Agent(_model(_Run(), 'review'), capabilities=[Skills('skills')])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
+
+        await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+        (run_span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
+        records = json.loads(str((run_span.attributes or {})['pydantic_ai.capabilities']))
+        assert records['pydantic_ai_harness.skills.Skills'] == [
+            {
+                'id': 'skills',
+                'defer_loading': False,
+                'active': True,
+                'members': {
+                    'pydantic_ai.capabilities.AbstractCapability': [
+                        {'id': 'deploy', 'defer_loading': True, 'active': False},
+                        {'id': 'review', 'defer_loading': True, 'active': True},
+                    ]
+                    if include_content
+                    else [{'defer_loading': True, 'active': False}, {'defer_loading': True, 'active': True}]
+                },
+            }
+        ]
+        loaded = ('review',) if include_content else ()
+        assert [
+            span.attributes['pydantic_ai.active_capabilities']
+            for span in exporter.get_finished_spans()
+            if span.name.startswith('chat ') and span.attributes
+        ] == [('instrumentation', 'tool_search'), ('instrumentation', 'tool_search', *loaded)]
 
     @pytest.mark.parametrize(
         ('suffix', 'spec_text'),

@@ -113,6 +113,7 @@ from ..capabilities._dynamic import (
 )
 from ..capabilities._ordering import collect_leaves, has_capability_type
 from ..capabilities._pending_messages import PendingMessageDrainCapability
+from ..capabilities._resolutions import recording_resolutions
 from ..capabilities.abstract import (
     _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
@@ -1291,6 +1292,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._override_root_capability: ContextVar[
             _utils.Option[tuple[CombinedCapability[AgentDepsT], frozenset[int]]]
         ] = ContextVar('_override_root_capability', default=None)
+        # What binding the override's root replaced each capability with, like `_capability_resolutions`.
+        self._override_capability_resolutions: ContextVar[
+            _utils.Option[dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]]
+        ] = ContextVar('_override_capability_resolutions', default=None)
         self._override_active: ContextVar[bool] = ContextVar('_override_active', default=False)
         self._entered_count = 0
         self._exit_stack = None
@@ -1317,11 +1322,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
         _reject_under_a_new_engine([self._root_capability], unbound=[self._root_capability])
-        self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
-        cap_toolset = self._root_capability.get_toolset()
-        if cap_toolset is not None:
-            self._cap_toolsets = [cap_toolset]
-        self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
+        # What binding replaced each configured capability with, seeding each run's record for its agent run span.
+        self._capability_resolutions: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        with recording_resolutions(self._capability_resolutions):
+            self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
+            cap_toolset = self._root_capability.get_toolset()
+            if cap_toolset is not None:
+                self._cap_toolsets = [cap_toolset]
+            self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
 
         if model is not None and not defer_model_check and not self._root_capability.has_resolve_model_id:
             self._model = models.infer_model(model)
@@ -2171,7 +2179,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Run/spec capabilities that already exist before `for_run()` can participate in
         # bootstrap model selection and ID resolution. A capability function may only
         # contribute after a bootstrap model exists because its contract requires RunContext.
-        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
+        # Binding and `for_run` replacements, so the agent run span can record the capabilities as configured.
+        capability_resolutions = self._run_capability_resolutions()
+        with recording_resolutions(capability_resolutions):
+            extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
         model_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
         bootstrap_capability: AbstractCapability[AgentDepsT] = (
             CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
@@ -2362,7 +2373,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         # Before `for_run` can attach it: the check after `for_run` compares against a selection that hasn't.
         selected_ref = _workspace_ref(selected_workspace)
-        with called_factories(called):
+        with called_factories(called), recording_resolutions(capability_resolutions):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
                 base_capability=base_capability,
@@ -2550,6 +2561,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
             run_capabilities_by_id=run_capabilities_by_id,
+            capability_resolutions=capability_resolutions,
             native_tools=cap_native_tools,
             tool_manager=tool_manager,
             display_banner=display_banner,
@@ -3030,13 +3042,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # precedence over spec values.
         override_capability: CombinedCapability[AgentDepsT] | None = None
         injected: frozenset[int] = frozenset()
-        if _utils.is_set(capabilities):
-            override_capability, injected = self._bind_override_capabilities(capabilities)
-        elif resolved is not None and resolved.capability is not None:
-            override_caps = list(resolved.capability.capabilities)
-            _inject_auto_capabilities(override_caps)
-            _reject_second_of_a_kind(override_caps)
-            override_capability = CombinedCapability(override_caps).for_agent(self)
+        # Recorded like the constructor's binding, so the agent run span places what `for_agent` replaced.
+        override_resolutions: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        with recording_resolutions(override_resolutions):
+            if _utils.is_set(capabilities):
+                override_capability, injected = self._bind_override_capabilities(capabilities)
+            elif resolved is not None and resolved.capability is not None:
+                override_caps = list(resolved.capability.capabilities)
+                _inject_auto_capabilities(override_caps)
+                _reject_second_of_a_kind(override_caps)
+                override_capability = CombinedCapability(override_caps).for_agent(self)
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
@@ -3064,6 +3079,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Auto-inject infrastructure capabilities since the override replaces
         # (not merges with) the agent's root capability.
         root_capability = (override_capability, injected) if override_capability is not None else _utils.UNSET
+        root_resolutions = override_resolutions if override_capability is not None else _utils.UNSET
 
         resets = (
             self._set_override(self._override_workspace, workspace),
@@ -3079,6 +3095,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._set_override(self._override_output_retries, override_output_retries),
             self._set_override(self._override_tool_retries, override_tool_retries),
             self._set_override(self._override_root_capability, root_capability),
+            self._set_override(self._override_capability_resolutions, root_resolutions),
         )
         active = self._override_active.set(True)
         try:
@@ -4058,6 +4075,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # asks for `position='innermost'` — see `on_event`'s docstring.
             base = CombinedCapability([base, self._event_hooks])
         return base, override_cap is not None
+
+    def _run_capability_resolutions(self) -> dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]:
+        """What binding replaced each capability with, the agent's and any active override's, to seed a run's record."""
+        override = self._override_capability_resolutions.get()
+        return {**self._capability_resolutions, **(override.value if override is not None else {})}
 
     def _bind_override_capabilities(
         self, capabilities: Sequence[AgentCapability[AgentDepsT]]
@@ -6556,6 +6578,8 @@ def _capabilities_from_spec(
 
 @dataclasses.dataclass(init=False)
 class _AgentFunctionToolset(FunctionToolset[AgentDepsT]):
+    _telemetry_internal = True
+
     output_schema: _output.OutputSchema[Any]
 
     def __init__(
