@@ -310,9 +310,13 @@ def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, cont
 
 
 def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
-    """Rank the messages of `runs` against `terms` and return windows around the best, without repeating a message."""
+    """Rank the messages of `runs` against `terms` and return windows around the best, without repeating a message.
+
+    Messages are ranked on the text a match shows, as in the other sources: thinking is not searched, so a run the
+    SQL selected only for a word in its thinking returns no match rather than an excerpt that does not show it.
+    """
     documents = [
-        (run_index, position, Counter(tokenize(_searchable_text(message))))
+        (run_index, position, Counter(tokenize(format_message(message, terms=None))))
         for run_index, run in enumerate(runs)
         for position, message in enumerate(run.messages)
     ]
@@ -348,15 +352,6 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
             )
         )
     return matches
-
-
-def _searchable_text(message: ModelMessage) -> str:
-    """The text a message is ranked on: what `format_message` shows, plus thinking, which it leaves out.
-
-    Logfire selects runs on all their stored text, thinking included, so ranking leaves none of it out either.
-    """
-    thinking = [part.content for part in message.parts if isinstance(part, ThinkingPart)]
-    return ' '.join([format_message(message, terms=None), *thinking])
 
 
 def _window(position: int, size: int, context_lines: int, shown: set[int]) -> tuple[int, int]:

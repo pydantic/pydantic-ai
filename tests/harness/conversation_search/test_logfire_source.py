@@ -330,12 +330,12 @@ class TestLogfireHistorySource:
         assert sorted(positions) == [0, 1, 2, 3, 4]
         assert len(positions) == len(set(positions))
 
-    async def test_matches_text_that_only_thinking_holds(self) -> None:
+    async def test_text_only_thinking_holds_is_not_matched(self) -> None:
         thinking: dict[str, object] = {'role': 'assistant', 'parts': [{'type': 'thinking', 'content': 'use freight'}]}
         client = FakeClient([_run('span-1', 'c1', [_user('hi'), thinking])])
         source = LogfireHistorySource(client, service_name='svc')
         matches = await source.search('freight', conversation_id=None, run_id=None, limit=3, context_lines=0)
-        assert [m.first_index for m in matches] == [1]
+        assert matches == []
 
     async def test_run_history_slices_before_dropping_empty_entries(self) -> None:
         empty: dict[str, object] = {'role': 'user', 'parts': []}
