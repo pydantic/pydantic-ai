@@ -7,9 +7,6 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 _Position = tuple[int, int]
 """A row: the item's id and the row within it."""
 
-SCROLLED_HINT = ' ↓ more below · PgDn '
-"""Shown in a rule under the transcript while scrolled back, so it covers no transcript text."""
-
 
 class TranscriptView(Widget):
     """Draw the rows that end at the anchor, or the newest rows while following.
@@ -74,6 +71,10 @@ class TranscriptView(Widget):
 
     def scroll(self, rows: int) -> None:
         """Move back (positive) or forward (negative) by `rows`; reaching the end follows again."""
+        with self.transcript.painting():
+            self._scroll(rows)
+
+    def _scroll(self, rows: int) -> None:
         self._memo = {}
         position: _Position | None = self._bottom()
         step = self._before if rows > 0 else self._after
@@ -95,6 +96,10 @@ class TranscriptView(Widget):
 
     def window(self, *, width: int, height: int) -> list[str]:
         """The rows to show, top-aligned when the transcript is shorter than `height`."""
+        with self.transcript.painting():
+            return self._window(width=width, height=height)
+
+    def _window(self, *, width: int, height: int) -> list[str]:
         if (width, height) != (self._width, self._height):
             self._width, self._height = width, height
         self._memo = {}
@@ -115,6 +120,10 @@ class TranscriptView(Widget):
         One more entry follows: whether the row after the last one, off screen, wraps on from it.
         The first entry says whether the top row wraps on from a row scrolled out above.
         """
+        with self.transcript.painting():
+            return self._joins()
+
+    def _joins(self) -> tuple[bool, ...]:
         if not self._shown:
             return (False,)
         after = self._after(self._shown[-1])
@@ -130,6 +139,6 @@ class TranscriptView(Widget):
         )
 
     def draw(self, region: Region, focused: bool) -> None:
-        """Paint into `region`; `PromptSurface` shows `SCROLLED_HINT` while scrolled away from the newest output."""
+        """Paint into `region`; `PromptSurface` shows the scroll hint while scrolled away from the newest output."""
         for y, row in enumerate(self.window(width=max(1, region.width), height=region.height)):
             region.ansi(0, y, row)

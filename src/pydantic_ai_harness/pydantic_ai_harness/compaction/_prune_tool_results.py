@@ -56,11 +56,12 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import ClearToolResults, PruneToolResults
 
         agent = Agent(
             'openai:gpt-6.1-sol',
-            capabilities=[ClearToolResults(max_fraction=0.7), PruneToolResults()],
+            capabilities=[CompactionThreshold(fraction=0.7), ClearToolResults(), PruneToolResults()],
         )
         ```
     """
@@ -96,7 +97,16 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
         tool_call_id: str = args['tool_call_id']
         content = f'{self.placeholder} {args["summary"]}'
         messages: list[ModelMessage] = list(ctx.messages)
-        target = _find_return(messages, tool_call_id)
+        start, end = _latest_step(messages)
+        target = next(
+            (
+                part
+                for message in messages[start:end]
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_call_id == tool_call_id
+            ),
+            None,
+        )
         if target is None:
             return f'Not pruned: {tool_call_id!r} is not a result from your previous step.'
         if cleared_return(target, content) is None:
@@ -105,39 +115,13 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
             return 'Not pruned: the summary is not shorter than the result.'
 
         async def prune() -> list[ModelMessage]:
-            # Re-read: a listener on the start event may yield to a parallel prune that rewrote the history.
-            current = list(ctx.messages)
-            start, end = _latest_step(current)
-            step = replace_returns(current[start:end], {tool_call_id: content})
-            return [*current[:start], *step, *current[end:]]
+            step = replace_returns(messages[start:end], {tool_call_id: content})
+            return [*messages[:start], *step, *messages[end:]]
 
-        cancelled: list[bool] = []
-        pruned = await compact_with_span(
-            ctx,
-            strategy=self.strategy_id,
-            messages=messages,
-            compact=prune,
-            reason='model_requested',
-            on_cancel=lambda: cancelled.append(True),
+        ctx.messages[:] = await compact_with_span(
+            ctx, strategy=self.strategy_id, messages=messages, compact=prune, model_requested=True
         )
-        if cancelled:
-            return 'Not pruned: pruning was held back for now.'
-        ctx.messages[:] = pruned
         return result
-
-
-def _find_return(messages: Sequence[ModelMessage], tool_call_id: str) -> ToolReturnPart | None:
-    """The result of *tool_call_id* in the latest step, if any."""
-    start, end = _latest_step(messages)
-    return next(
-        (
-            part
-            for message in messages[start:end]
-            for part in message.parts
-            if isinstance(part, ToolReturnPart) and part.tool_call_id == tool_call_id
-        ),
-        None,
-    )
 
 
 def _latest_step(messages: Sequence[ModelMessage]) -> tuple[int, int]:

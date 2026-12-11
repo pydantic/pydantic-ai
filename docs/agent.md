@@ -1166,6 +1166,11 @@ except UsageLimitExceeded as e:
     """
 ```
 
+A response that goes over this limit is kept and the run interrupted once it arrives, since a response's output
+cost isn't known until then. Output usage carried into the next request — from earlier runs of the conversation,
+or from tools like agent delegation that share the run's usage — is refused up front instead.
+The refusal also applies to a step that would send no request, such as a [hook](hooks.md) that submits the output itself or a `compact_history()` run that declines to compact. To keep running after earlier turns pushed usage over the limit, raise it or [limit each turn](#limiting-each-turn-of-a-conversation).
+
 Token and cost limits are checked once a response has arrived and been billed, so the response that crosses one is kept in the run's messages, which [`capture_run_messages`][pydantic_ai.capture_run_messages] returns, and counts towards [`RunUsage.requests`][pydantic_ai.usage.RunUsage.requests]. The run stopped before acting on it, so it's kept with `state='interrupted'`, like the [partial messages of a failed run](#model-errors).
 
 Neither way of continuing from those messages requests that response again. A run given them and no new prompt acts on it, running any tool calls it made. A run given them with a new prompt closes out its tool calls as interrupted and sends the prompt. While streaming, token limits are also checked as the response arrives, so a response a limit cuts short is kept with only the parts streamed so far. If a hook rejected the response that crosses a limit with [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], that response isn't kept, so resuming requests it again.
@@ -1504,6 +1509,7 @@ and read it after completion via [`AgentRun.metadata`][pydantic_ai.agent.AgentRu
 [`StreamedRunResult.metadata`][pydantic_ai.result.StreamedRunResult].
 The resolved metadata is attached to the [`RunContext`][pydantic_ai.tools.RunContext] during the run and,
 when instrumentation is enabled, added to the run span attributes for observability tools.
+To also record chosen keys on every model request and tool execution span of the run, see [run metadata on model and tool spans](logfire.md#run-metadata-on-model-and-tool-spans).
 
 Configure metadata on an [`Agent`][pydantic_ai.agent.Agent] or pass it to a run.
 Both accept either a static dictionary or a callable that receives the [`RunContext`][pydantic_ai.tools.RunContext].
@@ -1538,6 +1544,36 @@ print(result.output)
 print(result.metadata)
 #> {'tenant': 'tenant-123', 'num_requests': 1}
 ```
+
+#### Run user ID
+
+Pass `user_id` to say which end user a run is for. Tools, hooks and other code read it as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id], and it is carried into [durable execution](durable_execution/overview.md) activities, tasks and steps.
+
+```python {title="run_user_id.py"}
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('{{ openai:medium }}')
+
+OPEN_TICKETS = {'user-42': 3}
+
+
+@agent.tool
+def open_ticket_count(ctx: RunContext) -> str:
+    count = OPEN_TICKETS.get(ctx.user_id or '', 0)
+    return f'{ctx.user_id} has {count} open tickets.'
+
+
+result = agent.run_sync('How many open tickets do I have?', user_id='user-42')
+print(result.output)
+#> You have 3 open tickets.
+```
+
+`user_id` is accepted by `run`, `run_sync`, `run_stream`, `run_stream_sync`, `run_stream_events`, `iter`, [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history] and [`realtime()`](realtime/overview.md), and by the server-side entry points of the [UI adapters](ui/overview.md). It's identity, not authority: it names the user, but doesn't change what anyone or anything is allowed to do.
+
+- **Set it from your own authentication.** It's only ever taken from the run argument, never from message history, [run metadata](#run-metadata) or anything a client sends. The UI adapters take it as a server-side argument and ignore any `user_id` in the request body, `forwarded_props` or message metadata.
+- **Runs started from a run inherit it.** A tool or [delegate](harness/subagents.md) that calls `agent.run(...)` without its own `user_id` gets the outer run's, fixed for that run. An explicit `user_id` on the nested run wins. Runs started elsewhere, such as in another process, aren't affected: pass `user_id` to each.
+
+If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
 
 #### Concurrency Limiting
 

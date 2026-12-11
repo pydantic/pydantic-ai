@@ -3,7 +3,8 @@
 A backend implements [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend] plus
 [`SupportsCommands`][pydantic_ai.workspaces.SupportsCommands],
 [`SupportsFilesystem`][pydantic_ai.workspaces.SupportsFilesystem], or both, and optionally
-[`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath] and
+[`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath],
+[`SupportsMove`][pydantic_ai.workspaces.SupportsMove], [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy],
 [`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform] and
 [`SupportsRunInDirectory`][pydantic_ai.workspaces.SupportsRunInDirectory]. Every backend must:
 
@@ -50,7 +51,9 @@ __all__ = (
     'WorkspaceTimeoutError',
     'WorkspaceUnavailableError',
     'SupportsCommands',
+    'SupportsCopy',
     'SupportsFilesystem',
+    'SupportsMove',
     'SupportsPlatform',
     'SupportsRealpath',
     'SupportsRunInDirectory',
@@ -228,6 +231,44 @@ class SupportsRealpath(Protocol):
         Relative link targets start in the link's directory; `..` after a link climbs from its
         target. Keep missing components as written. A loop must not hang; a returned path through a loop
         must stay inside the directory holding it (or raise `OSError`). Return an absolute, normalized path.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsMove(Protocol):
+    """Optional native move, for [`Workspace.move`][pydantic_ai.workspaces.Workspace.move].
+
+    Without it, `Workspace.move` copies with the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy],
+    or else through the file methods, and then removes the source, which is not atomic. Implement it when the
+    provider's file API can rename, and make it atomic where the environment allows.
+    """
+
+    async def move(self, src: str, dst: str) -> None:
+        """Move or rename a file or directory to `dst`, replacing a file there, atomically where the environment allows.
+
+        `Workspace.move` has resolved both paths and checked them: `src` exists and is not the working
+        directory or one of its ancestors, `dst` is not `src` or inside it, and `dst` is not a directory,
+        nor a file when `src` is a directory. Create missing parents of `dst`. Move a symlink at `src` as itself,
+        where the environment allows: without this method, `Workspace.move` copies what it leads to instead.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsCopy(Protocol):
+    """Optional native copy, for [`Workspace.copy`][pydantic_ai.workspaces.Workspace.copy].
+
+    Without it, `Workspace.copy` copies through the file methods, moving each file into place with the
+    backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove] when it has one.
+    """
+
+    async def copy(self, src: str, dst: str) -> None:
+        """Copy a file, or a directory tree, to `dst`, replacing a file there.
+
+        `Workspace.copy` has resolved and checked both paths, as for
+        [`SupportsMove.move`][pydantic_ai.workspaces.SupportsMove.move]. Create missing parents of `dst`.
+        Where the environment allows, copy beside `dst` and rename the copy into place, so `dst` changes at once.
         """
         ...
 

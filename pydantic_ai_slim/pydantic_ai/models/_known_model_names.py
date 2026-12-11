@@ -250,6 +250,7 @@ KnownModelName = TypeAliasType(
         'huggingface:moonshotai/Kimi-K3',
         'huggingface:openai/gpt-oss-120b',
         'huggingface:zai-org/GLM-5.3',
+        'meta:muse-ember-1.1',
         'meta:muse-spark-1.3',
         'meta:muse-spark-1.3-contributor',
         'meta:muse-wonder-1.0',

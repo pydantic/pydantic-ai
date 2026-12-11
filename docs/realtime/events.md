@@ -28,6 +28,8 @@ never discarded.
 | [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] | A local function tool produced a result — a return, a failure, or a retry. |
 | [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] | A tool call was deferred (e.g. needs approval); emitted before any inline capability handler runs. |
 | [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] | An inline capability handler resolved the deferred requests; the results go through normal tool processing. |
+| [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] | A [handler that takes a resume token](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream) started waiting for its answer; carries the pending requests, never the token. |
+| [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] | That wait ended: answered, failed, or timed out (`error` says why). |
 | [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] | Enqueued content was delivered into session history. |
 | [`CustomEvent`][pydantic_ai.messages.CustomEvent] / [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] | A tool or capability hook [emitted](capabilities.md#the-event-stream) an application or capability event. |
 | [`RealtimeInputSpeechStartEvent`][pydantic_ai.realtime.RealtimeInputSpeechStartEvent] | The provider detected that the user started speaking, when the profile declares [`emits_input_speech_events`][pydantic_ai.realtime.RealtimeModelProfile.emits_input_speech_events]. |

@@ -5635,18 +5635,6 @@ async def test_openai_previous_response_id_auto_broken_by_compaction(openai_api_
         pytest.param(
             'openai-codex',
             None,
-            'summary',
-            True,
-            {
-                'previous_response_id': 'resp_old',
-                'input': [{'role': 'user', 'content': 'after compaction'}],
-                'prompt_cache_options': {'comparison_response_id': 'resp_old'},
-            },
-            id='foreign-summary-unrenderable',
-        ),
-        pytest.param(
-            'openai-codex',
-            None,
             'empty',
             True,
             {
@@ -5713,7 +5701,7 @@ async def test_compatible_compaction_stops_previous_response_chaining(
     previous_id: Literal['auto', 'resp_seed'],
     compaction_provider: Literal['openai', 'openai-codex', 'azure'],
     compaction_provider_url: str | None,
-    payload: Literal['encrypted', 'summary', 'empty'],
+    payload: Literal['encrypted', 'empty'],
     marked: bool,
     expected: dict[str, object],
 ):
@@ -5733,9 +5721,8 @@ async def test_compatible_compaction_stops_previous_response_chaining(
             parts=[
                 CompactionPart(
                     id='cmp_1',
-                    content='summary' if payload == 'summary' else None,
+                    encrypted_content='encrypted' if payload == 'encrypted' else None,
                     provider_name=compaction_provider,
-                    provider_details={'encrypted_content': 'encrypted'} if payload == 'encrypted' else None,
                 )
             ],
             provider_name=compaction_provider,
@@ -17672,16 +17659,40 @@ async def test_openai_responses_foreign_compaction_does_not_trim(allow_model_req
     )
 
 
-async def test_openai_responses_compaction_without_encrypted_content_does_not_trim(allow_model_requests: None):
-    """A compaction part the Responses API render skips must not act as a trim boundary either."""
+async def test_openai_responses_compaction_without_encrypted_content_raises(allow_model_requests: None):
+    """An accepted compaction part with a summary but no encrypted content is a boundary the API can't take.
+
+    The trim cuts at it, so skipping it would drop the earlier history with nothing sent in its place.
+    """
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
     messages: list[ModelMessage] = [
-        ModelRequest.user_text_prompt('keep before unrenderable boundary'),
+        ModelRequest.user_text_prompt('history before the boundary'),
         ModelResponse(
             parts=[
                 CompactionPart(content='summary without payload', provider_name='openai'),
                 TextPart(content='keep text'),
             ],
+            provider_name='openai',
+        ),
+        ModelRequest.user_text_prompt('keep tail'),
+    ]
+
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
+        )
+
+
+async def test_openai_responses_compaction_without_payload_does_not_trim(allow_model_requests: None):
+    """A compaction part with no payload at all is a failed compaction: skipped, and not a boundary.
+
+    Unit test on `_map_messages`: no provider emits a payload-less compaction item, so no cassette can record one.
+    """
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('keep before empty boundary'),
+        ModelResponse(
+            parts=[CompactionPart(content=None, provider_name='openai'), TextPart(content='keep text')],
             provider_name='openai',
         ),
         ModelRequest.user_text_prompt('keep tail'),
@@ -17693,7 +17704,7 @@ async def test_openai_responses_compaction_without_encrypted_content_does_not_tr
 
     assert mapped == snapshot(
         [
-            {'role': 'user', 'content': 'keep before unrenderable boundary'},
+            {'role': 'user', 'content': 'keep before empty boundary'},
             {'role': 'assistant', 'content': 'keep text'},
             {'role': 'user', 'content': 'keep tail'},
         ]
@@ -17706,9 +17717,8 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
     """The render condition follows the adapter, not the provider's name.
 
     This adapter serves providers under names other than `'openai'` — Azure among them — and it
-    sends only the encrypted compaction item. Keying the boundary on the name would treat an
-    unrenderable part as a trim boundary here and drop the pre-boundary history with nothing sent
-    in its place, which is a silent context loss rather than a size optimization.
+    sends only the encrypted compaction item, so an accepted part without it raises under any name
+    rather than being dropped along with the history it replaced.
     """
     model = OpenAIResponsesModel(
         'gpt-5.2',
@@ -17718,7 +17728,7 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
     )
     assert model.system == 'azure'
     messages: list[ModelMessage] = [
-        ModelRequest.user_text_prompt('keep before unrenderable boundary'),
+        ModelRequest.user_text_prompt('history before the boundary'),
         ModelResponse(
             parts=[
                 CompactionPart(content='summary without payload', provider_name='azure'),
@@ -17729,17 +17739,10 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
-    )
-
-    assert mapped == snapshot(
-        [
-            {'role': 'user', 'content': 'keep before unrenderable boundary'},
-            {'role': 'assistant', 'content': 'keep text'},
-            {'role': 'user', 'content': 'keep tail'},
-        ]
-    )
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
+        )
 
 
 async def test_openai_responses_without_compaction_maps_unchanged(allow_model_requests: None):

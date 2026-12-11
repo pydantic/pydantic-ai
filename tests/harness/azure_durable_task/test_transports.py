@@ -641,6 +641,21 @@ def test_mcp_discovery_instructions_and_calls(durable_worker: 'InMemoryWorker') 
     ]
 
 
+def test_mcp_app_tool_input_crosses_into_its_activity(durable_worker: 'InMemoryWorker') -> None:
+    with try_import() as mcp_imports:
+        from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
+    if not mcp_imports():
+        # Optional-extra probes can skip here; all-extras coverage does not.
+        pytest.skip('mcp not installed')  # pragma: lax no cover
+
+    agent = Agent(
+        mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[AzureDurableTaskDurability()]
+    )
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == "{'city': 'a'}"
+    assert 'mcp_app__mcp_server__app.call_tool' in durable_worker.activity_calls
+
+
 async def test_model_request_transport_carries_the_attempt() -> None:
     """The activity gets the attempt at the request step, which its stream events record as their origin's.
 
@@ -718,3 +733,43 @@ async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() 
                 compact_transport.dump(compact), runtime=None
             ).request_context.model_request_parameters
         )
+
+
+async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint() -> None:
+    """A function tool call's activity input has no `discovered_fingerprint` key, so it's what it was before.
+
+    A dynamic tool call's input recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    from pydantic_ai.durable_exec import DynamicToolsetCallToolParams, ToolsetCallToolParams
+    from pydantic_ai.toolsets import DynamicToolset
+
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    agent = Agent(TestModel(), name='fingerprint-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[object]([double], id='tools')
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+    tool = (await toolset.get_tools(ctx))['double']
+
+    function_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert isinstance(function_input, dict) and isinstance(function_input['parameters'], dict)
+    assert 'discovered_fingerprint' not in function_input['parameters']
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        dynamic_transport = transports.dynamic_call(DynamicToolset[object](lambda ctx: toolset, id='dynamic'))
+        dynamic_input = dynamic_transport.dump(
+            DynamicToolsetCallToolParams(
+                'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+            )
+        )
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint == 'fingerprint'
+
+        assert isinstance(dynamic_input, dict) and isinstance(dynamic_input['parameters'], dict)
+        del dynamic_input['parameters']['discovered_fingerprint']
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
