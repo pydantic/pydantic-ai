@@ -1041,8 +1041,9 @@ class OpenAILiveConnection(RealtimeConnection):
             await self._append_voice_instructions(content.text)
             return True
         if isinstance(content, NoteContext):
-            # A note or the announcement of what notes mean is the application's own text, so it goes where Live reads
-            # the operator's words, a developer-role item, and asks for no response: the turn it covers follows.
+            # A note or the announcement of what notes mean is the application's own text, so it goes to the backend as
+            # a developer-role item and asks for no response: the turn it covers follows. The voice model doesn't see it
+            # (#16979).
             await self._send_event(
                 {
                     'type': 'response.item.create',
