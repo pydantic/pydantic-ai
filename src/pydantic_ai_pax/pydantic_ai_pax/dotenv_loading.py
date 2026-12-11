@@ -188,7 +188,7 @@ def _assignment(line: str) -> tuple[str, str] | None:
 
 def _closes(text: str, quote: str) -> bool:
     """Whether `text` holds a `quote` that is not escaped."""
-    return re.search(rf'(?<!\\){quote}', text) is not None
+    return any(char == quote and text[index - 1 : index] != '\\' for index, char in enumerate(text))
 
 
 def pending_variables(
