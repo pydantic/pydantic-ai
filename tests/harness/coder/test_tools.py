@@ -4,7 +4,6 @@ import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from inline_snapshot import snapshot
@@ -40,6 +39,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
@@ -923,8 +923,8 @@ Available sub-agents:
             path_authority={str(tmp_path / 'vendor'): 'none'},
         )
         guidance = next(item for item in Coder().capabilities if type(item).__name__ == '_CoderGuidance')
-        ctx = SimpleNamespace(workspace=workspace, model=TestModel())
-        run_guidance = await guidance.for_run(ctx)  # pyright: ignore[reportArgumentType]
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
+        run_guidance = await guidance.for_run(ctx)
         assert calls == []
         text = '\n'.join(str(part) for part in run_guidance.get_instructions() or [] if isinstance(part, str))
         assert "if any, that it loads as instructions are already in your context; don't search for them." in text
