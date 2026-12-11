@@ -9,10 +9,9 @@ from __future__ import annotations
 
 import gc
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
-from typing import Any, Literal, Self
+from collections.abc import AsyncIterable, AsyncIterator
+from typing import Literal, Self
 
-import anyio
 import pytest
 from pydantic import ValidationError
 
@@ -42,7 +41,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
@@ -54,6 +53,7 @@ from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, buil
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
+from .._tool_calls import StartSecondCallFirst
 from ._task import PGTaskDatabase, checkpoints, run_in_task
 
 with try_import() as code_mode_available:
@@ -928,30 +928,6 @@ class TestCapabilityOperation:
         assert ('cap__capability__recorder.record', 0) in await checkpoints(pgtask_db, task_id)
 
 
-class _StartSecondCallFirst(AbstractCapability[Any]):
-    """Starts call `r1` once `r2` returned while `delay` is set, so their steps start in the other order."""
-
-    def __init__(self) -> None:
-        self.delay = True
-        self.second_returned = anyio.Event()
-
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[Any],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: Callable[[dict[str, Any]], Awaitable[Any]],
-    ) -> Any:
-        if self.delay and call.tool_call_id == 'r1':
-            await self.second_returned.wait()
-        result = await handler(args)
-        if call.tool_call_id == 'r2':
-            self.second_returned.set()
-        return result
-
-
 class TestParallelExecutionMode:
     async def test_concurrent_calls_keep_their_own_steps_whatever_order_they_start_in(
         self, pgtask_db: PGTaskDatabase
@@ -965,7 +941,7 @@ class TestParallelExecutionMode:
         async def record(marker: str) -> str:
             return marker
 
-        order = _StartSecondCallFirst()
+        order = StartSecondCallFirst()
         agent = Agent(
             _tool_calling_model(
                 ToolCallPart('record', {'marker': 'first'}, 'r1'), ToolCallPart('record', {'marker': 'second'}, 'r2')

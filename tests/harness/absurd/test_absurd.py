@@ -7,12 +7,11 @@ disambiguation and checkpoint storage are Absurd's own.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-import anyio
 import pytest
 
 pytest.importorskip('absurd_sdk')
@@ -66,6 +65,7 @@ from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
+from .._tool_calls import StartSecondCallFirst
 from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
 
@@ -1038,30 +1038,6 @@ class TestStepNames:
         assert counter['calls'] == 2
 
 
-class _StartSecondCallFirst(AbstractCapability[Any]):
-    """Starts call `r1` once `r2` returned while `delay` is set, so their steps start in the other order."""
-
-    def __init__(self) -> None:
-        self.delay = True
-        self.second_returned = anyio.Event()
-
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[Any],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: Callable[[dict[str, Any]], Awaitable[Any]],
-    ) -> Any:
-        if self.delay and call.tool_call_id == 'r1':
-            await self.second_returned.wait()
-        result = await handler(args)
-        if call.tool_call_id == 'r2':
-            self.second_returned.set()
-        return result
-
-
 class TestParallelExecutionMode:
     async def test_concurrent_calls_keep_their_own_steps_whatever_order_they_start_in(
         self, absurd: AsyncAbsurd
@@ -1075,7 +1051,7 @@ class TestParallelExecutionMode:
         async def record(marker: str) -> str:
             return marker
 
-        order = _StartSecondCallFirst()
+        order = StartSecondCallFirst()
         agent = Agent(
             _tool_calling_model(
                 ToolCallPart('record', {'marker': 'first'}, 'r1'), ToolCallPart('record', {'marker': 'second'}, 'r2')

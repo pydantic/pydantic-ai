@@ -9,7 +9,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from importlib.machinery import ModuleSpec
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
@@ -1496,14 +1496,18 @@ async def test_sub_agents_hit_parent_usage_limits() -> None:
         await _run_script(ts, "await researcher(task='x')", ctx)
 
 
+_T = TypeVar('_T')
+
+
+async def _run_body(body: Callable[[], Awaitable[_T]]) -> _T:
+    return await body()
+
+
 class _UnitDurability(RecordingDurability):
     """Runs concurrent work as units of its own, as an engine that identifies units by start order does."""
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
-        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
-            return await body()
-
-        return run
+        return _run_body
 
 
 @pytest.mark.parametrize('durability', [RecordingDurability, _UnitDurability])
@@ -1531,7 +1535,7 @@ class _FailingUnitDurability(RecordingDurability):
     """Runs concurrent work as units whose engine fails with an error naming its internals."""
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
-        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
+        async def run(body: Callable[[], Awaitable[_T]]) -> _T:
             raise RuntimeError(f'checkpoint mismatch at internal step {key}')
 
         return run

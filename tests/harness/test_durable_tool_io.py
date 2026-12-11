@@ -496,7 +496,7 @@ class _IsolatingDurability(RecordingDurability):
 
     engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
 
-    def isolates_tool_calls(self, ctx: RunContext[Any]) -> bool:
+    def isolates_tool_calls(self, ctx: RunContext[object]) -> bool:
         return self.in_durable_context
 
 
