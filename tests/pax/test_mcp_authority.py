@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
 
+import anyio
 import pytest
 from anyio import to_thread
 from fastmcp import FastMCP
@@ -39,6 +40,7 @@ from pydantic_ai_pax.mcp import MCPPlugin, MCPServers, MCPSettings, MCPStore, Se
 from pydantic_ai_pax.mcp.settings import Servers
 from pydantic_ai_pax.mcp.store import ProjectFile
 from pydantic_ai_pax.plugins import PluginHost, collect
+from pydantic_ai_pax.runtime.session import scope_authority, set_folder_authority
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
@@ -402,3 +404,42 @@ async def test_a_project_file_outside_the_session_folder_and_its_parents_gives_i
         path=elsewhere.resolve() / '.mcp.json',
     )
     assert await servers.ceiling(entry) == 'none'
+
+
+async def test_a_host_that_decides_trust_itself_does_not_cap_by_a_folders_scope(tmp_path: Path) -> None:
+    """Outside a session's run, or in one whose trust is the host's own, there is no scope decision to cap by."""
+    assert await scope_authority(tmp_path) == 'operator'
+
+    async def in_a_run() -> Authority:
+        set_folder_authority(str(tmp_path), 'user', None)
+        return await scope_authority(tmp_path)
+
+    # A task of its own, so the run's folder doesn't outlive the test in this one's context.
+    result: list[Authority] = []
+
+    async def collect_result() -> None:
+        result.append(await in_a_run())
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(collect_result)
+    assert result == ['operator']
+
+
+async def test_a_capped_server_is_capped_without_a_notice_when_nothing_listens(tmp_path: Path) -> None:
+    """`MCPServers` without a `notify`, as a library user has it, still caps a server to its folder's authority."""
+    servers = MCPServers(MCPStore(tmp_path / 'config', workspace=tmp_path))
+    entry = ServerEntry(
+        name='repo',
+        server=StdioServer(type='stdio', command='unused', authority='operator'),
+        source='project',
+        path=tmp_path.resolve() / '.mcp.json',
+    )
+    result: list[Authority] = []
+
+    async def capped() -> None:
+        set_folder_authority(str(tmp_path.resolve()), 'none', None)
+        result.append(await servers.authority(entry))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(capped)
+    assert result == ['none']
