@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.cdp_browser import EgressPolicy, EgressRequest
 from pydantic_ai_pax.plugins import DepsT, Plugin
-from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 
 CAPABILITY_ID = 'playwright_browser'
 DESCRIPTION = (
@@ -155,9 +155,10 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
                 defer_loading=True,
                 description=DESCRIPTION,
             ),
-            BrowserGuard[DepsT](
+            ToolHoldGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
+                reason='Browser access can reach external hosts.',
                 check_available=_ChromiumCheck(),
             ),
         )

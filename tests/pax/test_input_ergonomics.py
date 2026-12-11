@@ -46,6 +46,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
+from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor, highlighted, popup_shows
 from tests.pax.test_permissions import request as permission_request
 from tests.pax.test_session_runtime import runtime_over
@@ -174,6 +175,32 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         await anyio.lowlevel.checkpoint()
         assert live.calibration.test is None
         assert 'private draft' in Text.from_ansi('\n'.join(live.frame())).plain
+
+
+async def test_calibration_reports_page_keys_without_scrolling_or_changing_draft(tmp_path: Path) -> None:
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        runtime.editor = live
+        live.output.write('\n'.join(f'Transcript row {index}' for index in range(100)) + '\n')
+        live.buffer.replace('private draft')
+        live.paint()
+        live.feed('pageup')
+        await anyio.lowlevel.checkpoint()
+        await runtime.commands.execute_async('/input test')
+        anchor = live.output.view.anchor
+        assert anchor is not None
+        last_row = [row.split()[:3] for row in terminal.lines() if row.startswith('Transcript row')][-1]
+        cursor = live.buffer.cursor
+        for key, action in (('pageup', 'page up'), ('pagedown', 'page down')):
+            live.feed(key)
+            assert f'Decoded: {key}; action: {action}.' in ''.join(live.frame())
+            assert live.output.view.anchor == anchor
+            assert [row.split()[:3] for row in terminal.lines() if row.startswith('Transcript row')][-1] == last_row
+            assert live.buffer.text == 'private draft'
+            assert live.buffer.cursor == cursor
+            assert live.queued_messages == ()
 
 
 async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
@@ -801,10 +828,12 @@ async def test_physical_enter_labels_follow_effective_bindings(
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(live.questions.ask, question_request())
             await anyio.wait_all_tasks_blocked()
-            assert f'{alt}+Shift+{enter}' in live.questions.hint(
-                send_label=live.key_label('send'),
-                newline_label=live.key_label('newline'),
-                question_label=live.key_label('question'),
+            assert f'{alt}+Shift+{enter}' in ' - '.join(
+                live.questions.hints(
+                    send_label=live.key_label('send'),
+                    newline_label=live.key_label('newline'),
+                    question_label=live.key_label('question'),
+                )
             )
             tasks.cancel_scope.cancel()
 
@@ -1510,6 +1539,47 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[1].cancelled
+
+
+async def test_question_controls_ignore_what_they_cannot_act_on() -> None:
+    async with editor() as (live, _, _):
+        questions = live.questions
+        questions.submit('no question')  # Nothing waits for an answer.
+        questions.answer_draft(live.buffer)
+        questions.approval = True
+        live.buffer.replace('answer')
+        questions.answer_draft(live.buffer)
+        assert live.buffer.text == 'answer'
+        questions.approval = False
+        live.buffer.reset()
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            questions.answer_draft(live.buffer)  # An empty draft answers nothing.
+            live.feed('f2')
+            assert questions.focused
+            # Typeahead decoded before the focused question arms goes to the composer.
+            live.feed('x')
+            live.feed('paste', 'y')
+            assert live.buffer.text == 'xy'
+            await anyio.lowlevel.checkpoint()
+            live.feed('escape')
+            assert not questions.focused
+            live.bindings = lambda: InputBindings(send='ctrl-s', newline='shift-enter')
+            live.feed('f2')
+            await anyio.lowlevel.checkpoint()
+            live.feed('enter')  # Enter picks nothing once Send is another key.
+            assert questions.menu is not None and questions.focused
+            questions.menu.editing_custom = True
+            live.feed('escape')  # Leaves the custom answer, not the question.
+            assert not questions.menu.editing_custom and questions.focused
+            live.feed('ctrl-c')
+        assert responses == [AskUserResponse(cancelled=True)]
 
 
 async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_command_steer(tmp_path: Path) -> None:

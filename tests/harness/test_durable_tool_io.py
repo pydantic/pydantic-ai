@@ -22,6 +22,7 @@ import asyncio
 import json
 import tempfile
 import uuid
+import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
@@ -54,14 +55,14 @@ from ._durable_cases import (
     installed,
     journal_breaks,
     observe_run,
-    one_call_per_response,
     scenario_agent,
     scenario_breaks,
+    streaming_one_call_per_response,
 )
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
@@ -104,14 +105,14 @@ def _case_agent(name: str) -> Agent[None, str] | str:
     if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
         with pytest.raises(UserError, match='does not support durable execution') as exc_info:
             Agent(
-                one_call_per_response(calls.made, calls.model_profile),
+                streaming_one_call_per_response(calls.made, calls.model_profile),
                 name=f'{name}_agent',
                 deps_type=type(None),
                 capabilities=[*capabilities, durability],
             )
         return str(exc_info.value)
     return Agent(
-        one_call_per_response(calls.made, calls.model_profile),
+        streaming_one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*capabilities, durability],
@@ -148,6 +149,15 @@ def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[
     return counting_requests(monkeypatch, tmp_path)
 
 
+def _after_last_step(steps: list[StepInfo]) -> int:
+    """The `start_step` that re-executes a workflow from after its last recorded step, the way recovery does.
+
+    Calling it again under the same ID is no replay: DBOS returns the stored result without running it. A fork reuses
+    the steps before `start_step`, so starting past the last one's ID reuses every recorded step.
+    """
+    return steps[-1]['function_id'] + 1
+
+
 async def _run_and_recover(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> tuple[Counter[str], Counter[str], list[str]]:
@@ -156,23 +166,25 @@ async def _run_and_recover(
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id):
-        assert await _WORKFLOWS[name]() == 'done'
-    first_run = count_requests()
-    assert first_run == Counter(calls.durable_steps.requests), (
-        f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
-    )
+    with warnings.catch_warnings():
+        if 'dbos' in calls.foreground_under:
+            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+            warnings.filterwarnings('ignore', message=r'.* in the foreground', category=UserWarning)
+        with SetWorkflowID(workflow_id):
+            assert await _WORKFLOWS[name]() == 'done'
+        first_run = count_requests()
+        assert first_run == Counter(calls.durable_steps.requests), (
+            f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
+        )
 
-    steps = await dbos.list_workflow_steps_async(workflow_id)
-    # Re-execute the workflow function from after its last step, the way recovery does. Calling it
-    # again under the same ID is no replay: DBOS returns the stored result without running it.
-    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
-    # The default 1s result poll would add up to a second on top of the internal queue's own poll.
-    assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        handle = await DBOS.fork_workflow_async(workflow_id, _after_last_step(steps))
+        # The default 1s result poll would add up to a second on top of the internal queue's own poll.
+        assert await handle.get_result(polling_interval_sec=0.01) == 'done'
     return first_run, count_requests(), [step['function_name'] for step in steps]
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
+@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS, runs_calls=True))
 async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:
@@ -186,8 +198,9 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     breaks += journal_breaks(
         steps,
         prefix=f'{_AGENTS[name].name}__',
-        model_request='model.request',
+        model_requests=('model.request_stream',) if calls.durable_steps.streams else ('model.request',),
         calls=len(calls.made),
+        follow_ups=calls.follow_ups_under('dbos'),
         expected=calls.durable_steps.dbos,
         engine='dbos',
     )
@@ -214,7 +227,7 @@ async def test_a_scenario_observes_the_same_after_dbos_recovery(scenario: Scenar
     with SetWorkflowID(workflow_id):
         first = await _SCENARIO_WORKFLOWS[scenario]()
     steps = await dbos.list_workflow_steps_async(workflow_id)
-    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    handle = await DBOS.fork_workflow_async(workflow_id, _after_last_step(steps))
     recovered = await handle.get_result(polling_interval_sec=0.01)
     assert_scenario_cell('dbos', scenario, scenario_breaks(scenario, first, recovered))
 
@@ -231,6 +244,33 @@ async def test_dbos_recovery_sends_the_browser_agents_requests_again(
     first_run, recovered, _ = await _run_and_recover(name, dbos, count_requests)
     assert name in DURABLE_DBOS.exempt
     assert recovered - first_run == Counter({'model.unprompted_request.3': 1, 'model.unprompted_request.4': 1})
+
+
+async def test_dbos_recovery_sends_the_sub_agents_delegate_request_again(
+    dbos: DBOS, count_requests: Callable[[], Counter[str]]
+) -> None:
+    """The break `DURABLE_DBOS` exempts `SubAgents` for: a plain delegation runs inline in the workflow, so recovery
+    sends the delegate's model request again (#16919). Its steps are otherwise the ones its case lists.
+
+    Once #16919 is fixed this fails, along with the cell: delete both.
+    """
+    first_run, recovered, steps = await _run_and_recover('SubAgents', dbos, count_requests)
+    assert 'SubAgents' in DURABLE_DBOS.exempt
+    assert recovered - first_run == Counter({'sub_agents.helper': 1})
+    calls = CASES['SubAgents'].calls
+    assert calls is not None
+    assert (
+        journal_breaks(
+            steps,
+            prefix=f'{_AGENTS["SubAgents"].name}__',
+            model_requests=('model.request',),
+            calls=len(calls.made),
+            follow_ups=calls.follow_ups_under('dbos'),
+            expected=calls.durable_steps.dbos,
+            engine='dbos',
+        )
+        == []
+    )
 
 
 _SHELL_DIRECTORY = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_shell_'))

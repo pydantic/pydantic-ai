@@ -52,6 +52,7 @@ from pydantic_ai_harness.file_system import (
 )
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
+from pydantic_ai_harness.shell._jobs import metadata_exit_code
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
@@ -1271,6 +1272,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
         tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
+        tool.exit_code = metadata_exit_code(part.metadata)
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
@@ -1388,7 +1390,10 @@ class EventTranslator:
         if isinstance(event, FunctionToolResultEvent):
             result = event.part
             state = tool_result_state(result)
-            return [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            messages: list[ItemMessage] = [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            if (exit_code := metadata_exit_code(result.metadata)) is not None:
+                messages.append(ShellDone(id=result.tool_call_id, exit_code=exit_code))
+            return messages
         return self._harness(event)
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
