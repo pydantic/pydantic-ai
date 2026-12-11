@@ -233,7 +233,7 @@ class TestSummarizingCompaction:
         assert result.compactions == []
         [span] = _compact_spans(capfire)
         assert span['attributes']['compaction.skipped'] == 'summary_failed'
-        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UnexpectedModelBehavior'
+        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.ToolRetriesExceeded'
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'lookup' exceeded max retries count of 1"):
             await compacted(compaction, _history(), reason='manual')
 
