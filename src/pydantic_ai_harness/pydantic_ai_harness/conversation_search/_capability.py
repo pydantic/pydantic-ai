@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, Literal, TypeVar, assert_never, get_args
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
@@ -24,18 +25,8 @@ from pydantic_ai_harness.conversation_search._toolset import (
     check_scope,
 )
 
-_INSTRUCTIONS_PREFIX = (
-    'A `search_conversation_history` tool can retrieve exact details from persisted history: '
-    'earlier turns that context compaction has since dropped from the live context, and past '
-)
-_INSTRUCTIONS_SUFFIX = ' Reach for it when the current context, or a compaction summary, lacks a detail you need.'
-
-_CONVERSATION_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs in the same conversation.{_INSTRUCTIONS_SUFFIX}'
-"""Instruction text under `scope='conversation'`, where the corpus stops at the conversation."""
-
-_ALL_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs persisted in the same store.{_INSTRUCTIONS_SUFFIX}'
-"""Instruction text under `scope='all'`. Naming the conversation boundary here would talk the
-model out of the cross-conversation recall that opting into `all` exists to enable."""
+SearchWhen = Literal['when_needed', 'always']
+"""How readily the model is told to search past runs."""
 
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
@@ -149,9 +140,23 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     Applies to a `HistorySource` only."""
 
     add_instructions: bool = True
-    """Emit a short instruction telling the model the recall tool exists."""
+    """Emit a short instruction telling the model when to search past runs."""
 
     _: KW_ONLY
+    search_when: SearchWhen = 'when_needed'
+    """How readily the model is told to search past runs.
+
+    `when_needed` tells it to search when the task depends on earlier work, or names someone or something there
+    is history with. `always` tells it to search before acting, which costs more per task. Has no effect when
+    `add_instructions` is `False`.
+    """
+
+    domain: str | None = None
+    """What the app's past runs are about, such as `'customer support'`, to name in the `always` instruction.
+
+    Setting it with `search_when='when_needed'` raises a `UserError`.
+    """
+
     max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES
     """How many of the newest in-scope messages one search scores. Must be positive.
 
@@ -179,6 +184,10 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
         check_scope(self.effective_scope)
+        if self.search_when not in get_args(SearchWhen):
+            raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {self.search_when!r}.")
+        if self.domain is not None and self.search_when != 'always':
+            raise UserError("`domain` is only used with `search_when='always'`.")
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -214,13 +223,22 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        """Tell the model the recall tool exists, unless `add_instructions` is false.
+        """Tell the model when to search past runs, unless `add_instructions` is false.
 
         The wording follows `scope` so it never describes a corpus narrower than the
         one configured.
         """
         if not self.add_instructions:
             return None
-        if self.effective_scope == 'conversation':
-            return _CONVERSATION_INSTRUCTIONS
-        return _ALL_INSTRUCTIONS
+        corpus = 'of this conversation' if self.effective_scope == 'conversation' else 'persisted in the same store'
+        if self.search_when == 'when_needed':
+            return (
+                f'The `search_conversation_history` tool searches past runs {corpus}. Search them when the task '
+                'depends on earlier work. Even when a task looks fully specified, check first if it names someone '
+                'or something there is history with.'
+            )
+        elif self.search_when == 'always':
+            runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
+            return f'Before acting, search {runs} {corpus} with `search_conversation_history` for what they taught you.'
+        else:
+            assert_never(self.search_when)

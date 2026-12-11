@@ -22,6 +22,7 @@ from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.capabilities import AgentCapability, Capability, CompactionThreshold
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -864,10 +865,35 @@ class TestConversationSearch:
         source = SnapshotHistorySource(InMemoryStepStore())
         scoped = ConversationSearch(source, scope='conversation').get_instructions()
         store_wide = ConversationSearch(source, scope='all').get_instructions()
-        assert isinstance(scoped, str) and isinstance(store_wide, str)
-        assert 'same conversation' in scoped
-        assert 'same store' in store_wide
-        assert 'same conversation' not in store_wide
+        assert (scoped, store_wide) == snapshot(
+            (
+                'The `search_conversation_history` tool searches past runs of this conversation. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
+                'The `search_conversation_history` tool searches past runs persisted in the same store. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
+            )
+        )
+
+    def test_instructions_to_always_search(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        generic = ConversationSearch(source, scope='conversation', search_when='always').get_instructions()
+        named = ConversationSearch(
+            source, scope='all', search_when='always', domain='customer support'
+        ).get_instructions()
+        assert (generic, named) == snapshot(
+            (
+                'Before acting, search past runs of this conversation with `search_conversation_history` for what they taught you.',
+                'Before acting, search past customer support runs persisted in the same store with `search_conversation_history` for what they taught you.',
+            )
+        )
+
+    def test_domain_needs_always(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(UserError, match="`domain` is only used with `search_when='always'`"):
+            ConversationSearch(source, scope='conversation', domain='customer support')
+
+    def test_unknown_search_when(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(ValueError, match='`search_when` must be'):
+            ConversationSearch(source, scope='conversation', search_when='never')  # pyright: ignore[reportArgumentType]
 
 
 class TestSearchTool:

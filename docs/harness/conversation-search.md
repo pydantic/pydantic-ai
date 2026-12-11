@@ -167,6 +167,34 @@ The search still rejects over-long queries, refuses a conversation-scoped search
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
+## When the model searches
+
+The instruction `ConversationSearch` adds follows `search_when`:
+
+- `'when_needed'` (default): search when the task depends on earlier work, and check first when it names someone or something there is history with.
+- `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
+
+Some models, such as GPT models and small models, may need the second line while others don't. Set `search_when='always'` when the agent runs on one of them, or keep the default and add the line per model with [ModelInstructions](../capabilities/model-instructions.md):
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ModelInstructions
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
+
+store = InMemoryStepStore()
+check_first = 'Before acting, search your past runs for what they taught you.'
+
+agent = Agent(
+    'test',
+    capabilities=[
+        StepPersistence(store=store),
+        ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+        ModelInstructions({pattern: check_first for pattern in ('gpt-*', '*haiku*', 'gemini-*flash-lite*')}),
+    ],
+)
+```
+
 ## Scope
 
 `scope='conversation'` restricts the corpus to runs whose `conversation_id` matches the calling run's. The tool description tells the model so, and the `run_id` argument cannot reach past it: over a `HistorySource`, an out-of-scope run gets the same "no persisted history" answer as one that does not exist.
@@ -209,7 +237,9 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
-| `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
+| `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. |
+| `search_when` | `'when_needed'` | How readily the model is told to search: `'when_needed'` or `'always'`. |
+| `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`. |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 
