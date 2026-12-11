@@ -980,9 +980,12 @@ class TestShellJobWatcherAndReports:
             wakes += 1
             return True
 
+        delays: list[float] = []
+
         async def fast_sleep(delay: float) -> None:
             nonlocal sleep_calls
             sleep_calls += 1
+            delays.append(delay)
             await anyio.lowlevel.checkpoint()
 
         async def status_done() -> tuple[bool, int | None]:
@@ -993,7 +996,7 @@ class TestShellJobWatcherAndReports:
             can_wake=lambda: True,
             wake=wake,
             poll_min=0.01,
-            poll_max=0.01,
+            poll_max=0.04,
             sleep=fast_sleep,
         )
         async with watcher.opened():
@@ -1014,7 +1017,20 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_started(job)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert sleep_calls >= 1
+            # Exactly one watch survived the duplicate start: it polled, slept once, and its
+            # second poll is parked on the gate (a duplicate watch would have polled in parallel).
+            assert polls == 2
+            assert delays == [0.01]
+            # Backoff doubles to the cap.
+            async def always_running() -> tuple[bool, int | None]:
+                return True, None
+
+            delays.clear()
+            watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=always_running))
+            for _ in range(6):
+                await anyio.lowlevel.checkpoint()
+            assert delays[:3] == [0.01, 0.02, 0.04]
+            watcher.on_job_collected('f' * 32, conversation_id='conv-a')
 
             # Enqueue into an active run whose queue is already closed re-pends and wakes.
             def deliver_closed(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
@@ -1039,12 +1055,14 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done))
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
+            wakes_before_closed_drain = wakes
             with watcher.receiving(
                 conversation_id='conv-a',
                 deliver=deliver_closed,
                 dequeue=lambda eid: False,
             ):
                 pass
+            assert wakes == wakes_before_closed_drain
             assert watcher.waiting('conv-a')
 
             # `on_job_collected` for an unrelated job leaves other pending notices intact, then drops matching ones.
@@ -1221,11 +1239,12 @@ class TestShellJobWatcherAndReports:
                 await anyio.lowlevel.checkpoint()
             assert not watcher.waiting('conv-a')
 
-            # Duplicate start after `on_job_collected` starts a fresh watch (which then collects).
+            # A collected (settled) id is never watched again.
             watcher.on_job_collected('6' * 32, conversation_id='conv-a')
             watcher.on_job_started(_fake_job(job_id='6' * 32, conversation_id='conv-a', status=status_done))
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
+            assert not watcher.waiting('conv-a')
             watcher.on_job_collected('6' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
 
