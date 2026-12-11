@@ -670,7 +670,7 @@ def test_refuseless_failure_stays_on_refuseless(
     ('kind', 'status'),
     [
         pytest.param('provider.transport', None, id='refused-connection'),
-        pytest.param('provider.internal', 500, id='500'),
+        pytest.param('provider.internal', 502, id='502'),
         pytest.param('provider.internal', 503, id='503'),
         pytest.param('provider.auth', 401, id='401'),
         pytest.param('provider.auth', 403, id='403'),
