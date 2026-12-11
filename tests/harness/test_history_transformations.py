@@ -273,7 +273,7 @@ def _ag_ui_exempt() -> dict[str, Exempt]:
         'https://github.com/pydantic/pydantic-ai/issues/16674',
         checks=frozenset({'kept_unchanged', 'nothing_new'}),
     )
-    return dict.fromkeys(('ComputerUse', 'DeduplicateFileReads', 'FileSystem'), known)
+    return dict.fromkeys(('ComputerUse', 'DeduplicateFileReads', 'FileSystem', 'IPythonCodeMode'), known)
 
 
 async def _ag_ui(native: NativeRun, directory: Path) -> list[ModelMessage]:
