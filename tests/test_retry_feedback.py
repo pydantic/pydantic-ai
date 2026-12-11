@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 from cassetter import Cassette
-from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, BinaryImage, ModelRequestContext, RunContext, capture_run_messages
@@ -2278,3 +2278,212 @@ def test_is_retry_finds_the_retries_a_run_records_and_a_stored_history_loads_as(
     assert not is_retry(ToolReturnPart('lookup', 'database is down', tool_call_id='call_1', outcome='failed'))
     assert not is_retry(UserPromptPart('Find invoice INV-1'))
     assert not is_retry(legacy_retry_prompt_part(content='cite the invoice id'))
+
+
+class _JsonStringGroup(BaseModel):
+    name: str
+
+
+@dataclass
+class _JsonStringRecord:
+    name: str
+
+
+class _JsonStringAttrs(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+
+
+# How deep `json.loads` can nest before `RecursionError` depends on the Python version and stack size,
+# so the test makes this string raise it instead of relying on real depth.
+_JSON_TOO_DEEP = '[[[1]]]'
+
+
+@pytest.mark.parametrize(
+    ('field', 'first', 'expected_hint'),
+    [
+        pytest.param(
+            'group',
+            '{"name": "x"}',
+            '`group` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='model',
+        ),
+        pytest.param(
+            'mapping',
+            '{"a": 1}',
+            '`mapping` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='dict',
+        ),
+        pytest.param(
+            'record',
+            '{"name": "x"}',
+            '`record` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='dataclass',
+        ),
+        pytest.param(
+            'attrs',
+            '{"name": "x"}',
+            '`attrs` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='model-from-attributes',
+        ),
+        pytest.param(
+            'items',
+            '[1, 2]',
+            '`items` must be an array; you sent a string containing JSON. Send the array itself, not a string.',
+            id='list',
+        ),
+        pytest.param('mapping', 'not json', None, id='not-json'),
+        pytest.param('mapping', '[1]', None, id='json-wrong-type-for-object'),
+        pytest.param('items', '{"a": 1}', None, id='json-wrong-type-for-array'),
+        pytest.param('items', '3', None, id='json-scalar'),
+        pytest.param('items', _JSON_TOO_DEEP, None, id='json-too-deep'),
+        pytest.param('mapping', [1], None, id='not-a-string'),
+        pytest.param('count', '{"a": 1}', None, id='other-error-type'),
+    ],
+)
+async def test_json_string_for_object_or_array_gets_a_retry_hint(
+    field: str, first: str | list[int], expected_hint: str | None, monkeypatch: pytest.MonkeyPatch
+):
+    """A `FunctionModel` sends each invalid argument shape directly.
+
+    A recorded model turn produces one argument shape at a time and can't be steered into these twelve, so the test
+    pins the retry message for each without a cassette.
+    """
+    real_loads = json.loads
+
+    def loads(s: Any, **kwargs: Any) -> Any:
+        if s == _JSON_TOO_DEEP:
+            raise RecursionError
+        return real_loads(s, **kwargs)
+
+    monkeypatch.setattr(json, 'loads', loads)
+    valid: dict[str, Any] = {
+        'group': {'name': 'x'},
+        'mapping': {'a': 1},
+        'record': {'name': 'x'},
+        'attrs': {'name': 'x'},
+        'items': [1, 2],
+        'count': 3,
+    }
+    state = {'calls': 0}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        state['calls'] += 1
+        if state['calls'] > 2:
+            return ModelResponse(parts=[TextPart('done')])
+        args = dict(valid)
+        if state['calls'] == 1:
+            args[field] = first
+        return ModelResponse(parts=[ToolCallPart('save', args)])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def save(
+        group: _JsonStringGroup,
+        mapping: dict[str, int],
+        record: _JsonStringRecord,
+        attrs: _JsonStringAttrs,
+        items: list[int],
+        count: int,
+    ) -> str:
+        return 'ok'
+
+    result = await agent.run('go')
+
+    retries = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    assert len(retries) == 1
+    (detail,) = TypeAdapter(list[dict[str, Any]]).validate_python(retries[0].content)
+    if expected_hint is None:
+        assert detail['msg'].count('containing JSON') == 0
+    else:
+        assert detail['msg'].endswith(f'. {expected_hint}')
+        assert detail['loc'] == [field]
+
+
+async def test_json_string_in_a_union_is_parsed_once_however_many_branches_fail(monkeypatch: pytest.MonkeyPatch):
+    """A union reports one error per failed branch, all with the same string input, which is parsed only once.
+
+    Parsing it per branch would multiply a large string's cost by the union's size. A `FunctionModel` sends the
+    string, which a recorded model turn can't be steered into.
+    """
+    real_loads = json.loads
+    parsed: list[str] = []
+
+    def loads(s: Any, **kwargs: Any) -> Any:
+        parsed.append(s)
+        return real_loads(s, **kwargs)
+
+    monkeypatch.setattr(json, 'loads', loads)
+    sent = '{"name": "x"}'
+    state = {'calls': 0}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        state['calls'] += 1
+        if state['calls'] == 1:
+            return ModelResponse(parts=[ToolCallPart('save', {'value': sent})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def save(value: _JsonStringGroup | _JsonStringRecord | dict[str, int] | list[int]) -> str:
+        return 'ok'  # pragma: no cover
+
+    result = await agent.run('go')
+
+    (retry,) = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    details = TypeAdapter(list[dict[str, Any]]).validate_python(retry.content)
+    assert len(details) >= 4
+    assert parsed.count(sent) == 1
+
+
+async def test_json_string_for_the_whole_arguments_gets_a_retry_hint():
+    """Arguments sent as a JSON string that itself holds the arguments object fail at the root, with an empty `loc`.
+
+    A `FunctionModel` sends the double-encoded arguments, which a recorded model turn can't be steered into.
+    """
+    state = {'calls': 0}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        state['calls'] += 1
+        if state['calls'] == 1:
+            return ModelResponse(parts=[ToolCallPart('save', json.dumps(json.dumps({'name': 'x'})))])
+        if state['calls'] == 2:
+            return ModelResponse(parts=[ToolCallPart('save', {'name': 'x'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+    saved: list[str] = []
+
+    @agent.tool_plain
+    def save(name: str) -> str:
+        saved.append(name)
+        return 'ok'
+
+    result = await agent.run('go')
+    assert saved == ['x']
+    (retry,) = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    assert retry.content == snapshot(
+        [
+            {
+                'type': 'dict_type',
+                'loc': [],
+                'msg': 'Input should be an object. The value must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+                'input': '{"name": "x"}',
+            }
+        ]
+    )
