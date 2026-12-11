@@ -40,31 +40,11 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
-    SystemPromptPart,
 )
-from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.compaction._reset_compaction import is_reset_part
-from pydantic_ai_harness.compaction._summary import is_summary_part
+from pydantic_ai_harness.compaction._summary import is_legacy_summary, is_summary_part
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord
-
-SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
-"""The exact prefix an earlier `SummarizingCompaction` wrote into the summary system prompt it inserted.
-
-Summaries are now a `CompactionPart`; this only recognizes ones in histories saved before that.
-
-Byte-for-byte mirror of `pydantic_ai_harness.compaction._summary.SUMMARY_PREFIX`,
-including the blank line: that is the marker compaction itself matches on to recognize its own
-prior summaries (`extract_previous_summary`), and the releases that wrote them set no metadata
-to mark them with instead. Matching the full literal keeps a user-authored system prompt that
-merely opens with the same sentence inside the corpus, and a system prompt with a harness `origin`
-(such as a lasting `SystemReminders` reminder) is never taken for one.
-
-Kept as a local literal rather than an import so this capability does not couple to compaction
-internals: the corpus holds the originals a summary replaced, never the derived summary, so
-snapshots taken after compaction must contribute only what the earlier snapshots did not
-already carry.
-"""
 
 
 @runtime_checkable
@@ -322,20 +302,7 @@ def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[Model
 def _is_compaction_artifact(part: ModelRequestPart) -> bool:
     if isinstance(part, CompactionPart):
         return part.kind == 'truncation' or is_summary_part(part)
-    return _is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
-
-
-def _is_legacy_summary(part: ModelRequestPart) -> bool:
-    """Whether *part* is the summary system prompt an earlier `SummarizingCompaction` wrote.
-
-    Those summaries carry no metadata, so a system prompt a harness capability marked with its `origin` is
-    that capability's, whatever its text.
-    """
-    return (
-        isinstance(part, SystemPromptPart)
-        and part.content.startswith(SUMMARY_PREFIX)
-        and harness_origin(part.metadata) is None
-    )
+    return is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
 
 
 class SnapshotHistorySource:
