@@ -3,7 +3,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
-from math import isnan
+from math import inf, isnan, nextafter
 from typing import Any, Literal, TypeVar, assert_never, cast
 
 from ..reporting import ReportCase
@@ -57,13 +57,11 @@ def _get_positive(
     if positive_from == 'expected_output':
         return bool(case.expected_output) if case.expected_output is not None else None
     elif positive_from == 'assertions':
-        if positive_key is None:
-            raise ValueError("'positive_key' is required when positive_from='assertions'")
+        assert positive_key is not None  # checked by `_extract_scored_cases`
         assertion = case.assertions.get(positive_key)
         return assertion.value if assertion else None
     elif positive_from == 'labels':
-        if positive_key is None:
-            raise ValueError("'positive_key' is required when positive_from='labels'")
+        assert positive_key is not None  # checked by `_extract_scored_cases`
         label = case.labels.get(positive_key)
         return bool(label.value) if label else None
     assert_never(positive_from)
@@ -77,6 +75,9 @@ def _extract_scored_cases(
     positive_key: str | None,
 ) -> list[tuple[float, bool]]:
     """Extract (score, is_positive) pairs from report cases, skipping cases with missing data."""
+    # Checked before the loop, so the error is raised even when the report has no cases.
+    if positive_from != 'expected_output' and positive_key is None:
+        raise ValueError(f"'positive_key' is required when positive_from={positive_from!r}")
     scored_cases: list[tuple[float, bool]] = []
     for case in cases:
         score = _get_score(case, score_key, score_from)
@@ -148,6 +149,11 @@ class ConfusionMatrixEvaluator(ReportEvaluator):
     title: str = 'Confusion Matrix'
 
     def evaluate(self, ctx: ReportEvaluatorContext[Any, Any, Any]) -> ConfusionMatrix:
+        # Checked before the loop, so the error is raised even when the report has no cases.
+        if (self.predicted_from == 'labels' and self.predicted_key is None) or (
+            self.expected_from == 'labels' and self.expected_key is None
+        ):
+            raise ValueError("'key' is required when from_='labels'")
         predicted: list[str] = []
         expected: list[str] = []
 
@@ -185,8 +191,7 @@ class ConfusionMatrixEvaluator(ReportEvaluator):
         elif from_ == 'metadata':
             return ConfusionMatrixEvaluator._extract_metadata(case, key)
         elif from_ == 'labels':
-            if key is None:
-                raise ValueError("'key' is required when from_='labels'")
+            assert key is not None  # checked by `evaluate`
             label_result = case.labels.get(key)
             return label_result.value if label_result else None
         assert_never(from_)
@@ -235,9 +240,15 @@ class PrecisionRecallEvaluator(ReportEvaluator):
 
         # Compute precision/recall at every unique score for exact AUC
         unique_thresholds = sorted({s for s, _ in scored_cases}, reverse=True)
-        # Start with anchor at (recall=0, precision=1) — the "no predictions" point
+        # Start with anchor at (recall=0, precision=1) — the "no predictions" point.
+        # Its threshold sits just above the max score, so applying it selects no case.
+        # When no finite float lies above (a max of `+inf` or the largest float), it keeps the max score.
         max_score = unique_thresholds[0]
-        all_points: list[PrecisionRecallPoint] = [PrecisionRecallPoint(threshold=max_score, precision=1.0, recall=0.0)]
+        above_max = nextafter(max_score, inf)
+        no_predictions_threshold = max_score if above_max == inf else above_max
+        all_points: list[PrecisionRecallPoint] = [
+            PrecisionRecallPoint(threshold=no_predictions_threshold, precision=1.0, recall=0.0)
+        ]
         for threshold, tp, fp in _iter_threshold_counts(scored_cases, unique_thresholds):
             fn = total_positives - tp
             precision = tp / (tp + fp) if (tp + fp) > 0 else 1.0

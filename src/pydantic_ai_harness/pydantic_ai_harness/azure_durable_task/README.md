@@ -12,6 +12,29 @@ capability does not register orchestrators or activities with Azure Functions.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Azure Durable Task: replay completed activities after a worker restart
+    accDescr: In the initial orchestration run, a model request and tool call run as activities whose results are stored in Azure Durable Task Scheduler orchestration history, and the worker restarts during the next model request before its result is recorded. The scheduler replays the orchestrator: AzureDurableTaskDurability returns completed activity results from history without re-running them, then schedules the next model request as an activity.
+    subgraph run1["Orchestration, initial run"]
+        done["model request, tool call<br/>run as activities"]
+        restart["next model request<br/>worker restarts before<br/>result is recorded"]:::blocked
+    end
+    history[("Azure Durable Task Scheduler<br/>orchestration history")]:::external
+    subgraph replay["Orchestrator replay"]
+        dur["AzureDurableTaskDurability()<br/>replays completed activities<br/>and schedules new ones"]:::capability
+        live["next model request<br/>runs as an activity"]
+    end
+    done -.-x restart
+    done -->|"activity results"| history
+    restart -.->|"scheduler replays<br/>orchestrator"| dur
+    history -->|"completed results,<br/>not re-run"| dur
+    dur --> live
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Installation
 
 uv:
@@ -107,19 +130,28 @@ Every time an activity finishes, the SDK runs your orchestrator again from the s
 completed results from history. This shapes how you write agents for it:
 
 - **Activities run at least once.** A worker can fail after a tool's side effect but before its
-  result is recorded. Make tools and event handlers idempotent; `ctx.run_id` and `ctx.tool_call_id`
-  make good idempotency keys.
+  result is recorded. Make tools and event handlers idempotent. For a tool, build the
+  idempotency key from `ctx.run_id`, `ctx.run_step` and `ctx.tool_call_id`: some providers reuse
+  tool call IDs across responses, so the tool call ID isn't unique on its own.
 - **Orchestrator-side code runs on every replay.** Hooks, instruction functions, output validators and
   inline tools must be deterministic and do no network, file or thread I/O. Put I/O in tools or a
   capability's `@durable_operation` method.
+- **Code Mode runs each turn as an activity.** Nothing would stop a snippet that computes forever in
+  orchestrator code, so `CodeMode` needs a remote `monty_sandbox` and refuses configurations whose
+  turns can't run as activities; see [Code Mode's Azure Durable Task
+  section](../code_mode/README.md#azure-durable-task-durability). `DynamicWorkflow` isn't supported
+  ([#14974](https://github.com/pydantic/pydantic-ai/issues/14974)).
 - **Names are persisted.** Activity names come from the agent's `name`, toolset IDs and tool names.
   Don't rename them while orchestrations that use them are still running.
-- **Token counts are activities.** With `count_tokens_before_request=True`, the count ahead of each
-  model request runs as an activity. Earlier versions counted in orchestrator code, so let
-  orchestrations that set it finish before you upgrade.
+- **Token counts are activities.** With `count_tokens_before_request=True`, the token count before
+  each model request runs as an activity.
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
-  `ModelResponseRejectedEvent` is handed to it in an activity. Earlier versions didn't hand that event
-  over, so let orchestrations with an `event_stream_handler` finish before you upgrade.
+  `ModelResponseRejectedEvent` is delivered to it in an activity.
+- **A retried model activity doesn't report its attempt.** The SDK doesn't tell a running activity
+  which attempt it is, so the [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events stays `1`.
+- **Drain running orchestrations before upgrading.** A release can change which operations run as
+  activities, which breaks replay for orchestrations already in flight.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so
   orchestrator CPU grows with the square of the number of model and tool steps. Keep very long
   conversations in separate orchestrations.
@@ -129,6 +161,9 @@ completed results from history. This shapes how you write agents for it:
   orchestrator as `durabletask.task.TaskFailedError`. `UserError` keeps its type.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler
   stalls every other activity on that worker.
+- **In-flight work restarts each dispatch.** Work started with `ctx.in_flight` in orchestrator code
+  is started again by each replay and stopped at the end of each dispatch, so a `finally` in it runs
+  once per dispatch. See [Work that outlives a step](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work).
 
 ## Dependencies
 
@@ -174,15 +209,21 @@ def support(
 ```
 
 Inside activities, live run fields such as `ctx.messages` and `ctx.prompt` are unavailable and raise
-`UserError`, and tools cannot emit run events.
+`UserError`. An event a tool emits reaches the run's event stream when its activity completes, except one
+dispatched immediately, which raises `UserError`.
 
 ## Tool arguments
 
-Function tool arguments cross into the activity as JSON, and the activity validates them again with the tool's schema,
-which reads each field's alias. Pydantic models and Pydantic dataclasses, and the values nested in them, cross
-by alias. A `TypedDict` or standard-library dataclass outside one crosses by Python name, so the second
-validation reads none of its aliased fields: a required one fails, and an optional one is left out or takes its
-default. Let such a type validate by name as well; the same decorator works on a standard-library dataclass:
+Function tool arguments are serialized to JSON when crossing into an activity, then validated again
+against the tool's schema (which validates by alias). If a field serializes under a key that
+validation does not accept, a required field fails validation and an optional field is dropped or
+takes its default.
+
+Two cases need explicit configuration:
+
+**Aliased `TypedDict` or standard-library dataclass** (outside a Pydantic model or dataclass):
+these serialize by Python attribute name, while the activity validates by alias. Enable
+`validate_by_name=True` on the type (the same decorator works on standard-library dataclasses):
 
 ```python
 from typing import Annotated
@@ -196,11 +237,11 @@ class Venue(TypedDict):
     room: Annotated[str, Field(alias='roomName')]
 ```
 
-A field whose serialization alias is not a name it validates by crosses under a name the second validation
-doesn't read, with the same result. That covers a `serialization_alias` alone, a `validation_alias` that differs
-from it, an `alias_generator` that sets only serialization aliases, and any alias under `validate_by_alias=False`.
-Keep `validate_by_alias` on, and add the serialization alias to the names the field validates by, next to the
-ones it already has:
+**Asymmetric serialization aliases**: a field with `serialization_alias`, a differing
+`validation_alias`, a serialization-only `alias_generator`, or `validate_by_alias=False`
+serializes under a key validation ignores. Keep `validate_by_alias` enabled and add the
+serialization alias to `validation_alias` with `AliasChoices`, alongside the names the field
+already validates by:
 
 ```python
 from pydantic import AliasChoices, BaseModel, Field
@@ -210,6 +251,19 @@ class Room(BaseModel):
     room: str = Field(serialization_alias='roomOut', validation_alias=AliasChoices('room', 'roomOut'))
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
+
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. The value is stored in the
+orchestration history in plaintext, as the model response that requested the call already is. A secret that isn't in the
+model response, because a hook added it to the arguments or a validator built it, say from a reference the model passed,
+is stored there too. Give the tool secrets your application owns, such as API keys, from the worker's environment rather
+than as tool arguments or [dependencies](#dependencies), which are stored in history as well, so the model never sees or
+chooses them. To keep a secret the model must pass out of history, pass a value that your tool decrypts. A call that an
+earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a
+secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json`
+value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, and a warning says so: see
+[Secrets in tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments).
 
 ## Approvals and deferred calls
 
@@ -303,23 +357,26 @@ durability = AzureDurableTaskDurability(
 ```
 
 `event_options` and `capability_options` cover event handler activities and other capabilities'
-`@durable_operation` methods. `ModelRetry` and deferred calls
-are agent control flow, not activity failures. `UserError` and serialization failures are not retried.
+`@durable_operation` methods. `ModelRetry` and deferred calls are agent control flow, not activity
+failures. Serialization failures and errors a retry can't fix
+(`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as `UserError` or `UsageLimitExceeded`) are
+not retried: a `RetryPolicy` retries every activity failure, so the activity completes with the
+error instead, and the orchestration raises it again: its class, or the listed class it subclasses,
+with its message. A `FallbackExceptionGroup` whose every error is one of these, an
+`UnsupportedSettingWarning` raised for a `fallback_on` that names it, a `PydanticUserError` or a
+`WorkspaceOutputLimitError` comes back as a `UserError` that names it, and other attributes of the
+error are dropped.
 
-A model activity that fails with a model error that has a `retry_after` (read from a provider's
-`Retry-After` header, for example) is attempted again after that long, on a durable timer, instead of
-the policy's backoff. A `RetryPolicy` can't set the delay of one retry, so the activity completes with
-the wait, and the orchestration waits it and calls the activity again with the attempts the policy has
-left: the history shows the completed activity, a timer, and the activity again. The wait is capped at
-`max_retry_interval`, or without one at the policy's own backoff for that attempt or a minute,
-whichever is longer. Once the policy allows no more attempts, the orchestration gets a
-`TaskFailedError` with the model error's type, message and cause, rebuilt from the activity's result:
-the last attempt shows as completed in the history rather than failed, its message names the activity
-rather than its task number, and properties from a worker's `exception_properties_provider` aren't
-included. Without `model_options`, or with `max_number_of_attempts=1`, no retry can happen, so a
-model activity fails with the model error like any other activity. Set
-`model_settings={'max_retries': 0}` on the agent so the provider SDK doesn't also retry inside the
-activity.
+When `model_options` allows retries (`max_number_of_attempts > 1`) and a model error includes a
+`retry_after` delay (such as from a provider's `Retry-After` header), the orchestration waits on a
+durable timer for that duration instead of using the policy's backoff. The wait is capped at
+`max_retry_interval` (or, if unset, the greater of the policy's backoff for that attempt and one
+minute). Once the policy allows no more attempts (by count or `retry_timeout`), the orchestration
+raises `TaskFailedError` with the model error's type, message, and cause. Because the activity
+completes with the wait, orchestration history shows a completed activity (and a timer for waited
+retries) rather than a failed attempt, and the final `TaskFailedError` does not include properties
+from a worker's `exception_properties_provider`. Set `model_settings={'max_retries': 0}` on the
+agent so the provider SDK does not also retry inside the activity.
 
 `resolve_tool_options(operation_id, tool, tool_name)` sets a policy per tool: return a `RetryPolicy`,
 `None` to keep `tool_options`, or `False` to run a function tool inline in the orchestrator. A function
@@ -331,5 +388,17 @@ Async function tools can also opt out with the engine-neutral [`durable=False`](
 which works on every engine and wins over `resolve_tool_options`; an `'azure_durable_task'` key on
 the same tool wins over it.
 
-`name=` sets the activity name prefix (the agent's `name` by default), `models=` registers extra models
-by ID for `agent.run(model=...)`, and `event_stream_handler=` runs a handler as activities.
+## Configuration
+
+In addition to the retry and inline-tool options in [Retries and inline tools](#retries-and-inline-tools),
+`AzureDurableTaskDurability` accepts:
+
+| Parameter | Description |
+|---|---|
+| `name` | Stable prefix for generated activity names. Defaults to the agent's `name`. |
+| `models` | Extra models keyed by model ID for `agent.run(model=...)`. |
+| `event_stream_handler` | Handler for agent stream events, run as activities. |
+
+## Telemetry
+
+`AzureDurableTaskDurability` emits no spans of its own. Pydantic AI spans created in orchestrator code are emitted again on every replay, so one instrumented run shows its agent run and model request spans several times (see [Replay and side effects](#replay-and-side-effects)); the spans of work done in activities are not repeated.

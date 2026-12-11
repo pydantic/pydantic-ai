@@ -7,7 +7,7 @@ description: "Save Pydantic AI agent run snapshots to memory, files, SQLite, Mon
 
 Use Step Persistence to resume an agent run or fork it from an earlier step, in the same process or another one, including after a crash, or to continue a delegate's investigation with a follow-up question. `StepPersistence` snapshots the run's message history at every settled step and on failure, to memory, files, SQLite, MongoDB, PostgreSQL, or your own store, and keeps an append-only step-event trail and a ledger of tool side effects, so after a crash you can tell which tool calls completed and which may or may not have run.
 
-Snapshots hold only the message history. Capability state, workspace files, and resuming from the middle of a step are not covered (see `pydantic-ai-harness` issues #149 and #196). For recovery inside a step, also run the agent on [durable execution](../durable_execution/overview.md).
+Snapshots hold only the message history. Capability state, workspace files, and resuming from the middle of a step are not covered. For recovery inside a step, also run the agent on [durable execution](../durable_execution/overview.md).
 
 !!! note "Storing sessions"
     To store a chat session or any other conversation you pick up later, use core's [`ConversationStore`](../persistence.md#using-a-conversation-store): it keeps the conversation's usage and deferred tool requests along with its messages, stores each message once, and catches conflicting saves. `StepPersistence` remains supported for recovering runs: the step-event trail, the tool-effect ledger, and continuing or forking a run from a settled step. To move sessions you already stored with it, see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
@@ -17,23 +17,23 @@ Snapshots hold only the message history. Capability state, workspace files, and 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
 ```mermaid
-sequenceDiagram
+flowchart TB
     accTitle: Step Persistence: save a run so you can continue or fork it later
-    accDescr: StepPersistence hooks write an agent run to the step store: before_run a RunRecord, after_model_request an event, after_tool_execute a completed tool effect, after_node_run a complete snapshot, and before_tool_execute the next tool effect as started. The worker then crashes. Later, your code calls list_runs and continue_run, gets the latest complete snapshot and starts a new Agent.run from it.
-    participant agent as Agent run
-    participant store as Step store
-    participant code as Your code, later
-    Note over agent,store: StepPersistence() hooks
-    agent->>store: before_run<br/>RunRecord
-    agent->>store: after_model_request<br/>event appended
-    agent->>store: after_tool_execute<br/>tool effect completed
-    agent->>store: after_node_run<br/>complete snapshot
-    agent->>store: before_tool_execute<br/>next tool effect started
-    agent->>agent: worker crashes
-    code->>store: list_runs
-    code->>store: continue_run
-    store-->>code: latest complete<br/>snapshot
-    code->>agent: new Agent.run, message_history=history
+    accDescr: An agent run goes through StepPersistence hooks, which write RunRecord, StepEvent, tool-effect, and complete snapshot records to a StepStore. If the worker crashes mid-tool-call, the in-flight tool effect stays started. Later, your code calls list_runs and continue_run or fork_run to load the latest complete snapshot from the StepStore and start a new Agent.run with message_history.
+    run(["Agent.run"])
+    hooks["StepPersistence hooks<br/>RunRecord, StepEvents,<br/>tool effects, snapshots"]:::capability
+    store[("StepStore<br/>runs, events,<br/>snapshots, tool effects")]:::external
+    crash["worker crashes mid-tool<br/>in-flight effect stays started"]:::blocked
+    recover["list_runs,<br/>continue_run / fork_run"]:::capability
+    next(["new Agent.run<br/>message_history=history"])
+    run --> hooks
+    hooks -->|"record each step"| store
+    hooks -.-x|"mid-tool crash"| crash
+    store -->|"later: latest complete snapshot"| recover
+    recover --> next
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## What it gives you
@@ -322,16 +322,17 @@ async def set_label(ctx: RunContext[Deps], issue: int, label: str) -> str:
 
 ## Backends
 
-- `InMemoryStepStore` -- process-local; for tests.
-- `FileStepStore(directory)` -- one directory per run, `<directory>/<run_id>/`:
-    - `run.json` -- the `RunRecord` (lineage)
-    - `events.jsonl` -- append-only `StepEvent`s
-    - `tool_effects.jsonl` -- append-only `ToolEffectRecord`s
-    - `snapshot-keys.jsonl` -- replay-suppression keys, kept through snapshot pruning
-    - `snapshots/{seq}.json` -- `ContinuableSnapshot`s, named by a per-run counter rather than `step_index`, which resets to 0 each `Agent.run` call and would collide when a `run_id` is reused.
-- `SqliteStepStore(database='runs.db')` -- one SQLite file with tables `runs`, `events`, `snapshots`, `snapshot_idempotency_keys`, `tool_effects`, `snapshot_messages` and `snapshot_message_refs` (see [Storing each message once](#storing-each-message-once)), and `media` (see [Persisting media](#persisting-media)). It uses WAL mode; a write waits up to 30 seconds for another writer, such as another process, before raising `database is locked`. `tool_effects` upserts per `(run_id, tool_call_id)` (latest state wins); snapshots use `AUTOINCREMENT seq`. Older databases gain the snapshot `state` column on open, existing rows reading as `complete`. Pass `connection=` instead of `database=` to share a `sqlite3.Connection`, opened with `check_same_thread=False` because hooks run on a worker thread; the store leaves its busy timeout and journal mode as you set them.
-- `MongoStepStore(client= or db_url=, database=...)` -- collections `runs`, `events`, `snapshots`, `snapshot_messages`, `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=`, in which case the store owns the client; release it with `await store.aclose()`. A store-owned client adds `pydantic-ai-harness` and its version to the driver metadata of the MongoDB connection handshake, which server logs show; a `client=` you pass is left as you configured it. Parts at or above `media_threshold_bytes` go to a `MongoMediaStore` on the same client by default. The threshold is per value, so a message of many smaller parts can still exceed MongoDB's 16 MiB document limit and fail on insert; lower it if that is a risk.
-- `PostgresStepStore(pool, table='step_persistence')` -- tables `{table}_runs`, `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`, `{table}_messages`, `{table}_tool_effects`, and `{table}_media` (see [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a caller-owned asyncpg-compatible pool: the harness imports no driver, defines no extra for one, and never closes the pool. Registration inserts on the `run_id` primary key; a duplicate raises `ValueError`. Events and snapshots are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq` that keeps counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps replay-suppression keys through snapshot pruning; `{table}_tool_effects` upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
+- `InMemoryStepStore`: process-local; for tests.
+- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`:
+    - `run.json`: the `RunRecord` (lineage)
+    - `events.jsonl`: append-only `StepEvent`s
+    - `tool_effects.jsonl`: append-only `ToolEffectRecord`s
+    - `snapshot-keys.jsonl`: replay-suppression keys, kept through snapshot pruning
+    - `snapshots/{seq}.json`: `ContinuableSnapshot`s, named by a per-run counter rather than `step_index`, which resets to 0 each `Agent.run` call and would collide when a `run_id` is reused.
+    - `instructions/{sha256}.json`: distinct `ModelRequest.instructions` of 1 KiB or more, keyed by SHA-256.
+- `SqliteStepStore(database='runs.db')`: one SQLite file with tables `runs`, `events`, `snapshots`, `snapshot_idempotency_keys`, `tool_effects`, `snapshot_messages`, `snapshot_message_refs`, `snapshot_instructions`, and `snapshot_message_instructions` (see [Storing each message once](#storing-each-message-once)), and `media` (see [Persisting media](#persisting-media)). It uses WAL mode; a write waits up to 30 seconds for another writer, such as another process, before raising `database is locked`. `tool_effects` upserts per `(run_id, tool_call_id)` (latest state wins); snapshots use `AUTOINCREMENT seq`. Older databases gain the snapshot `state` column on open, existing rows reading as `complete`. Pass `connection=` instead of `database=` to share a `sqlite3.Connection`, opened with `check_same_thread=False` because hooks run on a worker thread; the store leaves its busy timeout and journal mode as you set them.
+- `MongoStepStore(client= or db_url=, database=...)`: collections `runs`, `events`, `snapshots`, `snapshot_messages`, `snapshot_instructions`, `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=`, in which case the store owns the client; release it with `await store.aclose()`. A store-owned client adds `pydantic-ai-harness` and its version to the driver metadata of the MongoDB connection handshake, which server logs show; a `client=` you pass is left as you configured it. Parts at or above `media_threshold_bytes` go to a `MongoMediaStore` on the same client by default. The threshold is per value, so a message of many smaller parts can still exceed MongoDB's 16 MiB document limit and fail on insert; lower it if that is a risk.
+- `PostgresStepStore(pool, table='step_persistence')`: tables `{table}_runs`, `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`, `{table}_messages`, `{table}_instructions`, `{table}_tool_effects`, and `{table}_media` (see [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a caller-owned asyncpg-compatible pool: the harness imports no driver, defines no extra for one, and never closes the pool. Registration inserts on the `run_id` primary key; a duplicate raises `ValueError`. Events and snapshots are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq` that keeps counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps replay-suppression keys through snapshot pruning; `{table}_tool_effects` upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
 All implement the async `StepStore` protocol. File and SQLite I/O runs through `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are natively async.
 
@@ -339,13 +340,12 @@ All implement the async `StepStore` protocol. File and SQLite I/O runs through `
 
 ### What `MongoStepStore` creates on first write
 
-The first write issues `createIndex` for ten indexes: `conversation_id` and `parent_run_id` (both sparse) plus `started_at` on `runs`; `(run_id, seq)` and unique keyed `(run_id, idempotency_key)` on `events`; `(run_id, seq)`, unique keyed `(run_id, idempotency_key)`, and `(run_id, state, seq)` on `snapshots`; and a unique `(run_id, tool_call_id)` plus `(run_id, status)` on `tool_effects`. Idempotency indexes cover only string keys, so `None` keys are always appended. The default `MongoMediaStore` adds one more (see the [media page](media.md)). Before pointing the store at an existing deployment:
+On its first write, `MongoStepStore` creates the indexes its collections need (the default `MongoMediaStore` creates its own; see [Media Externalization](media.md)). Before pointing the store at an existing deployment:
 
-- The user needs privilege to create indexes; a restricted Atlas role fails on the first write, not at construction.
-- The unique index build fails if `tool_effects` already holds duplicate `(run_id, tool_call_id)` pairs.
-- Building indexes on populated collections costs time and I/O on that first call.
-
-`RunRecord.metadata` and `StepEvent.metadata` are nested documents, so their keys are BSON field names: keys containing `.` or starting with `$` need [MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/), and the BSON encoder rejects a key with a NULL byte before it reaches the server. CI tests both Mongo backends against MongoDB 9.0.
+- The connecting user needs index-creation privileges; a restricted Atlas role fails on the first write, not at construction.
+- Unique index creation fails if `tool_effects` already holds duplicate `(run_id, tool_call_id)` pairs.
+- Building indexes on populated collections adds latency and I/O on that first call.
+- `RunRecord.metadata` and `StepEvent.metadata` keys containing `.` or starting with `$` require [MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/), and keys containing a NULL byte are rejected client-side by the BSON encoder.
 
 Install MongoDB support:
 
@@ -355,12 +355,12 @@ pip/uv-add "pydantic-ai-harness[mongodb]"
 
 ### What `PostgresStepStore` creates on first use
 
-Each store instance creates its schema on its first operation, reads included: the tables listed under [Backends](#backends) except `{table}_media`, indexes on `conversation_id` and `parent_run_id` (`{table}_runs`) and `(run_id, seq)` (`{table}_events`, `{table}_snapshots`), and a unique `(run_id, idempotency_key)` index on `{table}_events` over non-`NULL` keys, so `None` keys are always appended. Every statement is `CREATE ... IF NOT EXISTS`, in one transaction that first takes `pg_advisory_xact_lock` on a hash of `table`; the default `PostgresMediaStore` creates `{table}_media` the same way on its own first use. Before pointing the store at an existing database:
+Each store instance creates its tables and indexes with `CREATE ... IF NOT EXISTS` on its first operation, reads included (the default `PostgresMediaStore` creates `{table}_media` on its own first use). Before pointing the store at an existing database:
 
-- The statements are skipped when all of the store's tables already exist, so only the call that creates them needs `CREATE` on the schema. After that, a role with `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the tables is enough, plus `SELECT` and `INSERT` on `{table}_media` unless you pass `media_store=None`. A role without `CREATE` on a database missing a table fails on the first operation, not at construction.
-- Processes starting together wait on the advisory lock instead of colliding in the catalog, which `CREATE TABLE IF NOT EXISTS` alone does not prevent. The lock is released when the transaction ends.
-- `table` must match `[a-z_][a-z0-9_]*`, at most 40 characters, so derived table, index, and constraint names fit PostgreSQL's 63-byte identifier limit. Lowercase only, since PostgreSQL folds unquoted identifiers (`'Orders'` would share tables with `'orders'`). Anything else raises `ValueError` at construction.
-- There is no migration: an existing same-named table with a different layout is left as is, and fails on the first statement that uses a missing column.
+- Schema creation is skipped when all of the store's tables already exist, so only the initial creator needs `CREATE` on the schema. After that, a role with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the tables is enough, plus `SELECT` and `INSERT` on `{table}_media` unless you pass `media_store=None`. A role without `CREATE` on a database missing a table fails on the first operation, not at construction.
+- Processes starting together serialize schema creation rather than colliding in the catalog.
+- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters, so derived names fit PostgreSQL's 63-byte identifier limit; lowercase only, since PostgreSQL folds unquoted identifiers. Anything else raises `ValueError` at construction.
+- There is no migration: an existing same-named table with a different layout is left as is, and fails on the first statement that references a missing column.
 
 `PostgresStepStore` takes the driver-neutral `PostgresPool` protocol (exported from `pydantic_ai_harness.media`), so you install and manage a driver yourself, for example:
 
@@ -381,7 +381,7 @@ async def build_persistence() -> tuple[StepPersistence, asyncpg.Pool]:
     return persistence, pool
 ```
 
-Call `build_persistence` at startup and close the pool at shutdown; the store does not manage it. CI tests both Postgres backends against `postgres:17`.
+Call `build_persistence` at startup and close the pool at shutdown; the store does not manage it.
 
 ## Bounding snapshot growth
 
@@ -405,13 +405,15 @@ Pruning never deletes externalized media (see the non-goals below), and there is
 
 Every snapshot repeats the history before it, so full copies grow with snapshot count times history length. `SqliteStepStore` stores each message once: `snapshot_messages` holds message JSON keyed by SHA-256, and `snapshot_message_refs` lists each snapshot's messages in order, one short row each. Reads rebuild the full history, so `latest_snapshot` and `list_snapshots` return the same messages. Deleting a snapshot, by pruning or `SqliteSessionStore.delete`, also deletes messages no remaining snapshot references.
 
-Databases from earlier releases keep working: their rows hold history inline and still read, and new snapshots store messages once. Earlier releases can't read the new rows, so don't downgrade a store a newer release wrote to. Old rows keep their history until pruned or their conversation is deleted, and SQLite keeps freed space until you run `VACUUM`.
+Every `ModelRequest` also repeats the run's `instructions`, so `SqliteStepStore`, `FileStepStore`, `PostgresStepStore`, and `MongoStepStore` store each distinct `instructions` string of 1 KiB or more once by SHA-256 inside the step store's own storage -- never in the `MediaStore` -- and verify the digest on read. `SqliteStepStore` keeps them in `snapshot_instructions` linked through `snapshot_message_instructions` and deletes unreferenced rows by trigger on pruning or `SqliteSessionStore.delete`. `FileStepStore` keeps them in `<run_id>/instructions/{sha256}.json` (kept across pruning so concurrent saves cannot race on a shared file, and removed with the run directory). `PostgresStepStore` and `MongoStepStore` keep them in `{table}_instructions` and `snapshot_instructions`.
 
-`PostgresStepStore` and `MongoStepStore` also store each message once (`{table}_messages`, `snapshot_messages`), each snapshot holding its message keys in order. Unlike SQLite, they keep messages after their snapshots are pruned, as with media, because with concurrent writers deleting a message with its last snapshot could race a save about to reference it. So pruning neither bounds their size nor removes that content, such as messages compaction replaced. `FileStepStore` still writes each snapshot as a complete JSON file, so a run directory stays readable and greppable on its own.
+Databases from earlier releases keep working: their rows hold history and instructions inline and still read, and new snapshots store messages and long instructions once. For `PostgresStepStore`, upgrading an existing database adds a `{table}_instructions` table: an owner must create it (or run the store once as an owner), and the app role needs `SELECT`/`INSERT` on it, or its first operation fails. Earlier releases can't read the new rows, so don't downgrade a store a newer release wrote to. Old rows keep their history until pruned or their conversation is deleted, and SQLite keeps freed space until you run `VACUUM`.
+
+`PostgresStepStore` and `MongoStepStore` also store each message once (`{table}_messages`, `snapshot_messages`) and each distinct long instructions string once (`{table}_instructions`, `snapshot_instructions`), each snapshot holding its message and instruction keys. Unlike SQLite, they keep messages and stored instructions after their snapshots are pruned, as with media, because with concurrent writers deleting a row with its last snapshot could race a save about to reference it. So pruning neither bounds their size nor removes that content, such as messages compaction replaced. `FileStepStore` still writes each snapshot as a JSON file (with long instructions deduplicated under `<run_id>/instructions/`), so a run directory stays readable and greppable on its own.
 
 ## Persisting media
 
-Inline base64 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (images, audio, documents, video) bloats every snapshot containing it, and a large text part can push a `MongoStepStore` message past MongoDB's 16 MiB document cap ([#440](https://github.com/pydantic/pydantic-ai-harness/issues/440)). So every store except `InMemoryStepStore` moves any `BinaryContent.data` or string part `content` at or above `media_threshold_bytes` (default 64 KiB, shared by binary and text) to a `MediaStore` and leaves a URI in the snapshot; `media_store=None` is the only opt-out. Reads are transparent: `latest_snapshot(...).messages` returns the original bytes and text.
+Inline base64 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (images, audio, documents, video) bloats every snapshot containing it, and a large text part can push a `MongoStepStore` message past MongoDB's 16 MiB document cap. Every store except `InMemoryStepStore` moves any `BinaryContent.data` or string part `content` at or above `media_threshold_bytes` (default 64 KiB, shared by binary and text) to a `MediaStore` and leaves a content-addressed `media+sha256://` URI in the snapshot; `media_store=None` is the only opt-out. Reads are transparent: `latest_snapshot(...).messages` returns the original bytes and text.
 
 The marker format is versioned and upgrade-only: current readers restore older snapshots, but older releases can misread or reject newer markers, so keep a current reader. An escaped-keys marker or literal wrapper with an unknown format version makes `restore_media` raise `ValueError`, which `latest_snapshot` surfaces; `list_snapshots` skips that snapshot and logs the error.
 
@@ -451,90 +453,7 @@ FileStepStore('runs', media_store=None)
 SqliteStepStore(database='runs.db', media_store=None)
 ```
 
-URIs are content-addressed (`media+sha256://<hex>`), so a blob resolves the same through any `MediaStore`, dedup is automatic, and moving storage is a one-line swap. Shipped stores:
-
-- `FileMediaStore(directory)` -- one file per blob, `<directory>/<sha256>.bin`.
-- `SqliteMediaStore(database=...)` or `SqliteMediaStore(connection=...)` -- one row per blob, deduplicated with `INSERT OR IGNORE`.
-- `S3MediaStore(bucket=, endpoint=, region=, access_key_id=, secret_access_key=)` -- path-style URLs and handrolled SigV4 for AWS S3, Cloudflare R2 (`region='auto'`), MinIO, and other S3-compatible services. PUT/GET/HEAD only: no multipart, lifecycle, or listing.
-- `MongoMediaStore(client= or db_url=, database=...)` -- needs the `mongodb` extra. Splits each blob into sha256-addressed chunks across a `media` manifest document and a `media_chunks` collection (manual chunking rather than GridFS, to keep dedup; see the [media page](media.md)), so blobs larger than a BSON document round-trip. The manifest holds `MediaContext.metadata` unchunked, so keep it small. `collection=` renames both collections; `chunk_size_bytes=` (default 8 MiB) sets the chunk size.
-- `PostgresMediaStore(pool, table='media')` -- over a caller-owned asyncpg-compatible pool, no extra needed. One row per blob keyed by sha256, deduplicated with `ON CONFLICT (sha256) DO NOTHING`, storing the bytes as one `BYTEA` value, which PostgreSQL caps at 1 GB.
-
-`MongoMediaStore` and `PostgresMediaStore` have no streaming API, so each blob is held whole in process memory on `put` and `get`; Mongo chunking bounds the document, not memory.
-
-### Exposing externalized bytes as URLs
-
-All five media stores accept a `public_url=` resolver that maps the `media+sha256://<hex>` URI to a URL the model can fetch, for when a CDN, local HTTP server, or signed-URL service fronts the bytes. Without one, or when it returns `None`, `public_url(...)` returns `None` and the model sees no URL. If the target model doesn't accept that URL type, Pydantic AI providers download the bytes, so a URL costs a download, not a failed request. For a static base URL (public R2 bucket, CDN):
-
-```python
-from pydantic_ai_harness.media import S3MediaStore, make_static_public_url
-
-store = S3MediaStore(
-    bucket='my-bucket',
-    endpoint='https://<acc>.r2.cloudflarestorage.com',
-    region='auto',
-    access_key_id=...,
-    secret_access_key=...,
-    key_prefix='media/',
-    public_url=make_static_public_url('https://pub-abc.r2.dev', key_prefix='media/'),
-)
-```
-
-For a presigned or rotating-signature URL, pass any async callable that takes `(uri, MediaContext)`:
-
-```python
-from pydantic_ai_harness.media import MediaContext, S3MediaStore
-
-
-async def presign(uri: str, ctx: MediaContext) -> str:
-    key = 'media/' + uri.removeprefix('media+sha256://') + '.bin'
-    return await my_signer.generate(key, ttl=3600, content_type=ctx.media_type)
-
-
-store = S3MediaStore(..., public_url=presign)
-```
-
-### `MediaContext`, an extensible per-operation bag
-
-Every `MediaStore` method (`put`, `get`, `exists`, `public_url`, `get_metadata`) and both user-supplied callables (`PublicUrlResolver`, `KeyStrategy`) accept a `MediaContext`. Every field has a default; pass what you have:
-
-```python
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-
-
-@dataclass(frozen=True, kw_only=True)
-class MediaContext:
-    media_type: str | None = None  # e.g. 'image/png'
-    filename: str | None = None  # original filename, when known
-    metadata: Mapping[str, str] = field(default_factory=dict)  # user-supplied tags
-```
-
-**Persistence by store.** `get_metadata(uri)` returns the stored `metadata`, raising `FileNotFoundError` for an unknown blob. It never returns `media_type`, which S3 sends as `Content-Type`, the database stores keep in a column, and `FileMediaStore` does not persist. On a repeated `put`, SQLite, MongoDB, and PostgreSQL keep the first metadata, `FileMediaStore` replaces it if the new `put` has metadata, and `S3MediaStore` always replaces it (clearing it if the new `put` has none). On Disk and S3 this holds for puts resolving to the same key, which a custom `key_strategy` may not.
-
-- `SqliteMediaStore`: `metadata` in a JSON column, `media_type` in its own column.
-- `S3MediaStore`: `metadata` as signed `x-amz-meta-*` headers (read back from HEAD), `media_type` as `Content-Type`. Keys must match `[A-Za-z0-9-]+` and come back lowercased.
-- `FileMediaStore`: a sidecar `<resolved>.meta.json` per blob, written atomically through a uniquely named temporary file.
-- `MongoMediaStore`: `metadata` as a JSON string and `media_type` as a field on the manifest document (`media` collection by default); as one string, metadata keys aren't subject to BSON field-name rules.
-- `PostgresMediaStore`: `metadata` as a JSON string in a `TEXT` column, `media_type` in its own column.
-
-### `key_strategy`: controlling the backend storage path
-
-The default key is `<sha256>.bin`. `FileMediaStore` and `S3MediaStore` accept a `key_strategy` to fit existing layouts; the SQLite, MongoDB, and PostgreSQL stores key by digest, where a custom key would break dedup or do nothing, so move their rows or documents with `table=` / `collection=`.
-
-```python
-from pydantic_ai_harness.media import FileMediaStore, MediaContext
-
-
-def by_media_type(uri: str, ctx: MediaContext) -> str:
-    digest = uri.removeprefix('media+sha256://')
-    ext = {'image/png': '.png', 'image/jpeg': '.jpg'}.get(ctx.media_type or '', '.bin')
-    return f'images/{digest}{ext}'
-
-
-store = FileMediaStore('runs', key_strategy=by_media_type)
-```
-
-**Caveat**: if your strategy reads `context.media_type` (for example, to pick an extension), `get(uri)` and `exists(uri)` find the blob only when given the same context at read time. `FileMediaStore` rejects strategies that produce absolute paths or `..` segments, so a key cannot escape the store directory.
+See [Media Externalization](media.md) for the built-in `MediaStore` backends (`FileMediaStore`, `SqliteMediaStore`, `S3MediaStore`, `MongoMediaStore`, `PostgresMediaStore`), `public_url` resolvers, `MediaContext`, `key_strategy`, and the walker helpers.
 
 ### Persisting to unsupported backends
 
@@ -601,9 +520,11 @@ async def move_heads(
 
 `save(summary=..., messages=...)` checks the content revision and returns the committed summary; a stale writer or deleted session raises `SessionConflict`. `get(conversation_id=...)` restores messages through the step-snapshot media format. `listing(query=..., limit=..., offset=...)` returns summaries without loading messages. Search case-folds (Unicode) over saved user and assistant text, including text in multimodal prompts, and metadata, but not tool output, reasoning, or discarded pre-compaction history. Unknown metadata schema versions are rejected. `ConversationSummary.checkout` may hold the workspace's `GitCheckout` (repository, name, checkout root, branch), saved as given, so a browser can group the conversation by repository after the folder is removed.
 
+A save keeps the stored prefix of messages unchanged since this store instance last wrote the conversation, and writes the rest. To know the prefix is still its own, the store records a per-write token in a `conversation_writes` table, which triggers on `conversations` drop on any other insert or delete of the row, or write of its messages or search text; a save after an outside write rewrites the whole transcript.
+
 `ConversationSummary.created_at` is set on first save and kept after, so `listing(order_by='created_at')` pages stably and reusing an old conversation doesn't move it to the first page. Conversations saved before the field existed read `None` until their next save sets it to the previous `updated_at`.
 
-Naming has its own metadata version: `name(source=..., title=..., ...)` cannot overwrite a newer content revision, newer name, or manual title, and leaves the activity timestamp alone. `delete(source=...)` atomically removes the conversation and its run records from the same SQLite database, keeping shared media; it is not secure erasure. A live local PID marks an unfinished conversation busy. This is not a distributed lease: don't share the database between hosts. On Linux, a process started after the last save means the PID was reused, so the conversation is not busy; elsewhere PID reuse is conservatively treated as busy. Linux times process start from the wall clock, so a forward clock jump larger than the owner's age at its last save makes a running conversation read as not busy.
+Naming has its own metadata version: `name(source=..., title=..., ...)` cannot overwrite a newer content revision, newer name, or manual title, and leaves the activity timestamp alone. `delete(source=...)` atomically removes the conversation and its run records from the same SQLite database, keeping shared media; it is not secure erasure. A live local PID marks an unfinished conversation busy. This is not a distributed lease: don't share the database between hosts. On Linux, a process started after the last save means the PID was reused, so the conversation is not busy; elsewhere PID reuse is conservatively treated as busy.
 
 `set_archived(conversation_id=..., archived=...)` sets or clears `ConversationSummary.archived_at`, a metadata-only change that keeps messages, content revision, and activity timestamp, and deletes nothing. Saving new content unarchives. `listing(archived=False)` excludes archived conversations, `archived=True` lists only them, and the default `None` lists both.
 
@@ -611,11 +532,13 @@ An application that copies a conversation may set `ConversationSummary.forked_fr
 
 The database is created owner-only where supported and is not encrypted. There is no automatic conversation TTL or media garbage collection.
 
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits `HarnessDeprecationWarning` on import: its naming prompt, queue bounds, and failure policy are Pax resume-browser policy, not a Harness primitive, and Pax now has its own copy. Copy what you use before the module is removed in a future release; the conversation store is unaffected. Until then, `SessionNamer` users must join the worker before closing its model clients or storage, and failed or timed-out naming requests may still incur provider usage.
+`pydantic_ai_harness.step_persistence.naming` is deprecated and emits `HarnessDeprecationWarning` on import; Pax now has its own copy, and the conversation store is unaffected. Copy what you use before the module is removed in a future release. Until then, `SessionNamer` users must join the worker before closing its model clients or storage; failed or timed-out naming requests may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 
-`capture_frontier=True` also saves accepted request histories before model requests and the model response frontier before tool execution. It defaults to `False` to keep the existing checkpoint frequency; Pax enables it. A failed first model request then keeps its prompt, and a process killed mid-tool-cycle keeps the proposed calls and arguments before the cycle settles.
+`capture_frontier=True` also saves accepted request histories before the first model request -- and before any later request whose history changed after the preceding `CallToolsNode` save (for example via `ProcessHistory` redaction or compaction) -- and saves the model response frontier before tool execution. It defaults to `False` to keep the existing checkpoint frequency; Pax enables it. A failed first model request then keeps its prompt, and a process killed mid-tool-cycle keeps the proposed calls and arguments before the cycle settles.
+
+Regardless of `capture_frontier`, a snapshot whose state and messages match the last save is skipped (including duplicate end-of-turn and error-path saves), so an unchanged history is neither re-saved nor re-announced via `SnapshotSavedEvent`.
 
 `inspect_recovery(store=..., run_id=...)` (in `pydantic_ai_harness.step_persistence.recovery`) returns the newest and settled snapshots, unresolved effects, and the names of tools recorded as completed or failed. It does not infer that replay is safe.
 
@@ -631,7 +554,12 @@ There is no automatic execution recovery. Snapshots are saved per settled batch,
 - No automatic deduplication of replayed side effects: tools that write artifacts, labels, PRs, or other external state should call `annotate_tool_effect(store, ctx, ...)` (see [Failure recovery](#failure-recovery)) so the orchestrator can judge whether replay is safe.
 - No event pruning, and snapshot pruning only with `max_snapshots_per_run` (see [Bounding snapshot growth](#bounding-snapshot-growth)); otherwise retention is the caller's job.
 - No garbage collection of externalized media: pruning leaves content-addressed blobs that other snapshots and runs may share.
-- No OpenTelemetry spans: Pydantic AI's [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability already spans `agent run` / `chat` / `running tool` and sets `gen_ai.agent.name`, `gen_ai.agent.call.id`, and `gen_ai.conversation.id` via baggage.
+
+## Telemetry
+
+`StepPersistence` emits no spans of its own: core's `agent run`, `chat`, and tool spans cover the run and carry `gen_ai.agent.name`, `gen_ai.agent.call.id`, and `gen_ai.conversation.id` through baggage. Writes to the step store are not traced separately.
+
+After each checkpoint write it emits a `SnapshotSavedEvent` in the `step_persistence` namespace (see [Failure recovery](#failure-recovery)). It runs no models and makes no network calls of its own. Snapshots or files that cannot be parsed are skipped with a warning logged through `logging`.
 
 ## Related
 

@@ -20,15 +20,54 @@ import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import AnyStr
+from typing import Any, AnyStr
 
 import anyio
 
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai import RunContext
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness.shell import _powershell
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
 from pydantic_ai_harness.shell._policy import run_model_command
+
+JOB_KIND = 'shell_job'
+"""The `kind` a job's work has on `ctx.in_flight`."""
+
+_WORK_NAME_CHARS = 100
+
+
+def track_job(ctx: RunContext[Any], command_id: str, command: str) -> None:
+    """List the job `command_id` on the run's `ctx.in_flight` as detached work.
+
+    A job outlives its run by design, so the run only lists it and never waits for or cancels it. Without a registry
+    (a context not backed by a running agent, or a durable unit, where work would be lost on replay) nothing is
+    tracked. A retried tool call names the job it launched before, which may still be listed.
+    """
+    try:
+        registry = ctx.in_flight
+    except UserError:
+        return
+    if any(work.id == command_id for work in registry.live(kind=JOB_KIND)):
+        return
+    registry.register(kind=JOB_KIND, name=command[:_WORK_NAME_CHARS], id=command_id, on_end='detach')
+
+
+def settle_job(ctx: RunContext[Any], command_id: str) -> None:
+    """Settle the job `command_id` on the run's `ctx.in_flight`, as it exited or was stopped.
+
+    Only a job this run listed is found: a later run that checks or stops a job an earlier run started has no entry
+    for it, and the earlier run's registry is gone.
+    """
+    try:
+        registry = ctx.in_flight
+    except UserError:
+        return
+    for work in registry.live(kind=JOB_KIND):
+        if work.id == command_id:
+            registry.settle(work)
+
 
 CONTROL_TIMEOUT = 30.0
 """Deadline in seconds for one control command (launch, read, signal).
@@ -193,6 +232,19 @@ _REQUIRED_TOOLS = ('mv', 'base64')
 _MISSING_TOOLS = 122
 """The launcher's exit status when a tool in `_REQUIRED_TOOLS` is not on the workspace's `PATH`."""
 
+_CLAIM_READS = 6
+"""Reads of a claimed job directory's `handle` before the claim counts as one no launch will complete."""
+
+
+class JobClaimedError(RuntimeError):
+    """A tool call's job directory is claimed, but no launch recorded the handle to attach to.
+
+    Not a `WorkspaceError` or `ModelRetry`, which reach the model and lead it to make a new call, which launches the
+    command again. It fails the call as any other tool error does: Temporal retries the activity under its retry
+    policy, and a retry attaches once the handle is there; elsewhere, or once the policy gives up, the run fails.
+    """
+
+
 _CLAIMED = 'claimed'
 """What the launcher prints when an exclusive job directory exists already: a launch in flight, or one whose reply
 was lost. A word rather than an exit status, as a shell that cannot start the launcher exits 126 itself, such as
@@ -291,11 +343,9 @@ class Job:
             lacking = ' and '.join(f'`{tool}`' for tool in result.stdout.split())
             raise WorkspaceError(f'Shell needs {needed} on PATH in the workspace; this image lacks {lacking}.')
         if job_id is not None and result.stdout.split() == [_CLAIMED]:
-            # An existing claim can be an in-flight launch or a lost reply. Never
-            # spawn a second process in either case; a later retry can attach.
-            if existing := await cls.attach(workspace, directory, combined=combined):
-                return existing
-            raise ModelRetry('Background command launch is pending; retry with the same tool call ID.')
+            # An existing claim can be an in-flight launch, a lost reply, or a cleanup that failed partway. Never
+            # spawn a second process in any case.
+            return await cls._attach_claimed(workspace, directory, combined=combined)
         fields = result.stdout.split()
         if result.exit_code != 0 or len(fields) != 2 or not fields[0].isdigit():
             detail = result.stderr.strip() or f'launcher output {result.stdout.strip()!r}'
@@ -354,6 +404,26 @@ class Job:
         return f'cd {shlex.quote(cwd)} || exit\n{assignments} cmd=$1\n{_LAUNCHER}'
 
     @classmethod
+    async def _attach_claimed(cls, workspace: Workspace, directory: str, *, combined: bool) -> Job:
+        """The job an earlier launch of this call claimed `directory` for, once that launch has recorded its handle.
+
+        A launch still in flight records it within moments, so the handle is read `_CLAIM_READS` times with a backoff,
+        counted rather than timed so a durable engine replays the reads. Without one, the call fails with
+        `JobClaimedError`: a model can't make the same tool call again, and a new call would start a second process.
+        """
+        delay = POLL_MIN
+        for read in range(_CLAIM_READS):
+            if read:
+                await anyio.sleep(delay)
+                delay = min(delay * 2, POLL_MAX)
+            if existing := await cls.attach(workspace, directory, combined=combined):
+                return existing
+        raise JobClaimedError(
+            f'Shell job directory {directory!r} is claimed by an earlier launch of this tool call that recorded no '
+            'handle, so the command is not started again. Once that launch has stopped, remove the directory.'
+        )
+
+    @classmethod
     async def attach(cls, workspace: Workspace, directory: str, *, combined: bool) -> Job | None:
         """The job launched into `directory`, from its `handle` file, or `None` when there is none."""
         try:
@@ -393,6 +463,11 @@ class Job:
             return f'& {_powershell.literal(self.workspace.paths.join(self.directory, "stop.ps1"))}'
         return f'kill -- -{self.pgid}' if self.pgid is not None else f'kill {self.pid}'
 
+    @property
+    def exited(self) -> bool:
+        """Whether a status read has seen the job's exit code, without reading the status again."""
+        return self._final_status is not None
+
     async def status_text(self) -> str | None:
         """`status.json` as the wrapper published it, or `None` before the first publication."""
         if self._final_status is not None:
@@ -412,25 +487,20 @@ class Job:
                     raise
             attempts += 1
             await anyio.sleep(_STATUS_READ_DELAY)
-        try:
-            exit_code = json.loads(text)['exit_code']
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
         # A published exit code never changes; reuse it during drain and final rendering.
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if _parse_exit_code(text) is not None:
             self._final_status = text
         return text
 
+    async def read_status(self) -> tuple[str | None, int | None]:
+        """`(status_text, exit_code)` from one read of `status.json`, so callers report the same snapshot."""
+        text = await self.status_text()
+        return text, _parse_exit_code(text)
+
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
-        text = await self.status_text()
-        try:
-            exit_code = json.loads(text)['exit_code'] if text is not None else None
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-            return True, None
-        return False, exit_code
+        _, exit_code = await self.read_status()
+        return exit_code is None, exit_code
 
     async def size(self, path: str) -> int:
         try:
@@ -543,6 +613,28 @@ class Job:
             await self.workspace.remove(self.directory)
         except FileNotFoundError:
             pass
+
+
+EXIT_CODE_METADATA_KEY = 'exit_code'
+
+
+def metadata_exit_code(metadata: object) -> int | None:
+    """The integer `exit_code` in `metadata`, or `None` when absent, running, or malformed."""
+    if not is_mapping(metadata):
+        return None
+    exit_code = metadata.get(EXIT_CODE_METADATA_KEY)
+    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+
+
+def _parse_exit_code(text: str | None) -> int | None:
+    """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
+    if text is None:
+        return None
+    try:
+        payload: object = json.loads(text)
+    except ValueError:
+        return None
+    return metadata_exit_code(payload)
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

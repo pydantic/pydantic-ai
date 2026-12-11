@@ -1,4 +1,7 @@
-"""Wait for external events inside a Temporal workflow: a local activity calls `ask`, and a signal resolves the token.
+"""Wait for external events inside a Temporal workflow: an activity calls `ask`, and a signal resolves the token.
+
+`ask` runs in the capability's own activity on the worker's copy of the capability when it is a capability's
+durable operation, and in a local activity otherwise, and in histories recorded before.
 
 The token names the workflow and a key for the wait, so whoever resolves it sends the workflow a signal
 without the workflow declaring one: the waiter registers the signal's handler on the workflow the first
@@ -22,6 +25,8 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
+    _announce_wait,  # pyright: ignore[reportPrivateUsage]
+    _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -31,18 +36,26 @@ from ._toolset import non_retryable_subclasses_as_application_errors
 _SIGNAL_NAME = 'pydantic_ai__external_event'
 """The signal `resolve_external_event` and `fail_external_event` send, which the waiter handles on every workflow it waits in."""
 
+_DEFERRED_WAIT_EVENTS_PATCH = 'pydantic_ai:deferred_wait_events'
+"""`workflow.patched()` ID marking histories in which a wait for deferred tool calls is announced to the run."""
+
 _EVENT_KEY = re.compile(r'[0-9a-f]{32}')
 """An event key: the hex form of a UUID the workflow draws for each wait, so no two waits share one, even across executions.
 
 It is unique, not secret: the workflow draws it from its replay-safe random source, and the history records it.
 """
 
+_ASK_OPERATION_PATCH = 'pydantic_ai:external_event_ask_as_capability_operation'
+"""`workflow.patched()` ID marking histories in which an `ask` that is a capability's durable operation ran as that
+operation's activity, on the worker's copy of the capability, rather than in the `external_event_ask` local activity."""
+
 AskActivity = Callable[[str, str], Awaitable[JsonValue]]
 
 _pending_asks: dict[str, Callable[[str], Awaitable[JsonValue]]] = {}
 """The `ask` callbacks of the waits in progress on this worker, by workflow run and event key.
 
-`ask` is a closure over the live run, which can't cross a process boundary, so it runs in a local
+An `ask` that isn't a capability's durable operation, and every `ask` in histories recorded before
+those ran as operations, is a closure over the live run, which can't cross a process boundary, so it runs in a local
 activity: Temporal runs a local activity in the worker process that runs the workflow task scheduling
 it, where the waiter left the callback. The local activity's result is recorded in the workflow's
 history, so a replay returns it without calling `ask` again.
@@ -113,7 +126,9 @@ def ask_activity(agent_name: str) -> AskActivity:
 class TemporalExternalEventWaiter(ExternalEventWaiter):
     """Waits for an external event in a Temporal workflow.
 
-    `ask` runs in a local activity whose result the history records. Unless it answers, the workflow
+    `ask` runs in an activity whose result the history records: the capability's own activity, on the worker's
+    copy of the capability, when it is a capability's durable operation, and the `external_event_ask`
+    local activity otherwise. Unless it answers, the workflow
     waits with `workflow.wait_condition` until the token is resolved through `resolve_external_event`
     or `fail_external_event`, which signal the workflow.
     """
@@ -134,12 +149,15 @@ class TemporalExternalEventWaiter(ExternalEventWaiter):
         pending_key = f'{info.run_id}:{event_key}'
         inbox = _Inbox.for_current_workflow()
         inbox.waiting.add(event_key)
-        _pending_asks[pending_key] = ask
         try:
-            config: LocalActivityConfig = {**self.ask_config, 'summary': f'ask: {name}'}
-            answer: JsonValue = await execute_local_activity(self.ask_activity, args=[pending_key, token], **config)
+            answer = await self._ask(ask, name=name, token=token, pending_key=pending_key)
             if answer is not None:
                 return answer
+            # A signal that already arrived while `ask` ran settled the wait: there's nothing to announce. A
+            # history recorded before the announcement existed replays without it: announcing flushes the
+            # events the run buffered, which dispatches them to the `event_stream_handler` ahead of the signal.
+            if event_key not in inbox.outcomes and workflow.patched(_DEFERRED_WAIT_EVENTS_PATCH):
+                await _announce_wait(token)
             try:
                 await workflow.wait_condition(
                     lambda: event_key in inbox.outcomes, timeout=timeout, timeout_summary=name
@@ -148,12 +166,24 @@ class TemporalExternalEventWaiter(ExternalEventWaiter):
                 raise ExternalEventError(f'No resolution arrived within {timeout}.') from None
             outcome = inbox.outcomes[event_key]
         finally:
-            del _pending_asks[pending_key]
             inbox.waiting.discard(event_key)
             inbox.outcomes.pop(event_key, None)
         if outcome.error is not None:
             raise ExternalEventError(outcome.error)
         return outcome.payload
+
+    async def _ask(
+        self, ask: Callable[[str], Awaitable[JsonValue]], *, name: str, token: str, pending_key: str
+    ) -> JsonValue:
+        # Histories recorded before called every `ask` in the local activity, and replay it there.
+        if isinstance(ask, _OperationAsk) and workflow.patched(_ASK_OPERATION_PATCH):
+            return await ask.dispatch(token)
+        _pending_asks[pending_key] = ask
+        try:
+            config: LocalActivityConfig = {**self.ask_config, 'summary': f'ask: {name}'}
+            return await execute_local_activity(self.ask_activity, args=[pending_key, token], **config)
+        finally:
+            del _pending_asks[pending_key]
 
 
 async def resolve_external_event(client: Client, token: str, payload: object) -> None:

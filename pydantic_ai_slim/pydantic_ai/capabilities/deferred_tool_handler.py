@@ -7,21 +7,24 @@ from collections.abc import Awaitable
 from dataclasses import KW_ONLY, dataclass
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, overload
+from typing import TYPE_CHECKING, ClassVar, Protocol, overload
 
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
+from pydantic_ai._deferred import wrap_plain_call_values
 from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     _check_timeout,  # pyright: ignore[reportPrivateUsage]
-    wait_for_external_event,
+    _wait_for_external_event,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.messages import DeferredToolCallsWaitEndEvent, DeferredToolCallsWaitStartEvent
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
 
 from .abstract import AbstractCapability, CapabilityOrdering
+from .durable_operation import durable_operation
 
 _RESULTS_ADAPTER = TypeAdapter(DeferredToolResults)
 
@@ -68,10 +71,13 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
       until code you write elsewhere resolves the token with the JSON form of `DeferredToolResults`.
       The wait is [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]:
       in a plain run it happens in this process, and in a durable run on an engine that supports it,
-      currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]
-      and AWS Lambda durable functions with Pydantic AI Harness's `AWSLambdaDurability`, the engine
-      records the handler's answer and suspends the run while it waits. Other durable engines refuse
-      the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
+      currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability],
+      DBOS with [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], and AWS Lambda durable
+      functions and Absurd with Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`, the
+      engine records the handler's answer and suspends the run while it waits. Other durable engines
+      refuse the wait with a [`UserError`][pydantic_ai.exceptions.UserError]. While it waits, the run emits a
+      [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a
+      [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] when the wait ends.
 
     See [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md).
 
@@ -96,6 +102,10 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    # An id-less instance binds no operation, and its `ask` runs inside the wait's durable unit as before, so it
+    # stays durable. Giving it an `id` runs the handler as this capability's own durable operation instead.
+    _durable_operations_need_id: ClassVar[bool] = False
+
     handler: _Handler[AgentDepsT] | _TokenHandler[AgentDepsT]
     """Resolves the pending calls, or hands them and the resume token to whoever will.
 
@@ -109,7 +119,9 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
     returns goes through its JSON form, as a resolved answer does. In a durable run it runs inside a
     durable unit that records its answer, so a replay doesn't call it again, but the engine can retry
     it when it fails: return quickly, and make it idempotent, for example by keying a message or
-    database row on the token.
+    database row on the token. On Temporal, a handler of a capability with an `id` runs in that capability's
+    activity, on the worker's copy of the capability, with the worker-side context a tool gets: `ctx.messages`
+    and `ctx.prompt` aren't available on it.
     """
 
     _: KW_ONLY
@@ -131,7 +143,10 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
     Needs a handler that takes a resume token. On AWS Lambda, the callback and the step that calls the
     handler are named after it (`{agent}__external_event.{name}` and `{agent}__external_event.{name}.ask`).
     Keep it stable across deployments, since a replay matches its history by name. On Temporal, it
-    summarizes the local activity that calls the handler (`ask: {name}`) and the timer that bounds the wait.
+    summarizes the timer that bounds the wait and, without an `id`, the local activity that calls the handler
+    (`ask: {name}`). With an `id`, the handler runs as the capability's activity
+    `agent__{agent}__capability__{id}__ask` on the worker's copy of the capability; keep the `id` stable too.
+    On DBOS, it names the step that draws the token and the step that calls the handler, as on AWS Lambda.
     """
 
     if TYPE_CHECKING:
@@ -218,16 +233,38 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
         self, handler: _TokenHandler[AgentDepsT], ctx: RunContext[AgentDepsT], requests: DeferredToolRequests
     ) -> DeferredToolResults:
         """Hand the requests and a token to `handler`, and resolve the calls with the answer it or the token's resolver gives."""
+        announced = False
+
+        async def on_wait(token: str) -> None:
+            # The token stays out of the event: the handler has it, and whoever holds it decides the calls.
+            nonlocal announced
+            announced = True
+            ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+                DeferredToolCallsWaitStartEvent(requests=requests, name=self.name)
+            )
+
+        def wait_ended(error: str | None) -> None:
+            if announced:
+                ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+                    DeferredToolCallsWaitEndEvent(
+                        name=self.name,
+                        tool_call_ids=[call.tool_call_id for call in (*requests.approvals, *requests.calls)],
+                        error=error,
+                    )
+                )
+
         try:
-            payload = await wait_for_external_event(
-                self.name, ask=partial(_ask, handler, ctx, requests), timeout=self.timeout
+            payload = await _wait_for_external_event(
+                self.name, ask=partial(self._ask_with_token, ctx, requests), timeout=self.timeout, on_wait=on_wait
             )
         except ExternalEventError as error:
+            wait_ended(str(error))
             message = f'No decision on this tool call arrived: {error}'
             return requests.build_results(
                 approvals={call.tool_call_id: ToolDenied(message) for call in requests.approvals},
                 calls={call.tool_call_id: ToolFailed(message) for call in requests.calls},
             )
+        wait_ended(None)
         try:
             decision = _RESULTS_ADAPTER.validate_python(payload)
             # `build_results` checks `approvals` and `calls` only; without this, a decision could set the
@@ -247,6 +284,15 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
         except ValueError as error:
             raise UserError(f'The decision sent for the pending deferred tool calls is not valid: {error}') from error
 
+    @durable_operation('ask')
+    async def _ask_with_token(
+        self, ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str
+    ) -> JsonValue:
+        """Call the handler with the token: the step a wait journals, which Temporal runs on the worker's copy of this capability."""
+        handler = self.handler
+        assert self._takes_token(handler)
+        return await _ask(handler, ctx, requests, token)
+
 
 async def _ask(
     handler: _TokenHandler[AgentDepsT], ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str
@@ -259,4 +305,8 @@ async def _ask(
         results = await await_maybe(handler(ctx, requests, token))
     else:
         results = await await_maybe(await run_in_executor(handler, ctx, requests, token))
-    return None if results is None else _RESULTS_ADAPTER.dump_python(results, mode='json')
+    return (
+        None
+        if results is None
+        else _RESULTS_ADAPTER.dump_python(wrap_plain_call_values(results, by_alias=False), mode='json', by_alias=False)
+    )

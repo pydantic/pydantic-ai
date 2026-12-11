@@ -42,7 +42,6 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
-from pydantic_ai_pax.runtime.session import authority_of_ancestor_file
 
 if TYPE_CHECKING:
     from pydantic_ai.mcp import MCPToolset
@@ -269,6 +268,9 @@ class MCPServers:
         """
         if entry.source != 'project' or entry.path is None:
             return 'operator'
+        # Deferred: `runtime.session` imports `runtime.workspace_trust`, which imports this package.
+        from pydantic_ai_pax.runtime.session import authority_of_ancestor_file
+
         return await authority_of_ancestor_file(entry.path)
 
     async def authority(self, entry: ServerEntry) -> Authority:
@@ -401,12 +403,12 @@ class MCPServers:
 
     def _build(self, entry: ServerEntry) -> 'MCPToolset[None]':
         from pydantic_ai.mcp import MCPToolset
-        from pydantic_ai_pax.mcp.client import SSETransport, StdioTransport, StreamableHttpTransport, http_client
+        from pydantic_ai_pax.mcp.client import PathStdioTransport, SSETransport, StreamableHttpTransport, http_client
 
         server = entry.server
-        transport: StdioTransport | StreamableHttpTransport | SSETransport
+        transport: PathStdioTransport | StreamableHttpTransport | SSETransport
         if isinstance(server, StdioServer):
-            transport = StdioTransport(
+            transport = PathStdioTransport(
                 command=server.command,
                 args=server.args,
                 env=resolve(server.env),

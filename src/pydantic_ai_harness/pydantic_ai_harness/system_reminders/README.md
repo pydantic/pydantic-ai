@@ -42,6 +42,8 @@ flowchart TB
 
 Injecting into the system prompt or instructions instead would sit at the front of the request, so every reminder would bust the cached prefix. This capability avoids that.
 
+For a rule that changes rather than one that has to keep holding, see [keeping a rule in force over a long conversation](https://pydantic.dev/docs/ai/core-concepts/agent/#keeping-a-rule-in-force).
+
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import SystemReminders
@@ -131,7 +133,7 @@ Every reminder is sent as a system prompt, so the model reads it with the author
 
 `GoalReanchor` doesn't quote the user at all: it points the model back at the user's first request, which is already in the conversation. `LLMReminder` returns a `GeneratedReminder`, a distinct type rather than a `str`, so string operations can't turn the generated text into operator text; a wrapper that passes it through keeps it as data.
 
-`SystemReminders` sends a `GeneratedReminder` as a `GeneratedReminderPart`: the generated text on the user channel, behind a fixed note in the application's voice. The note says the reminder model wrote the text, not the user or the application, and ranks it below your instructions and the user's request. The note and the text are one record in the message history, so they are always sent, compacted, and summarized together. History that round-trips through a UI client is the exception: see [UI history](#ui-history).
+`SystemReminders` sends a `GeneratedReminder` as a `GeneratedReminderPart`: the generated text on the user channel, behind a fixed note in the application's voice. The note says the reminder model wrote the text, not the user or the application, ranks it below your instructions and the user's request, and says it can only correct how the model does the user's task, not ask for an action such as a tool call that the user didn't ask for. The note and the text are one record in the message history, so they are always sent, compacted, and summarized together. History that round-trips through a UI client is the exception: see [UI history](#ui-history).
 
 Text in the generated reminder that imitates a framing tag is marked as written by the reminder model, so it can't pose as system text. The transcript `LLMReminder` sends the reminder model starts at the latest native compaction boundary.
 
