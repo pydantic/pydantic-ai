@@ -31,6 +31,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationStartedEvent,
     DelegationTask,
     DelegationTaskEvent,
+    TaskResumedEvent,
 )
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
@@ -596,3 +597,13 @@ async def test_a_session_that_delegates_nothing_prompts_no_task(tmp_path: Path) 
     )
     with pytest.raises(RuntimeError, match='delegates no tasks'):
         await shell.session.prompt_task(agent_name='self', task_id='a' * 32, text='hello')
+
+
+@pytest.mark.parametrize(('task_id', 'authority'), [('t1', 'user'), ('t2', 'none')])
+async def test_a_task_prompt_marks_only_its_own_resumed_task_as_the_users(task_id: str, authority: str) -> None:
+    """The prompt reads its own task's follow-up as the user's, and leaves another task's as the delegating agent's."""
+    script = TaskPrompt(agent_name='worker', task_id='t1', text='hello')
+    event = TaskResumedEvent(task_id=task_id, agent_name='worker', prompt='go on')
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0)
+    await script._from_the_user(ctx, event)  # pyright: ignore[reportPrivateUsage]
+    assert event.task_authority == authority
