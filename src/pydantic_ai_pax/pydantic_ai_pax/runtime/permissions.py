@@ -160,6 +160,13 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
     patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    # A submodule's Git directory, `.git/modules/<name>/`, has its own config and hooks, as does one nested in it
+    # and one a linked worktree keeps for itself, in `.git/worktrees/<name>/modules/<name>/`.
+    patterns += [
+        f'.git/{base}modules/*/{leaf}'
+        for base in ('', 'worktrees/*/')
+        for leaf in ('config', 'config.worktree', 'hooks')
+    ]
     return tuple(dict.fromkeys(patterns))
 
 
