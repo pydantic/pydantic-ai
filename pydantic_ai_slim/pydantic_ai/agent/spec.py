@@ -478,11 +478,10 @@ class SpecPolicy:
 
 def _refuse_retrying_refusals(arguments: dict[str, Any]) -> dict[str, Any]:
     """The strict preset's check for `RetryOnModelErrors`: a refusal ends the run, as the application expects."""
-    retry_on = arguments.get('retry_on')
-    names: Sequence[Any] = (
-        [retry_on] if isinstance(retry_on, str) else retry_on if isinstance(retry_on, Sequence) else []
-    )
-    if 'ContentFilterError' in names:
+    retry_on: object = arguments.get('retry_on')
+    if retry_on == 'ContentFilterError' or (
+        isinstance(retry_on, Sequence) and not isinstance(retry_on, str) and 'ContentFilterError' in retry_on
+    ):
         raise ValueError('`retry_on` may not include `ContentFilterError`: a refusal should end the run')
     return arguments
 
