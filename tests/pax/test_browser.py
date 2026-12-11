@@ -160,10 +160,13 @@ def test_a_remote_controlled_browser_off_windows_opens_through_webbrowser(monkey
     assert opened == [URL]
 
 
+@pytest.mark.parametrize('name', ['MicrosoftEdge.exe', 'C:MicrosoftEdge.exe'])
 def test_a_remote_controlled_browser_on_windows_comes_from_path_never_the_working_directory(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
 ) -> None:
     """`webbrowser` on Windows registers `BROWSER=microsoft-edge` as a `UnixBrowser` with a bare program name.
+
+    A drive alone is no folder: Windows reads `C:MicrosoftEdge.exe` from that drive's working directory.
 
     Simulated on POSIX: the browser is registered as it is on Windows, and `Popen` records the program it is handed
     instead of starting a process.
@@ -181,7 +184,7 @@ def test_a_remote_controlled_browser_on_windows_comes_from_path_never_the_workin
         raise OSError('the test starts no process')
 
     monkeypatch.setenv('BROWSER', 'microsoft-edge')
-    webbrowser.register('microsoft-edge', None, Edge('MicrosoftEdge.exe'), preferred=True)
+    webbrowser.register('microsoft-edge', None, Edge(name), preferred=True)
     monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=True))
     monkeypatch.setattr(browser.subprocess, 'Popen', popen)
     assert open_browser(URL) is False

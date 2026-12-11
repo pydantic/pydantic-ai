@@ -693,7 +693,7 @@ Each entry takes:
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
   it, so a value starting with `-` is not read as an option. On Windows, a
-  list's program without a folder, such as `ruff`, is looked for only in
+  list's program without a drive or folder, such as `ruff`, is looked for only in
   absolute `PATH` directories other than Pax's working directory, as
   `ruff.exe` unless it names an extension. A string command runs through
   `cmd.exe` there, which looks for its program in the session's folder before
