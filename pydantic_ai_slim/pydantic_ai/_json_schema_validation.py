@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import struct
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextvars import ContextVar
 from typing import Any, cast
@@ -277,14 +278,31 @@ def _unique_key(value: Any) -> Hashable:
     """A hashable form of a JSON value that's equal for values JSON Schema considers equal.
 
     As in `jsonschema`, `1` and `1.0` are equal, `true` and `1` are not, and object key order doesn't matter.
+    Numbers are keyed by their bytes, whose hash is randomized, because Python hashes integers deterministically and
+    chosen distinct integers would all collide. A number is keyed as a float when a float equals it, so `1` and `1.0`
+    match, and as an integer otherwise.
     """
     if isinstance(value, bool):
         return ('boolean', value)
+    if isinstance(value, int) and _as_float(value) == value:
+        value = float(value)
+    if isinstance(value, float):
+        return ('number', struct.pack('<d', value + 0.0))  # `+ 0.0` turns `-0.0` into `0.0`, which it equals.
+    if isinstance(value, int):
+        return ('number', value.to_bytes(value.bit_length() // 8 + 1, 'little', signed=True))
     if isinstance(value, dict):
         return ('object', frozenset((key, _unique_key(item)) for key, item in cast(dict[Any, Any], value).items()))
     if isinstance(value, list):
         return ('array', tuple(_unique_key(item) for item in cast(list[Any], value)))
     return value
+
+
+def _as_float(value: int) -> float | None:
+    """`value` as the nearest float, or `None` if it's beyond the float range."""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 def _non_finite_numbers(value: Any, path: str = '') -> list[tuple[str, float]]:

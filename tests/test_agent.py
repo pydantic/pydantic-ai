@@ -74,6 +74,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai._agent_graph import ModelRequestNode, _check_continuation_usage  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._json_schema_validation import _unique_key  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._output import (
     NativeOutput,
     NativeOutputSchema,
@@ -4136,6 +4137,12 @@ def test_output_type_structured_dict_refuses_numbers_too_large_to_check():
         pytest.param([{'a': 1}, {'a': True}], True, id='object-values-one-and-true'),
         pytest.param(['1', 1], True, id='string-and-number'),
         pytest.param([None, None], False, id='duplicate-nulls'),
+        pytest.param([0, -0.0], False, id='zero-and-negative-zero'),
+        pytest.param([0.5, 0.5], False, id='duplicate-fractions'),
+        pytest.param([2**53, float(2**53)], False, id='large-int-and-equal-float'),
+        pytest.param([2**53 + 1, float(2**53)], True, id='large-int-and-nearest-float'),
+        pytest.param([10**400, 10**400], False, id='duplicate-ints-beyond-float-range'),
+        pytest.param([0, 2**61 - 1, 2 * (2**61 - 1)], True, id='ints-with-equal-python-hashes'),
         pytest.param('not an array', True, id='not-an-array'),
     ],
 )
@@ -4170,14 +4177,14 @@ def test_structured_dict_validate_allows_duplicates_without_unique_items():
     assert agent.run_sync('Tag').output == snapshot({'tags': [{'a': 1}, {'a': 1}]})
 
 
-def test_structured_dict_validate_checks_unique_objects_in_linear_time(monkeypatch: pytest.MonkeyPatch):
-    """`uniqueItems` on objects never reaches `jsonschema`'s pairwise comparison, so a long array is checked quickly.
+def test_structured_dict_validate_does_not_compare_unique_items_pairwise(monkeypatch: pytest.MonkeyPatch):
+    """`uniqueItems` on objects never reaches `jsonschema`'s pairwise comparison, which is quadratic in the items.
 
-    With `jsonschema`'s `uniq` replaced by a function that fails the test, 20,000 objects, which would take
-    200 million comparisons pairwise, are still checked. It feeds deliberately large output, so this is a unit test.
+    With `jsonschema`'s `uniq` replaced by a function that fails the test, unique and repeated objects are still
+    told apart. It feeds deliberately repeated output, which no provider sends on demand, so this is a unit test.
     """
 
-    def pairwise_uniq(container: Any) -> bool:  # pragma: no cover
+    def pairwise_uniq(container: object) -> bool:  # pragma: no cover
         raise AssertionError('`jsonschema` compared items pairwise')
 
     for module in ('jsonschema._keywords', 'jsonschema._utils'):
@@ -4186,7 +4193,7 @@ def test_structured_dict_validate_checks_unique_objects_in_linear_time(monkeypat
     Rows = StructuredDict(
         {'type': 'object', 'properties': {'rows': {'type': 'array', 'uniqueItems': True}}}, validate=True
     )
-    rows = [{'id': index} for index in range(20_000)]
+    rows = [{'id': index} for index in range(3)]
     unique = Agent(TestModel(custom_output_args={'rows': rows}), output_type=Rows)
     assert unique.run_sync('Rows').output == {'rows': rows}
 
@@ -4195,26 +4202,43 @@ def test_structured_dict_validate_checks_unique_objects_in_linear_time(monkeypat
         duplicated.run_sync('Rows')
 
 
-def test_structured_dict_validate_lists_a_bounded_number_of_problems():
+def test_structured_dict_validate_keys_unique_numbers_by_randomized_hash():
+    """Integers that Python hashes alike get distinct `uniqueItems` keys, so a set of them stays linear to build.
+
+    CPython hashes an integer as its value modulo `2**61 - 1`, so every multiple of it would land in one set bucket.
+    """
+    keys = [_unique_key(index * (2**61 - 1)) for index in range(20_000)]
+    assert len({hash(key) for key in keys}) == len(keys)
+
+
+def test_structured_dict_validate_lists_a_bounded_number_of_problems(monkeypatch: pytest.MonkeyPatch):
     """Output with many schema errors gets a retry message listing only the first ones.
 
-    5,000 empty items under 64 `required` names have 320,000 errors, which used to all be collected. It feeds
-    deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    Errors are taken from `jsonschema` lazily, so it stops after one more than the listed ones rather than collecting
+    them all. It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
     """
     names = [f'field_{index}' for index in range(64)]
-    Rows = StructuredDict(
-        {
-            'type': 'object',
-            'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'required': names}}},
-        },
-        validate=True,
-    )
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'required': names}}},
+    }
+    validator_class = validator_for(schema)
+    required: Callable[..., Iterator[object]] = validator_class.VALIDATORS['required']
+    reported: list[object] = []
+
+    def counting_required(*args: object) -> Iterator[object]:
+        for error in required(*args):
+            reported.append(error)
+            yield error
+
+    monkeypatch.setitem(validator_class.VALIDATORS, 'required', counting_required)
+    Rows = StructuredDict(schema, validate=True)
     retry_messages: list[str] = []
 
     def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert info.output_tools is not None
         if len(messages) == 1:
-            args: dict[str, Any] = {'rows': [{}] * 5_000}
+            args: dict[str, Any] = {'rows': [{}] * 2}
         else:
             retry = messages[-1].parts[-1]
             assert isinstance(retry, ToolReturnPart)
@@ -4225,6 +4249,7 @@ def test_structured_dict_validate_lists_a_bounded_number_of_problems():
     result = Agent(FunctionModel(call_tool), output_type=Rows).run_sync('Rows')
 
     assert result.output == snapshot({'rows': []})
+    assert len(reported) == 21
     [retry_message] = retry_messages
     problems = json.loads(retry_message)['error'][0]['msg'].removeprefix('Output does not match the JSON schema: ')
     assert problems.split('; ') == snapshot(
