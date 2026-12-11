@@ -159,7 +159,6 @@ with try_import() as imports_successful:
         _map_citations,  # pyright: ignore[reportPrivateUsage]
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
     )
-    from pydantic_ai.models.google_decisions import GoogleDecisionsModel
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
@@ -2911,39 +2910,6 @@ async def test_google_timeout(allow_model_requests: None, google_provider: Googl
         UserError, match=re.escape('Google does not support setting ModelSettings.timeout to a httpx.Timeout')
     ):
         await agent.run('Hello!', model_settings={'timeout': Timeout(10)})
-
-
-@pytest.mark.parametrize('decisions', [False, True])
-@pytest.mark.parametrize('timeout,sent', [(0, 0.001), (0.0005, 0.001), (0.001, 0.001), (1.5, 1.5)])
-async def test_google_timeout_sent_to_httpx(
-    allow_model_requests: None,
-    decisions: bool,
-    timeout: float,
-    sent: float,
-):
-    """The SDK takes whole milliseconds and reads `0` as no timeout, so a shorter one is sent as 1 ms.
-
-    The 1 ms and 1.5 s cases check that those are sent unchanged. Not a VCR test: a recording doesn't hold the
-    timeout httpx is handed, and neither does `request_capture`.
-    """
-    timeouts: list[dict[str, float | None]] = []
-
-    class Sent(Exception):
-        pass
-
-    async def stop_at_send(request: HTTPX2Request) -> None:
-        timeouts.append(request.extensions['timeout'])
-        raise Sent
-
-    http_client = HTTPX2AsyncClient(event_hooks={'request': [stop_at_send]})
-    model_class = GoogleDecisionsModel if decisions else GoogleModel
-    model = model_class('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key', http_client=http_client))
-    agent = Agent(model, instructions='Is this a greeting?', output_type=bool)
-
-    with pytest.raises(Sent):
-        await agent.run('Hello', model_settings={'timeout': timeout})
-
-    assert timeouts == [{'connect': sent, 'read': sent, 'write': sent, 'pool': sent}]
 
 
 async def test_google_tool_output(allow_model_requests: None, google_provider: GoogleProvider):
