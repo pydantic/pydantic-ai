@@ -13,7 +13,6 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
-    SystemPromptPart,
     TextContent,
     TextPart,
     ToolCallPart,
@@ -49,15 +48,14 @@ def shown(messages: list[ModelMessage]) -> list[str]:
     texts: list[str] = []
     for message in messages:
         for part in message.parts:
-            if isinstance(part, SystemPromptPart):
-                texts.append(f'system: {part.content}')
-            elif isinstance(part, TextPart):
+            if isinstance(part, TextPart):
                 texts.append(f'assistant: {part.content}')
             elif isinstance(part, ToolCallPart):
                 texts.append(f'tool call: {part.tool_name}')
             elif isinstance(part, ToolReturnPart):
                 texts.append(f'tool return: {part.model_response_str()}')
-            elif isinstance(part, UserPromptPart):
+            else:
+                assert isinstance(part, UserPromptPart)
                 content = part.content
                 if not isinstance(content, str):
                     content = ''.join(item.content for item in content if isinstance(item, TextContent))
