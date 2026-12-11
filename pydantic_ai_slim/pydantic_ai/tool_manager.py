@@ -663,14 +663,10 @@ class ToolManager(Generic[AgentDepsT]):
         attempt: int | None,
         max_retries: int | None,
     ) -> ToolRetryError:
-        """Convert a ValidationError or ModelRetry to a ToolRetryError with a retried `ToolReturnPart`."""
-        cause = (
-            'unknown_tool'
-            if isinstance(error, _UnknownTool)
-            else 'unavailable_tool'
-            if isinstance(error, _ToolUnavailable)
-            else None
-        )
+        """Convert a ValidationError or ModelRetry to a ToolRetryError with a retried `ToolReturnPart`.
+
+        Its cause comes from `_retry_cause`, as `ToolRetriesExceeded.last_cause` does, so the two agree.
+        """
         return _record_attempt(
             ToolRetryError(
                 build_retried_tool_return(
@@ -679,7 +675,7 @@ class ToolManager(Generic[AgentDepsT]):
                     tool_call_id=call.tool_call_id,
                     tool_kind=call.tool_kind,
                     ui_visibility=call.ui_visibility,
-                    cause=cause,
+                    cause=_retry_cause(error),
                 )
             ),
             attempt=attempt,

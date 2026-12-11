@@ -6413,7 +6413,9 @@ def _reject_output(value: str) -> str:
         pytest.param(Foo, ThinkingPart('hmm'), None, 'no_output', id='no_output'),
     ],
 )
-def test_output_retries_exceeded(output_type: Any, part: ModelResponsePart, tool_name: str | None, last_cause: str):
+def test_output_retries_exceeded(
+    output_type: OutputSpec[Foo | str], part: ModelResponsePart, tool_name: str | None, last_cause: str
+):
     """Output that runs out of retries raises `OutputRetriesExceeded`, for an output tool call and for text alike.
 
     A scripted `FunctionModel` sends the same rejected output until the limit, which no recorded provider can be made
@@ -6423,15 +6425,19 @@ def test_output_retries_exceeded(output_type: Any, part: ModelResponsePart, tool
     def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[part])
 
-    agent = Agent(FunctionModel(respond), output_type=output_type)
     if output_type is str:
+        text_agent = Agent(FunctionModel(respond), output_type=str)
 
-        @agent.output_validator
-        def reject_text(value: Any) -> Any:
+        @text_agent.output_validator
+        def reject_text(value: str) -> str:
             raise ModelRetry('try again')
 
+        run = text_agent.run_sync
+    else:
+        run = Agent(FunctionModel(respond), output_type=output_type).run_sync
+
     with pytest.raises(OutputRetriesExceeded) as exc_info:
-        agent.run_sync('Hello')
+        run('Hello')
 
     error = exc_info.value
     assert isinstance(error, UnexpectedModelBehavior)
