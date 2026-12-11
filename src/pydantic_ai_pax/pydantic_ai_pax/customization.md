@@ -774,7 +774,7 @@ ValueError.
 removes the native effort override. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without an effort
 control say so. `/effort` and `/fast` run mid-turn and apply to the active
-model's next request. `$MODEL[+EFFORT]` overrides that turn; see `docs/reference.md`.
+model's next request. `$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` overrides that turn only ([reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-accounts)).
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

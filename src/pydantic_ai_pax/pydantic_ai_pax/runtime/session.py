@@ -1815,24 +1815,30 @@ class Session(Generic[DepsT, OutputT]):
         *,
         model_settings: AgentModelSettings[DepsT] | None = None,
         override_active: bool = False,
+        turn_model: str | None = None,
     ) -> AgentModelSettings[DepsT] | None:
         """`model_settings` for requests on this turn's model only: any of `models`, else the agent's own.
 
         A run on another model sends that model's own saved settings (when the shell wired
-        `saved_model_settings`), with this turn's `model_settings` over them; the session model's
-        apply only to a run on the session model (`override_active` is off, this run's own flag).
+        `saved_model_settings`), keyed on `turn_model` (the name the user typed, a chain or pool
+        included), with this turn's `model_settings` over them. On the session model, this turn's
+        `model_settings` ride over the session's instead of replacing them, so a bare `+EFFORT`
+        turn keeps the session model's other saved fields.
         """
-        match (model_settings, override_active, self.saved_model_settings is not None and bool(models)):
+        lookup = turn_model if turn_model is not None else (models[0] if models else None)
+        match (model_settings, override_active, self.saved_model_settings is not None and lookup is not None):
             case (None, False, _):
                 settings = self.model_settings
             case (None, True, True):
-                assert self.saved_model_settings is not None
-                settings = self.saved_model_settings(models[0])
+                assert self.saved_model_settings is not None and lookup is not None
+                settings = self.saved_model_settings(lookup)
             case (None, True, False):
                 settings = None
             case (_, True, True):
-                assert self.saved_model_settings is not None
-                settings = _merge_settings_over(self.saved_model_settings(models[0]), model_settings)
+                assert self.saved_model_settings is not None and lookup is not None
+                settings = _merge_settings_over(self.saved_model_settings(lookup), model_settings)
+            case (_, False, _):
+                settings = _merge_settings_over(self.model_settings, model_settings)
             case _:
                 settings = model_settings
         own = self.agent.model
@@ -2417,7 +2423,7 @@ class Session(Generic[DepsT, OutputT]):
                 deps=self.deps,
                 model=run_model,
                 model_settings=self._run_settings(
-                    active_models, model_settings=model_settings, override_active=override_active
+                    active_models, model_settings=model_settings, override_active=override_active, turn_model=model
                 ),
                 # Run-level, not a capability: composing one more would split a plugin group that
                 # supplies the workspace into its members. A rebuilt stock agent has them bound already.

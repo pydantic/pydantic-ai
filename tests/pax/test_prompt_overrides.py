@@ -186,7 +186,8 @@ def _recording_shell(
         ),
         ('+1 +high +low', None, 'low', '+1 +high'),
         ('$openai:gpt-5+high +low explain', 'openai:gpt-5', 'high', '+low explain'),
-        # Effort validated against target model, not session model.
+        # A trailing effort the *target* doesn't support stays text (validated against the target,
+        # discriminated at turn level in test_effort_validated_against_target_not_session_model).
         ('+xhigh $openai:gpt-5 explain', 'openai:gpt-5', None, '+xhigh explain'),
         # Normal text and unresolvable words stay completely untouched.
         (
@@ -235,6 +236,26 @@ async def test_parse_prompt_overrides(
         assert parsed.model == expected_model
         assert parsed.effort == expected_effort
         assert parsed.text == expected_text
+    finally:
+        await shell.close('exit')
+
+
+async def test_effort_validated_against_target_not_session_model(tmp_path: Path) -> None:
+    # The session model supports `xhigh` (openai-codex:gpt-6-astra) but the word's target
+    # (openai:gpt-5) does not, so the effort stays text: validation reads the target's
+    # vocabulary, not the session's. Reading the session's would accept `xhigh` here.
+    shell, _, _, _ = _recording_shell(tmp_path, session_model='openai-codex:gpt-6-astra')
+    try:
+        parsed = await parse_prompt_overrides(
+            '+xhigh $openai:gpt-5 explain',
+            session_model='openai-codex:gpt-6-astra',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert parsed.model == 'openai:gpt-5' and parsed.effort is None
+        assert parsed.text == '+xhigh explain'
     finally:
         await shell.close('exit')
 
@@ -464,7 +485,7 @@ async def test_one_turn_model_and_effort_override(tmp_path: Path) -> None:
 
 async def test_bare_effort_override_applies_for_one_turn_only(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
-    store.save_model_settings('openai-codex:gpt-6-astra', {'openai_reasoning_effort': 'low'})
+    store.save_model_settings('openai-codex:gpt-6-astra', {'openai_reasoning_effort': 'low', 'max_tokens': 321})
     shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai-codex:gpt-6-astra', store=store)
     try:
         ended = await shell.run_turn(TurnStart(text='think carefully +xhigh'))
@@ -473,14 +494,56 @@ async def test_bare_effort_override_applies_for_one_turn_only(tmp_path: Path) ->
         assert model_name == 'openai-codex:gpt-6-astra'
         assert prompt == 'think carefully'
         assert settings is not None and settings.get('openai_reasoning_effort') == 'xhigh'
+        # The turn's effort rides over the session model's other saved fields, not instead of them.
+        assert settings.get('max_tokens') == 321
         assert 'Using openai-codex:gpt-6-astra (effort: xhigh) for this turn.' in buf.getvalue()
-        assert store.model_settings('openai-codex:gpt-6-astra') == {'openai_reasoning_effort': 'low'}
+        assert store.model_settings('openai-codex:gpt-6-astra') == {'openai_reasoning_effort': 'low', 'max_tokens': 321}
 
         # Next turn reverts to the saved 'low' effort.
         ended2 = await shell.run_turn(TurnStart(text='normal turn'))
         assert ended2.outcome == 'completed', ended2.error
         assert calls[-1][1] == 'normal turn'
-        assert (calls[-1][2] or {}).get('openai_reasoning_effort') == 'low'
+        assert (calls[-1][2] or {}).get('openai_reasoning_effort') == 'low' and (calls[-1][2] or {}).get(
+            'max_tokens'
+        ) == 321
+    finally:
+        await shell.close('exit')
+
+
+async def test_chain_override_sends_chain_name_saved_settings(tmp_path: Path) -> None:
+    # Settings saved under the chain name (where `/model chain:NAME` reads them) are what a
+    # `$chain:NAME` turn sends, not the first expanded member's.
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='backup', models=['openai:gpt-5', 'anthropic:claude-sonnet-4-6'])
+    store.save_model_settings('chain:backup', {'max_tokens': 4242})
+    store.save_model_settings('openai:gpt-5', {'max_tokens': 1111})
+    attempts: list[tuple[str, str, ModelSettings | None]] = []
+
+    def resolve(name: str) -> Model:
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            attempts.append((name, _last_prompt_text(messages), info.model_settings))
+            yield 'ok'
+
+        return FunctionModel(stream_function=respond, model_name=name)
+
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='openai:gpt-5.2'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = resolve
+    try:
+        ended = await shell.run_turn(TurnStart(text='$chain:backup fall back please'))
+        assert ended.outcome == 'completed', ended.error
+        assert attempts[-1][0] == 'openai:gpt-5'
+        assert (attempts[-1][2] or {}).get('max_tokens') == 4242
     finally:
         await shell.close('exit')
 
