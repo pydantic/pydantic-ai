@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
+    ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
     TextPart,
@@ -42,13 +43,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
-from pydantic_ai_harness._report_delivery import (
-    DeliveryTracker,
-    EnqueuePriority,
-    enqueue_while_open as _enqueue_while_open,
-    unregister_from_stack,
-)
+from pydantic_ai_harness._report_delivery import EnqueuePriority
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
@@ -313,15 +308,16 @@ def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionP
     )
 
 
-@dataclass(frozen=True, kw_only=True)
-class _QueuedReport:
-    task_id: str
-    generation: int
+_KeyT = TypeVar('_KeyT')
+_ItemT = TypeVar('_ItemT')
 
 
-@dataclass(frozen=True, kw_only=True)
-class _QueuedQuestion:
-    task_id: str
+def _unregister(stacks: dict[_KeyT, list[_ItemT]], key: _KeyT, item: _ItemT) -> None:
+    """Remove `item`, by identity, from the stack under `key`, and the stack once it is empty."""
+    stack = stacks[key]
+    del stack[max(index for index, registered in enumerate(stack) if registered is item)]
+    if not stack:
+        del stacks[key]
 
 
 _ADAPTER = TypeAdapter(DelegationTask)
@@ -337,7 +333,7 @@ def _valid_identity(record: DelegationTask, file_name: str) -> bool:
 
 async def _read(path: anyio.Path) -> DelegationTask:
     """A saved task, checked to have the identity its file name gives it."""
-    record = _ADAPTER.validate_json(await path.read_bytes(), context=STORED_HISTORY_CONTEXT)
+    record = _ADAPTER.validate_json(await path.read_bytes())
     if not _valid_identity(record, path.name):
         raise ValueError(f'Invalid saved task identity in {path.name!r}')
     return record
@@ -387,7 +383,7 @@ _INDEX_ADAPTER = TypeAdapter(_Index)
 def _read_index(directory: Path) -> dict[str, _IndexEntry]:
     """The entries of `directory`'s index, or none when it is missing, damaged, or from another version."""
     try:
-        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes(), context=STORED_HISTORY_CONTEXT)
+        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes())
     except (OSError, ValidationError):
         return {}
     return index.tasks if index.version == _INDEX_VERSION else {}
@@ -539,11 +535,10 @@ class DelegationTasks:
         self._released: dict[str, asyncio.Event] = {}  # noqa: TID251  (not converted to anyio yet)
         self._stopping: set[str] = set()
         # Stacks, like `_emitters`: the latest registration receives, and each run removes only its own.
-        self._delivery: DeliveryTracker[
-            tuple[str, str | None],
-            _QueuedReport | _QueuedQuestion,
-            Callable[[TaskOutputPart | TaskQuestionPart], str | None],
-        ] = DeliveryTracker()
+        self._receivers: dict[
+            tuple[str, str | None], list[Callable[[TaskOutputPart | TaskQuestionPart], str | None]]
+        ] = {}
+        self._queued: dict[str, tuple[str, int]] = {}
         self._steering: dict[str, list[Callable[[str], str | None]]] = {}
         self._unsteered: dict[str, list[str]] = {}
         self._save_locks: dict[str, anyio.Lock] = {}
@@ -556,6 +551,7 @@ class DelegationTasks:
         Maps its ID to a digest of the rest of the task as saved, so closing saves only a task changed since.
         """
         self._questions: dict[str, _Question] = {}
+        self._queued_questions: dict[str, str] = {}
         self._woken = anyio.Event()
         self._stops: set[str] = set()
         self._emitters: dict[tuple[str, str | None], list[Emitter]] = {}
@@ -1241,7 +1237,7 @@ class DelegationTasks:
         """
         record = self.records[task_id]
         if (path := self._saved_history(record)) is not None:
-            return _ADAPTER.validate_json(path.read_bytes(), context=STORED_HISTORY_CONTEXT).messages
+            return _ADAPTER.validate_json(path.read_bytes()).messages
         return copy.deepcopy(record.messages)
 
     def usage(self, task_id: str) -> RunUsage:
@@ -1286,17 +1282,17 @@ class DelegationTasks:
 
     def queue_reports(self, *, conversation_id: str, parent_id: str | None) -> None:
         """Queue only settled direct-child reports on an active parent's native queue."""
-        key = (conversation_id, parent_id)
-        receiver = self._delivery.active(key)
-        if receiver is None:
+        receivers = self._receivers.get((conversation_id, parent_id))
+        if receivers is None:
             return
+        receiver = receivers[-1]
         for record in self.reports(conversation_id=conversation_id, parent_id=parent_id):
-            report_item = _QueuedReport(task_id=record.id, generation=record.generation)
-            if self._delivery.has_in_flight(report_item):
+            identity = (record.id, record.generation)
+            if identity in self._queued.values():
                 continue
             enqueue_id = receiver(record.report())
             if enqueue_id is not None:
-                self._delivery.record(enqueue_id, key=key, item=report_item, receiver=receiver)
+                self._queued[enqueue_id] = identity
         for task_id, question in self._questions.items():
             record = self.records[task_id]
             if question.queued or record.conversation_id != conversation_id or record.parent_id != parent_id:
@@ -1304,7 +1300,7 @@ class DelegationTasks:
             enqueue_id = receiver(_question_part(record, question))
             if enqueue_id is not None:
                 question.queued = True
-                self._delivery.record(enqueue_id, key=key, item=_QueuedQuestion(task_id=task_id), receiver=receiver)
+                self._queued_questions[enqueue_id] = task_id
 
     @contextmanager
     def receiving(
@@ -1320,11 +1316,16 @@ class DelegationTasks:
         `steer` queues a user message on a child's own run, for `DelegationTasks.steer`.
         """
         key = (conversation_id, parent_id)
+        # What this run queued, which it alone can still deliver.
+        queued: set[str] = set()
 
         def receive(part: TaskOutputPart | TaskQuestionPart) -> str | None:
-            return enqueue(part)
+            enqueue_id = enqueue(part)
+            if enqueue_id is not None:
+                queued.add(enqueue_id)
+            return enqueue_id
 
-        self._delivery.register(key, receive)
+        self._receivers.setdefault(key, []).append(receive)
         if steer is not None and parent_id is not None:
             self._steering.setdefault(parent_id, []).append(steer)
             for text in self._unsteered.pop(parent_id, ()):
@@ -1333,23 +1334,28 @@ class DelegationTasks:
         try:
             yield
         finally:
-            unacknowledged = self._delivery.unregister(key, receive)
+            _unregister(self._receivers, key, receive)
             if steer is not None and parent_id is not None:
-                unregister_from_stack(self._steering, parent_id, steer)
+                _unregister(self._steering, parent_id, steer)
+            self._queued = {
+                enqueue_id: identity for enqueue_id, identity in self._queued.items() if enqueue_id not in queued
+            }
             # A question queued on a run that ended before delivering it is queued again on the next one.
-            for _, item in unacknowledged:
-                if isinstance(item, _QueuedQuestion) and (question := self._questions.get(item.task_id)) is not None:
+            for enqueue_id in queued & self._queued_questions.keys():
+                task_id = self._queued_questions.pop(enqueue_id)
+                if (question := self._questions.get(task_id)) is not None:
                     question.queued = False
             # Another run of the same parent may still be receiving: it gets what this one could not deliver.
             self.queue_reports(conversation_id=conversation_id, parent_id=parent_id)
 
     async def acknowledge(self, enqueue_id: str) -> None:
         """Persist delivery only after core confirms it entered message history."""
-        acked = self._delivery.acknowledge(enqueue_id)
-        if acked is not None and isinstance(acked[1], _QueuedReport):
-            report = acked[1]
-            record = self.records[report.task_id]
-            if record.generation == report.generation:
+        self._queued_questions.pop(enqueue_id, None)
+        identity = self._queued.pop(enqueue_id, None)
+        if identity is not None:
+            task_id, generation = identity
+            record = self.records[task_id]
+            if record.generation == generation:
                 record.delivered = True
                 await self.save(record)
 
@@ -1400,7 +1406,7 @@ class DelegationTasks:
         try:
             yield
         finally:
-            unregister_from_stack(self._emitters, key, emit)
+            _unregister(self._emitters, key, emit)
 
     def delegation_of(self, run_id: str | None) -> DelegationTask | None:
         """The child that the run `run_id` runs, or `None` for a run that isn't one of this owner's delegations.
@@ -1537,23 +1543,43 @@ def run_owned(owner: DelegationTasks) -> bool:
     return entry is not None and entry[1] is owner
 
 
-@dataclass(kw_only=True)
+def enqueue_while_open(ctx: RunContext[object], part: ModelRequestPart, *, priority: EnqueuePriority) -> str | None:
+    """Queue `part` on the run of `ctx`, or return `None` once that run takes no more messages.
+
+    A run closes its queue when it reads its last queued messages, but its capabilities still receive until it
+    returns. What it no longer takes stays with the owner, which queues it on the conversation's next run.
+    """
+    try:
+        return ctx.enqueue(part, priority=priority)
+    except UserError:
+        # The only `UserError` a running agent's `enqueue` raises for a part: the run has ended.
+        return None
+
+
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports."""
 
-    owner: DelegationTasks = field(kw_only=False)
-    conversation_id: str
-    task_id: str | None = None
-    priority: EnqueuePriority = 'when_idle'
-    id: str | None = 'delegation_reports'
+    def __init__(
+        self,
+        owner: DelegationTasks,
+        *,
+        conversation_id: str,
+        task_id: str | None = None,
+        priority: EnqueuePriority = 'when_idle',
+    ) -> None:
+        self.priority: Literal['asap', 'when_idle'] = priority
+        self.owner = owner
+        self.conversation_id = conversation_id
+        self.task_id = task_id
+        self.id = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         with self.owner.receiving(
             conversation_id=self.conversation_id,
             parent_id=self.task_id,
-            enqueue=lambda part: _enqueue_while_open(ctx, part, priority=self.priority),
+            enqueue=lambda part: enqueue_while_open(ctx, part, priority=self.priority),
             # Like a report, steering a run that has read its last queued messages is dropped.
-            steer=lambda text: _enqueue_while_open(ctx, UserPromptPart(text), priority='asap'),
+            steer=lambda text: enqueue_while_open(ctx, UserPromptPart(text), priority='asap'),
         ):
             return await handler()
 

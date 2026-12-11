@@ -152,6 +152,8 @@ Under [durable execution](../durable_execution/overview.md), the threshold decid
 
 ### Client-held history
 
+Client-held history is supported but not recommended: [keep the history on the server](../ui/overview.md#keeping-the-history-on-the-server) where you can.
+
 [`CompactionPart`][pydantic_ai.messages.CompactionPart]s round-trip through the [UI adapters](../ui/overview.md), whose protocols have the client transmit the full conversation history on each request, so compacted conversations keep working with such frontends. On AG-UI the compaction item is an activity message, which `@ag-ui/client` doesn't send back; see [Records carried as activity messages](../ui/ag-ui.md#activity-records). A client-submitted compaction item is honored — the conversation stays compacted — but it is never trusted to stand in for the agent's [system prompt](../agent.md#system-prompts): that still reaches the model on every request, as described under [Loading untrusted history](../message-history.md#loading-untrusted-history).
 
 If a run also receives its own server-side history as `message_history` — as when you [keep the history on the server](../ui/overview.md#keeping-the-history-on-the-server) and the client's messages only supply the new turn — client-submitted compaction items are ignored instead. A compaction item marks a boundary before which nothing is sent to the model, so honoring one from the client would let it hide the server's own stored history from the model and substitute its summary for that context. Client-submitted compaction items are only honored when the client-transmitted messages are the entire conversation.

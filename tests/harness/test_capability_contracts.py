@@ -756,7 +756,7 @@ def test_pending_calls_backfill() -> None:
     no PR raises it.
     """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
-    assert len(pending) == 11, pending
+    assert len(pending) == 9, pending
 
 
 KEYWORD_ONLY_AFTER_THE_SUBJECT = (
