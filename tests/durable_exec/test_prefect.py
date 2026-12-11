@@ -2965,13 +2965,17 @@ def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
 
     def key_for(authority: Authority) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         return cache_policy.compute_key(
             task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
         )
 
-    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    # The digest the part had before `authority` existed: it changes if an operator source is keyed.
     assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
     assert key_for('none') != key_for('operator')
     assert key_for('user') not in {key_for('operator'), key_for('none')}
@@ -3194,7 +3198,11 @@ def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
 
     def key_for(*, authority: Authority, duration: timedelta, run_id: str) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         history: list[ModelMessage] = [
             ModelRequest(parts=[change]),
