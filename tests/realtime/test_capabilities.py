@@ -16,7 +16,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -2413,8 +2413,8 @@ async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
     assert [tool.name for tool in update.tools] == ['load_capability', 'other']
 
 
-async def test_revealing_an_unloaded_capabilitys_tool_is_refused() -> None:
-    """`ToolReturn.tools` naming a tool that a still-unloaded capability owns is refused with a `UserError`, as in a standard run: that tool only appears by loading its capability."""
+async def test_revealing_an_unloaded_capabilitys_tool_does_nothing() -> None:
+    """`ToolReturn.tools` naming a tool that a still-unloaded capability owns is inert: that tool only appears by loading its capability."""
     connection = _ScriptedConnection()
     agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
 
@@ -2422,9 +2422,59 @@ async def test_revealing_an_unloaded_capabilitys_tool_is_refused() -> None:
     async def peek() -> ToolReturn[str]:
         return ToolReturn(return_value='Peeked.', tools=['get_forecast'])
 
-    with pytest.raises(UserError, match=r"`ToolReturn\.tools` cannot reveal 'get_forecast'"):
-        async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
-            await _converse(session, connection, [_call('peek', call_id='peek'), _ANSWER])
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    async with agent.realtime(model).session() as session:
+        await _converse(session, connection, [_call('peek', call_id='peek'), _ANSWER])
+
+    assert not any(isinstance(sent, UpdateTools) for sent in connection.sent)
+
+
+class _EnterCountingToolset(FunctionToolset[None]):
+    """A toolset of one tool that counts how often it's entered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enters = 0
+
+        @self.tool_plain
+        async def get_forecast(city: str) -> str:
+            """Look up the weather forecast for a city."""
+            return f'Sunny in {city}.'
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return await super().__aenter__()
+
+
+async def test_a_deferred_capabilitys_toolset_is_entered_at_the_load() -> None:
+    """A session doesn't enter a deferred capability's toolset when it opens, and does when the model loads the capability."""
+    toolset = _EnterCountingToolset()
+    weather = Capability[None](id='weather', description='Weather.', toolsets=[toolset], defer_loading=True)
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[weather])
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        assert toolset.enters == 0
+        await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "weather"}', call_id='load'),
+                _call('get_forecast', '{"city": "Paris"}', call_id='forecast'),
+                _ANSWER,
+            ],
+        )
+        assert toolset.enters == 1
+
+    quiet = _EnterCountingToolset()
+    connection = _ScriptedConnection()
+    quiet_agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        capabilities=[Capability[None](id='weather', description='Weather.', toolsets=[quiet], defer_loading=True)],
+    )
+    async with quiet_agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_ANSWER])
+    assert quiet.enters == 0
 
 
 async def test_a_reveal_a_model_cant_take_warns_once() -> None:

@@ -1163,10 +1163,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
         Once a deferred capability is loaded, this receives every function tool, as an always-on
-        capability does. Before the load it runs over the capability's own tools only, with
-        `ctx.capability_active` set to `False`: they're offered with `defer_loading` before the
-        load, so a tool it hides stays hidden there too, a description it rewrites is the one
-        offered, and the definitions don't change when the capability loads.
+        capability does. Its own toolsets aren't listed before the load, so their tools first reach
+        the model at the load, already prepared: a tool it hides or a description it rewrites never
+        does. Before the load it runs only over a tool listed outside the capability that claims it
+        (one whose `capability_id` is the capability's), with `ctx.capability_active` set to `False`,
+        and can hide or rewrite that tool but not add one.
         """
         return tool_defs
 

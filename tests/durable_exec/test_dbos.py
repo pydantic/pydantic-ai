@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx2
@@ -3507,6 +3507,68 @@ async def test_dbos_durability_load_capability_from_a_capability_hook(dbos: DBOS
     # `after_model_request`, the model first calls `open_case`, which this agent doesn't have: the run answers with a
     # retry, so a request follows, and that one has `invoice_status`.
     assert await run_workflow() == 'Invoice paid.'
+
+
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
+def _never_load_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Nothing to bill.')])
+
+
+async def test_dbos_durability_deferred_capability_toolset_is_entered_at_the_load(dbos: DBOS) -> None:
+    """A deferred capability's toolset isn't entered by a run that never loads it, and is when the model does."""
+    toolset = _EnterCountingToolset()
+    billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+    quiet = Agent(
+        FunctionModel(_never_load_model), name='dbos_deferred_toolset_quiet', capabilities=[billing, DBOSDurability()]
+    )
+    loading = Agent(
+        FunctionModel(_load_then_invoice_model),
+        name='dbos_deferred_toolset_loading',
+        capabilities=[billing, DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_quiet() -> str:
+        return (await quiet.run('Was my invoice paid?')).output
+
+    @DBOS.workflow()
+    async def run_loading() -> str:
+        return (await loading.run('Was my invoice paid?')).output
+
+    assert await run_quiet() == 'Nothing to bill.'
+    assert toolset.enters == 0
+    assert await run_loading() == 'Invoice paid.'
+    assert toolset.enters > 0
 
 
 async def test_dbos_durability_load_capability_from_tool_hook(dbos: DBOS) -> None:

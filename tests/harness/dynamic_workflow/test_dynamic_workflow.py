@@ -2476,14 +2476,17 @@ async def test_reveal_held_back_while_deferred_wrapper_capability_is_unloaded() 
 
 async def test_reveal_on_deferred_capability_end_to_end_via_agent_run() -> None:
     # Regression: a `reveal()` made while the deferred capability is still unloaded must not
-    # leak its announcement into the prompt; it arrives only after `load_capability`.
+    # leak into the prompt. The capability's toolset is entered at the load, so the sub-agent is
+    # in the catalog of the `run_workflow` description that first appears then: no announcement.
     base = _sub_agent('base-done', 'base')
     extra = _sub_agent('extra-done', 'extra')
     workflow = DynamicWorkflow[object](agents=[base], id='wf', defer_loading=True)
     announcement_seen: list[bool] = []
+    described: list[bool] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         step = sum(1 for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart))
+        described.extend('extra' in (t.description or '') for t in info.function_tools if t.name == 'run_workflow')
         if step == 0:
             return ModelResponse(parts=[ToolCallPart(tool_name='reveal_extra', args={})])
         announcement_seen.append('async def extra' in _user_prompt_text(messages))
@@ -2500,9 +2503,10 @@ async def test_reveal_on_deferred_capability_end_to_end_via_agent_run() -> None:
 
     result = await agent.run('start')
     assert result.output == 'done'
-    # Step after the reveal (capability still unloaded): no announcement leaked.
-    # Step after load_capability: the announcement arrived.
-    assert announcement_seen == [False, True]
+    # Neither step shows an announcement: the unloaded capability's tool is hidden, and once loaded it
+    # describes `extra` in its catalog, which makes a separate announcement unnecessary.
+    assert announcement_seen == [False, False]
+    assert described == [True]
 
 
 async def test_reveal_on_deferred_wrapper_capability_end_to_end_via_agent_run() -> None:
@@ -2513,9 +2517,11 @@ async def test_reveal_on_deferred_wrapper_capability_end_to_end_via_agent_run() 
     extra = _sub_agent('extra-done', 'extra')
     wrapper = PrefixTools[object](wrapped=workflow, prefix='team', id='wf', defer_loading=True)
     announcement_seen: list[bool] = []
+    described: list[bool] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         step = sum(isinstance(m, ModelResponse) for m in messages)
+        described.extend('extra' in (t.description or '') for t in info.function_tools if t.name == 'team_run_workflow')
         if step == 0:
             return ModelResponse(parts=[ToolCallPart(tool_name='reveal_extra', args={})])
         announcement_seen.append('async def extra' in _user_prompt_text(messages))
@@ -2535,8 +2541,10 @@ async def test_reveal_on_deferred_wrapper_capability_end_to_end_via_agent_run() 
 
     result = await agent.run('start')
     assert result.output == 'done'
-    # Held back while the wrapper was unloaded; announced once it loaded.
-    assert announcement_seen == [False, True, True]
+    # Held back while the wrapper was unloaded. Once it loads, its toolset is entered and describes `extra`
+    # in its catalog from the start, so there is no announcement to make.
+    assert announcement_seen == [False, False, False]
+    assert described == [True, True]
     # And the revealed sub-agent ran through the prefixed tool.
     workflow_returns = [
         part.content

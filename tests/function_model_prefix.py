@@ -18,8 +18,12 @@ import pytest
 
 from pydantic_ai._unsupported_settings import suppress_warnings
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    ToolAvailabilityDeltaPart,
+)
 from pydantic_ai.models import Model, ModelRequestParameters, override_allow_model_requests
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -63,11 +67,15 @@ class RecordedRequest:
     messages: list[ModelMessage]
     model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
+    authored_messages: list[ModelMessage] | None = None
+    """The history before the test model prepared it, which a test model renders a tool reveal out of."""
 
 
 @dataclass
 class RequestRecorder:
     requests: list[RecordedRequest] = field(default_factory=list[RecordedRequest])
+    authored: dict[int, list[ModelMessage]] = field(default_factory=dict[int, list[ModelMessage]])
+    """The history each test model last prepared, keyed by the model's `id()`: the request that follows is made from it."""
 
     def record(
         self,
@@ -84,11 +92,26 @@ class RequestRecorder:
             # ignored settings then.
             with suppress_warnings():
                 _, prepared = model.prepare_request(model_settings, model_request_parameters)
+            authored = self.authored.get(id(model))
+            if authored is not None and any(
+                isinstance(part, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+                for message in authored
+                for part in message.parts
+            ):
+                # Copying a deprecated part constructs it again, which warns. Changing the warning filters resets
+                # Python's once-per-location registry, which would make a once-only warning show again, so the
+                # filters are only changed when there's such a part to copy.
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+                    authored = copy.deepcopy(authored)
+            else:
+                authored = copy.deepcopy(authored)
             recorded = RecordedRequest(
                 model,
                 copy.deepcopy(messages),
                 copy.deepcopy(merge_model_settings(model.settings, model_settings)),
                 copy.deepcopy(replace(model_request_parameters, output_mode=prepared.output_mode)),
+                authored,
             )
         except UserError:
             # A request the test model rejects (a native tool it lacks, say) fails the run, and isn't checked.
@@ -123,6 +146,19 @@ def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> 
             recorder.record(self, messages, model_settings, model_request_parameters)
             return _original(self, messages, model_settings, model_request_parameters, run_context)
 
+        original_prepare_messages = model_class.prepare_messages
+
+        def prepare_messages(
+            self: Any,
+            messages: list[ModelMessage],
+            model_request_parameters: ModelRequestParameters | None = None,
+            _original: Any = original_prepare_messages,
+        ) -> list[ModelMessage]:
+            prepared = _original(self, messages, model_request_parameters)
+            recorder.authored[id(self)] = list(messages)
+            return prepared
+
+        monkeypatch.setattr(model_class, 'prepare_messages', prepare_messages)
         monkeypatch.setattr(model_class, 'request', request)
         monkeypatch.setattr(model_class, 'request_stream', request_stream)
 
@@ -184,21 +220,37 @@ def render_anthropic_bodies(requests: list[RecordedRequest]) -> list[dict[str, A
         'claude-opus-5-5',
         provider=AnthropicProvider(anthropic_client=cast(AsyncAnthropic, _CapturingAnthropicClient())),
     )
+    # A test model renders a reveal as text, which hides the order the reveals came in; Anthropic reads it from the
+    # delta, so it prepares the history itself. It does so for every request once any holds a reveal: a test model
+    # prepares the rest of the history for its own profile too, so switching only from the request the first reveal
+    # lands in would render the same earlier messages two ways and report a prefix move no real request makes.
+    reprepare = any(
+        isinstance(part, ToolAvailabilityDeltaPart)
+        for recorded in requests
+        for message in recorded.authored_messages or ()
+        for part in message.parts
+    )
     bodies: list[dict[str, Any] | None] = []
     for recorded in requests:
         with warnings.catch_warnings(), override_allow_model_requests(True):
             warnings.simplefilter('ignore')
-            bodies.append(_render_anthropic_body(model, recorded))
+            bodies.append(_render_anthropic_body(model, recorded, reprepare=reprepare))
     return bodies
 
 
-def _render_anthropic_body(model: Model, recorded: RecordedRequest) -> dict[str, Any] | None:
+def _render_anthropic_body(model: Model, recorded: RecordedRequest, *, reprepare: bool) -> dict[str, Any] | None:
     """Build the request body by stepping `model.request` until the stand-in client raises it.
+
+    With `reprepare`, the body is built from the history the test model was given, prepared by `model` itself, rather
+    than from the test model's prepared history.
 
     The coroutine is driven by hand rather than on an event loop: building the body awaits nothing, and a loop of
     our own would shut down whatever default executor the test's code gave it (DBOS gives it its own pool).
     """
-    coroutine = model.request(recorded.messages, recorded.model_settings, recorded.model_request_parameters)
+    messages = recorded.messages
+    if reprepare and recorded.authored_messages is not None:
+        messages = model.prepare_messages(copy.deepcopy(recorded.authored_messages), recorded.model_request_parameters)
+    coroutine = model.request(messages, recorded.model_settings, recorded.model_request_parameters)
     try:
         coroutine.send(None)
     except _Captured as captured:

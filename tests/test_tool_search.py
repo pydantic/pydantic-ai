@@ -8804,7 +8804,8 @@ async def test_capability_tool_called_after_compaction_is_refused_until_reloaded
 
     assert executed == []
     assert capability.hook_log == []
-    assert refusals and 'is not available yet' in refusals[0]
+    # Its toolset isn't listed until the capability loads, so the tool is unknown, not merely unavailable.
+    assert refusals and 'Unknown tool name' in refusals[0]
 
 
 async def test_capability_tool_called_without_any_load_is_refused() -> None:
@@ -8818,7 +8819,8 @@ async def test_capability_tool_called_without_any_load_is_refused() -> None:
 
     assert executed == []
     assert capability.hook_log == []
-    assert refusals and 'is not available yet' in refusals[0]
+    # Its toolset isn't listed until the capability loads, so the tool is unknown, not merely unavailable.
+    assert refusals and 'Unknown tool name' in refusals[0]
 
 
 async def test_searchable_corpus_survives_discovery_and_compaction() -> None:

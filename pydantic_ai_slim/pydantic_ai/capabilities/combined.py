@@ -1470,11 +1470,12 @@ def _ctx_for_active_cap(
 async def _prepare_unloaded_capability_tools(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
 ) -> list[ToolDefinition]:
-    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+    """Run an unloaded deferred capability's `prepare_tools` over the tools listed before the load that claim it.
 
-    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
-    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
-    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    Its own toolsets aren't listed until it's active, so these are tools listed outside it whose `capability_id` is
+    the capability's. They're offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once
+    loaded: a tool it hides isn't offered and a description it rewrites is the one sent. It sees only those tools,
+    inactive: it governs the others only once it's loaded.
     """
     own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
     if own_position is None:

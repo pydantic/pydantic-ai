@@ -29,6 +29,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
+    Capability,
     DynamicCapability,
     Instrumentation,
     LocalWorkspace,
@@ -233,6 +234,46 @@ class TestAzureDurableTaskDurability:
             result = run_agent(durable_worker, agent, 'Hi', instance_id='hello', deps=None)
         assert result.output == 'hello'
         assert durable_worker.activity_calls == ['support__model.request']
+
+    def test_deferred_capability_toolset_runs_activities_only_once_loaded(self, durable_worker: InMemoryWorker) -> None:
+        billing = Capability[None](id='billing', description='Billing.', defer_loading=True)
+
+        @billing.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+        def loads_then_calls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = {
+                part.tool_name: part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            if 'invoice_status' in returns:
+                return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+            if 'invoice_status' in {tool.name for tool in info.function_tools}:
+                return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+        quiet: Agent[None, str] = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Nothing to bill.')])),
+            name='quiet',
+            deps_type=type(None),
+            capabilities=[billing, AzureDurableTaskDurability()],
+        )
+        loading: Agent[None, str] = Agent(
+            FunctionModel(loads_then_calls),
+            name='loading',
+            deps_type=type(None),
+            capabilities=[billing, AzureDurableTaskDurability()],
+        )
+        with registered_agent(durable_worker, quiet):
+            assert run_agent(durable_worker, quiet, deps=None).output == 'Nothing to bill.'
+        # Nothing was listed or entered for the toolset of a capability that never loaded.
+        assert durable_worker.activity_calls == ['quiet__model.request']
+        with registered_agent(durable_worker, loading):
+            assert run_agent(durable_worker, loading, deps=None).output == 'Invoice paid.'
+        assert any(name.startswith('loading__') and 'toolset' in name for name in durable_worker.activity_calls)
 
     @pytest.mark.parametrize('veto', [False, True])
     def test_file_system_and_shell_tools(self, durable_worker: InMemoryWorker, tmp_path: Path, veto: bool) -> None:

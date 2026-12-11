@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Generic, Self
+
+import anyio
 
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
 from .abstract import AbstractToolset, ToolsetTool
+from .combined import CombinedToolset
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
@@ -14,23 +18,150 @@ if TYPE_CHECKING:
     from ..tools import ToolDefinition
 
 
+@dataclass(eq=False)
+class _ActivationGate(Generic[AgentDepsT]):
+    """The run's state for a deferred capability's toolset: whether it has been entered, and the toolset that was.
+
+    Shared by every copy of the `CapabilityOwnedToolset` the run makes, so that stepping the run's toolset tree
+    never loses track of what was entered.
+    """
+
+    lock: anyio.Lock = field(default_factory=anyio.Lock)
+    entered: AbstractToolset[AgentDepsT] | None = None
+    """The toolset that was entered, which is what exits."""
+    toolset: AbstractToolset[AgentDepsT] | None = None
+    """The entered toolset as the latest step left it, `None` until the capability is activated."""
+
+
 @dataclass
 class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
-    """Binds a contributed toolset to the capability that owns it."""
+    """Binds a contributed toolset to the capability that owns it.
+
+    For a deferred capability, the toolset waits for the capability to be active: until then it isn't prepared,
+    entered or listed, so a capability that's never loaded costs nothing, and one that can't be set up (an MCP
+    server that is down) can't fail a run that never loads it. The toolset is entered once, when the capability
+    first becomes active: inside the `load_capability` call, or at the step a load from code, or a load in the
+    run's history, makes it active. It stays entered, and exits with the run.
+    """
 
     capability: AbstractCapability[AgentDepsT]
+
+    _gate: _ActivationGate[AgentDepsT] | None = field(default=None, repr=False, compare=False)
+    """The run's state for a deferred capability's toolset, set by `for_run`."""
 
     # The contributed toolset is the capability's code: a factory or hook in it that enqueues is held to the
     # capability's authority, as its tools are through the `capability_id` stamped on their definitions.
 
+    @property
+    def live(self) -> AbstractToolset[AgentDepsT]:
+        """The toolset that lists and runs tools: the one entered at activation if there is one, else `wrapped`."""
+        gate = self._gate
+        return gate.toolset if gate is not None and gate.toolset is not None else self.wrapped
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
-        return await super().for_run(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        if self.capability.defer_loading is not True:
+            return await super().for_run(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        # Prepared at activation instead, so a factory in it doesn't run for a capability that never loads.
+        return replace(self, _gate=_ActivationGate())
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
-        return await super().for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        gate = self._gate
+        if gate is None:
+            return await super().for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        if self._is_active(ctx) and not await self._activate(ctx):
+            assert gate.toolset is not None
+            gate.toolset = await gate.toolset.for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        return self
+
+    async def __aenter__(self) -> Self:
+        # A deferred capability's toolset is entered at activation, never here: not at the start of a run, and not by
+        # `async with agent` either.
+        if self.capability.defer_loading is not True:
+            await super().__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        gate = self._gate
+        if self.capability.defer_loading is not True:
+            return await super().__aexit__(*args)
+        if gate is None:
+            return None
+        entered, gate.entered, gate.toolset = gate.entered, None, None
+        return await entered.__aexit__(*args) if entered is not None else None
+
+    def _is_active(self, ctx: RunContext[AgentDepsT]) -> bool:
+        # The ids dispatch authorizes from, so a load the provider saw but a conservative window dropped counts.
+        return resolve_capability_id(ctx, self.capability) in ctx._dispatch_active_capability_ids  # pyright: ignore[reportPrivateUsage]
+
+    async def _activate(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Prepare and enter the toolset if it hasn't been, returning whether this call did.
+
+        Under a lock, so parallel callers connect once. A toolset that fails to enter or prepare is left unentered
+        and the capability inactive, so the next attempt starts over.
+        """
+        gate = self._gate
+        assert gate is not None
+        async with gate.lock:
+            if gate.toolset is not None:
+                return False
+            attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
+            toolset = await self.wrapped.for_run(attributed)
+            await toolset.__aenter__()
+            try:
+                gate.toolset = await toolset.for_run_step(attributed)
+            except BaseException:
+                await toolset.__aexit__(*sys.exc_info())
+                raise
+            gate.entered = toolset
+            return True
+
+    async def deactivate(self) -> None:
+        """Exit the toolset entered at activation, if any, leaving the capability as if it had never been active."""
+        await self.__aexit__(None, None, None)
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await self.wrapped.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        if self._gate is not None:
+            if not self._is_active(ctx):
+                return {}
+            await self._activate(ctx)
+        return await self.list_tools(ctx)
+
+    async def _unloaded_tool_kinds(self, ctx: RunContext[AgentDepsT]) -> list[str]:
+        """The kinds of the tools this deferred capability will offer once loaded, if they're known without entering.
+
+        These only let `unless_tool_kind` see what a load will bring, so a tool that a deferred tool supersedes
+        isn't offered meanwhile. They aren't tools: nothing is listed, revealed or callable before the load.
+        An MCP server or dynamic toolset can't list without being entered, so it contributes none.
+        """
+        if self._gate is None or self._is_active(ctx) or not self._lists_without_entering():
+            return []
+        tools = await self.list_tools(ctx)
+        return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
+
+    def _lists_without_entering(self) -> bool:
+        """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
+        needs_entering = False
+
+        def visit(toolset: AbstractToolset[AgentDepsT]) -> None:
+            nonlocal needs_entering
+            if not isinstance(toolset, WrapperToolset | CombinedToolset) and (
+                type(toolset).__aenter__ is not AbstractToolset.__aenter__
+            ):
+                needs_entering = True
+
+        self.wrapped.apply(visit)
+        return not needs_entering
+
+    async def activate_and_list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """Enter the toolset if the capability hasn't been active yet, and list its tools: what a load does first.
+
+        The load isn't in history yet, so the capability isn't active; the caller records the load once this returns.
+        """
+        await self._activate(ctx)
+        return await self.list_tools(ctx)
+
+    async def list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        tools = await self.live.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
@@ -49,6 +180,11 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
             )
         return result
 
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        return await self.live.call_tool(name, tool_args, ctx, tool)
+
     async def get_instructions(
         self, ctx: RunContext[AgentDepsT]
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
@@ -60,7 +196,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
 
     def apply(self, visitor: Callable[[AbstractToolset[AgentDepsT]], None]) -> None:
         visitor(self)
-        self.wrapped.apply(visitor)
+        self.live.apply(visitor)
 
 
 def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:

@@ -413,11 +413,11 @@ async def test_is_tool_available_definition_survives_aggregator_fold() -> None:
 
         async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
             tools = await self.wrapped.get_tools(ctx)
-            available = ctx.is_tool_available(tools['lookup_refund'].tool_def)
-            self.availability.append(available)
-            if available:
-                tools = {name: value for name, value in tools.items() if name != 'lookup_refund'}
-            return tools
+            if 'lookup_refund' not in tools:  # the capability's toolset isn't listed until it's loaded
+                return tools
+            # Listed only once loaded, so always available here: the fold drops it.
+            self.availability.append(ctx.is_tool_available(tools['lookup_refund'].tool_def))
+            return {name: value for name, value in tools.items() if name != 'lookup_refund'}
 
     folding_toolset: FoldingToolset | None = None
 
@@ -452,7 +452,9 @@ async def test_is_tool_available_definition_survives_aggregator_fold() -> None:
 
     assert result.output == 'done'
     assert folding_toolset is not None
-    assert folding_toolset.availability == [False, True, True]
+    # Not listed before the load, so not asked about then: once for the load, which names what it reveals from the
+    # listing, and once for each of the two steps after it.
+    assert folding_toolset.availability == [True, True, True]
 
 
 @pytest.mark.moves_cache_prefix(
@@ -4806,11 +4808,11 @@ async def test_wrapper_capability_subclass_derived_state_contract() -> None:
 
 
 async def test_tool_return_cannot_reveal_capability_owned_tools_without_loading() -> None:
-    """A bare-name reveal of a capability tool would skip the capability's hooks and instructions.
+    """A bare-name reveal of a capability tool does nothing: only `load_capability` lists its toolset.
 
-    `load_capability` activates the whole bundle; `ToolReturn.tools` naming a capability-owned tool
-    while its capability is unloaded is rejected so the tool can never become callable with its
-    capability's `before_tool_validate`/`before_tool_execute` hooks and instructions inactive.
+    `load_capability` activates the whole bundle. A capability's toolset isn't listed until it's loaded, so a
+    `ToolReturn.tools` naming one of its tools beforehand names nothing the run has, and the tool never becomes
+    callable with its capability's `before_tool_validate`/`before_tool_execute` hooks and instructions inactive.
     """
     refunds_toolset = FunctionToolset()
 
@@ -4819,11 +4821,17 @@ async def test_tool_return_cannot_reveal_capability_owned_tools_without_loading(
         return 'refund'
 
     refunds = Capability[object](id='refunds', toolsets=[refunds_toolset], defer_loading=True)
+    offered: list[list[str]] = []
 
-    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool.name for tool in info.function_tools])
         if not list(iter_message_parts(messages, ModelRequest, ToolReturnPart)):
             return ModelResponse(parts=[ToolCallPart(tool_name='reveal_it', args={}, tool_call_id='reveal')])
-        return make_text_response('done')  # pragma: no cover - the run raises before a second model call
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='capability_tool', args={}, tool_call_id='call')]
+            if len(offered) == 2
+            else [TextPart('done')]
+        )
 
     agent = Agent(FunctionModel(model_fn), capabilities=[refunds])
 
@@ -4831,8 +4839,18 @@ async def test_tool_return_cannot_reveal_capability_owned_tools_without_loading(
     def reveal_it() -> ToolReturn[str]:
         return ToolReturn(return_value='revealed', tools=['capability_tool'])
 
-    with pytest.raises(UserError, match=r"belongs to capability 'refunds', which must be loaded"):
-        await agent.run('Reveal the capability tool directly.')
+    result = await agent.run('Reveal the capability tool directly.')
+
+    assert result.output == 'done'
+    assert all('capability_tool' not in names for names in offered)
+    refusals = [
+        part.content
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    assert refusals == [
+        "Unknown tool name: 'capability_tool'. Available tools: 'load_capability', 'reveal_it'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'refunds'."
+    ]
 
 
 async def test_tool_return_can_reveal_capability_owned_tools_once_loaded() -> None:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -32,7 +32,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Toolset, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Capability, DynamicCapability, Toolset, durable_operation
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
@@ -146,6 +146,67 @@ def _greet_toolset(tool_calls: dict[str, int]) -> FunctionToolset[object]:
 
 def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicToolset[object]:
     return DynamicToolset(lambda ctx: _greet_toolset(tool_calls), id=id)
+
+
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    async def __aenter__(self) -> Self:  # pragma: no cover - the tests assert it's never entered
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
+def _billing_connecting_on_second_try() -> Capability[object]:
+    """A deferred `billing` capability whose dynamic toolset fails to connect the first time it's built."""
+    connects = {'attempts': 0}
+
+    def build(ctx: RunContext[object]) -> FunctionToolset[object]:
+        connects['attempts'] += 1
+        if connects['attempts'] == 1:
+            raise ConnectionError('All connection attempts failed')
+        toolset: FunctionToolset[object] = FunctionToolset(id='billing-inner')
+
+        @toolset.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+        return toolset
+
+    return Capability[object](
+        id='billing', description='Billing.', toolsets=[DynamicToolset(build, id='billing-tools')], defer_loading=True
+    )
+
+
+def _load_outcomes(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.outcome
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+    ]
 
 
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with Absurd'
@@ -501,6 +562,40 @@ class TestDurability:
 
         assert tool_calls['calls'] == 1
         assert replayed.output == first.output == 'done'
+
+    async def test_a_deferred_capability_toolset_loads_and_is_never_entered(self, absurd: AsyncAbsurd) -> None:
+        toolset = _EnterCountingToolset()
+        billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+        loading: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, AbsurdDurability()]
+        )
+
+        async with running_task_context(absurd, 'loading'):
+            assert (await loading.run('Was my invoice paid?')).output == 'Invoice paid.'
+        # Absurd's lifecycle for a function toolset is `enter-never`: the load lists and calls it without entering it.
+        assert toolset.enters == 0
+
+    async def test_a_load_that_fails_to_connect_fails_the_attempt_and_the_retry_loads(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        """Absurd records no failure a retry could fix, so a failed load can't reach the model as a retry.
+
+        Otherwise the task's retry could connect and take the success branch against the model responses recorded
+        for the failure.
+        """
+        billing = _billing_connecting_on_second_try()
+        agent: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, AbsurdDurability()]
+        )
+
+        async with running_task_context(absurd, 'loading') as ctx:
+            with pytest.raises(RuntimeError, match="Couldn't load capability 'billing'"):
+                await agent.run('Was my invoice paid?')
+        async with reenter_running_task(absurd, ctx.task_id):
+            result = await agent.run('Was my invoice paid?')
+
+        assert result.output == 'Invoice paid.'
+        assert _load_outcomes(result.all_messages()) == ['success']
 
     async def test_runtime_external_toolset_allowed(self, absurd: AsyncAbsurd) -> None:
         agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])

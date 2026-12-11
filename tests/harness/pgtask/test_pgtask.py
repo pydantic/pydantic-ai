@@ -24,7 +24,7 @@ from inline_snapshot import snapshot
 from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -108,6 +108,67 @@ def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicTo
         return inner
 
     return DynamicToolset(build, id=id)
+
+
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
+def _billing_connecting_on_second_try() -> Capability[object]:
+    """A deferred `billing` capability whose dynamic toolset fails to connect the first time it's built."""
+    connects = {'attempts': 0}
+
+    def build(ctx: RunContext[object]) -> FunctionToolset[object]:
+        connects['attempts'] += 1
+        if connects['attempts'] == 1:
+            raise ConnectionError('All connection attempts failed')
+        toolset: FunctionToolset[object] = FunctionToolset(id='billing-inner')
+
+        @toolset.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+        return toolset
+
+    return Capability[object](
+        id='billing', description='Billing.', toolsets=[DynamicToolset(build, id='billing-tools')], defer_loading=True
+    )
+
+
+def _load_outcomes(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.outcome
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+    ]
 
 
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with pgtask'
@@ -357,6 +418,54 @@ class TestReplay:
 
         await run_in_task(pgtask_db, body, attempts=2)
         assert tool_calls['calls'] == 1
+
+    async def test_deferred_capability_toolset_is_entered_only_once_loaded(self, pgtask_db: PGTaskDatabase) -> None:
+        toolset = _EnterCountingToolset()
+        billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+        quiet: Agent[object, str] = Agent(
+            _make_model(text='Nothing to bill.'), name='quiet', capabilities=[billing, PGTaskDurability()]
+        )
+        loading: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, PGTaskDurability()]
+        )
+
+        async def run_quiet(attempt: int) -> None:
+            assert (await quiet.run('Was my invoice paid?')).output == 'Nothing to bill.'
+
+        async def run_loading(attempt: int) -> None:
+            assert (await loading.run('Was my invoice paid?')).output == 'Invoice paid.'
+
+        await run_in_task(pgtask_db, run_quiet)
+        assert toolset.enters == 0
+        await run_in_task(pgtask_db, run_loading)
+        assert toolset.enters > 0
+
+    async def test_a_load_that_fails_to_connect_fails_the_attempt_and_the_retry_loads(
+        self, pgtask_db: PGTaskDatabase
+    ) -> None:
+        """pgtask records no failure a retry could fix, so a failed load can't reach the model as a retry.
+
+        Otherwise the task's retry could connect and take the success branch against the model responses recorded
+        for the failure.
+        """
+        billing = _billing_connecting_on_second_try()
+        agent: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, PGTaskDurability()]
+        )
+        results: list[AgentRunResult[str]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                with pytest.raises(RuntimeError, match="Couldn't load capability 'billing'") as exc_info:
+                    await agent.run('Was my invoice paid?')
+                raise exc_info.value
+            results.append(await agent.run('Was my invoice paid?'))
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        [result] = results
+        assert result.output == 'Invoice paid.'
+        assert _load_outcomes(result.all_messages()) == ['success']
 
     async def test_dynamic_toolset_is_durable(self, pgtask_db: PGTaskDatabase) -> None:
         tool_calls = {'calls': 0}

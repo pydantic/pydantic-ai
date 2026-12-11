@@ -15,6 +15,7 @@ pytest.importorskip('pydantic_ai.mcp')
 from typing import Any
 
 from pydantic_ai import Agent, ToolsetTool
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -290,3 +291,81 @@ class TestEnqueueGuard:
 
         with pytest.raises(UserError, match='enqueue'):
             run_durable(lambda: agent.run('add 2 and 3'), context=ctx)
+
+
+class ConnectFailsOnce(FakeMCPToolset):
+    """A fake server whose first connect fails, as one that is down for the first invocation only."""
+
+    def __init__(self, *, fail_enters: int) -> None:
+        super().__init__(id='billing-server', tool_name='invoice_status')
+        self.fail_enters = fail_enters
+
+    async def __aenter__(self) -> ConnectFailsOnce:
+        if self.fail_enters:
+            self.fail_enters -= 1
+            raise ConnectionError('Client failed to connect: All connection attempts failed')
+        await super().__aenter__()
+        return self
+
+    async def call_tool(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
+    ) -> str:
+        return 'Invoice paid.'
+
+
+def load_then_invoice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {'a': 1, 'b': 2}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
+def deferred_billing(server: FakeMCPToolset, model: FunctionModel) -> Agent[object, str]:
+    billing = Capability[object](id='billing', description='Billing.', toolsets=[server], defer_loading=True)
+    return Agent(model, name='bill', capabilities=[billing, AWSLambdaDurability()])
+
+
+class TestDeferredCapabilityServer:
+    def test_the_server_is_entered_only_once_the_capability_is_loaded(self) -> None:
+        quiet = ConnectFailsOnce(fail_enters=0)
+        agent = deferred_billing(
+            quiet, FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Nothing.')]))
+        )
+        run_durable(lambda: agent.run('Was my invoice paid?'), context=FakeDurableContext())
+        assert quiet.enter_count == 0
+
+        loading = ConnectFailsOnce(fail_enters=0)
+        agent = deferred_billing(loading, FunctionModel(load_then_invoice))
+        result = run_durable(lambda: agent.run('Was my invoice paid?'), context=FakeDurableContext())
+        assert result.output == 'Invoice paid.'
+        assert loading.enter_count > 0
+
+    def test_a_connect_that_fails_at_the_load_fails_the_invocation_instead_of_the_load(self) -> None:
+        """The handler's code runs again on a reinvocation, where the connect may succeed. A failed load the
+        run carried on from would then disagree with the response recorded for it, so the invocation fails."""
+        server = ConnectFailsOnce(fail_enters=1)
+        agent = deferred_billing(server, FunctionModel(load_then_invoice))
+        first = FakeDurableContext()
+
+        # The error the engine sees names only the failure's type, as the model's message does, and chains the original.
+        with pytest.raises(RuntimeError, match=r'setting up its tools failed \(ConnectionError\)') as exc_info:
+            run_durable(lambda: agent.run('Was my invoice paid?'), context=first)
+        assert isinstance(exc_info.value.__cause__, ConnectionError)
+        assert 'All connection attempts failed' not in str(exc_info.value)
+
+        # Only the request that asked for the load was recorded: no response followed the failed load.
+        assert first.step_names == ['bill__model.request']
+
+        resumed = FakeDurableContext(journal=first.operations)
+        result = run_durable(lambda: agent.run('Was my invoice paid?'), context=resumed)
+
+        assert result.output == 'Invoice paid.'
+        assert resumed.invoked[0] != 'bill__model.request'

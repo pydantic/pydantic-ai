@@ -78,6 +78,8 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # outside an activity.
         replays_orchestrator_code=True,
         thread_wakeable_loop=False,
+        # A failed activity is recorded in the orchestration history, so a replay raises it again.
+        _records_unit_failures=True,
     )
 
     def __init__(

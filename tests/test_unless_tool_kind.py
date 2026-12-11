@@ -120,6 +120,38 @@ def test_deferred_tool_counts_as_present():
     assert all('read_notes' not in names and 'read_file' not in names for names in offered)
 
 
+def test_an_unloaded_deferred_capability_still_supersedes_tools_by_kind():
+    """The kinds of a deferred capability's tools count before it loads, as they did when it was listed unloaded.
+
+    Its tools stay unknown: only the model's `load_capability` call makes them available.
+    """
+    fs = FunctionToolset[object](tools=[Tool(read_file, tool_kind=FILE_READ)])
+    agent = Agent(
+        tools=[Tool(read_notes, prepare=_with(unless_tool_kind=FILE_READ))],
+        capabilities=[Toolset(fs, id='files', description='File tools.', defer_loading=True)],
+    )
+    assert _offered_tools(agent) == [['load_capability']]
+
+
+def test_an_unloaded_deferred_toolset_that_needs_entering_contributes_no_kinds():
+    """A toolset that can only list once entered (like an MCP server) isn't entered before the load, so its kinds are unknown."""
+
+    class NeedsEntering(FunctionToolset[object]):
+        entered = 0
+
+        async def __aenter__(self):  # pragma: no cover - the test asserts it's never entered
+            self.entered += 1
+            return self
+
+    ts = NeedsEntering(tools=[Tool(read_file, tool_kind=FILE_READ)])
+    agent = Agent(
+        tools=[Tool(read_notes, prepare=_with(unless_tool_kind=FILE_READ))],
+        capabilities=[Toolset(ts, id='files', description='File tools.', defer_loading=True)],
+    )
+    assert _offered_tools(agent) == [['load_capability', 'read_notes']]
+    assert ts.entered == 0
+
+
 def test_tools_naming_each_others_kind_keep_the_first():
     notes = Tool(read_notes, prepare=_with(tool_kind=NOTES_READ, unless_tool_kind=FILE_READ))
     file = Tool(read_file, prepare=_with(tool_kind=FILE_READ, unless_tool_kind=NOTES_READ))

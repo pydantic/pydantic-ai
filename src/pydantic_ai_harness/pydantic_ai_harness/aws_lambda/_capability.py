@@ -116,6 +116,8 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         _steps_identified_by_start_order=True,
         # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
         nondeterminism_error_types=(NonDeterministicExecutionError,),
+        # A step that fails once its retries are spent is checkpointed, so a resumed invocation raises it again.
+        _records_unit_failures=True,
     )
 
     def __init__(
