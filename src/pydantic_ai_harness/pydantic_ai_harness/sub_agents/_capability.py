@@ -29,7 +29,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.toolsets import AgentToolset
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -59,6 +59,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     CREATE_AGENT_TOOL_NAME,
     DEFAULT_MAX_DEPTH,
     SELF_AGENT_NAME,
+    BudgetRefusals,
     RecordedDelegation,
     SubAgent,
     SubAgentToolset,
@@ -651,6 +652,14 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if toolset is None:
             return await handler(args)
         return await toolset._run_charged(ctx, call, tool_def, args, self._calls, partial(handler, args))  # pyright: ignore[reportPrivateUsage]
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
+        """Answer a delegation `before_tool_execute` refused over `max_calls` with the budget-exhausted message.
+
+        The wrapper sits outside the delegate tool's durable unit, so the refusal doesn't run it, but it's still the
+        result of the tool call, which the run's usage counts and every capability's hooks see.
+        """
+        return None if self._delegation_off else BudgetRefusals(toolset)
 
     async def before_tool_execute(
         self,

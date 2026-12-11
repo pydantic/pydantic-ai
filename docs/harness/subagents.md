@@ -139,6 +139,8 @@ A delegation refused before it starts doesn't count: by the delegate tool itself
 
 Until `SubAgents` unwraps it, a delegation that never started is a `ToolReturn` whose `metadata` marks it, and that's what every capability's `after_tool_execute` hook sees, as does the `wrap_tool_execute` hook of one [inside](../capabilities/custom.md#ordering) `SubAgents`. A hook that rebuilds that result must keep its `metadata`, or the slot isn't given back.
 
+A delegation over budget gets the budget-exhausted message as its result, as when the delegate tool returns it: every capability's tool hooks see it, and the run's usage counts the call. Under durable execution it doesn't run the delegate tool's durable unit.
+
 `SubAgents` takes the slot in its own `before_tool_execute`, so a `ModelRetry` from the `before_tool_execute` of a capability [ordered](../capabilities/custom.md#ordering) before `SubAgents` doesn't use one, while one from a capability ordered after it does. Such a hook that wants to stop a delegation without using a slot raises `SkipToolExecution`, which gives the slot back.
 
 The charge is for the delegate the model asked for, so another capability's `before_tool_execute` that rewrites `agent_name` doesn't move it.

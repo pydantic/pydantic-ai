@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
 
@@ -26,7 +27,7 @@ from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
@@ -49,6 +50,26 @@ def _is_advisor_tool(tool_def: ToolDefinition) -> bool:
 
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
+
+_refused: ContextVar[str | None] = ContextVar('pydantic_ai_harness.advisor.refused', default=None)
+"""The ID of the `advisor` tool call `Advisor.wrap_tool_execute` refused over `max_uses`, while its handler runs."""
+
+
+@dataclass
+class _LimitRefusals(WrapperToolset[AgentDepsT]):
+    """Returns the limit message for an `advisor` call refused over `max_uses`, in place of calling the tool.
+
+    `Advisor` wraps the agent's toolset in it, outside the tool's durable unit, so a refused call never runs that unit,
+    while it is still an ordinary tool result: the run's usage counts it, and every capability's hooks see it, as for a
+    call the tool answers.
+    """
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        if (refused := _refused.get()) is not None and refused == ctx.tool_call_id:
+            return _LIMIT_REACHED
+        return await super().call_tool(name, tool_args, ctx, tool)
 
 
 def _caller_stacklevel() -> int:
@@ -551,6 +572,13 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             return self
         return replace_no_init(self, _local_uses=0, _local_max_uses=None)
 
+    def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
+        """Answer an `advisor` call `wrap_tool_execute` refused over `max_uses` with the limit message.
+
+        The wrapper sits outside the tool's durable unit, so the refusal doesn't run it.
+        """
+        return None if self.max_uses is None else _LimitRefusals(toolset)
+
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Fix the local limit once per request, so parallel calls share it."""
         if self.max_uses is not None and any(_is_advisor_tool(d) for d in tool_defs):
@@ -575,7 +603,12 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         if limit is None or not _is_advisor_tool(tool_def):
             return await handler(args)
         if self._local_uses >= limit:
-            return _LIMIT_REACHED
+            # Refused through the handler, so the call is counted and every hook sees it as on any other call.
+            token = _refused.set(call.tool_call_id)
+            try:
+                return await handler(args)
+            finally:
+                _refused.reset(token)
         self._local_uses += 1
         try:
             return await handler(args)

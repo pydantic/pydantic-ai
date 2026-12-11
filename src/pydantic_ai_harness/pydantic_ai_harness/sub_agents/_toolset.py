@@ -58,7 +58,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
@@ -430,8 +430,8 @@ class _Charge:
     """The budget-exhausted steering message the call gets over budget."""
     decided: bool = False
     charged: bool = False
-    refusal: SkipToolExecution | None = None
-    """The exception `charge_delegation` raised to refuse the call over budget, for `_run_charged` to return."""
+    refused: bool = False
+    """Whether `charge_delegation` refused the call over budget, for `BudgetRefusals` to return `exhausted` for."""
 
     def refund(self) -> None:
         """Give back the slot this call was charged, if it was, for a delegation that never started."""
@@ -448,9 +448,9 @@ def charge_delegation(ctx: RunContext[Any], call: ToolCallPart, counts: Counter[
     """Charge the delegate call running in this context against its delegate's `max_calls`, or refuse it over budget.
 
     `SubAgents.before_tool_execute` calls this, in workflow code under durable execution, so a replay charges the same
-    calls. A call over budget is refused with a `SkipToolExecution` that `_run_charged` returns as the budget-exhausted
-    steering message, unless a Temporal history recorded it running (see `_REFUSE_OVER_BUDGET_PATCH`). The check and the
-    charge happen before any await, so concurrent delegations in one run can't overshoot.
+    calls. A call over budget is marked refused, and `BudgetRefusals` returns the budget-exhausted steering message for
+    it in place of calling the tool, unless a Temporal history recorded it running (see `_REFUSE_OVER_BUDGET_PATCH`).
+    The check and the charge happen before any await, so concurrent delegations in one run can't overshoot.
     """
     charge = _charge.get()
     if (
@@ -466,10 +466,26 @@ def charge_delegation(ctx: RunContext[Any], call: ToolCallPart, counts: Counter[
         counts[charge.agent_name] += 1
         charge.charged = True
     elif _refuses_over_budget_in_workflow(ctx):
-        charge.refusal = SkipToolExecution(charge.exhausted)
-        raise charge.refusal
+        charge.refused = True
     # Otherwise a Temporal history recorded before the refusal moved to workflow code ran this call's activity, whose
     # tool refused it: replaying it schedules that activity again and returns the refusal it recorded.
+
+
+@dataclass
+class BudgetRefusals(WrapperToolset[AgentDepsT]):
+    """Returns the budget-exhausted message for a delegation `charge_delegation` refused, in place of calling the tool.
+
+    `SubAgents` wraps the agent's toolset in it, outside the delegate tool's durable unit, so a refused call never runs
+    that unit, while it is still an ordinary tool result: the run's usage counts it, and every capability's hooks see
+    it, as for a call the tool itself answers.
+    """
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        if (charge := _charge.get()) is not None and charge.refused and charge.tool_call_id == ctx.tool_call_id:
+            return charge.exhausted
+        return await super().call_tool(name, tool_args, ctx, tool)
 
 
 def _defers_child_calls(exc: ApprovalRequired) -> bool:
@@ -952,9 +968,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         token = _charge.set(charge)
         try:
             result = await handler()
-        except SkipToolExecution as exc:
-            if exc is charge.refusal:
-                return exc.result
+        except SkipToolExecution:
             charge.refund()
             raise
         except ApprovalRequired as exc:

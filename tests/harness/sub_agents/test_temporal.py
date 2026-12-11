@@ -439,7 +439,9 @@ max_calls_agent = Agent(
 class MaxCallsWorkflow:
     @workflow.run
     async def run(self, run_id: str) -> str:
-        return (await max_calls_agent.run('Delegate it', run_id=run_id)).output
+        """The run's output, and how many tool calls its usage counts."""
+        result = await max_calls_agent.run('Delegate it', run_id=run_id)
+        return f'{result.output} ({result.usage.tool_calls} tool calls)'
 
 
 async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> None:
@@ -475,7 +477,8 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
                 )
             )
     refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
-    assert outputs == [f'{refused} | from the worker | {exhausted}'] * 2
+    # The usage counts the call refused over budget, as when the tool refused it in its activity.
+    assert outputs == [f'{refused} | from the worker | {exhausted} (3 tool calls)'] * 2
     assert budgeted_sub_agents._calls == {}  # pyright: ignore[reportPrivateUsage]
 
     history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()
@@ -539,7 +542,7 @@ async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
         "choose the next action; do not delegate to 'worker' again."
     )
     refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
-    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"}'
+    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"} (3 tool calls)'
 
     history = await handle.fetch_history()
     delegations = [

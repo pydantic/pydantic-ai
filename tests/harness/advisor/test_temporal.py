@@ -87,7 +87,9 @@ class ExecutorWorkflow(PydanticAIWorkflow):
 
     @workflow.run
     async def run(self) -> str:
-        return (await executor.run('Go.')).output
+        """The run's output, and how many tool calls its usage counts."""
+        result = await executor.run('Go.')
+        return f'{result.output} ({result.usage.tool_calls} tool calls)'
 
 
 async def test_max_uses_is_counted_in_workflow_code() -> None:
@@ -123,7 +125,8 @@ async def test_max_uses_is_counted_in_workflow_code() -> None:
         history = await client.get_workflow_handle('advisor-max-uses-2').fetch_history()
 
     limit = 'Advisor consultation limit reached for this model request. Continue without further advice.'
-    assert outputs == [f'skipped | advice | {limit} | {limit}'] * 2
+    # The usage counts the skipped call and the calls refused over the limit, as when the tool refused them.
+    assert outputs == [f'skipped | advice | {limit} | {limit} (4 tool calls)'] * 2
     assert consultations == ['consulted'] * 2
 
     replay = await Replayer(

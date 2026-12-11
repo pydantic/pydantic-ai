@@ -1115,6 +1115,46 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         assert "Delegate budget for 'worker' is exhausted" in returns[1]
         assert runs['n'] == 1  # the over-budget delegation never ran the child
 
+    @pytest.mark.parametrize('hook_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_over_max_calls_is_an_ordinary_tool_result(self, hook_before_sub_agents: bool) -> None:
+        """The budget-exhausted reply is the call's result, as when the tool returned it.
+
+        The run's usage counts the refused call, and every capability's `after_tool_execute` sees the reply, wherever
+        it's ordered.
+        """
+
+        @dataclass
+        class SeeResults(AbstractCapability[object]):
+            seen: list[tuple[object, int]] = field(default_factory=list[tuple[object, int]])
+
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: Any,
+            ) -> Any:
+                self.seen.append((result, ctx.usage.tool_calls))
+                return result
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        hook = SeeResults()
+        sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[hook, sub_agents] if hook_before_sub_agents else [sub_agents, hook],
+        )
+        result = await parent.run('go')
+        exhausted = (
+            "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+            "choose the next action; do not delegate to 'worker' again."
+        )
+        assert _delegate_returns(result) == ['W', exhausted]
+        assert result.usage.tool_calls == 2
+        assert hook.seen == [('W', 1), (exhausted, 2)]
+
     async def test_call_counts_reset_between_runs(self) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         capability = SubAgents(agents=[SubAgent(worker, max_calls=1)])
