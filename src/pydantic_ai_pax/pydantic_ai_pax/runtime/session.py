@@ -144,6 +144,20 @@ copy, which shares the token). Delegated tasks run under a child id and keep the
 """
 
 
+@dataclass
+class TurnOverride(Generic[DepsT]):
+    """One turn's override handoff from `SessionRuntime` to `Session.run_prompt`.
+
+    The runtime sets it on the session before the turn and clears it after (see `run_turn`); `run_prompt`
+    reads it once, then owns the resolved models until the turn ends.
+    """
+
+    model: str | None = None
+    model_settings: AgentModelSettings[DepsT] | None = None
+    model_defaults: 'FamilyDefaults | None' = None
+    resolved_models: dict[str, Model] | None = None
+
+
 @contextmanager
 def _override_models(models: Sequence[str], *, suppressed: frozenset[object] = frozenset()) -> Generator[None]:
     models_token = _OVERRIDE_MODELS.set(frozenset(models))
@@ -687,6 +701,13 @@ class SelectionFallback(ModelFallback[DepsT]):
         self._judged_step = None
         self._on_selection = False
 
+    def suppression_token(self, models: Sequence[str]) -> object | None:
+        """This fallback's token when any of `models` is in the selection, else `None`.
+
+        The session suppresses this fallback for an override run naming part of its selection (`_reselect_for_override`).
+        """
+        return self._reselect if any(m in self.selection for m in models) else None
+
     def get_model(self) -> None:
         """None: the session passes or binds its selection as the model itself."""
         return None
@@ -1220,6 +1241,11 @@ class Session(Generic[DepsT, OutputT]):
         callable is resolved before every model request, so it can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
+        self.turn_override: TurnOverride[DepsT] | None = None
+        """The next turn's override handoff, set by `SessionRuntime` before a turn and cleared after it.
+
+        `run_prompt` reads all of it once at turn start; a turn that never reads it (a plain `prompt`) leaves
+        it for the runtime to clear. See `TurnOverride`."""
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
@@ -2211,19 +2237,27 @@ class Session(Generic[DepsT, OutputT]):
         model: str | None = None,
     ) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
-        return await self._prompt(text, images=images, model=model)
+        return await self.run_prompt(text, images=images, model=model)
 
-    async def _prompt(
+    async def run_prompt(
         self,
         text: str | None,
         *,
         images: Sequence[BinaryContent] = (),
         model: str | None = None,
-        model_settings: AgentModelSettings[DepsT] | None = None,
-        model_defaults: FamilyDefaults | None = None,
-        resolved_models: dict[str, Model] | None = None,
     ) -> AgentRunResult[OutputT]:
-        """`prompt` with the wiring a per-prompt override needs; see `_enter_resolved_models` for the handoff."""
+        """One turn, including the override handoff `self.turn_override` if any.
+
+        For `SessionRuntime` (the shell): it sets `turn_override` before the turn and clears it after, so a
+        per-prompt override's model, turn settings/defaults and pre-resolved models reach the turn as one
+        typed value instead of extra `prompt` kwargs. `prompt` is the embedder-facing spelling of the same turn.
+        """
+        override = self.turn_override
+        model_settings = override.model_settings if override is not None else None
+        model_defaults = override.model_defaults if override is not None else None
+        resolved_models = override.resolved_models if override is not None else None
+        if override is not None and model is None:
+            model = override.model
         # Enter the override models first: the refusals below raise before the turn's `finally`, and
         # the caller (`take_models`) has already given them up, so entering here is what puts them on
         # `_end_turn_models`'s stack on every path; the `finally` after the refusals settles them.
@@ -2241,76 +2275,97 @@ class Session(Generic[DepsT, OutputT]):
         self._running = self._in_turn = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
-            try:
-                previous = self._messages
-                run_id = str(uuid4())
-                candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-                if self.conversations is not None:
-                    if self.summary.revision == 0:
-                        candidate = replace(candidate, title=_first_title(text))
-                    accepted: list[ModelMessage] = [*previous, *submitted]
-                    self.summary = await self.conversations.save(
-                        summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+            return await self._execute_prompt_turn(
+                text,
+                previous=self._messages,
+                submitted=submitted,
+                content=content,
+                model=model,
+                model_settings=model_settings,
+                model_defaults=model_defaults,
+            )
+
+    async def _execute_prompt_turn(
+        self,
+        text: str | None,
+        *,
+        previous: Sequence[ModelMessage],
+        submitted: list[ModelRequest],
+        content: str | Sequence[UserContent] | None,
+        model: str | None,
+        model_settings: AgentModelSettings[DepsT] | None,
+        model_defaults: FamilyDefaults | None,
+    ) -> AgentRunResult[OutputT]:
+        """Save and run one submitted turn; `run_prompt` owns turn setup, the caller owns the `finally`."""
+        try:
+            run_id = str(uuid4())
+            candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
+            if self.conversations is not None:
+                if self.summary.revision == 0:
+                    candidate = replace(candidate, title=_first_title(text))
+                accepted: list[ModelMessage] = [*previous, *submitted]
+                self.summary = await self.conversations.save(
+                    summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+                )
+                # `accepted` holds every earlier turn, one left unsaved by a locked database included.
+                self._unsaved_turn = False
+                self._messages = accepted
+            with (
+                capture_run_messages() as messages,
+                self.delegations.bind() if self.delegations is not None else nullcontext(),
+            ):
+                try:
+                    # The first save titles a new conversation. Inside the handlers below, so a
+                    # failed or cancelled observer still finalizes the `running` head saved above.
+                    await self._publish()
+                    run_model, active_models, capabilities, workspace = await self._bind_prompt(
+                        text, previous, model=model, model_defaults=model_defaults
                     )
-                    # `accepted` holds every earlier turn, one left unsaved by a locked database included.
-                    self._unsaved_turn = False
-                    self._messages = accepted
-                with (
-                    capture_run_messages() as messages,
-                    self.delegations.bind() if self.delegations is not None else nullcontext(),
-                ):
+                    result = await self._run_prompt_turn(
+                        content,
+                        previous=previous,
+                        run_model=run_model,
+                        active_models=active_models,
+                        model=model,
+                        model_settings=model_settings,
+                        run_id=run_id,
+                        capabilities=capabilities,
+                        workspace=workspace,
+                    )
+                    self._accepting_steering = False
+                    self._messages = result.all_messages()
+                    await self._save_completed_turn()
+                    return result
+                except get_cancelled_exc_class() as cancelled:
+                    self._accepting_steering = False
+                    # Core captures partial responses and tool results during cleanup.
+                    # If cancellation precedes graph startup, retain at least the prompt.
+                    self._messages = messages or [*previous, *submitted]
+                    self._mark_interrupted()
                     try:
-                        # The first save titles a new conversation. Inside the handlers below, so a
-                        # failed or cancelled observer still finalizes the `running` head saved above.
-                        await self._publish()
-                        run_model, active_models, capabilities, workspace = await self._bind_prompt(
-                            text, previous, model=model, model_defaults=model_defaults
-                        )
-                        result = await self._run_prompt_turn(
-                            content,
-                            previous=previous,
-                            run_model=run_model,
-                            active_models=active_models,
-                            model=model,
-                            model_settings=model_settings,
-                            run_id=run_id,
-                            capabilities=capabilities,
-                            workspace=workspace,
-                        )
-                        self._accepting_steering = False
-                        self._messages = result.all_messages()
-                        await self._save_completed_turn()
-                        return result
-                    except get_cancelled_exc_class() as cancelled:
-                        self._accepting_steering = False
-                        # Core captures partial responses and tool results during cleanup.
-                        # If cancellation precedes graph startup, retain at least the prompt.
-                        self._messages = messages or [*previous, *submitted]
+                        with move_on_after(5, shield=True):
+                            await self._save_turn(outcome='cancelled')
+                    except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+                        cancelled.add_note(f'Could not save cancelled turn: {exc}')
+                        logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+                    raise
+                except Exception as exc:
+                    self._accepting_steering = False
+                    self._report_setup_errors(exc)
+                    if self.conversations is not None:
+                        self._messages = messages or self._messages
                         self._mark_interrupted()
-                        try:
-                            with move_on_after(5, shield=True):
-                                await self._save_turn(outcome='cancelled')
-                        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
-                            cancelled.add_note(f'Could not save cancelled turn: {exc}')
-                            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
-                        raise
-                    except Exception as exc:
-                        self._accepting_steering = False
-                        self._report_setup_errors(exc)
-                        if self.conversations is not None:
-                            self._messages = messages or self._messages
-                            self._mark_interrupted()
-                            await self._save_turn(outcome='failed')
-                        raise
-            finally:
-                self._accepting_steering = False
-                self.unread_steering = self._unread_steering()
-                self._run_context = self._last_context = None
-                self._pending_steering.clear()
-                self._running = False
-                await self._end_turn_models()
-                # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
-                release_freed_memory_soon()
+                        await self._save_turn(outcome='failed')
+                    raise
+        finally:
+            self._accepting_steering = False
+            self.unread_steering = self._unread_steering()
+            self._run_context = self._last_context = None
+            self._pending_steering.clear()
+            self._running = False
+            await self._end_turn_models()
+            # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
+            release_freed_memory_soon()
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
@@ -2321,9 +2376,7 @@ class Session(Generic[DepsT, OutputT]):
         override whose members all fail never falls back onto a session model the prompt never named.
         Delegated tasks keep it: they run under a child id, where the suppression does not apply.
         """
-        if self._bound_fallback is None or not any(m in self._bound_fallback.selection for m in active_models):
-            return None
-        return self._bound_fallback._reselect  # pyright: ignore[reportPrivateUsage]
+        return self._bound_fallback.suppression_token(active_models) if self._bound_fallback is not None else None
 
     async def _run_prompt_turn(
         self,

@@ -1357,7 +1357,7 @@ async def test_expand_failure_for_known_provider_raises_model_build_error(tmp_pa
     assert missed.model is None and missed.text == '$openai:gpt-5 hi'
 
 
-async def test_probe_member_build_failures_raise_model_build_error(tmp_path: Path) -> None:
+async def test_probe_member_build_failures_raise_model_build_error(monkeypatch: pytest.MonkeyPatch) -> None:
     # No VCR test applies: these guards fail before any request is made.
     # A resolver `UserError` on a known provider, and a core-probe `UserError` after a `None` build,
     # both surface as ModelBuildError; an unknown provider's resolver error stays a miss.
@@ -1373,20 +1373,25 @@ async def test_probe_member_build_failures_raise_model_build_error(tmp_path: Pat
             settings_model=lambda name: name,
         )
     # Resolver returns the name unchanged (`None` build in `resolve_model_name`): core must infer it.
-    # CI has no provider keys, so the core probe raises ModelBuildError; with a key it builds.
-    try:
-        probed = await parse_prompt_overrides(
+    # Without a key the core probe raises ModelBuildError; with (a dummy) key it builds — pin both.
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    with pytest.raises(ModelBuildError):
+        await parse_prompt_overrides(
             '$openai:gpt-5 hi',
             session_model='test',
             expand_model=lambda name: [name],
             resolve_model=lambda name: name,
             settings_model=lambda name: name,
         )
-    except ModelBuildError:
-        pass
-    # CI has no provider keys, so the core probe always raises above.
-    else:  # pragma: no cover
-        assert probed.model == 'openai:gpt-5'
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test-dummy')
+    probed = await parse_prompt_overrides(
+        '$openai:gpt-5 hi',
+        session_model='test',
+        expand_model=lambda name: [name],
+        resolve_model=lambda name: name,
+        settings_model=lambda name: name,
+    )
+    assert probed.model == 'openai:gpt-5'
     missed = await parse_prompt_overrides(
         '$foo:bar hi',
         session_model='test',

@@ -33,7 +33,7 @@ from prompt_toolkit import PromptSession
 from pydantic import ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai import AgentModelSettings, AgentRunResult, AgentStreamEvent
+from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
@@ -129,9 +129,9 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
 )
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
-    FamilyDefaults,
     Session,
     StockAgent,
+    TurnOverride,
     agent_capabilities,
     current_session_id,
     runs_unwrapped,
@@ -2215,26 +2215,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self.session.model_settings = turn_settings
             self.session.model_defaults = turn_defaults
+        self.session.turn_override = TurnOverride(
+            model=override.model,
+            model_settings=turn_settings if override.active else None,
+            model_defaults=turn_defaults if override.active else None,
+            resolved_models=override.take_models(),
+        )
         try:
             if headless:
-                return await self._run_headless_turn(
-                    start,
-                    override,
-                    automated=automated,
-                    images=images,
-                    model_settings=turn_settings,
-                    model_defaults=turn_defaults,
-                )
+                return await self._run_headless_turn(start, override, automated=automated, images=images)
             return await self._run_interactive_turn(
-                start,
-                override,
-                session_model=session_model,
-                images=images,
-                automated=automated,
-                model_settings=turn_settings,
-                model_defaults=turn_defaults,
+                start, override, session_model=session_model, images=images, automated=automated
             )
         finally:
+            self.session.turn_override = None
             await override.close()
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
@@ -2264,18 +2258,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         *,
         automated: bool,
         images: Sequence[BinaryContent],
-        model_settings: AgentModelSettings[DepsT],
-        model_defaults: FamilyDefaults,
     ) -> TurnEnd:
         try:
-            result = await self.session._prompt(  # pyright: ignore[reportPrivateUsage]
-                None if automated else override.text,
-                images=images,
-                model=override.model,
-                model_settings=model_settings if override.active else None,
-                model_defaults=model_defaults if override.active else None,
-                resolved_models=override.take_models(),
-            )
+            result = await self.session.run_prompt(None if automated else override.text, images=images)
         except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         return TurnEnd(text=start.text, outcome='completed', result=result)
@@ -2288,8 +2273,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         session_model: str,
         images: Sequence[BinaryContent],
         automated: bool,
-        model_settings: AgentModelSettings[DepsT],
-        model_defaults: FamilyDefaults,
     ) -> TurnEnd:
         if override.active:
             _report_muted(override.notice(session_model=session_model), self.console)
@@ -2324,10 +2307,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
                             tasks=self.tasks if self.session.delegations is not None else None,
-                            model=override.model,
-                            model_settings=model_settings if override.active else None,
-                            model_defaults=model_defaults if override.active else None,
-                            resolved_models=override.take_models(),
                         )
                     finally:
                         self._mid_turn_commands = None
@@ -2418,22 +2397,9 @@ async def _prompt_with_steering(
     images: Sequence[BinaryContent],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
-    *,
-    model: str | None = None,
-    model_settings: AgentModelSettings[DepsT] | None = None,
-    model_defaults: FamilyDefaults | None = None,
-    resolved_models: dict[str, Model] | None = None,
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
-    prompt_call = partial(
-        session._prompt,  # pyright: ignore[reportPrivateUsage]
-        text,
-        images=images,
-        model=model,
-        model_settings=model_settings,
-        model_defaults=model_defaults,
-        resolved_models=resolved_models,
-    )
+    prompt_call = partial(session.run_prompt, text, images=images)
     send, receive = steering
 
     async def consume() -> None:
@@ -2523,10 +2489,6 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
     turn_text: str | None = None,
-    model: str | None = None,
-    model_settings: AgentModelSettings[DepsT] | None = None,
-    model_defaults: FamilyDefaults | None = None,
-    resolved_models: dict[str, Model] | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
@@ -2570,17 +2532,7 @@ async def _run_prompt(
         try:
             with screen.bound(take_screen):
                 async with status_line:
-                    result = await _prompt_with_steering(
-                        session,
-                        text,
-                        images,
-                        steering,
-                        echo_steering,
-                        model=model,
-                        model_settings=model_settings,
-                        model_defaults=model_defaults,
-                        resolved_models=resolved_models,
-                    )
+                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens
             for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
