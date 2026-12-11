@@ -3779,7 +3779,10 @@ Pax's own tools handle what comes next.
 
 Pax also keeps what the other agent's harness added to the conversation. From
 Claude Code: messages you typed while the model worked, attached files,
-reminders, skill bodies, and task notifications. From Codex: its developer
+reminders, skill bodies, and task notifications. Claude Code's listings of its
+own skills, sub-agents, tools, MCP server instructions, environment and model
+become a one-line note, since they don't apply in Pax; your `CLAUDE.md`
+instructions are kept in full. From Codex: its developer
 instructions, environment, `AGENTS.md` and other context, and messages between
 its agents. They are marked as the harness's, so the transcript doesn't show
 them as your prompts and compaction doesn't treat them as your requests. A note
