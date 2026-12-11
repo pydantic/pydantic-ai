@@ -12,9 +12,10 @@ class RunDurability:
     """How the durable engine running this code runs it, through [`RunContext.durability`][pydantic_ai.tools.RunContext.durability].
 
     For capabilities that adapt to durable execution without knowing which engine runs them: each property answers a
-    question about the code being run, not about the engine's name. Outside a durable workflow or flow, including
-    inside the durable units (activities, steps, tasks) where tools and model requests run, `active` is `False` and
-    every property has its neutral value, as for a run that isn't durable.
+    question about the code being run, not about the engine's name. Outside a durable workflow or flow, and inside the
+    Temporal activities and DBOS steps where tools and model requests run, `active` is `False` and every property has
+    its neutral value, as for a run that isn't durable. A Prefect task inherits its flow's context, so `active` is
+    `True` inside one too, as is [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context].
 
     The engine is the run's durability capability, found in the agent's capabilities or those passed to
     `run(capabilities=...)`. Unlike [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context],
