@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
+from pydantic_ai._deferred_capabilities import code_unloaded_capability_ids
+from pydantic_ai._enqueue import PendingMessageQueue
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -607,7 +609,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if enclosing_inactive:
                     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
                 tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
-            else:
+            elif not _unloaded_from_code(capability, ctx):
                 tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
@@ -1469,6 +1471,22 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+def _unloaded_from_code(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether the application unloaded `capability` from code, as history records or as queued for the next request.
+
+    Its `prepare_tools` then doesn't run before a load, as it does for a capability that was never loaded: its tools
+    are offered as the hook last left them while it was loaded, rebuilt from the definitions its toolset gives without
+    the hook, so they stay the same bytes even if the hook would now shape them differently.
+    """
+    if capability.id in code_unloaded_capability_ids(ctx.messages):
+        return True
+    queue = ctx.pending_messages
+    return isinstance(queue, PendingMessageQueue) and any(
+        capability.id in record.unloaded and record.reloadable is not None
+        for record in queue.queued_capability_unloads()
+    )
 
 
 async def _prepare_unloaded_capability_tools(

@@ -7466,7 +7466,14 @@ async def _record_prepared_tools_of_unloads(
             [tool_def for tool_def in resolved if tool_def.capability_id in unloaded]
             if resolved is not None
             else await _capability_tool_defs(
-                toolset, replace(run_context, loaded_capability_ids=loaded - unloaded), unloaded
+                toolset,
+                # With the unload in history, so its hook doesn't run as it does before a capability's first load.
+                replace(
+                    run_context,
+                    loaded_capability_ids=loaded - unloaded,
+                    messages=[*run_context.messages, _messages.ModelRequest(parts=[record])],
+                ),
+                unloaded,
             )
         )
         record.prepared_tools = prepared_tools_record(raw, prepared)
