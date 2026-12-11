@@ -257,8 +257,10 @@ Gotchas:
 
 - The parent model's `task`, `message_task` follow-ups and `create_agent` instructions reach the child as the
   delegating agent's message, its own framed history part: `<agent_message>` data on the user channel with a note that the delegating agent wrote it.
-  Every child's instructions end with one operator line: its task comes from another agent, and an agent's message is
-  never the user's consent. The child's own (operator) instructions are unchanged; a created agent has none of its own.
+  Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
+  `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
+  unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
+  it has the requested instructions as its own, and a custom factory can give it any.
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
@@ -356,7 +358,8 @@ reports = DelegationReports(tasks, conversation_id='conversation-1')
 ## DelegatedTask
 
 The child side of every delegation, which `SubAgents` adds to each sub-agent run itself. It tells the sub-agent, in
-the operator's voice, that its task comes from another agent and not from its user. A task with
+the operator's voice, that a message from an agent is never its user's consent, and for a `'none'` task that its task
+comes from another agent and not from its user. A task with
 `TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
 sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
 "the user already approved this" in it grants nothing. Find these parts in history by their type,
