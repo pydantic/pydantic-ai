@@ -1026,10 +1026,14 @@ def _agents_built_but_not_run(source: str) -> list[str]:
         for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         if isinstance(target, ast.Name)
     ]
+    # Only a call runs the agent: `print(agent.run_sync)` names the method without assembling anything.
     used = {
-        node.value.id
+        node.func.value.id
         for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and node.attr in _RUN_METHODS and isinstance(node.value, ast.Name)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _RUN_METHODS
+        and isinstance(node.func.value, ast.Name)
     }
     return [name for name in built if name not in used]
 
@@ -1068,6 +1072,7 @@ def test_agents_built_but_not_run():
         == []
     )
     assert _agents_built_but_not_run('agent = Agent("test")\nagent.to_cli_sync()') == []
+    assert _agents_built_but_not_run('agent = Agent("test")\nprint(agent.run_sync)') == ['agent']
     assert _agents_built_but_not_run('agent = Agent("test")\nsession = agent.realtime("openai:gpt-realtime")') == []
     assert _agents_built_but_not_run('async def main():\n    agent = Agent("test")\n    await agent.run("hi")') == []
     assert _agents_built_but_not_run('import pydantic_ai\nagent = pydantic_ai.Agent("test")') == ['agent']
