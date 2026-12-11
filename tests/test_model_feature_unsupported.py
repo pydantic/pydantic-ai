@@ -470,7 +470,10 @@ async def test_file_input_feature(
     item: ImageUrl | AudioUrl | VideoUrl | DocumentUrl | BinaryContent | UploadedFile,
     feature: str,
 ):
-    """Cohere takes no files, so each kind of file input reaches its `.feature` through `agent.run`."""
+    """Cohere takes no files, so each kind of file input reaches its `.feature` through `agent.run`.
+
+    Not a VCR test: Cohere's message mapping refuses the file before any request is built, so there is nothing to record.
+    """
     model = CohereModel('command-r7b-12-2024', provider=CohereProvider(api_key='test', base_url=LOCAL_BASE_URL))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', item])
@@ -495,7 +498,11 @@ async def test_anthropic_file_input_feature(
     item: AudioUrl | VideoUrl | DocumentUrl | BinaryContent,
     feature: str,
 ):
-    """Each kind of file input Anthropic can't take reaches its `.feature` through `agent.run`, before any request."""
+    """Each kind of file input Anthropic can't take reaches its `.feature` through `agent.run`, before any request.
+
+    Not a VCR test: Anthropic's message mapping refuses the file before any request is built, so there is nothing to
+    record.
+    """
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', item])
@@ -504,7 +511,11 @@ async def test_anthropic_file_input_feature(
 
 @needs_mistral
 async def test_mistral_document_url_file_input_feature():
-    """Mistral takes only text-like and PDF documents, so a `.docx` reaches `.feature` through `agent.run`, before any request."""
+    """Mistral takes only text-like and PDF documents, so a `.docx` reaches `.feature` through `agent.run`, before any request.
+
+    Not a VCR test: Mistral's message mapping refuses the document before any request is built, so there is nothing to
+    record.
+    """
     model = MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test', base_url=LOCAL_BASE_URL))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', DocumentUrl(url='https://example.com/report.docx')])
