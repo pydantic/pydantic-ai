@@ -14,7 +14,6 @@ from __future__ import annotations as _annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -150,7 +149,7 @@ async def test_below_operator_a_specs_text_is_framed_data_at_its_authority(autho
 @pytest.mark.parametrize('authority', [None, 'operator'])
 async def test_the_default_authority_keeps_the_spec_in_the_applications_voice(authority: Authority | None):
     model, received = model_and_received()
-    kwargs: dict[str, Any] = {} if authority is None else {'authority': authority}
+    kwargs: dict[str, Authority] = {} if authority is None else {'authority': authority}
     agent = Agent.from_spec(
         SPEC,
         model=model,
@@ -422,10 +421,16 @@ async def test_an_instruction_only_override_keeps_a_parent_groups_instructions(e
         model, deps_type=type(None), capabilities=[GroupGuidance(capabilities=[Capability[None](id='tools')])]
     )
 
-    kwargs: dict[str, Any] = {'capabilities': [GroupGuidance(capabilities=[Capability[None](id='tools')])]}
-    with agent.override(
-        spec={'instructions': 'Spec text.'}, spec_authority='none', **(kwargs if explicit_capabilities else {})
-    ):
+    override = (
+        agent.override(
+            spec={'instructions': 'Spec text.'},
+            spec_authority='none',
+            capabilities=[GroupGuidance(capabilities=[Capability[None](id='tools')])],
+        )
+        if explicit_capabilities
+        else agent.override(spec={'instructions': 'Spec text.'}, spec_authority='none')
+    )
+    with override:
         await agent.run('Hi')
 
     assert received.instructions == ['Operator guidance.']
