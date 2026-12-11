@@ -403,6 +403,10 @@ def test_the_area_publisher_marks_the_statuses_it_left_pending_as_error_when_the
     cleanup = steps[-1]
     assert "core.setOutput('head', pull.head.sha);" in pending.settings['script']
     assert "core.setOutput('contexts', JSON.stringify(contexts));" in pending.settings['script']
+    # The outputs come before the first status POST, so a failure partway through still triggers the cleanup.
+    marking = pending.settings['script'].index('createCommitStatus')
+    for output in ('head', 'contexts', 'active'):
+        assert pending.settings['script'].index(f"core.setOutput('{output}'") < marking
     assert cleanup.condition == "failure() && steps.pending.outputs.active == 'true'"
     assert cleanup.uses == pending.uses
     assert (
