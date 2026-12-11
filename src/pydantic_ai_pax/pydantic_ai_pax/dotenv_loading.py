@@ -1,10 +1,11 @@
 """Loading the `.env` in the folder Pax is launched from, which holds Pax's own configuration.
 
 A `.env` there holds your settings for Pax itself, such as provider API keys for its models, `PAX_MODEL`, and
-endpoints. Pax loads `<launch folder>/.env` once at startup, from that folder only (never a parent's, nor that of a
-folder `--worktree` or `--resume` moves to). The one exception is a session whose workspace is on the host, not in a
-sandbox or remote, while the launch folder's trust scope is not trusted: `cli/cli.py` then loads the `.env` only after
-you answer Yes at a trust question about that scope (`app._decide_trust`), and otherwise says it is not loaded.
+endpoints. Pax loads `<launch folder>/.env` once, from that folder only (never a parent's, nor that of a folder
+`--worktree` or `--resume` moves to), and only when the folder is trusted, as other apps load a `.env` from the folder
+they start in, whatever the session's workspace is: `cli/cli.py` loads it at startup for a folder saved as trusted,
+and `app._decide_trust` right after you answer Yes at a trust question about the folder's trust scope. Otherwise it
+says it is not loaded.
 
 A `.env` never changes where Pax keeps its own files, so the variables that locate them (`PATH_VARIABLES`) are read
 from your environment only, and the trust decision is read before any `.env` loads.

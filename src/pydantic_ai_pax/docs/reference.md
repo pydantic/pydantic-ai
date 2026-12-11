@@ -579,28 +579,24 @@ moves the session to. To use another `.env`, source it in your shell before star
 files, named pipes and `PYTHON_DOTENV_DISABLED` leave it unloaded. Unreadable or non-UTF-8 files are
 skipped with a diagnostic on stderr.
 
-Pax loads it at startup, before it reads settings, starts a model or, mostly, imports agents and
-plugins, when the session's workspace is off your machine (an `--agent` agent's sandbox or remote
-workspace, with no `LocalWorkspace` beside it) or there is none (`pax config`, `pax plugins`,
-`--login`, `pax update`). An `--agent` agent is imported first when the launch directory is not
-trusted, as its capabilities say where the session's workspace is.
+Pax loads it only when the launch directory is trusted, as other apps load a `.env` from the folder
+they start in, whatever the session's workspace is (on your machine, in a sandbox, remote, or none,
+as for `pax config`). The launch directory's trust decision is kept, inside a Git repository, for
+its main checkout:
 
-When the workspace is on your machine, wherever it is rooted (the launch directory, a `--worktree`
-checkout, a resumed session's folder, or a folder the agent pins) and whatever authority it gives
-the folder, the `.env` follows the launch directory's trust decision, which inside a Git repository
-is kept for its main checkout:
+- saved as trusted (see `/trust`): the `.env` loads at startup, before Pax reads settings, imports
+  agents and plugins, or starts a model;
+- not decided yet: when the session's trust question is about the same folder or repository, it
+  names the variables the `.env` sets (names only, never values, and none from a `.env` that is a
+  link), and the `.env` loads right after your **Yes**. A value that is read at startup, such as
+  `PAX_MODEL`, then applies from the next start. After **No**, or when you dismiss the question, it
+  stays unloaded, with a notice. When the question is about another folder, or none is asked, it
+  stays unloaded, with a notice;
+- saved as not trusted: the `.env` stays unloaded, with a notice that `/trust` changes it.
 
-- saved as trusted (see `/trust`): the `.env` loads at startup;
-- not decided yet: when the trust question is about the same folder or repository, it names the
-  variables the `.env` sets (names only, never values, and none from a `.env` that is a link), and
-  the `.env` loads right after your **Yes**. After **No**, or when you dismiss the question, it
-  stays unloaded, with a notice. A value that is read at startup, such as `PAX_MODEL`, applies from
-  the next start. When the question is about another folder, or none is asked, the `.env` stays
-  unloaded, with a notice;
-- saved as not trusted: the `.env` stays unloaded, with a one-line notice.
-
-A headless run (`pax -p`), `pax --web`, `pax acp` and a run without a terminal have nobody to ask,
-so there an undecided launch directory's `.env` stays unloaded too, with the notice.
+Only the terminal session asks. A headless run (`pax -p`), `pax --web`, `pax acp`, `pax config`,
+`pax plugins`, `--login`, `pax update` and a run without a terminal have nobody to ask, so there an
+undecided launch directory's `.env` stays unloaded, with the notice.
 
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
 `.env` never moves Pax's own folders: values it sets for `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`,

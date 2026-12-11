@@ -212,33 +212,87 @@ class Sandbox(AbstractCapability[None]):
         raise NotImplementedError
 
 
-def test_dotenv_loads_at_startup_when_the_workspace_is_in_a_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+@pytest.mark.parametrize('decision', [True, False, None], ids=['trusted', 'untrusted', 'undecided'])
+@pytest.mark.parametrize('workspace', ['sandbox', 'elsewhere', 'authority none'])
+def test_the_launch_folders_trust_decides_whatever_the_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    workspace: str,
+    decision: bool | None,
 ) -> None:
-    """The `.env` is Pax's own configuration: with the workspace off the host, no trust is involved."""
-    as_terminal(monkeypatch)
+    """A sandbox, a folder the agent pins, or one it gives no authority: only the launch folder's trust counts."""
     database = tmp_path / 'config.db'
-    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=False)
-    agent = Agent(TestModel(), deps_type=type(None), output_type=str, capabilities=[Sandbox()])
-    assert start(monkeypatch, folder, database, agent=agent) == 'from dotenv'
-    assert capsys.readouterr().err == ''
-
-
-@pytest.mark.parametrize('workspace', ['elsewhere', 'authority none'])
-def test_untrusted_launch_folder_dotenv_is_not_loaded_with_any_workspace_on_the_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path, workspace: str
-) -> None:
-    """A workspace on the host counts wherever the agent roots it, and whatever authority it gives the folder."""
-    database = tmp_path / 'config.db'
-    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=False)
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
     elsewhere = tmp_path / 'elsewhere'
     elsewhere.mkdir()
-    capability = (
-        LocalWorkspace[None](elsewhere) if workspace == 'elsewhere' else LocalWorkspace[None]('.', authority='none')
-    )
+    capability = {
+        'sandbox': Sandbox(),
+        'elsewhere': LocalWorkspace[None](elsewhere),
+        'authority none': LocalWorkspace[None]('.', authority='none'),
+    }[workspace]
     agent = Agent(TestModel(), deps_type=type(None), output_type=str, capabilities=[capability])
-    assert start(monkeypatch, folder, database, agent=agent) is None
-    assert "as its folder isn't trusted: `/trust` changes it from the next start." in capsys.readouterr().err
+    assert start(monkeypatch, folder, database, '-p', 'hello', agent=agent) == ('from dotenv' if decision else None)
+    err = capsys.readouterr().err
+    assert ("as its folder isn't trusted: `/trust` changes it from the next start." in err) == (decision is False)
+    assert ('as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in err) == (decision is None)
+
+
+@pytest.mark.parametrize('decision', [False, None], ids=['untrusted', 'undecided'])
+@pytest.mark.parametrize('argv', [('config',), ('plugins',)], ids=['config', 'plugins'])
+def test_a_launch_without_a_workspace_loads_only_a_trusted_folders_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    argv: tuple[str, ...],
+    decision: bool | None,
+) -> None:
+    as_terminal(monkeypatch)
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    assert launch(monkeypatch, folder, database, *argv) == [None]
+    assert (
+        "as its folder isn't trusted: `/trust` changes it from the next start."
+        if decision is False
+        else 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.'
+    ) in capsys.readouterr().err
+
+
+async def test_a_sandbox_session_asks_about_the_launch_folder_and_loads_its_dotenv_after_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """A workspace in a sandbox still gets the question about the launch folder, so a Yes loads its `.env`."""
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    async def yes(target: str, details: str) -> bool:
+        assert 'CLAI_DOTENV_TEST' not in os.environ, 'nothing is loaded before the answer'
+        return True
+
+    shell = create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str),
+        deps=None,
+        plugins=[Sandbox()],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=folder,
+    )
+    try:
+        assert shell.session.trust is not None
+        with loading_after_trust(folder):
+            await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=yes)
+    finally:
+        await shell.close('exit')
+    assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
 
 
 @pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',), ('config',)], ids=['pax', 'prompt', 'web', 'config'])
