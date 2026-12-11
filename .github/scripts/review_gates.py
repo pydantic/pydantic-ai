@@ -741,6 +741,26 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
     return carried
 
 
+def _live_review_verdicts(queued: ReviewGitHub, pull: ReviewPullRequest, number: int) -> tuple[Verdict, Verdict, bool]:
+    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews."""
+    for _ in range(3):
+        reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
+        approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
+        dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+        # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
+        # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
+        latest = queued.pull_request()
+        if (
+            latest == pull
+            and queued.reviews() == reviews
+            and queued.review_comments() == comments
+            and queued.resolved_comment_ids() == resolved
+        ):
+            return approval, dispositioned, lookup_failed
+        pull = latest
+    raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
+
+
 def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
     """Judge every pull request that the merge group commit carries.
 
@@ -778,11 +798,10 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
-                reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
-                dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+                approval, dispositioned, lookup_failed = _live_review_verdicts(queued, pull, number)
                 failed = failed or lookup_failed
                 for gate_verdict, result in (
-                    (douwebot, douwebot_verdict(queued, pull, reviews, comments, resolved)),
+                    (douwebot, approval),
                     (dispositions, dispositioned),
                 ):
                     gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]

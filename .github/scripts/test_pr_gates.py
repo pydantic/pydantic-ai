@@ -1416,6 +1416,46 @@ def test_a_failed_disposition_lookup_in_a_merge_group_fails_only_the_disposition
     assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'failure', 'github-dir': 'success'}
 
 
+def merge_group_with(carried: ReviewGitHub) -> ReviewGitHub:
+    return ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+
+
+def test_a_review_landing_while_the_merge_group_reads_is_judged_before_the_group_passes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    carried = queued_pull()
+    reads = 0
+
+    def reviews() -> list[review_gates.Review]:
+        nonlocal reads
+        reads += 1
+        # A blocking douwebot review arrives right after the first read.
+        return [review()] if reads == 1 else [review(), review(11, state='CHANGES_REQUESTED')]
+
+    monkeypatch.setattr(carried, 'reviews', reviews)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github) == {'douwebot': 'failure', 'dispositions': 'success', 'github-dir': 'success'}
+
+
+def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatch: pytest.MonkeyPatch):
+    carried = queued_pull()
+    reads = 0
+
+    def reviews() -> list[review_gates.Review]:
+        nonlocal reads
+        reads += 1
+        return [review(reads)]
+
+    monkeypatch.setattr(carried, 'reviews', reviews)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
+    assert merge_group_statuses(github) == {'douwebot': 'failure', 'dispositions': 'failure', 'github-dir': 'failure'}
+
+
 def carried_statuses(carried: ReviewGitHub) -> dict[review_gates.ReviewGate, review_gates.CommitStatus]:
     github = ReviewGitHub(
         queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
