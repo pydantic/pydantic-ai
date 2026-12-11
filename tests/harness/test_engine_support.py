@@ -16,7 +16,9 @@ from types import ModuleType
 
 import pytest
 
+from pydantic_ai import Agent
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
+from pydantic_ai.exceptions import UserError
 
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
@@ -36,7 +38,8 @@ from ..capability_cases import (
     engine_table,
 )
 from ._contracts import CASES, PUBLIC
-from ._durable_cases import BuiltInEngineSuite
+from ._durable_cases import BuiltInEngineSuite, build_case
+from ._recording_durability import RecordingDurability
 from .capability_cases import HARNESS_CAPABILITY_PACKAGES
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -157,23 +160,27 @@ def test_every_durability_capability_has_a_suite() -> None:
 def test_measured_cells_only_go_up() -> None:
     """How many cases each engine's suite measures: an engine that joins the suite raises its count, and none lowers it.
 
-    Every cell of an engine with a suite is measured, whatever its level; an engine still pending measures none.
+    Every cell of an engine with a suite is measured, whatever its level. An engine still pending measures only the
+    refusals its table lists, which `test_a_pending_engine_lists_only_refusals_every_engine_makes` checks.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
     measured = sum(name in PUBLIC and case.calls is not None for name, case in CASES.items())
-    counts = {engine: measured if engine in SUITES else 0 for engine in ENGINES}
+    counts = {
+        engine: measured if engine in SUITES else sum(name not in SCENARIOS for name in _table(engine).support)
+        for engine in ENGINES
+    }
     assert counts == snapshot(
         {
             'dbos': 63,
             'temporal': 63,
-            'prefect': 0,
-            'aws_lambda': 0,
-            'absurd': 0,
-            'pgtask': 0,
-            'azure_durable_task': 0,
-            'render': 0,
-            'hatchet': 0,
+            'prefect': 1,
+            'aws_lambda': 1,
+            'absurd': 1,
+            'pgtask': 1,
+            'azure_durable_task': 1,
+            'render': 1,
+            'hatchet': 1,
         }
     )
 
@@ -216,8 +223,8 @@ def test_the_manifest_and_the_docs_name_every_engine() -> None:
 def test_every_cell_names_a_real_case_or_scenario(engine: Engine) -> None:
     """A cell only means something for a case whose calls the suite runs, or for a scenario.
 
-    An engine with a suite lists only the cells that aren't `supported`; one still pending lists only the scenarios
-    a test measures, as nothing runs its cases.
+    An engine with a suite lists only the cells that aren't `supported`. One still pending lists the scenarios a test
+    measures, and only those case cells that need no suite: a refusal the capability makes under every engine.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
@@ -230,12 +237,27 @@ def test_every_cell_names_a_real_case_or_scenario(engine: Engine) -> None:
         assert engine in PENDING_ENGINES or cell.level != 'supported', f'{name}: an unlisted cell is `supported`'
         if name in SCENARIOS:
             continue
-        assert engine not in PENDING_ENGINES, (
+        assert engine not in PENDING_ENGINES or cell.level == 'refused', (
             f'{engine} names the case {name}, but no suite runs cases under it yet, so nothing checks the cell: list '
-            f'only scenarios a test measures until it runs `DurableEngineSuite` (#{UNTESTED_ISSUE})'
+            f'only scenarios a test measures, and refusals every engine makes, until it runs `DurableEngineSuite` '
+            f'(#{UNTESTED_ISSUE})'
         )
         assert name in PUBLIC, f'{engine} names {name}, which is neither a scenario nor a public capability'
         assert CASES[name].calls is not None, f'{engine} names {name}, which has no `calls` to run'
+
+
+@pytest.mark.parametrize('engine', PENDING_ENGINES)
+def test_a_pending_engine_lists_only_refusals_every_engine_makes(engine: Engine, tmp_path: Path) -> None:
+    """A pending engine's case cell is checked without its suite: the capability refuses any durable engine.
+
+    So an agent with the case's capabilities and a stand-in engine raises what the cell's `match` names. It builds
+    agents, with no provider exchange to record, so it isn't a VCR test.
+    """
+    cells = {name: cell for name, cell in _table(engine).support.items() if name not in SCENARIOS}
+    for name, cell in cells.items():
+        assert cell.match is not None, f'{engine} refuses {name} without naming what it raises'
+        with pytest.raises(UserError, match=cell.match):
+            Agent('test', capabilities=[*build_case(name, tmp_path / name), RecordingDurability()])
 
 
 def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:

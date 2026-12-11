@@ -1,8 +1,8 @@
 """How Hatchet runs each capability case and scenario: the cells of its support table measured so far.
 
-Hatchet doesn't run `DurableEngineSuite` yet (#12291), and no test measures a cell elsewhere, so it lists none.
-`scripts/durable_exec_support.py` renders the docs table from it, showing every cell as untested. Plain data: it
-imports nothing from the Hatchet SDK.
+Hatchet doesn't run `DurableEngineSuite` yet (#12291), so it lists only `Timers`' refusal, which it makes under every
+engine. `scripts/durable_exec_support.py` renders the docs table from it, showing every other cell as untested. Plain
+data: it imports nothing from the Hatchet SDK.
 """
 
 from __future__ import annotations
@@ -16,5 +16,11 @@ __all__ = ('RECOVERY', 'SUPPORT')
 RECOVERY = Recovery()
 """Hatchet recovers a durable task by running it again, which replays its durable events from their record."""
 
-SUPPORT: Mapping[str, Support] = {}
-"""The cells measured so far, by case or scenario name: none yet."""
+SUPPORT: Mapping[str, Support] = {
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
+    ),
+}
+"""The cells measured so far, by case or scenario name."""
