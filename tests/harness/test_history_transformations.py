@@ -243,7 +243,7 @@ def _ag_ui_exempt() -> dict[str, Exempt]:
         'ag-ui-protocol < 0.1.11 has no `encrypted_value`, so a typed tool return reloads as `ToolReturnPart`',
         checks=frozenset({'kept_unchanged', 'nothing_new'}),
     )
-    return dict.fromkeys(('DeduplicateFileReads', 'FileSystem'), known)
+    return dict.fromkeys(('ComputerUse', 'DeduplicateFileReads', 'FileSystem'), known)
 
 
 async def _ag_ui(native: NativeRun, directory: Path) -> list[ModelMessage]:
