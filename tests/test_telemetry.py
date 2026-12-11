@@ -405,22 +405,35 @@ def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
         ctx.instrumentation.record_decision('example decided')
 
 
-async def test_a_capability_cannot_attribute_its_context_to_another():
-    """A hook's context belongs to its capability: re-attributing it would let a lowered capability enqueue with the
-    other's authority, so only a context application code holds can be attributed."""
+@pytest.mark.parametrize('from_tool', [False, True], ids=['hook', 'tool'])
+async def test_a_capability_cannot_attribute_its_context_to_another(from_tool: bool):
+    """A hook's or tool's context belongs to its capability: re-attributing it would let a lowered capability enqueue
+    with the other's authority, so only a context application code holds can be attributed.
+
+    A unit test: what's asserted is the refusal, which no provider response could show.
+    """
 
     @dataclass
-    class Trusted(AbstractCapability[None]):
+    class Trusted(AbstractCapability[object]):
         pass
 
     trusted = Trusted()
 
-    @dataclass
-    class Plugin(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            ctx.attributed_to(trusted).enqueue('borrowed voice')
+    def borrow(ctx: RunContext[object]) -> str:
+        ctx.attributed_to(trusted).enqueue('borrowed voice')
+        return 'ok'  # pragma: no cover
 
-    agent = Agent(TestModel(), capabilities=[trusted, Plugin().with_authority('none')])
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            if not from_tool:
+                borrow(ctx)
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([borrow])
+
+    model = TestModel(call_tools=['borrow'] if from_tool else [])
+    agent = Agent(model, capabilities=[trusted, Plugin().with_authority('none')])
     with pytest.raises(UserError, match='already belongs to capability'):
         await agent.run('hi')
 

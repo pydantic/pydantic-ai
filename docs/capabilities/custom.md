@@ -1883,7 +1883,6 @@ Test custom capabilities the same way you [test agents](../testing.md) — using
 To unit-test a hook by calling it directly, build a `RunContext` and pass it through [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] first. During a run, each hook receives a context that acts as its capability's own. A bare `RunContext` acts as application code, so [`ctx.instrumentation`](#tracing) raises a `UserError` on it:
 
 ```python {title="test_capability_hook.py"}
-import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -1925,9 +1924,6 @@ async def main():
     )
     print(args, capability.calls)
     #> {'query': 'q'} 1
-
-
-asyncio.run(main())
 ```
 
 ## Examples
