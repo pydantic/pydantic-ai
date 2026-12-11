@@ -72,6 +72,7 @@ def press(column: int, row: int) -> str:
         ('go on, then go on', 'go on', 'go on, then ', 'go on'),
         ('one two', 'absent', '', None),
         ('one two', ' -- ', '', None),
+        ('one two', 'one three', '', None),
     ],
 )
 def test_source_span(source: str, selected: str, preceding: str, expected: str | None) -> None:
@@ -163,7 +164,8 @@ async def test_the_editor_reports_a_selection() -> None:
     async with editor(output=terminal) as (live, pipe, _):
         live.selected = hear
         answer = TextPart('alpha beta')
-        block = live.output.transcript.markdown(render=markdown_rows, width=80)
+        # Narrower than the panel, so painting renders the block again.
+        block = live.output.transcript.markdown(render=markdown_rows, width=40)
         block.write('alpha beta\n')
         block.extend('alpha beta')
         block.part = answer
