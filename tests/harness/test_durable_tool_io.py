@@ -57,9 +57,9 @@ from ._durable_cases import (
     installed,
     journal_breaks,
     observe_run,
-    one_call_per_response,
     scenario_agent,
     scenario_breaks,
+    streaming_one_call_per_response,
 )
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
@@ -107,14 +107,14 @@ def _case_agent(name: str) -> Agent[None, str] | str:
     if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
         with pytest.raises(UserError, match='does not support durable execution') as exc_info:
             Agent(
-                one_call_per_response(calls.made, calls.model_profile),
+                streaming_one_call_per_response(calls.made, calls.model_profile),
                 name=f'{name}_agent',
                 deps_type=type(None),
                 capabilities=[*capabilities, durability],
             )
         return str(exc_info.value)
     return Agent(
-        one_call_per_response(calls.made, calls.model_profile),
+        streaming_one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*capabilities, durability],
@@ -186,7 +186,7 @@ async def _run_and_recover(
     return first_run, count_requests(), [step['function_name'] for step in steps]
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
+@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS, runs_calls=True))
 async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:
@@ -202,7 +202,7 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
         # cases don't each pin that marker.
         [step for step in steps if step != 'DBOS.patch-pydantic_ai:concurrent_units'],
         prefix=f'{_AGENTS[name].name}__',
-        model_request='model.request',
+        model_requests=('model.request_stream',) if calls.durable_steps.streams else ('model.request',),
         calls=len(calls.made),
         follow_ups=calls.follow_ups_under('dbos'),
         expected=calls.durable_steps.dbos,
@@ -267,7 +267,7 @@ async def test_dbos_recovery_sends_the_sub_agents_delegate_request_again(
         journal_breaks(
             steps,
             prefix=f'{_AGENTS["SubAgents"].name}__',
-            model_request='model.request',
+            model_requests=('model.request',),
             calls=len(calls.made),
             follow_ups=calls.follow_ups_under('dbos'),
             expected=calls.durable_steps.dbos,

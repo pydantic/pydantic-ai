@@ -274,11 +274,6 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             return f'Reset {row.label}.'
         return super().reset(row)
 
-    def save(self, settings: CompactionSettings) -> None:
-        # Tagged as the settings being saved need, not as the loaded ones did, so choosing `reset` is tagged at once.
-        self.host.settings(CompactionSettings, requires=requirements(settings))
-        super().save(settings)
-
 
 _TOKEN_COUNT = re.compile(r'(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([km]?)', re.IGNORECASE)
 """A count, commas only between thousands, and an optional `k` or `m`: `150000`, `150,000`, `150k`, `1.5m`."""
@@ -494,8 +489,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     @classmethod
     def from_host(cls, host: PluginHost[None]) -> Self:
-        settings = host.settings(CompactionSettings)
-        return cls(host, host.settings(CompactionSettings, requires=requirements(settings)))
+        return cls(host, host.settings(CompactionSettings, requires=requirements))
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)

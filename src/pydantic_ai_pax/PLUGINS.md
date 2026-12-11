@@ -715,7 +715,7 @@ subdirectory you start Pax in. Each command gets a JSON object on stdin:
 | `cwd` | all | the session's folder |
 | `tool_name`, `args` | `before_tool`, `after_tool` | the tool and its validated arguments |
 | `result` | `after_tool` | the tool's result as text, cut to 4,000 characters |
-| `prompt` | `turn_start`, `turn_end` | the prompt |
+| `prompt` | `turn_start`, `turn_end` | the prompt as submitted (for `turn_end`, the same text `turn_start` saw, override words included) |
 | `outcome` | `turn_end` | `completed`, `failed`, or `cancelled` |
 
 Exit code `0` means go on. A `before_tool` command that exits with `2` stops the
@@ -1812,7 +1812,9 @@ in custom answers, except on Windows, where it steers; it never confirms a choic
 
 `/input` also sets Mac/PC/neutral labels and composer bindings, without detecting
 the remote keyboard. Mac hints say Return, Option, and Cmd for the effective
-bindings, independently of the server OS. `/input test` explicitly captures decoded keys without
+bindings, independently of the server OS. Transcript navigation, task controls, and
+generic dialogs use those labels too. Neutral navigation hints include compact Mac
+alternatives such as Fn+↓ for Page Down. `/input test` explicitly captures decoded keys without
 sending, steering, interrupting, or recording draft/paste contents. Ctrl+G closes
 it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
