@@ -2661,7 +2661,7 @@ async def test_adapter_server_mode_replaces_a_rewritten_standing_prompt_and_spar
     def strip_standing_prompt(messages: list[ModelMessage]) -> list[ModelMessage]:
         first = messages[0]
         assert isinstance(first, ModelRequest)
-        parts = [replace(part, content=part.content.strip()) if part is stale else part for part in first.parts]
+        parts = [replace(stale, content=stale.content.strip()) if part is stale else part for part in first.parts]
         return [replace(first, parts=parts), *messages[1:]]
 
     requests: list[list[ModelMessage]] = []

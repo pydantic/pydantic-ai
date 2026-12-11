@@ -142,6 +142,16 @@ class LoggingWrapper(WrapperCapability[Any]):
         return await super().before_model_request(ctx, request_context)
 
 
+def _prompt_contents(message: ModelMessage) -> list[str]:
+    """The text of each part of `message`, a request holding only system and user prompts."""
+    assert isinstance(message, ModelRequest)
+    contents: list[str] = []
+    for part in message.parts:
+        assert isinstance(part, SystemPromptPart | UserPromptPart) and isinstance(part.content, str)
+        contents.append(part.content)
+    return contents
+
+
 def _plain(a: AbstractCapability[Any], b: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
     return [a, b]
 
@@ -741,9 +751,7 @@ async def test_a_starting_system_prompt_a_processor_rewrites_is_still_replaced(r
     await agent.run('Go', message_history=history)
 
     # The model renders a system prompt that follows a user prompt as a user prompt.
-    assert [part.content for part in seen[0][0].parts] == snapshot(
-        ['Server prompt', 'Hi', '<system>Added by the processor</system>']
-    )
+    assert _prompt_contents(seen[0][0]) == snapshot(['Server prompt', 'Hi', '<system>Added by the processor</system>'])
 
 
 @pytest.mark.moves_cache_prefix(reason='the dynamic system prompt renders differently on every step, by design')
@@ -790,6 +798,6 @@ async def test_a_system_prompt_a_processor_adds_with_a_starting_ones_timestamp_i
     ]
     await agent.run('Go', message_history=history)
 
-    assert [[part.content for part in request[0].parts] for request in seen] == snapshot(
+    assert [_prompt_contents(request[0]) for request in seen] == snapshot(
         [['Server prompt 1', 'Hi', '<system>Added</system>'], ['Server prompt 2', 'Hi', '<system>Added</system>']]
     )
