@@ -266,39 +266,130 @@ async def test_openai_chat_reasoning_effort(allow_model_requests: None, request_
         'gpt-5-search-api': OpenAIChatModel('gpt-5-search-api', provider=openai),
     }
 
-    sent: dict[str, list[object]] = {}
+    sent: dict[str, JsonValue] = {}
     for name, model in models.items():
-        sent[name] = [
-            (await _sent(request_capture, model, settings)).get('reasoning_effort')
-            for settings in _THINKING_SETTINGS.values()
-        ]
+        for label, settings in _THINKING_SETTINGS.items():
+            sent[f'{name} {label}'] = (await _sent(request_capture, model, settings)).get('reasoning_effort')
 
-    # Columns follow `_THINKING_SETTINGS`: unset, False, True, then each `ThinkingEffort`.
     assert sent == snapshot(
         {
-            'vllm-qwen3': [None, 'none', 'medium', 'minimal', 'low', 'medium', 'high', 'xhigh', 'xhigh'],
-            'vllm-qwen3-thinking': [None, None, 'medium', 'minimal', 'low', 'medium', 'high', 'xhigh', 'xhigh'],
-            'deepseek-flash': [None, 'none', 'medium', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-            'ollama-gemma4': [None, 'none', 'medium', 'minimal', 'low', 'medium', 'high', 'xhigh', 'xhigh'],
-            'gpt-5.6-sol': [None, 'none', 'medium', 'low', 'low', 'medium', 'high', 'xhigh', 'xhigh'],
-            'gpt-6.1-terra': [None, 'none', 'medium', 'low', 'low', 'medium', 'high', 'xhigh', 'xhigh'],
-            'o3': [None, 'low', 'medium', 'low', 'low', 'medium', 'high', 'high', 'high'],
-            'gpt-5': [None, 'minimal', 'medium', 'minimal', 'low', 'medium', 'high', 'high', 'high'],
-            'gpt-5-pro': [None, 'high', 'high', 'high', 'high', 'high', 'high', 'high', 'high'],
-            'gpt-5.5-pro': [None, 'medium', 'medium', 'medium', 'medium', 'medium', 'high', 'xhigh', 'xhigh'],
-            'gpt-6-astra': [None, 'low', 'medium', 'low', 'low', 'medium', 'high', 'xhigh', 'xhigh'],
-            'gpt-5.3-chat-latest': [
-                None,
-                'medium',
-                'medium',
-                'medium',
-                'medium',
-                'medium',
-                'medium',
-                'medium',
-                'medium',
-            ],
-            'gpt-5-search-api': [None, None, None, None, None, None, None, None, None],
+            'vllm-qwen3 unset': None,
+            'vllm-qwen3 False': 'none',
+            'vllm-qwen3 True': 'medium',
+            "vllm-qwen3 'minimal'": 'minimal',
+            "vllm-qwen3 'low'": 'low',
+            "vllm-qwen3 'medium'": 'medium',
+            "vllm-qwen3 'high'": 'high',
+            "vllm-qwen3 'xhigh'": 'xhigh',
+            "vllm-qwen3 'max'": 'xhigh',
+            'vllm-qwen3-thinking unset': None,
+            'vllm-qwen3-thinking False': None,
+            'vllm-qwen3-thinking True': 'medium',
+            "vllm-qwen3-thinking 'minimal'": 'minimal',
+            "vllm-qwen3-thinking 'low'": 'low',
+            "vllm-qwen3-thinking 'medium'": 'medium',
+            "vllm-qwen3-thinking 'high'": 'high',
+            "vllm-qwen3-thinking 'xhigh'": 'xhigh',
+            "vllm-qwen3-thinking 'max'": 'xhigh',
+            'deepseek-flash unset': None,
+            'deepseek-flash False': 'none',
+            'deepseek-flash True': 'medium',
+            "deepseek-flash 'minimal'": 'minimal',
+            "deepseek-flash 'low'": 'low',
+            "deepseek-flash 'medium'": 'medium',
+            "deepseek-flash 'high'": 'high',
+            "deepseek-flash 'xhigh'": 'xhigh',
+            "deepseek-flash 'max'": 'max',
+            'ollama-gemma4 unset': None,
+            'ollama-gemma4 False': 'none',
+            'ollama-gemma4 True': 'medium',
+            "ollama-gemma4 'minimal'": 'minimal',
+            "ollama-gemma4 'low'": 'low',
+            "ollama-gemma4 'medium'": 'medium',
+            "ollama-gemma4 'high'": 'high',
+            "ollama-gemma4 'xhigh'": 'xhigh',
+            "ollama-gemma4 'max'": 'xhigh',
+            'gpt-5.6-sol unset': None,
+            'gpt-5.6-sol False': 'none',
+            'gpt-5.6-sol True': 'medium',
+            "gpt-5.6-sol 'minimal'": 'low',
+            "gpt-5.6-sol 'low'": 'low',
+            "gpt-5.6-sol 'medium'": 'medium',
+            "gpt-5.6-sol 'high'": 'high',
+            "gpt-5.6-sol 'xhigh'": 'xhigh',
+            "gpt-5.6-sol 'max'": 'xhigh',
+            'gpt-6.1-terra unset': None,
+            'gpt-6.1-terra False': 'none',
+            'gpt-6.1-terra True': 'medium',
+            "gpt-6.1-terra 'minimal'": 'low',
+            "gpt-6.1-terra 'low'": 'low',
+            "gpt-6.1-terra 'medium'": 'medium',
+            "gpt-6.1-terra 'high'": 'high',
+            "gpt-6.1-terra 'xhigh'": 'xhigh',
+            "gpt-6.1-terra 'max'": 'xhigh',
+            'o3 unset': None,
+            'o3 False': 'low',
+            'o3 True': 'medium',
+            "o3 'minimal'": 'low',
+            "o3 'low'": 'low',
+            "o3 'medium'": 'medium',
+            "o3 'high'": 'high',
+            "o3 'xhigh'": 'high',
+            "o3 'max'": 'high',
+            'gpt-5 unset': None,
+            'gpt-5 False': 'minimal',
+            'gpt-5 True': 'medium',
+            "gpt-5 'minimal'": 'minimal',
+            "gpt-5 'low'": 'low',
+            "gpt-5 'medium'": 'medium',
+            "gpt-5 'high'": 'high',
+            "gpt-5 'xhigh'": 'high',
+            "gpt-5 'max'": 'high',
+            'gpt-5-pro unset': None,
+            'gpt-5-pro False': 'high',
+            'gpt-5-pro True': 'high',
+            "gpt-5-pro 'minimal'": 'high',
+            "gpt-5-pro 'low'": 'high',
+            "gpt-5-pro 'medium'": 'high',
+            "gpt-5-pro 'high'": 'high',
+            "gpt-5-pro 'xhigh'": 'high',
+            "gpt-5-pro 'max'": 'high',
+            'gpt-5.5-pro unset': None,
+            'gpt-5.5-pro False': 'medium',
+            'gpt-5.5-pro True': 'medium',
+            "gpt-5.5-pro 'minimal'": 'medium',
+            "gpt-5.5-pro 'low'": 'medium',
+            "gpt-5.5-pro 'medium'": 'medium',
+            "gpt-5.5-pro 'high'": 'high',
+            "gpt-5.5-pro 'xhigh'": 'xhigh',
+            "gpt-5.5-pro 'max'": 'xhigh',
+            'gpt-6-astra unset': None,
+            'gpt-6-astra False': 'low',
+            'gpt-6-astra True': 'medium',
+            "gpt-6-astra 'minimal'": 'low',
+            "gpt-6-astra 'low'": 'low',
+            "gpt-6-astra 'medium'": 'medium',
+            "gpt-6-astra 'high'": 'high',
+            "gpt-6-astra 'xhigh'": 'xhigh',
+            "gpt-6-astra 'max'": 'xhigh',
+            'gpt-5.3-chat-latest unset': None,
+            'gpt-5.3-chat-latest False': 'medium',
+            'gpt-5.3-chat-latest True': 'medium',
+            "gpt-5.3-chat-latest 'minimal'": 'medium',
+            "gpt-5.3-chat-latest 'low'": 'medium',
+            "gpt-5.3-chat-latest 'medium'": 'medium',
+            "gpt-5.3-chat-latest 'high'": 'medium',
+            "gpt-5.3-chat-latest 'xhigh'": 'medium',
+            "gpt-5.3-chat-latest 'max'": 'medium',
+            'gpt-5-search-api unset': None,
+            'gpt-5-search-api False': None,
+            'gpt-5-search-api True': None,
+            "gpt-5-search-api 'minimal'": None,
+            "gpt-5-search-api 'low'": None,
+            "gpt-5-search-api 'medium'": None,
+            "gpt-5-search-api 'high'": None,
+            "gpt-5-search-api 'xhigh'": None,
+            "gpt-5-search-api 'max'": None,
         }
     )
 
@@ -311,9 +402,6 @@ async def test_openai_chat_explicit_effort_and_sampling(allow_model_requests: No
     sol = OpenAIChatModel('gpt-5.6-sol', provider=provider)
     o3 = OpenAIChatModel('o3', provider=provider)
 
-    def projection(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        return {k: body[k] for k in ('reasoning_effort', 'temperature') if k in body}
-
     explicit_low = await _sent(
         request_capture, sol, OpenAIChatModelSettings(thinking=True, openai_reasoning_effort='low')
     )
@@ -324,7 +412,7 @@ async def test_openai_chat_explicit_effort_and_sampling(allow_model_requests: No
     with pytest.warns(UserWarning, match='Sampling parameters'):
         always_on = await _sent(request_capture, o3, ModelSettings(thinking=False, temperature=0.5))
 
-    assert [projection(b) for b in (explicit_low, explicit_minimal, disabled, always_on)] == snapshot(
+    assert [_request_fields(b) for b in (explicit_low, explicit_minimal, disabled, always_on)] == snapshot(
         [
             {'reasoning_effort': 'low'},
             {'reasoning_effort': 'minimal'},
@@ -345,7 +433,7 @@ async def test_openai_responses_reasoning(allow_model_requests: None, request_ca
         'gpt-5.6-sol': OpenAIResponsesModel('gpt-5.6-sol', provider=openai),
         'gpt-5': OpenAIResponsesModel('gpt-5', provider=openai),
     }
-    sent: dict[str, object] = {}
+    sent: dict[str, JsonValue] = {}
     for name, model in by_level.items():
         for label, settings in _THINKING_SETTINGS.items():
             sent[f'{name} {label}'] = (await _sent(request_capture, model, settings)).get('reasoning')
@@ -423,7 +511,7 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
     provider = OpenRouterProvider(api_key='key', http_client=_rejecting_client(request_capture))
     hybrid = OpenRouterModel('anthropic/claude-sonnet-5', provider=provider)
 
-    sent: dict[str, object] = {}
+    sent: dict[str, JsonValue] = {}
     for label, settings in _THINKING_SETTINGS.items():
         sent[f'claude-sonnet-5 {label}'] = _request_fields(await _sent(request_capture, hybrid, settings))
     routes = [
@@ -498,25 +586,46 @@ async def test_cerebras_reasoning_effort_overrides(allow_model_requests: None, r
     )
     gpt_oss = CerebrasModel('gpt-oss-120b', provider=provider)
     glm = CerebrasModel('zai-glm-4.7', provider=provider)
-    by_level: dict[str, list[JsonValue]] = {}
+    by_level: dict[str, JsonValue] = {}
     other_fields: dict[str, dict[str, JsonValue]] = {}
     for model in (gpt_oss, glm, CerebrasModel('zai-glm-5.3', provider=provider)):
-        efforts: list[JsonValue] = []
-        by_level[model.model_name] = efforts
         for label, settings in _THINKING_SETTINGS.items():
             fields = _request_fields(await _sent(request_capture, model, settings))
-            efforts.append(fields.pop('reasoning_effort', None))
+            by_level[f'{model.model_name} {label}'] = fields.pop('reasoning_effort', None)
             # `thinking` changes the effort alone: every other field matches the `'unset'` request, which comes first.
             assert fields == other_fields.setdefault(model.model_name, fields), label
     assert other_fields == snapshot(
         {'gpt-oss-120b': {}, 'zai-glm-4.7': {'clear_thinking': False}, 'zai-glm-5.3': {'clear_thinking': False}}
     )
-    # Columns follow `_THINKING_SETTINGS`, as above.
     assert by_level == snapshot(
         {
-            'gpt-oss-120b': [None, 'low', None, None, None, None, None, None, None],
-            'zai-glm-4.7': [None, 'none', None, None, None, None, None, None, None],
-            'zai-glm-5.3': [None, 'low', 'high', 'low', 'low', 'high', 'high', 'max', 'max'],
+            'gpt-oss-120b unset': None,
+            'gpt-oss-120b False': 'low',
+            'gpt-oss-120b True': None,
+            "gpt-oss-120b 'minimal'": None,
+            "gpt-oss-120b 'low'": None,
+            "gpt-oss-120b 'medium'": None,
+            "gpt-oss-120b 'high'": None,
+            "gpt-oss-120b 'xhigh'": None,
+            "gpt-oss-120b 'max'": None,
+            'zai-glm-4.7 unset': None,
+            'zai-glm-4.7 False': 'none',
+            'zai-glm-4.7 True': None,
+            "zai-glm-4.7 'minimal'": None,
+            "zai-glm-4.7 'low'": None,
+            "zai-glm-4.7 'medium'": None,
+            "zai-glm-4.7 'high'": None,
+            "zai-glm-4.7 'xhigh'": None,
+            "zai-glm-4.7 'max'": None,
+            'zai-glm-5.3 unset': None,
+            'zai-glm-5.3 False': 'low',
+            'zai-glm-5.3 True': 'high',
+            "zai-glm-5.3 'minimal'": 'low',
+            "zai-glm-5.3 'low'": 'low',
+            "zai-glm-5.3 'medium'": 'high',
+            "zai-glm-5.3 'high'": 'high',
+            "zai-glm-5.3 'xhigh'": 'max',
+            "zai-glm-5.3 'max'": 'max',
         }
     )
 
@@ -573,7 +682,7 @@ async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_ca
         'claude-sonnet-4-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
     )
     zai = ZaiProvider(api_key='key', http_client=client)
-    sent: dict[str, object] = {}
+    sent: dict[str, JsonValue] = {}
     for label, settings in _THINKING_SETTINGS.items():
         sent[f'snowflake-claude {label}'] = _request_fields(await _sent(request_capture, snowflake, settings))
     for name in ('glm-5.2', 'glm-5.3'):
@@ -655,7 +764,7 @@ async def test_chat_thinking_summary_body_fields(allow_model_requests: None, req
         ),
         'cerebras glm false': (CerebrasModel('zai-glm-4.7', provider=cerebras), ModelSettings(thinking_summary=False)),
     }
-    sent: dict[str, object] = {}
+    sent: dict[str, JsonValue] = {}
     for label, (model, settings) in cases.items():
         body = await _sent(request_capture, model, settings)
         sent[label] = _request_fields(body)
