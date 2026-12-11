@@ -2300,10 +2300,17 @@ class Session(Generic[DepsT, OutputT]):
                     override_active=model is not None,
                     model_settings=model_settings,
                 )
-        except BaseException:
+        finally:
+            # The one teardown owner: `_running` clears only here, together with the models settle,
+            # so a second prompt cannot enter its models while this turn's stack is still closing.
+            self._accepting_steering = False
+            self.unread_steering = self._unread_steering()
+            self._run_context = self._last_context = None
+            self._pending_steering.clear()
             self._running = False
             await self._end_turn_models()
-            raise
+            # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
+            release_freed_memory_soon()
 
     async def _execute_prompt_turn(
         self,
@@ -2316,7 +2323,7 @@ class Session(Generic[DepsT, OutputT]):
         override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
     ) -> AgentRunResult[OutputT]:
-        """Save and run one submitted turn; `prompt` owns turn setup, the caller owns the `finally`."""
+        """Save and run one submitted turn; `prompt` owns turn setup and the teardown `finally`."""
         try:
             run_id = str(uuid4())
             candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
@@ -2379,14 +2386,7 @@ class Session(Generic[DepsT, OutputT]):
                         await self._save_turn(outcome='failed')
                     raise
         finally:
-            self._accepting_steering = False
-            self.unread_steering = self._unread_steering()
-            self._run_context = self._last_context = None
             self._pending_steering.clear()
-            self._running = False
-            await self._end_turn_models()
-            # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
-            release_freed_memory_soon()
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.

@@ -1,14 +1,14 @@
 """Per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` one-turn overrides.
 
 Not VCR tests: a cassette records the requests sent, not how many models were entered or
-closed. There is no provider exchange to record here — the model resolver and settings
+closed. There is no provider exchange to record here: the model resolver and settings
 store are fakes, so the claim is about which model/settings Pax builds for one turn.
 """
 
 from collections.abc import AsyncIterator, Callable, Sequence
 from io import StringIO
 from pathlib import Path
-from typing import Self, cast
+from typing import Self
 
 import anyio
 import pytest
@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend
@@ -1146,7 +1147,7 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
         assert '+low' in mixed.text
 
         # Discriminating: a $MODEL word on its own line inside a fence, or a bare +EFFORT
-        # first inside a space-padded inline span, stays text only because masking blanks it —
+        # first inside a space-padded inline span, stays text only because masking blanks it:
         # without masking the word sits at a whitespace edge and would be taken as an override.
         fenced_model = await parse_prompt_overrides(
             'look:\n```\n$openai:gpt-5\n```',
@@ -1517,7 +1518,7 @@ async def test_probe_member_build_failures_raise_model_build_error(monkeypatch: 
             settings_model=lambda name: name,
         )
     # Resolver returns the name unchanged (`None` build in `resolve_model_name`): core must infer it.
-    # Without a key the core probe raises ModelBuildError; with (a dummy) key it builds — pin both.
+    # Without a key the core probe raises ModelBuildError; with (a dummy) key it builds. Pin both.
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     with pytest.raises(ModelBuildError):
         await parse_prompt_overrides(
@@ -1642,21 +1643,45 @@ class _MergedSettingsCapture(AbstractCapability[None]):
     """Records the settings merged for each model request, as the model receives them."""
 
     def __init__(self) -> None:
-        self.seen_settings: list[ModelSettings] = []
+        self.seen_settings: list[ModelSettings | RealtimeModelSettings] = []
 
     def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
         def resolve(ctx: RunContext[None]) -> ModelSettings:
-            settings = cast('ModelSettings', ctx.model_settings or ModelSettings())
+            settings = ctx.model_settings or ModelSettings()
             self.seen_settings.append(settings)
             return ModelSettings()
 
         return resolve
 
 
+async def test_failed_turn_settles_models_exactly_once(tmp_path: Path) -> None:
+    # A failed turn's teardown runs once: the tracked model's exit count is one per settle-close,
+    # so a second settle would retire (and close) the same stack twice.
+    async def fail(messages: Sequence[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('boom')
+        yield ''  # pragma: no cover
+
+    tracked = _TrackedFunctionModel(fail, model_name='a:first')
+    session = Session(
+        create_stock_agent(TestModel(custom_output_text='unused')),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[_SettingsCapturingRun()],
+    )
+    session.model = 'a:first'
+    session.resolve_model = lambda name: tracked
+    try:
+        with pytest.raises(RuntimeError, match='boom'):
+            await session.prompt('failing turn')
+        assert tracked.exits == 1
+    finally:
+        await session.close_models()
+
+
 async def test_override_turn_does_not_forward_session_model_auth_headers(tmp_path: Path) -> None:
-    # Veria (#17124): `prompt(model=...)` without its own settings must not reuse the session model's
-    # settings scoped to the replacement model — a gateway credential in `extra_headers` saved for
-    # the session model would otherwise go to another provider.
+    # `prompt(model=...)` without its own settings must not reuse the session model's settings
+    # scoped to the replacement model: a gateway credential in `extra_headers` saved for the
+    # session model would otherwise go to another provider.
     capture = _SettingsCapturingRun()
     session = Session(
         create_stock_agent(TestModel(custom_output_text='unused')),
@@ -1706,8 +1731,8 @@ async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_
     session.resolve_model = lambda name: _TrackedFunctionModel(handlers[name], model_name=name)
     session.model = 'a:first'
     session.model_defaults = lambda name: ModelSettings(temperature=0.7) if name == 'a:first' else None
-    task_settings: list[ModelSettings] = []
-    override_settings: list[ModelSettings] = []
+    task_settings: list[ModelSettings | RealtimeModelSettings] = []
+    override_settings: list[ModelSettings | RealtimeModelSettings] = []
     async with DelegationTasks().opened() as session.delegations:
         record = DelegationTask(
             id='task', agent_name='self', prompt='hello', conversation_id=session.summary.id, status='finished'

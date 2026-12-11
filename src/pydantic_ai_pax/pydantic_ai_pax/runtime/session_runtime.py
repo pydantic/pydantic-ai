@@ -2252,7 +2252,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
                 )
 
-                live_model_overrides(self.context.store, target_model, extra=override.extra_settings)
+                live_model_overrides(self.context.store, target_model)
             except ValidationError as exc:
                 self._report_invalid_model_settings(target_model, exc)
                 return TurnEnd(text=start.text, outcome='failed', error=exc)
