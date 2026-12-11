@@ -1058,7 +1058,11 @@ DECLARES_STREAMS = Contract(
 
 SENDS_ONLY_ITS_STREAMS = Contract('sends_only_its_streams', applies=lambda _, case: case.streams is not None)
 """C7: a run of the case's `calls` (one plain turn for a case without) sends the model nothing in a channel, or from
-an author, its `streams` doesn't declare, and nothing with more authority than the stream declares."""
+an author, its `streams` doesn't declare, and nothing with more authority than the stream declares.
+
+A part no channel covers, such as plain user text the capability enqueues or a system prompt a hook adds only to the
+request, fails too. So does a declared stream the run never sends, unless it carries an `unsent` reason.
+"""
 
 SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
 """C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
