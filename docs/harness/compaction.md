@@ -62,6 +62,10 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 `ClampOversizedMessages` updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when it has nothing to shorten. List request-only injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's paraphrase. To keep the original turns findable, add [`StepPersistence`](step-persistence.md) and [`ConversationSearch`](conversation-search.md) on the same store alongside the compaction capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which still hold the original turns. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run asks](../capabilities/compaction.md#requesting-compaction), and then calls the agent's compaction capabilities' [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks in capability order until one compacts; a strategy with nothing to compact leaves the request to the next. Compaction is requested, with a reason the strategy sees:
