@@ -86,15 +86,17 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.ui.ag_ui import AGUIAdapter
-from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
-from .conftest import IsDatetime, IsInstance, IsStr, conversation_view
+from .conftest import IsDatetime, IsInstance, IsStr, conversation_view, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+with try_import() as ui_adapters_available:
+    from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
 
@@ -3474,11 +3476,13 @@ async def test_resuming_on_an_in_request_compaction_response_restores_the_load(a
     assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
     assert recorded_load_ids(history) == []
 
+    resumed = len(provider.offered)
+
     result = await agent.run('again' if answers else None, message_history=history)
 
-    assert 'get_forecast' in provider.offered[2]
+    assert 'get_forecast' in provider.offered[resumed]
     assert recorded_load_ids(result.all_messages()) == ['weather']
-    assert _stated(provider.sent[2]) == 1
+    assert _stated(provider.sent[resumed]) == 1
 
 
 def _through_vercel_ai(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -3489,6 +3493,9 @@ def _through_ag_ui(messages: list[ModelMessage]) -> list[ModelMessage]:
     return AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
 
 
+@pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
+# The lowest `ag-ui-protocol` can't carry `tool_kind` either, and says so.
+@pytest.mark.filterwarnings('ignore:ag-ui-protocol 0.1.10 predates:UserWarning')
 @pytest.mark.parametrize('round_trip', [_through_vercel_ai, _through_ag_ui])
 async def test_a_history_rebuilt_without_run_id_keeps_the_reset(
     round_trip: Callable[[list[ModelMessage]], list[ModelMessage]],
