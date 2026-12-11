@@ -89,7 +89,9 @@ def session_instructions(messages: Sequence[ModelMessage], model_request_paramet
         )
         standing = [part for part in opening.parts if isinstance(part, SystemPromptPart)]
     blocks = [part.content for part in standing if part.content]
-    if instructions := get_instructions(messages, _render_append_blocks(model_request_parameters)):
+    if instructions := get_instructions(
+        messages, _render_append_blocks(model_request_parameters, mark_superseded=False)
+    ):
         blocks.append(instructions)
     return '\n\n'.join(blocks)
 
