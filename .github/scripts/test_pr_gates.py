@@ -1761,6 +1761,8 @@ def test_a_transient_status_failure_is_retried_until_the_post_succeeds(monkeypat
     [
         ('`gh api x` failed: unexpected end of JSON input', 3),
         ('`gh api x` failed: HTTP 503: Service Unavailable', 3),
+        ('`gh api x` failed: Post "https://api.github.com/x": unexpected EOF', 3),
+        ('`gh api x` failed: Post "https://api.github.com/x": net/http: Client.Timeout exceeded', 3),
         ('`gh api x` failed: HTTP 403: rate limit exceeded', 1),
         ('`gh api x` failed: HTTP 422: Validation Failed', 1),
     ],
@@ -1795,7 +1797,7 @@ def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fai
     assert pending.settings['script'].index("core.setOutput('active'") < pending.settings['script'].index(
         'createCommitStatus'
     )
-    assert cleanup.condition == "failure() && steps.pending.outputs.active == 'true'"
+    assert cleanup.condition == "(failure() || cancelled()) && steps.pending.outputs.active == 'true'"
     assert cleanup.uses == pending.uses
     assert (
         cleanup.settings['github-token']

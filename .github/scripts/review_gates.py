@@ -955,14 +955,15 @@ def merge_protected_files(remote: str, number: int, head_sha: str, before: str, 
 
 # Seconds to wait before each retry of a status POST: three attempts in all.
 STATUS_RETRY_DELAYS = (2.0, 5.0)
-# What `gh api` reports for an empty reply, a server error or a dropped connection.
+# What `gh api` reports, lowercased, for an empty reply, a server error, a dropped connection or a timeout.
 TRANSIENT_STATUS_ERRORS = (
-    'unexpected end of JSON input',
-    'HTTP 500',
-    'HTTP 502',
-    'HTTP 503',
-    'HTTP 504',
+    'unexpected end of json input',
+    'http 500',
+    'http 502',
+    'http 503',
+    'http 504',
     'connection reset',
+    'eof',
     'timeout',
     'timed out',
 )
@@ -1218,7 +1219,7 @@ class ReviewGhCli(GhCli):
                     token=self._status_token,
                 )
             except GateError as error:
-                if delay is None or not any(marker in str(error) for marker in TRANSIENT_STATUS_ERRORS):
+                if delay is None or not any(marker in str(error).lower() for marker in TRANSIENT_STATUS_ERRORS):
                     raise
                 _sleep(delay)
             else:

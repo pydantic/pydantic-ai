@@ -308,8 +308,10 @@ jobs:
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome == 'success' && 'success' || steps.download-again.outcome }}
         run: python3 .github/scripts/review_gates.py
       # A run that dies after marking the gates pending would leave them pending for good, blocking every merge.
+      # A timeout counts as a cancellation, so this runs on `cancelled()` too; a newer run's statuses are left alone,
+      # since they carry its own URL.
       - name: Mark the review gates this run left pending as error
-        if: failure() && steps.pending.outputs.active == 'true'
+        if: (failure() || cancelled()) && steps.pending.outputs.active == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           HEAD_SHA: ${{ steps.pending.outputs.head }}
