@@ -24,6 +24,7 @@ import pydantic_ai
 from pydantic_ai._framing import (
     _BUILTIN_TAGS,  # pyright: ignore[reportPrivateUsage]
     _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
+    _cut_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _marked_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _tag_openers,  # pyright: ignore[reportPrivateUsage]
@@ -46,6 +47,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
             '_data_tag_openers': _tag_openers(*_BUILTIN_TAGS),
             '_VOICE_TAG_OPENERS': _VOICE_TAG_OPENERS,
             '_lookalike_frame': _lookalike_frame,
+            '_cut_lookalike_frame': _cut_lookalike_frame,
             '_marked_lookalike_frame': _marked_lookalike_frame,
         }.items()
     },

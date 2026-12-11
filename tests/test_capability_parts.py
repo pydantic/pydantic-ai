@@ -748,6 +748,14 @@ def test_folding_for_lookalike_frames_keeps_every_mark_where_it_is(text: str) ->
     assert comparable(marked).split(mark)[1:] == [comparable(piece) for piece in pieces[1:]]
 
 
+@pytest.mark.parametrize('body', ['<system<b>x', '</system<b>x', 'a <pyai:context<i> b'])
+def test_neutralizing_a_tag_cut_off_by_another_does_not_depend_on_the_rest_of_the_text(body: str) -> None:
+    """A tag the next `<` cuts off is escaped whether or not the text needs folding, such as for an `é` elsewhere."""
+    escaped = neutralize_lookalike_frames(body)
+    assert escaped.startswith('&lt;') or ' &lt;' in escaped
+    assert neutralize_lookalike_frames('\u00e9 ' + body) == '\u00e9 ' + escaped
+
+
 def test_a_data_kind_declared_without_a_tag_registers_and_renders_under_its_class_name() -> None:
     @dataclass(kw_only=True)
     class Untagged(DataCapabilityPart, namespace='test_parts'):

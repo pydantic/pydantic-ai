@@ -821,19 +821,24 @@ _system_voice_tags: tuple[str, ...] = (SYSTEM_TAG, CONTEXT_TAG, CONTEXT_DIFF_TAG
 """The tags whose content speaks in system voice: core's own, and any added with `add_system_voice_tag`."""
 
 
-def _lookalike_pattern(voice_tags: tuple[str, ...], *, after_mark: bool = False) -> re.Pattern[str]:
+def _lookalike_pattern(
+    voice_tags: tuple[str, ...], *, after_mark: bool = False, cut_by_tag_start: bool = False
+) -> re.Pattern[str]:
     # An opener or closer of a system-voice tag or data frame, in any case or spacing, also cut off at the end of the
     # text. A closer counts too: inside a frame the framework wrote, a copied `</pyai:tool_result>` or `</system>` can
     # end that frame early in the model's reading, leaving the text after it outside.
     # With `after_mark`, the tag must follow a `_MARK`, and one also cuts it off: see `neutralize_lookalike_frames`.
+    # With `cut_by_tag_start`, a `<` also cuts it off, as a `_MARK` does on marked text.
     tags = (*voice_tags, *_NOTED_DATA_TAGS)
     names = '|'.join(re.escape(tag).replace(':', r'\s*:\s*') for tag in sorted(tags, key=len, reverse=True))
     mark = r'\x00' if after_mark else ''
-    return re.compile(rf'{mark}<\s*(?:(?P<tag>{names})|/\s*(?P<closer>{names}))(?=[\s/>{mark}]|$)', re.IGNORECASE)
+    cut = '<' if cut_by_tag_start else ''
+    return re.compile(rf'{mark}<\s*(?:(?P<tag>{names})|/\s*(?P<closer>{names}))(?=[\s/>{mark}{cut}]|$)', re.IGNORECASE)
 
 
 _lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags)
 _marked_lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags, after_mark=True)
+_cut_lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags, cut_by_tag_start=True)
 
 
 def add_system_voice_tag(name: str) -> None:
@@ -845,7 +850,7 @@ def add_system_voice_tag(name: str) -> None:
     Raises:
         UserError: If `name` isn't lowercase snake_case, or ends in the reserved `_diff`.
     """
-    global _system_voice_tags, _lookalike_frame, _marked_lookalike_frame
+    global _system_voice_tags, _lookalike_frame, _marked_lookalike_frame, _cut_lookalike_frame
 
     if error := model_visible_name_error(name, what='System-voice tag names'):
         raise UserError(error)
@@ -857,6 +862,7 @@ def add_system_voice_tag(name: str) -> None:
         tags = (*_system_voice_tags, name, f'{name}{_DIFF_SUFFIX}')
         _lookalike_frame = _lookalike_pattern(tags)
         _marked_lookalike_frame = _lookalike_pattern(tags, after_mark=True)
+        _cut_lookalike_frame = _lookalike_pattern(tags, cut_by_tag_start=True)
         _system_voice_tags = tags
 
 
@@ -970,7 +976,7 @@ def neutralize_lookalike_frames(text: str) -> str:
     C-level one, and the Python-level steps are one per tag found, however many `<`s the text holds.
     """
     if text.isascii() and '&' not in text:
-        return neutralize_tags(_lookalike_frame.sub(_escape_opener, text))
+        return neutralize_tags(_cut_lookalike_frame.sub(_escape_opener, text))
     # A mark already in the text would be read as one of ours: `\x01` reads the same to the pattern.
     folded = _comparable(_BEFORE_TAG_START.sub(_MARK, text.replace(_MARK, '\x01')))
     pieces: list[str] = []
