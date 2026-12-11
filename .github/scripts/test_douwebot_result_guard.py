@@ -12,7 +12,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import douwebot_result_guard
 from douwebot_result_guard import SECRET_NAMES, main, matching_secrets
 
 # Made-up values; the tests never print one.
@@ -81,9 +80,10 @@ def test_unset_secrets_match_nothing() -> None:
 
 def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, result: str) -> Path:
     path = tmp_path / 'out' / 'result.json'
-    monkeypatch.setattr(
-        douwebot_result_guard.os, 'environ', {**SECRETS, 'REVIEW_RESULT': result, 'RESULT_PATH': str(path)}
-    )
+    for name, secret in SECRETS.items():
+        monkeypatch.setenv(name, secret)
+    monkeypatch.setenv('REVIEW_RESULT', result)
+    monkeypatch.setenv('RESULT_PATH', str(path))
     return path
 
 
