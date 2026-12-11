@@ -167,7 +167,7 @@ So if one function today produces a prompt that is mostly fixed with a dynamic p
 in two: the fixed part as text, the varying part as its own function. The fixed half becomes editable
 and the varying half stays where it belongs.
 
-```python {test="skip"}
+```python {test="skip - needs a Logfire project and a model API key"}
 agent = Agent(
     '{{ anthropic:xlarge }}',
     name='checkout_assistant',
@@ -187,7 +187,7 @@ with no `id` of its own, an unnamed callable in `Agent(instructions=...)`, or an
 
 To make one block of a larger prompt separately editable, give that part a name:
 
-```python {test="skip"}
+```python {test="skip - needs a Logfire project and a model API key"}
 from pydantic_ai import Agent
 from pydantic_ai.messages import InstructionPart
 
@@ -240,7 +240,7 @@ parameter a patched tool does not have, a rename another tool already answers to
 contract has no field for, a whole section it has none for, a `timeout` no request could be given.
 `on_unmatched` decides what that costs:
 
-```python {test="skip"}
+```python {test="skip - a fragment of the setup above"}
 AgentControl(label='production', on_unmatched='error')
 ```
 
@@ -326,7 +326,7 @@ none. Pydantic AI would otherwise infer one from the Python variable the agent w
 an agent's config is not something a local rename should be able to move. The refusal happens where
 the capability is wired up, not mid-run:
 
-```python {test="skip"}
+```python {test="skip - shows an error that needs a Logfire project to reproduce"}
 Agent('{{ anthropic:xlarge }}', capabilities=[AgentControl()])
 # UserError: `AgentControl` without an explicit `name` reads the agent's `name`, and this agent has none.
 ```

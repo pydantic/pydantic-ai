@@ -399,8 +399,9 @@ mattered -- and still collides."""
 
 def _check_agent_control(merged: AgentControl[None]) -> None:
     # The later variable wins, so the merge is one managed config rather than two resolutions.
+    assert merged._variable is not None  # pyright: ignore[reportPrivateUsage]
     assert merged._variable.name == 'agent__beta'  # pyright: ignore[reportPrivateUsage]
-    assert merged.render_template is True  # pyright: ignore[reportPrivateUsage]
+    assert merged.render_template is True
 
 
 def _check_skills(merged: Skills[None]) -> None:
