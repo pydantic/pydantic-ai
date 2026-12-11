@@ -162,7 +162,12 @@ async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
         )
     assert output == 'from the worker'
 
-    spans = capfire.exporter.exported_spans
+    # Logfire also exports a `pending_span` placeholder for each span while it's open; only the spans themselves count.
+    spans = [
+        span
+        for span in capfire.exporter.exported_spans
+        if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    ]
     calls = {span.context.span_id for span in spans if span.name == 'execute_tool delegate_task' and span.context}
     ended_spans = [span for span in spans if span.name == 'sub_agents delegation ended']
     seen = '\n'.join(
@@ -170,6 +175,7 @@ async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
         f'parent={span.parent.span_id if span.parent else None} attributes={dict(span.attributes or {})}'
         for span in spans
     )
+    assert len(calls) == 1, seen
     assert len(ended_spans) == 1, seen
     [ended] = ended_spans
     # Under the call's `execute_tool` span.

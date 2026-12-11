@@ -945,14 +945,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
             # which the unit doesn't return.
-            _record_ended(
-                self._telemetry(ctx),
-                agent_name=agent_name,
-                record=None,
-                outcome=ended.outcome,
-                model=None,
-                after_unit=True,
-            )
+            _record_ended(self._telemetry(ctx), agent_name=agent_name, record=None, outcome=ended.outcome, model=None)
         else:
             ended = await self._run_foreground(ctx, agent_name, sub_agent, task=task, key=key, workspace=workspace)
         return ended.result()
@@ -1289,14 +1282,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if ended is not None:
                 # The unit has no task record, so the task's outcome is recorded here, without the model, which the
                 # unit doesn't return.
-                _record_ended(
-                    telemetry,
-                    agent_name=agent_name,
-                    record=record,
-                    outcome=ended.outcome,
-                    model=None,
-                    after_unit=True,
-                )
+                _record_ended(telemetry, agent_name=agent_name, record=record, outcome=ended.outcome, model=None)
             else:
                 ended = await self._run_delegation(
                     ctx,
@@ -2020,12 +2006,8 @@ def _record_ended(
     record: DelegationTask | None,
     outcome: DelegationOutcome | Literal['max_calls'],
     model: str | None,
-    after_unit: bool = False,
 ) -> None:
     """Record how a delegation ended, and on which model.
-
-    `after_unit` is for the delegating side of a delegation that ran in a durable unit of its own, which records its own
-    end, with the model, where it ran: this side only adds the outcome to the call's span if that span is open here.
 
     A task in the background settles after its tool call returned the receipt and its `execute_tool` span ended, so
     its end is the decision `sub_agents task settled`, under the run's span and linked to that call's span. Any other
@@ -2050,7 +2032,7 @@ def _record_ended(
     # Private until core makes this public: https://github.com/pydantic/pydantic-ai/issues/17357
     if instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
         instrumentation.annotate_tool_call(attributes, content=name_content)
-    elif not after_unit and (tool_call := instrumentation.tool_call_span) is not None:
+    elif (tool_call := instrumentation.tool_call_span) is not None:
         # In a durable unit that runs the whole tool call, such as a Temporal activity, the call's span is open in the
         # workflow, out of reach, so the outcome goes on a span of its own under it.
         with instrumentation.open_span(
