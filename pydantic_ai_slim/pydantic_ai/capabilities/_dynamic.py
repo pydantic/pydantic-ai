@@ -391,7 +391,14 @@ def _check_per_step_capability(capability: AbstractCapability[Any]) -> None:
     """
     for branch in _combination_roots(capability):
         name = f'{type(branch).__name__}(id={branch.id!r})'
-        if not is_deferred(branch):
+        if branch.defer_loading == 'require_approval':
+            # Whether a run can gate loads on the user's approval depends on who holds its history, which is checked
+            # when the run starts: a capability a factory returns at a later step would skip that check.
+            raise UserError(
+                f"A `DynamicCapability` with `per_run_step=True` can't return {name} with "
+                "`defer_loading='require_approval'`: list it on the agent instead."
+            )
+        if branch.defer_loading is not True:
             raise UserError(
                 f'A `DynamicCapability` with `per_run_step=True` can only return on-demand capabilities, '
                 f'but it returned {name} without `defer_loading=True`.'

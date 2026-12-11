@@ -84,25 +84,21 @@ async def test_model_load_pauses_for_approval() -> None:
     assert parse_loaded_capabilities(result.all_messages()) == set()
 
 
-async def test_per_step_capability_that_requires_approval_pauses_then_loads() -> None:
-    """A per-step factory can return a `'require_approval'` capability, and its load waits for approval."""
+async def test_per_step_capability_cannot_require_approval() -> None:
+    """A per-step factory can't return a `'require_approval'` capability.
+
+    Whether a run can gate loads on approval depends on who holds its history, which is checked when the run starts,
+    so a capability that appears at a later step would skip that check.
+    """
     agent = Agent(
         FunctionModel(_model_requests_load),
         capabilities=[DynamicCapability[object](lambda ctx: _browser(), per_run_step=True)],
         output_type=[str, DeferredToolRequests],
     )
-    paused = await agent.run('Browse.')
-    assert isinstance(paused.output, DeferredToolRequests)
-    assert [call.tool_name for call in paused.output.approvals] == [LOAD_CAPABILITY_TOOL_NAME]
-    assert parse_loaded_capabilities(paused.all_messages()) == set()
-
-    result = await agent.run(
-        message_history=paused.all_messages(),
-        deferred_tool_results=paused.output.build_results(approvals={'load-browser': True}),
-    )
-    assert isinstance(result.output, str)
-    assert 'opened https://example.com' in result.output
-    assert parse_loaded_capabilities(result.all_messages()) == {'browser'}
+    with pytest.raises(
+        UserError, match="can't return Capability\\(id='browser'\\) with `defer_loading='require_approval'`"
+    ):
+        await agent.run('Browse.')
 
 
 async def test_approved_load_loads_the_capability() -> None:
