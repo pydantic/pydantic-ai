@@ -1251,6 +1251,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
+        'user_id',  # serialized only when the run has one; defaults to `None` otherwise
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
     }
@@ -2751,6 +2752,42 @@ async def test_temporal_model_cancel_suspended_response_outside_workflow():
     response = ModelResponse(parts=[TextPart('paused')], state='suspended')
     await temporal_model.cancel_suspended_response(response)
     assert cancelled == [response]
+
+
+async def test_temporal_cancel_activity_cancels_as_the_runs_user():
+    """The cancel activity binds the serialized run's `user_id`, as the request activities do, so a cancel sent
+    through the Gateway carries the end user; a payload without a run context has no user."""
+    seen: list[str | None] = []
+    recorder: Agent[object, str] = Agent(TestModel(), name='recorder')
+
+    @recorder.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    class RecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            # A run started while cancelling inherits the user the activity bound.
+            await recorder.run('while cancelling')
+
+    temporal_model = TemporalModel(
+        RecordingModel(),
+        activity_name_prefix='test__cancel_user_id',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='cancel-user', user_id='u-1')
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['u-1', None]
 
 
 @dataclass

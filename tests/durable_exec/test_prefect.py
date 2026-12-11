@@ -3881,6 +3881,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
+        'user_id',  # so keys of runs without one don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -3926,6 +3927,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        user_id='u-1',
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3971,6 +3973,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                'user_id': 'u-1',
             }
         }
     )

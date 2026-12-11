@@ -10230,3 +10230,55 @@ async def test_dbos_failed_attempt_timing_survives_a_replay(
     handle = await DBOS.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
     assert await handle.get_result() == recorded
     assert len(calls) == (1 if capability == 'fallback' else 2)
+
+
+recovered_user_ids: list[str | None] = []
+recovered_user_agent = Agent(TestModel(call_tools=['record_user']), name='recovered_user')
+
+
+@recovered_user_agent.tool
+def record_user(ctx: RunContext[object]) -> str:
+    recovered_user_ids.append(ctx.user_id)
+    if len(recovered_user_ids) == 1:
+        raise _ProcessCrash
+    return 'ok'
+
+
+recovered_user_dbos_agent = DBOSAgent(recovered_user_agent)  # pyright: ignore[reportDeprecated]
+
+
+async def _record_compaction_user(ctx: RunContext[None]) -> None:
+    recovered_user_ids.append(ctx.user_id)
+
+
+recovered_compaction_user_dbos_agent = DBOSAgent(  # pyright: ignore[reportDeprecated]
+    _compact_history_recovery_agent('recovered_compaction_user', Hooks[None](before_run=_record_compaction_user))
+)
+
+
+@pytest.mark.parametrize('entry_point', ['run', 'compact_history'])
+async def test_dbos_agent_recovered_workflow_keeps_the_user_it_inherited(dbos: DBOS, entry_point: str) -> None:
+    """`DBOSAgent` records the inherited `user_id` as a workflow argument, which a recovered workflow runs with.
+
+    A recovered workflow starts outside the run that called it, so only what was recorded can carry the user.
+    """
+    recovered_user_ids.clear()
+    compact_history_recovery_calls.clear()
+
+    wfid = f'inherited-user-{entry_point}'
+    caller = Agent(TestModel(call_tools=['start_workflow']), name='recovered_user_caller')
+
+    @caller.tool_plain
+    async def start_workflow() -> str:
+        # No `user_id` of its own: the agent run from the caller's run inherits `alice`.
+        with SetWorkflowID(wfid), pytest.raises(_ProcessCrash):
+            if entry_point == 'run':
+                await recovered_user_dbos_agent.run('hi')
+            else:
+                await recovered_compaction_user_dbos_agent.compact_history(COMPACT_HISTORY_RECOVERY_HISTORY)
+        return 'crashed'
+
+    await caller.run('go', user_id='alice')
+    assert recovered_user_ids == ['alice']
+    await (await DBOS.resume_workflow_async(wfid)).get_result()
+    assert recovered_user_ids == ['alice', 'alice']

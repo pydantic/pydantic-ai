@@ -5538,6 +5538,47 @@ async def test_run_stream_with_explicit_deferred_tool_results():
 
 
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
+async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                metadata={'user_id': 'u-metadata'},
+                parts=[TextUIPart(text='Hello')],
+            ),
+        ],
+    )
+    body = {**request.model_dump(mode='json', by_alias=True), 'user_id': 'u-body', 'userId': 'u-body'}
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    for server_user_id in (None, 'u-server'):
+        starlette_request = Request(
+            scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+            receive=receive,
+        )
+        response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, user_id=server_user_id)
+        assert isinstance(response, StreamingResponse)
+        await response.stream_response(send)
+
+    assert seen == [None, 'u-server']
+
+
+@pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_adapter_dispatch_request():
     agent = Agent(model=TestModel())
     request = SubmitMessage(

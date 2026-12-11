@@ -32,7 +32,7 @@ import anyio
 from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
@@ -1632,9 +1632,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @contextmanager
     def _durable_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
-        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context."""
+        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context.
+
+        A unit runs outside the run's own context, so the run's `user_id` is bound from the serialized run context: a
+        run the unit starts (a tool, an event handler, a model request through a Gateway-backed model) inherits it.
+        """
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded):
+        with set_current_run_context(guarded), _run_user.bind_user_id(ctx.user_id):
             yield guarded
 
     @asynccontextmanager

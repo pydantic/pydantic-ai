@@ -106,6 +106,7 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # just doesn't inherit one, rather than the tool failing on the read.
 # `_tool_name_path` is serialized only when a name-changing wrapper set it, and empty is what a
 # listing outside one carries: a payload without it lists like a run without wrappers did.
+# `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
@@ -114,6 +115,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
+    ('user_id', None),
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
@@ -136,7 +138,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
     context at dispatch with [`serialize_run_context`][pydantic_ai.durable_exec.DurableRunContext.serialize_run_context]
     and rebuild it worker-side with [`restore`][pydantic_ai.durable_exec.DurableRunContext.restore].
 
-    By default, only the `deps`, `run_id`, `conversation_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`,
+    By default, only the `deps`, `run_id`, `conversation_id`, `user_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`,
     `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
     `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
     `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
@@ -362,6 +364,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
             serialized['workspace_ref'] = workspace_ref
+        # Only when set, so a payload for a run without a `user_id` is unchanged.
+        if ctx.user_id is not None:
+            serialized['user_id'] = ctx.user_id
         # Set while a dynamic toolset under a name-changing wrapper is listed, so a `prepare` that
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:

@@ -4438,6 +4438,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             'trace_include_content',
             'usage',
             'usage_limits',
+            'user_id',
             'workspace',
         ]
     )

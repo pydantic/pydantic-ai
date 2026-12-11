@@ -14,6 +14,7 @@ from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalActivityConfig
 
+from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context
@@ -538,6 +539,8 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # Restored with `set` rather than `reset`: a tool call that runs workflow-side (a child workflow) is
         # closed in a different `Context` when Temporal evicts the workflow, where `reset` raises `ValueError`.
         previous = swap_current_run_context(ctx)
+        # So an agent a tool runs here inherits the run's `user_id`, swapped back the same way.
+        previous_user_id = _run_user.swap_user_id(ctx.user_id)
         try:
             with ExitStack() as stack:
                 if ctx.deadline is not None:
@@ -546,6 +549,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                     stack.enter_context(provide_run_deadline(ctx.deadline))
                 yield ctx
         finally:
+            _run_user.swap_user_id(previous_user_id)
             swap_current_run_context(previous)
 
     def _resolve_temporal_tool_config(

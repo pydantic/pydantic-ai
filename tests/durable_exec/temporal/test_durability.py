@@ -537,6 +537,198 @@ async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: C
     assert 'in the same process as the run itself' in activity_error.cause.message
 
 
+async def _user_id_tool(ctx: RunContext[object]) -> str:
+    return f'user: {ctx.user_id}'
+
+
+def _call_user_id_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+        [tool_return] = [part for part in last.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(tool_return.content))])
+    return ModelResponse(parts=[ToolCallPart('_user_id_tool', {})])
+
+
+user_id_toolset = FunctionToolset[object](id='user_id_tools')
+user_id_toolset.add_function(_user_id_tool)
+user_id_durable_agent = Agent(
+    FunctionModel(_call_user_id_tool),
+    name='durability_user_id',
+    toolsets=[user_id_toolset],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdWorkflow:
+    @workflow.run
+    async def run(self, user_id: str | None) -> str:
+        return (await user_id_durable_agent.run('Who am I?', user_id=user_id)).output
+
+
+async def test_durability_carries_user_id_into_activities(client: Client):
+    """`ctx.user_id` reaches a tool running in an activity, which has none of the workflow's run state."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdWorkflow],
+        plugins=[AgentPlugin(user_id_durable_agent)],
+    ):
+        for user_id, expected in [('u-42', 'user: u-42'), (None, 'user: None')]:
+            output = await client.execute_workflow(
+                UserIdWorkflow.run,
+                args=[user_id],
+                id=f'{UserIdWorkflow.__name__}-{user_id}',
+                task_queue=TASK_QUEUE,
+            )
+            assert output == expected
+
+
+user_id_inner_agent = Agent(
+    FunctionModel(_call_user_id_tool), name='durability_user_id_inner', toolsets=[user_id_toolset]
+)
+
+
+async def _delegate_tool(ctx: RunContext[object]) -> str:
+    return (await user_id_inner_agent.run('Who am I?')).output
+
+
+def _call_delegate_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+        [tool_return] = [part for part in last.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(tool_return.content))])
+    return ModelResponse(parts=[ToolCallPart('_delegate_tool', {})])
+
+
+delegate_toolset = FunctionToolset[object](id='user_id_delegate_tools')
+delegate_toolset.add_function(_delegate_tool)
+user_id_delegating_agent = Agent(
+    FunctionModel(_call_delegate_tool),
+    name='durability_user_id_delegating',
+    toolsets=[delegate_toolset],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdDelegatingWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_delegating_agent.run('Delegate', user_id=user_id)).output
+
+
+async def test_durability_activity_tool_runs_inherit_user_id(client: Client):
+    """An agent a tool runs inside an activity inherits the run's `user_id` from the serialized context."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdDelegatingWorkflow],
+        plugins=[AgentPlugin(user_id_delegating_agent)],
+    ):
+        output = await client.execute_workflow(
+            UserIdDelegatingWorkflow.run,
+            args=['u-42'],
+            id=UserIdDelegatingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'user: u-42'
+
+
+model_request_user_ids: list[str | None] = []
+
+
+_user_id_recorder: Agent[object, str] = Agent(TestModel(), name='durability_user_id_recorder')
+
+
+@_user_id_recorder.instructions
+def _record_recorder_user_id(ctx: RunContext[object]) -> str:
+    model_request_user_ids.append(ctx.user_id)
+    return ''
+
+
+async def _record_model_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # A run started inside the model request activity inherits the user the activity bound.
+    await _user_id_recorder.run('inside the model request')
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+user_id_model_agent = Agent(
+    FunctionModel(_record_model_request_user_id),
+    name='durability_user_id_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdModelWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_model_agent.run('Hi', user_id=user_id)).output
+
+
+async def test_durability_model_request_activity_sees_user_id(client: Client):
+    """A model request in an activity, outside the run's own context, gets the run's `user_id` from the serialized context."""
+    model_request_user_ids.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdModelWorkflow],
+        plugins=[AgentPlugin(user_id_model_agent)],
+    ):
+        await client.execute_workflow(
+            UserIdModelWorkflow.run, args=['u-42'], id=UserIdModelWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert model_request_user_ids == ['u-42']
+
+
+async def _record_streamed_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # A run started inside the streamed model request activity inherits the user the activity bound.
+    await _user_id_recorder.run('inside the streamed model request')
+    yield 'ok'
+
+
+async def _record_stream_handler_user_id(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _event in stream:
+        pass
+    await _user_id_recorder.run('inside the event stream handler')
+
+
+user_id_streamed_model_agent = Agent(
+    FunctionModel(stream_function=_record_streamed_request_user_id),
+    name='durability_user_id_streamed_model',
+    capabilities=[
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_record_stream_handler_user_id)
+    ],
+)
+
+
+@workflow.defn
+class UserIdStreamedModelWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_streamed_model_agent.run('Hi', user_id=user_id)).output
+
+
+async def test_durability_streamed_model_request_activity_sees_user_id(client: Client):
+    """The streamed model request activity, which also runs the event stream handler, gets the run's `user_id` too."""
+    model_request_user_ids.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdStreamedModelWorkflow],
+        plugins=[AgentPlugin(user_id_streamed_model_agent)],
+    ):
+        await client.execute_workflow(
+            UserIdStreamedModelWorkflow.run,
+            args=['u-42'],
+            id=UserIdStreamedModelWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    # Once from the streaming model, once from the event stream handler.
+    assert model_request_user_ids == ['u-42', 'u-42']
+
+
 async def test_durability_run_sync_in_workflow_fails_the_workflow(client: Client):
     """`agent.run_sync()` inside a workflow fails the workflow with a clear error instead of hanging.
 
