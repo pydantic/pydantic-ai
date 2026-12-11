@@ -77,6 +77,12 @@ class Provider(ABC, Generic[InterfaceClient]):
     _own_client_loop: asyncio.AbstractEventLoop | None = None
     _entered_count: int = 0
     _model_id_namespace: str | None = None
+    _pricing_provider: str | None = None
+    """The `genai-prices` provider this provider's responses are priced as, when it isn't `name`.
+
+    Set for a Pydantic AI Gateway route that speaks another provider's API, like the OpenAI-compatible
+    `doubleword` route: its responses keep `name` as their `provider_name`, which history replay keys on.
+    """
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -84,6 +90,31 @@ class Provider(ABC, Generic[InterfaceClient]):
         # it's first used; deferring creation until first access ensures it binds to the correct
         # running loop and avoids issues with Temporal's workflow sandbox.
         return anyio.Lock()
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        """The name this provider class has in an [agent spec](../agent-spec.md#models-with-a-configured-provider).
+
+        Defaults to the class name without its `Provider` suffix, like `'OpenAICompatible'` for
+        [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider].
+        Return `None` to opt out of spec-based construction.
+        """
+        return cls.__name__.removesuffix('Provider')
+
+    @classmethod
+    def from_spec(cls, *args: Any, **kwargs: Any) -> Self:
+        """Create the provider from the arguments in an agent spec. Defaults to `cls(*args, **kwargs)`.
+
+        The spec's JSON schema is derived from the parameters of this method if it's overridden, and from
+        `__init__` otherwise, including in a subclass that redefines `__init__` but not this method. A spec can
+        only set named parameters with type annotations, and its arguments are validated against those types.
+        Parameters whose types have no JSON schema, like client objects, are left out. A parameter that accepts a
+        [`SecretStr`][pydantic.SecretStr] can only be set from an environment variable, as `{env: VAR_NAME}`, and
+        receives the value as a `SecretStr`.
+
+        Override this when `__init__` takes parameters a spec shouldn't set.
+        """
+        return cls(*args, **kwargs)
 
     @property
     @abstractmethod
@@ -283,7 +314,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .deepseek import DeepSeekProvider
 
             return DeepSeekProvider
-        case 'openrouter':
+        case 'openrouter' | 'openrouter-decisions':
             from .openrouter import OpenRouterProvider
 
             return OpenRouterProvider
@@ -379,6 +410,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .ollama import OllamaProvider
 
             return OllamaProvider
+        # TODO(v3): remove `GitHubProvider`
         case 'github':
             from .github import GitHubProvider  # pyright: ignore[reportDeprecated]
 

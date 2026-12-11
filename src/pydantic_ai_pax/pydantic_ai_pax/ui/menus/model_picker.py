@@ -13,17 +13,19 @@ from termflow.tui.menu import Menu, MenuResult
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
 class ModelPickerAction(Enum):
     """Actions distinct from saved model names."""
 
     ADD = 'add'
+    DECISION = 'decision'
     NEW_CHAIN = 'new chain'
 
 
@@ -50,10 +52,12 @@ class RenameChain:
     """The chain's `NAME`, without `chain:`."""
 
 
-MODEL_SUBCOMMANDS = ('add', 'settings', 'chains')
+MODEL_SUBCOMMANDS = ('add', 'decision', 'settings', 'chains')
 """`/model` subcommands; model names normally start with `PROVIDER:`, so none is called like one."""
 
-_USAGE = 'Usage: /model [NAME] | /model add [NAME] | /model settings [NAME] | /model chains'
+_USAGE = (
+    'Usage: /model [NAME] | /model add [NAME] | /model decision [NAME|off] | /model settings [NAME] | /model chains'
+)
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
@@ -63,17 +67,21 @@ _HINT = 'type to filter - Enter select - Ctrl+E edit chain - Ctrl+R rename chain
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
     """Read the saved list on each completion so changes appear immediately."""
     if len(args) <= 1:
-        return [*MODEL_SUBCOMMANDS, *context.store.models()]
+        return [*MODEL_SUBCOMMANDS, *context.models()]
     if len(args) == 2 and args[0] == 'add':
         return list(set_completions(['model', args[1]], plugin_models=context.plugin_models()))
     if len(args) == 2 and args[0] == 'settings':
-        return context.store.models()
+        return context.models()
     return []
 
 
+def _configured(name: str) -> str:
+    return f'chain:{name} is set in the models.chains setting; change it there.'
+
+
 def _protected_models(context: CommandContext) -> dict[str, str]:
-    """Explain why the current model and saved default cannot be deleted."""
-    protected: dict[str, str] = {}
+    """Explain why the current model, the saved default, and chains the settings set cannot be deleted."""
+    protected = {f'chain:{name}': _configured(name) for name in context.settings.chains}
     saved_default = context.store.overrides().get('model')
     if isinstance(saved_default, str):
         protected[saved_default] = 'This is your saved default model. Choose another with /set model first.'
@@ -87,14 +95,18 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
 
     The cursor starts on `focus` when it is a row's value, else on the current model.
     """
-    names = context.store.models()
-    chains = context.store.chains()
+    names = context.models()
+    chains = context.chains()
     current = context.settings.model
     protected = _protected_models(context)
-    row = partial(_picker_row, current=current, protected=protected)
+
+    def row(name: str) -> MenuItem:
+        return MenuItem(f'{name}{_status(context, name, protected)}', value=name)
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
+    decision = terminal_text(context.settings.decision_model or 'none', keep='')
+    items.append(MenuItem(f'Decision model ({decision})...', value=ModelPickerAction.DECISION))
     items.append(MenuItem('Fallback chains', disabled=True))
     items += [row(name) for name in names if chain_name(name) is not None]
     items.append(MenuItem('New fallback chain...', value=ModelPickerAction.NEW_CHAIN))
@@ -121,9 +133,12 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     )
 
 
-def _picker_row(name: str, *, current: str | None, protected: dict[str, str]) -> MenuItem:
-    status = ' (current)' if name == current else ' (saved default)' if name in protected else ''
-    return MenuItem(f'{name}{status}', value=name)
+def _status(context: CommandContext, name: str, protected: dict[str, str]) -> str:
+    if name == context.settings.model:
+        return ' (current)'
+    if chain_name(name) in context.settings.chains:
+        return ' (settings)'
+    return ' (saved default)' if name in protected else ''
 
 
 def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
@@ -151,11 +166,15 @@ def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: 
         return f'{item.value}\n\nEnter selects this model\nfor the next prompt.\n\n{fill(deletion, width=35)}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain:\nmodels tried in order, each\ntaking over when the one\nbefore it fails.'
+    if item.value is ModelPickerAction.DECISION:
+        return 'Pick the decision model\nthat smart_search, relevance\ncompaction, and system_one\nuse, or turn it off.'
     return 'Browse providers to add\nand select a model.'
 
 
 def _chain_action(context: CommandContext, value: object, runners: Runners) -> ChainChange | None:
     """Run the chain editor a picker row asked for; raises `ValueError` with why it changed nothing."""
+    if isinstance(value, EditChain | RenameChain) and value.name in context.settings.chains:
+        raise ValueError(_configured(value.name))
     if isinstance(value, RenameChain):
         if f'chain:{value.name}' in _protected_models(context):
             raise ValueError(f'Select another model before renaming chain:{value.name}.')
@@ -219,7 +238,7 @@ def _remove(context: CommandContext, name: str) -> tuple[bool, str]:
 async def model_command(
     context: CommandContext, args: list[str], *, console: Console, runners: Runners = TERMINAL
 ) -> str:
-    """Select a model by name or through the picker, or run the `add`, `settings`, and `chains` subcommands.
+    """Select a model by name or through the picker, or run the `add`, `decision`, `settings`, and `chains` subcommands.
 
     A name not yet in the saved list is added; an unknown model fails on the next request. `console` is
     the shell's, which a provider sign-in from `/model add` prints through.
@@ -228,6 +247,10 @@ async def model_command(
         from pydantic_ai_pax.ui.menus.model_menu import model_settings_command
 
         return await model_settings_command(context, args[1:], runners=runners)
+    if args[:1] == ['decision']:
+        from pydantic_ai_pax.ui.menus.decision_menu import decision_command
+
+        return await decision_command(context, args[1:], runners=runners)
     if args == ['add']:
         from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
 
@@ -250,6 +273,11 @@ async def model_command(
 
         messages.append(await open_add_model_menu(context, console=console, runners=runners))
         return '\n'.join(messages)
+    if result.item.value is ModelPickerAction.DECISION:
+        from pydantic_ai_pax.ui.menus.decision_menu import open_decision_menu
+
+        messages.append(await open_decision_menu(context, runners=runners))
+        return '\n'.join(messages)
     if not isinstance(result.item.value, str):
         return '\n'.join(messages) or 'No changes.'
     messages.append(context.set_setting(['model', result.item.value]))
@@ -260,7 +288,7 @@ def _chains_focus(context: CommandContext, rest: list[str]) -> object:
     """`/model chains` opens the picker on its fallback chains: the first one, or the row that creates one."""
     if rest:
         raise ValueError('Usage: /model chains. Create, edit, rename, and delete fallback chains in its picker.')
-    chains = [name for name in context.store.models() if chain_name(name) is not None]
+    chains = [name for name in context.models() if chain_name(name) is not None]
     return chains[0] if chains else ModelPickerAction.NEW_CHAIN
 
 
@@ -285,19 +313,18 @@ class ModelsSource:
 
     def rows(self) -> list[FieldRow]:
         """The model row, the saved models, the add and remove rows, then the fallback chains."""
-        names = self._context.store.models()
-        chains = self._context.store.chains()
+        names = self._context.models()
+        chains = self._context.chains()
         protected = _protected_models(self._context)
 
         def saved(name: str) -> FieldRow:
             chain = chain_name(name)
-            current = name == self._context.settings.model
             return FieldRow(
                 key=name,
                 label=name,
                 description='' if chain is None else ' '.join(chain_details(chains.get(chain))),
                 default='',
-                note='current' if current else 'saved default' if name in protected else '',
+                note=_status(self._context, name, protected).strip(' ()'),
             )
 
         listed = _saved(names)
@@ -363,7 +390,7 @@ def models_menu(context: CommandContext) -> SettingsMenu:
     return SettingsMenu(
         source=ModelsSource(context),
         actions={_ADD: partial(add_model, context), _REMOVE: partial(remove_model, context)},
-        menus={name: partial(_settings_menu, context, name) for name in _saved(context.store.models())},
+        menus={name: partial(_settings_menu, context, name) for name in _saved(context.models())},
     )
 
 
@@ -375,7 +402,7 @@ def _settings_menu(context: CommandContext, name: str) -> SettingsMenu:
 
 async def remove_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
     """Delete a saved model or chain after confirming, as `Ctrl+D` in the `/model` picker does."""
-    names = await to_thread.run_sync(context.store.models)
+    names = await to_thread.run_sync(context.models)
     protected = await to_thread.run_sync(_protected_models, context)
     name = await dialogs.choose(
         title='Remove a model',

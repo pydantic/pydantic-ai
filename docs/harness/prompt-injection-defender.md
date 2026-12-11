@@ -126,7 +126,7 @@ When a result is rejected, the replacement `ToolReturn` also carries a diagnosti
 summary in metadata under `prompt_injection`. Metadata is available to the
 application and is not sent to the model.
 
-### Telemetry
+## Telemetry
 
 With [instrumentation](../logfire.md) enabled, each flagged verdict emits a
 zero-duration `prompt_injection flagged` span, with or without `on_detection` and
@@ -167,8 +167,9 @@ A replay reuses the recorded verdict. `on_detection` and the span run from the
 hook, so a replay repeats them.
 With distributed workers, as on Temporal, the `warmup` activity may load the
 model on a different worker from the one that later runs `classify`, which then
-loads it on first use. To guarantee a warm classifier, supply a `defense` and
-call `defense.warmup_tier2()` at worker startup.
+loads it before classifying when the defense blocks, and on first use otherwise. To
+load it ahead of the first tool call, supply a
+`defense` and call `defense.warmup_tier2()` at worker startup.
 
 A durable operation is addressed by the capability's `id`, and
 `PromptInjectionDefender` has no default one, because several scoped defenders
@@ -198,9 +199,35 @@ defense = create_prompt_defense(
 capability = PromptInjectionDefender(defense)
 ```
 
-A supplied defense owns its blocking and detection configuration. If it uses the
-local ML classifier, call `defense.warmup_tier2()` during application startup (on
-the worker, under durable execution) to load the model before the first tool result.
+A supplied defense owns its blocking and detection configuration. When it blocks,
+enables the local ML classifier, and the classifier's dependencies (ONNX Runtime,
+`tokenizers`, and NumPy) are installed, the capability loads the model before
+classifying, and a load failure raises `UserError`. Without them, the classifier is
+skipped and pattern detection decides. To pay the load time before the first tool
+result, call `defense.warmup_tier2()` during application startup (on the worker,
+under durable execution). A `tier3_only` defense falls back to the local classifier
+in a process with no Tier 3 provider registered. Pass `enable_tier2=False` only if
+every worker that classifies has one.
+
+## Classifier failures
+
+When the defense blocks (`block_high_risk=True` on the capability or on a supplied
+`defense`), the run fails if the semantic classifier cannot load, or cannot classify a
+result the defense doesn't already block. This applies with `semantic_detection=True`,
+and to a supplied `defense` when the classifier's dependencies are installed. A result
+the classifier finds nothing to score in, such as one with no text, is not a failure.
+A report-only defense continues the run after an inference failure, and a report-only
+supplied defense after a load failure too. Tier 3 provider failures follow StackOne
+Defender's own handling.
+
+Durable or not, a run that fails this way raises `UserError` for a model load failure
+while classifying or a `multihead` config the model can't serve, and `RuntimeError`
+for any other classifier failure. With `semantic_detection=True` the model also loads
+at run start, where a load failure raises the loader's own error. Durable engines do
+not retry a `UserError`. For a `RuntimeError`, the engine's retry policy applies to
+the `classify` operation, so the run fails once the attempts are exhausted. Temporal's
+default policy has no attempt limit. Set `maximum_attempts` on the `retry_policy` in
+`TemporalDurability(activity_config=...)`, and keep a `start_to_close_timeout` there.
 
 ## Further reading
 

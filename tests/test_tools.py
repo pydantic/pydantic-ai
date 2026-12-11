@@ -1,7 +1,10 @@
+import asyncio
+import importlib.util
 import inspect
 import json
 import linecache
 import logging
+import py_compile
 import re
 import sys
 import threading
@@ -11,12 +14,24 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
+import anyio
 import pydantic_core
 import pytest
 from griffe import Docstring
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+)
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
 from pytest import LogCaptureFixture
@@ -26,6 +41,8 @@ from pydantic_ai import (
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    ConcurrencyLimit,
+    ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
@@ -47,10 +64,11 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ConcurrencyLimitExceeded,
     EnumDocstringsUnavailableWarning,
     ModelRetry,
     PydanticAIDeprecationWarning,
@@ -62,15 +80,19 @@ from pydantic_ai.messages import (
     DeferredToolResultsEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelMessagesTypeAdapter,
+    ModelRequestPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
     DeferredToolResults,
     GenerateToolJsonSchema,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -79,7 +101,211 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
+from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+
+
+@pytest.mark.parametrize(
+    ('execution_mode', 'max_concurrent', 'expected_peak'),
+    [
+        ('parallel', None, 6),
+        ('parallel', 2, 2),
+        ('parallel_ordered_events', 2, 2),
+        ('sequential', 2, 1),
+    ],
+)
+async def test_max_tool_concurrency(
+    execution_mode: Literal['parallel', 'sequential', 'parallel_ordered_events'],
+    max_concurrent: int | None,
+    expected_peak: int,
+) -> None:
+    """The numeric bound caps actual concurrent tool bodies and composes with execution modes.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=max_concurrent)
+
+    @agent.tool_plain
+    async def work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    with agent.parallel_tool_call_execution_mode(execution_mode):
+        await agent.run('run tools')
+
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('shared', [False, True])
+async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
+    """Config values are per-run while explicit limiter instances are shared.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work') for _ in range(3)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    shared_limiter = CountingLimiter(2)
+    agent = Agent(FunctionModel(model), max_tool_concurrency=shared_limiter if shared else 2)
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal active, peak
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        active -= 1
+
+    runs = asyncio.gather(agent.run('first'), agent.run('second'))
+    # Hold every started call until the limits are saturated: with per-run limits both runs run two calls each; with
+    # the shared limiter all six calls have asked it for a slot and two got one, so none can start before release.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with changed:
+            if shared:
+                await changed.wait_for(lambda: attempts == 6 and active == 2)
+            else:
+                await changed.wait_for(lambda: active == 4)
+    release.set()
+    await runs
+
+    assert peak == (2 if shared else 4)
+
+
+@pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
+async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    async def occupy_slot() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    async def finish(value: int) -> int:
+        await occupy_slot()
+        return value
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work'), ToolCallPart('finish', {'value': 1})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy='exhaustive',
+        max_tool_concurrency=max_concurrent,
+    )
+
+    @agent.tool_plain
+    async def work() -> None:
+        await occupy_slot()
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful'])
+async def test_max_tool_concurrency_slot_sources(end_strategy: EndStrategy) -> None:
+    """Output tools take a slot under every end strategy, and a made-up tool name reaches the limiter as `tool:unknown`.
+
+    Not a VCR test: it records what a limiter is asked for, which a recording doesn't exercise.
+    """
+    sources: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            sources.append(source)
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('made_up_tool')])
+        return ModelResponse(parts=[ToolCallPart('finish', {'value': 1})])
+
+    async def finish(value: int) -> int:
+        return value
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy=end_strategy,
+        max_tool_concurrency=RecordingLimiter(1),
+    )
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert sources == ['tool:unknown', 'tool:finish']
+
+
+async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
+
+    Not a VCR test: the queue fills only while running calls hold their slots, which a recording can't arrange.
+    """
+    hold = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=ConcurrencyLimit(2, max_queued=1))
+    started = 0
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal started
+        started += 1
+        await hold.wait()
+
+    with pytest.raises(ConcurrencyLimitExceeded):
+        await agent.run('run tools')
+    # The two running calls hold their slots and the third waits in the queue, so the fourth finds the queue full and
+    # fails the run before any slot frees up.
+    assert started == 2
+
+
+def test_max_tool_concurrency_requires_positive_limit() -> None:
+    """A zero limit is rejected when the agent is built. Not a VCR test: no request is made."""
+    with pytest.raises(UserError, match='max_running must be >= 1'):
+        Agent(TestModel(), max_tool_concurrency=0)
 
 
 def test_tool_no_ctx():
@@ -222,6 +448,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -268,6 +495,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -322,6 +550,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -424,6 +653,7 @@ def test_google_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -476,6 +706,7 @@ def test_sphinx_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -534,6 +765,7 @@ def test_numpy_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -579,6 +811,7 @@ def test_only_returns_type():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -616,6 +849,7 @@ def test_docstring_unknown():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -671,6 +905,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -750,6 +985,7 @@ def test_takes_just_model():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -807,6 +1043,7 @@ def test_takes_model_and_int():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -1209,6 +1446,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -1381,6 +1619,7 @@ def test_json_schema_required_parameters():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1408,6 +1647,7 @@ def test_json_schema_required_parameters():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1506,6 +1746,7 @@ def test_schema_generator():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1532,6 +1773,7 @@ def test_schema_generator():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1581,6 +1823,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -5784,6 +6027,146 @@ def test_include_return_schema_on_toolset_tool():
     assert tools[0].include_return_schema is True
 
 
+def test_tool_annotations_default_is_none():
+    """A tool with no declared annotations leaves the field `None` (unknown), not an empty `ToolAnnotations`.
+
+    Not a VCR test: no request is made; this pins the dataclass default.
+    """
+    assert ToolDefinition(name='t').annotations is None
+
+    def plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    assert Tool(plain).tool_def.annotations is None
+
+
+async def test_tool_annotations_reach_the_model_from_every_decorator():
+    """`annotations` on each way to register a tool reaches the tool definitions the model is given.
+
+    Covers `@agent.tool`/`tool_plain`, `Tool(...)`, `FunctionToolset.tool`/`tool_plain` and
+    `Capability.tool`/`tool_plain`, which forward through separate layers. Not a VCR test: what's under test is what
+    the agent hands its model, which `FunctionModel` shows directly; no provider sees annotations
+    (`test_tool_annotations_do_not_leak_to_wire`).
+    """
+    seen: dict[str, ToolAnnotations | None] = {}
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.update({tool.name: tool.annotations for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    toolset = FunctionToolset[int]()
+
+    @toolset.tool(annotations=ToolAnnotations(read_only=True, open_world=True))
+    def toolset_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True, long_running=False))
+    def toolset_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    capability = Capability[int]()
+
+    @capability.tool(annotations=ToolAnnotations(idempotent=True))
+    def capability_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @capability.tool_plain(annotations=ToolAnnotations(long_running=True))
+    def capability_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    def explicit(x: int) -> int:
+        return x  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(capture),
+        deps_type=int,
+        toolsets=[toolset],
+        capabilities=[capability],
+        tools=[Tool(explicit, annotations=ToolAnnotations(read_only=False))],
+    )
+
+    @agent.tool(annotations=ToolAnnotations(read_only=True))
+    def agent_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @agent.tool_plain(
+        annotations=ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
+    )
+    def agent_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    @agent.tool_plain
+    def unannotated(x: int) -> int:
+        return x  # pragma: no cover
+
+    await agent.run('hi', deps=1)
+
+    assert seen == snapshot(
+        {
+            'agent_ctx': ToolAnnotations(read_only=True),
+            'agent_plain': ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True),
+            'unannotated': None,
+            'explicit': ToolAnnotations(read_only=False),
+            'toolset_ctx': ToolAnnotations(read_only=True, open_world=True),
+            'toolset_plain': ToolAnnotations(destructive=True, long_running=False),
+            'capability_ctx': ToolAnnotations(idempotent=True),
+            'capability_plain': ToolAnnotations(long_running=True),
+        }
+    )
+
+
+def test_tool_annotations_serialization_round_trip():
+    """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat).
+
+    Not a VCR test: no request is made; this pins the serialized shape that durable engines and stored runs rely on.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    annotated = ToolDefinition(
+        name='t', annotations=ToolAnnotations(read_only=True, open_world=False, long_running=True)
+    )
+    dumped = ta.dump_python(annotated)
+    assert dumped['annotations'] == snapshot(
+        {
+            'read_only': True,
+            'destructive': None,
+            'idempotent': None,
+            'open_world': False,
+            'long_running': True,
+            'model_facing': None,
+        }
+    )
+    assert ta.validate_python(dumped) == annotated
+
+    unannotated = ToolDefinition(name='t')
+    dumped_unannotated = ta.dump_python(unannotated)
+    assert dumped_unannotated['annotations'] is None
+    assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_annotations_do_not_leak_to_wire():
+    """Annotations are framework-only metadata and must not change the provider-bound tool payload.
+
+    This is a unit test rather than a VCR test because our cassette matchers aren't sensitive to the
+    request body, so a leaked field could still match an existing recording and pass green. Asserting
+    the mapped payload directly is what pins the wire contract (cache-prefix stability).
+    """
+    pytest.importorskip('openai')
+    from pydantic_ai.models import openai
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    base = ToolDefinition(name='t', description='d', parameters_json_schema={'type': 'object', 'properties': {}})
+    annotated = replace(base, annotations=ToolAnnotations(read_only=True, destructive=True, long_running=True))
+
+    chat = openai.OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='x'))
+    assert chat._map_tool_definition(annotated, {}) == chat._map_tool_definition(base, {})
+
+    responses = openai.OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='x'))
+    assert responses._map_tool_definition(annotated, visibility='visible') == responses._map_tool_definition(
+        base, visibility='visible'
+    )
+
+
 # endregion
 
 
@@ -6254,6 +6637,44 @@ def test_an_opted_in_enum_whose_source_cannot_be_read_warns_once(monkeypatch: py
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_an_opted_in_enum_from_a_bytecode_only_module_warns_to_install_its_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A module installed as `.pyc` alone already defines the enum with a `class`; the remedy is its `.py` source.
+
+    Not a VCR test: the warning is raised while the enum's JSON schema is generated, before any model request.
+    """
+    source = tmp_path / 'bytecode_only_urgency.py'
+    source.write_text(
+        'from enum import Enum\n'
+        'from pydantic_ai import UseEnumMemberDocstrings\n'
+        'class Urgency(UseEnumMemberDocstrings, str, Enum):\n'
+        "    low = 'low'\n"
+        '    """Can wait."""\n'
+    )
+    installed = tmp_path / 'installed'
+    installed.mkdir()
+    py_compile.compile(str(source), cfile=str(installed / 'bytecode_only_urgency.pyc'), doraise=True)
+    spec = importlib.util.spec_from_file_location('bytecode_only_urgency', installed / 'bytecode_only_urgency.pyc')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, 'bytecode_only_urgency', module)
+    spec.loader.exec_module(module)
+    Urgency = module.Urgency
+    # The module stays registered, so only the missing `.py` file makes the source unreadable.
+    with pytest.raises(OSError):
+        inspect.getsource(Urgency)
+
+    with pytest.warns(EnumDocstringsUnavailableWarning) as warned:
+        schema = TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema == snapshot({'enum': ['low'], 'title': 'Urgency', 'type': 'string'})
+    assert str(warned[0].message) == snapshot(
+        '`Urgency` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its members are '
+        'described to the model by their values alone. Define it with a `class` statement in a notebook cell or in '
+        'a module whose `.py` source is installed (not only its bytecode), or describe the options with `Choices`.'
+    )
 
 
 def test_registered_text_that_does_not_parse_or_a_module_that_is_not_running_keeps_no_source(
@@ -6826,6 +7247,186 @@ async def test_answered_calls_leave_the_kinds_and_answerers_reach_the_results_ev
     assert results_event.results.answered_by == {'question': 'alice'}
 
 
+async def test_an_approved_call_that_then_asks_is_attributed_only_by_its_answer() -> None:
+    """An approval's answerer doesn't carry over to a later inline answer of the same call that names nobody."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='call-1')])
+
+    def answer_inline(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        # Declines the first run's approval request, so the run pauses; answers the question the approved call asks.
+        if not any(call.tool_call_id == 'call-1' for call in requests.calls):
+            return None
+        return requests.build_results(calls={'call-1': 'deleted after asking'})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(answer_inline)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise CallDeferred(kind='question')
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': True}, answered_by={'call-1': 'alice'}),
+    )
+
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-1'
+    ]
+    assert part.content == 'deleted after asking'
+    assert part.answered_by is None
+
+
+def answered_by_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose first response calls an approval tool and an external tool; it answers once they return."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete', {}, tool_call_id='approval'),
+                ToolCallPart('look_up', {}, tool_call_id='external'),
+            ]
+        )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = model(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args='{}', tool_call_id=part.tool_call_id)}
+            else:
+                yield 'done'
+
+    agent = Agent(FunctionModel(model, stream_function=stream), output_type=[str, DeferredToolRequests], **kwargs)
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        return 'deleted'
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    return agent
+
+
+def answered_by_of(messages: list[ModelMessage]) -> dict[str, tuple[str, str | None]]:
+    """Each tool return's `(outcome, answered_by)`, keyed by `tool_call_id`."""
+    return {
+        part.tool_call_id: (part.outcome, part.answered_by)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+
+
+async def test_a_resumed_run_records_who_answered_each_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+    assert isinstance(first.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': 'rows'},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', 'alice'), 'external': ('success', 'bob')}
+    )
+
+    streamed: list[ModelRequestPart] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.part async for event in stream if isinstance(event, FunctionToolResultEvent)])
+
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        ),
+        event_stream_handler=record,
+    )
+    assert answered_by_of([ModelRequest(parts=streamed)]).get('approval') == ('success', 'alice')
+    restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+    assert answered_by_of(restored) == answered_by_of(result.all_messages())
+
+
+async def test_a_resumed_run_records_who_denied_or_failed_a_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': ToolDenied('No.')},
+            calls={'external': ToolFailed('Gone.')},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('failed', 'bob')}
+    )
+
+
+async def test_a_resumed_run_records_who_asked_for_a_retry() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': ModelRetry('Again.')},
+            answered_by={'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', None), 'external': ('retried', 'bob')}
+    )
+
+
+async def test_an_in_run_handler_records_who_answered_each_call() -> None:
+    def answer(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(
+            approvals={'approval': False}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        )
+
+    agent = answered_by_agent(capabilities=[HandleDeferredToolCalls(answer)])
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    result = await agent.run('go', event_stream_handler=record)
+
+    assert result.output == 'done'
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('success', None)}
+    )
+    assert answered_by_of([ModelRequest(parts=[e.part for e in events if isinstance(e, FunctionToolResultEvent)])]) == (
+        answered_by_of(result.all_messages())
+    )
+
+
 def test_answerers_for_calls_that_are_not_pending_are_dropped() -> None:
     requests = DeferredToolRequests(calls=[ToolCallPart('look_up', {}, tool_call_id='a')])
     results = DeferredToolResults(calls={'a': 1}, answered_by={'a': 'alice', 'b': 'bob'})
@@ -6892,3 +7493,73 @@ async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> N
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
     assert result.output.kind('approval') == 'question'
+
+
+_RESOURCE = object()
+
+
+async def test_tool_receives_the_object_a_validator_returns():
+    """A value other than a dict, list or tuple reaches the tool as the validator returned it.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[Any] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'r': 'name'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def my_tool(r: Annotated[Any, AfterValidator(lambda _: _RESOURCE)]) -> str:
+        seen.append(r)
+        return 'ok'
+
+    await agent.run('hi')
+
+    assert seen == [_RESOURCE]
+
+
+async def test_tool_call_with_deeply_nested_args():
+    """Deeply nested dict and list arguments are copied without a `RecursionError`.
+
+    Not a VCR test: `FunctionModel` can't serialize arguments this deep.
+    """
+    nested: Any = 1
+    for _ in range(2000):
+        nested = {'a': [nested]}
+
+    def my_tool(o: Any) -> str:
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+
+    assert await tool_manager.handle_call(ToolCallPart('my_tool', {'o': nested})) == 'ok'
+
+
+def _append_item(value: list[str]) -> list[str]:
+    value.append('validated')
+    return value
+
+
+async def test_validation_works_on_own_copy_without_capabilities():
+    """Validation works on its own copy of the arguments, including on a `ToolManager` with no root capability.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[list[str]] = []
+
+    def my_tool(items: Annotated[list[str], BeforeValidator(_append_item)]) -> str:
+        seen.append(items)
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+    call = ToolCallPart('my_tool', {'items': ['a']})
+
+    assert await tool_manager.handle_call(call) == 'ok'
+    assert seen == [['a', 'validated']]
+    assert call.args == {'items': ['a']}

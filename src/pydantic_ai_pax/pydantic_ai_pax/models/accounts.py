@@ -3,16 +3,22 @@
 The settings database keeps only the order, a label, and which plugin sign-in owns an account. Logins
 Pax keeps in its credential store are found from their files, so ones made before accounts existed
 appear too; a plugin keeps its own tokens, so its accounts are the ones signed in through `/login`.
+The `accounts` setting lists accounts first, in its order, with their labels and model settings.
 """
 
-from collections.abc import Mapping
+import os
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 
+from pydantic import JsonValue
+
+from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models.profiles import DEFAULT, account, provider_of, with_profile
+from pydantic_ai_pax.models import hosted
+from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
 
 SUBSCRIPTIONS = ('openai-codex', 'github-copilot')
@@ -31,6 +37,8 @@ class Account:
     label: str | None
     plugin_login: str | None
     signed_in: bool
+    listed: bool = False
+    """Whether the `accounts` setting lists it."""
 
     @property
     def login(self) -> str:
@@ -51,25 +59,58 @@ class Account:
         return with_profile(f'{self.provider}:{name}', self.profile or DEFAULT)
 
 
-def accounts(store: SettingsStore) -> list[Account]:
-    """Every account, by provider in the saved order, after adding logins found in the credential store."""
+def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> list[Account]:
+    """Every account by provider, `listed` ones first in their order, then the rest in the saved order.
+
+    Logins found in the credential store are saved first, so they keep their place. A listed account
+    Pax has no record of is signed out, as nothing is looked up under a name a settings file chose,
+    unless it is a core provider's default account whose API key environment variable is set.
+    """
     for provider, profile in _found():
         store.add_account(StoredAccount(provider=provider, profile=profile))
-    return [
-        Account(
-            provider=row.provider,
-            profile=row.profile,
-            label=row.label,
-            plugin_login=row.plugin_login,
-            signed_in=row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile)),
-        )
-        for row in store.accounts()
+    places = {(item.provider, item.profile): (index, item) for index, item in enumerate(listed)}
+    rows = store.accounts()
+    saved = {(row.provider, row.profile) for row in rows}
+    rows += [
+        StoredAccount(provider=item.provider, profile=item.profile)
+        for item in listed
+        if (item.provider, item.profile) not in saved
     ]
+    rows.sort(key=lambda row: (row.provider, places.get((row.provider, row.profile), (len(places),))[0]))
+    found: list[Account] = []
+    for row in rows:
+        place = places.get((row.provider, row.profile))
+        found.append(
+            Account(
+                provider=row.provider,
+                profile=row.profile,
+                label=(place and place[1].label) or row.label,
+                plugin_login=row.plugin_login,
+                signed_in=_signed_in(row) if (row.provider, row.profile) in saved else _environment(row),
+                listed=place is not None,
+            )
+        )
+    return found
+
+
+def _signed_in(row: StoredAccount) -> bool:
+    return row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile))
+
+
+def _environment(row: StoredAccount) -> bool:
+    """Whether `row` is a core provider's default account with its API key variable set; no SDK is built to check."""
+    from pydantic_ai_pax.models.key_profiles import key_variables
+    from pydantic_ai_pax.models.model_catalog import runnable_providers
+
+    if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
+        return False
+    return row.provider in runnable_providers() and any(os.environ.get(name) for name in key_variables(row.provider))
 
 
 def _found() -> list[tuple[str, str | None]]:
+    defaults = (*SUBSCRIPTIONS, *CONNECTIONS, *hosted.ENDPOINTS)
     found: list[tuple[str, str | None]] = [
-        (provider, None) for provider in (*SUBSCRIPTIONS, *CONNECTIONS) if has_credentials(account=provider)
+        (provider, None) for provider in defaults if has_credentials(account=provider)
     ]
     for name in profile_accounts():
         provider, _, profile = name.rpartition('@')
@@ -77,9 +118,53 @@ def _found() -> list[tuple[str, str | None]]:
     return found
 
 
-def pool(store: SettingsStore, provider: str) -> list[Account]:
+def pool(store: SettingsStore, provider: str, listed: Sequence[AccountSettings] = ()) -> list[Account]:
     """The signed-in accounts `PROVIDER@*` tries, in order."""
-    return [item for item in accounts(store) if item.provider == provider and item.signed_in]
+    return pooled(accounts(store, listed), provider)
+
+
+def pooled(found: Iterable[Account], provider: str) -> list[Account]:
+    """The signed-in accounts of `provider` in `found`; only listed ones once the `accounts` setting lists any."""
+    mine = [item for item in found if item.provider == provider]
+    only_listed = any(item.listed for item in mine)
+    return [item for item in mine if item.signed_in and (item.listed or not only_listed)]
+
+
+def movable(found: Iterable[Account], item: Account) -> list[Account]:
+    """The accounts of `item`'s provider that `/accounts` reorders: those `accounts.list` leaves out."""
+    return [other for other in found if other.provider == item.provider and not other.listed]
+
+
+def move(store: SettingsStore, found: Sequence[Account], item: Account, offset: int) -> None:
+    """Move `item` `offset` places among its `movable` siblings, leaving listed accounts where they are."""
+    fixed = [other.profile for other in found if other.provider == item.provider and other.listed]
+    store.move_account(provider=item.provider, profile=item.profile, offset=offset, fixed=fixed)
+
+
+def account_settings(listed: Sequence[AccountSettings], model: str) -> dict[str, JsonValue]:
+    """The `accounts` setting's model settings for the one account `model` runs on; none for a pool or chain."""
+    try:
+        ref = parse_model(model)
+    except ValueError:
+        return {}
+    if ref.profile == ALL:
+        return {}
+    name = account(ref.provider, None if ref.profile == DEFAULT else ref.profile)
+    return next((dict(item.settings) for item in listed if item.account == name), dict[str, JsonValue]())
+
+
+def plugin_provider(name: str, plugin: PluginLogin) -> str:
+    """The model prefix a plugin sign-in unlocks."""
+    return provider_of(plugin.models[0]) if plugin.models else name
+
+
+def login_target(item: Account, plugins: Mapping[str, PluginLogin]) -> str:
+    """What `/login` takes for `item`, including a plugin account the settings list before its first sign-in."""
+    if item.plugin_login is None:
+        for name, plugin in plugins.items():
+            if plugin_provider(name, plugin) == item.provider:
+                return account(name, item.profile)
+    return item.login
 
 
 def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: PluginLogin | None = None) -> None:
@@ -87,12 +172,15 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
     if plugin is None:
         store.add_account(StoredAccount(provider=login, profile=profile))
         return
-    provider = provider_of(plugin.models[0]) if plugin.models else plugin.name
-    store.add_account(StoredAccount(provider=provider, profile=profile, plugin_login=plugin.name))
+    store.add_account(
+        StoredAccount(provider=plugin_provider(plugin.name, plugin), profile=profile, plugin_login=plugin.name)
+    )
 
 
 def sign_out(store: SettingsStore, item: Account) -> str:
     """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens."""
+    if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
+        return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
@@ -109,23 +197,27 @@ class LoginChoice:
     provider: str
     """The model prefix the account runs."""
     kind: str
-    """`subscription`, `connection`, `plugin`, or `api key`; an API-key provider's default is the environment."""
+    """`subscription`, `connection`, `plugin`, or `api key`; a core API-key provider's default is the environment."""
     profiles: bool
     """Whether it can have more than the default account."""
 
     @property
     def has_default(self) -> bool:
         """Whether the account without a profile is one Pax signs in, rather than the environment's key."""
-        return self.kind != 'api key'
+        return self.kind != 'api key' or self.provider in hosted.ENDPOINTS
 
 
 def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
     """Sign-ins first, then connections, then providers that take an API key."""
     choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in SUBSCRIPTIONS]
     for name, plugin in sorted(plugins.items()):
-        provider = provider_of(plugin.models[0]) if plugin.models else name
         choices.append(
-            LoginChoice(login=name, provider=provider, kind='plugin', profiles=plugin.profile_handler is not None)
+            LoginChoice(
+                login=name,
+                provider=plugin_provider(name, plugin),
+                kind='plugin',
+                profiles=plugin.profile_handler is not None,
+            )
         )
     choices += [LoginChoice(login=name, provider=name, kind='connection', profiles=True) for name in CONNECTIONS]
     taken = {choice.provider for choice in choices}

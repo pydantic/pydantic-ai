@@ -15,7 +15,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -79,9 +78,7 @@ async def open_configured_stock_agent(
                 store=store,
                 console=console,
                 commands=Commands(workspace=lambda: root),
-                session_start=lambda: SessionStart(
-                    agent=template, settings=Settings(model=model if isinstance(model, str) else None)
-                ),
+                session_start=lambda: SessionStart(agent=template),
                 builtin=declarations,
                 setting=setting,
                 workspace=lambda: root,

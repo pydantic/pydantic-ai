@@ -128,6 +128,7 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 | `{name}__model.count_tokens` | a token count ahead of a model request, with `count_tokens_before_request` |
 | `{name}__model.cancel_suspended_response` | cancelling a response the model provider is still working on in the background |
 | `{name}__sleep` | a wait before checking again on a response the model provider is still working on, such as a batch |
+| `{name}__external_event.{wait}`, `{name}__external_event.{wait}.ask`, `{name}__external_event.{wait}.signal` | the key of a wait for an approval or answer, the handler's reply, and the signal that ended the wait |
 | `{name}__capability__{capability_id}.{operation}` | work added by another capability |
 | `{name}__function_toolset__{id}.validate_args` | checking a tool's arguments with its `args_validator` |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
@@ -189,6 +190,54 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   left after the current one; after that, the model error fails the attempt and pgtask's own retry
   applies. The suspension leaves `agent.run` as pgtask's own signal, so an `on_model_request_error`
   hook that handles every exception has to re-raise it.
+- A model request that streams again after pgtask retries the task, or after a `retry_after` wait,
+  reports a higher [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier
+  run's events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
+
+## Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), get an answer on a deferred tool call
+without ending the run, through
+[`wait_for_external_event`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.wait_for_external_event). Inside a task, the
+wait is a pgtask signal: the task is suspended until the answer arrives, so a person can take days
+and no worker holds the task meanwhile, and the woken task replays its steps without asking again.
+
+- **The token names the task**: it's `<task id>:<event key>`, where the event key is a UUID a
+  `{name}__external_event.{wait}` step draws for each wait (`{wait}` is the `name` of
+  `HandleDeferredToolCalls`, `'deferred_tool_calls'` by default, or `'ask_user_question'` for
+  `AskUser`), so a token for an earlier wait never resolves a later one.
+- **The handler runs in a `{name}__external_event.{wait}.ask` step**, in the worker running the
+  task, with the run's own `RunContext`. The step is saved, so a woken or retried task
+  doesn't call it again, and an answer it returns in place is reused. A crash before the step is saved
+  runs it again: keep it quick and idempotent, for example by keying the message it sends on the token.
+- **The answer is a pgtask signal**:
+  `resolve_external_event(client, token, payload)` from `pydantic_ai_harness.pgtask` sends it to the
+  token's task with a `pgtask.Client` for the same database, and
+  `fail_external_event(client, token, reason)` ends the wait without an answer. A signal sent before
+  the task reaches the wait is still delivered when it does. pgtask keeps the first signal sent
+  under a name, so the first resolution ends the wait and a later one has no effect. A signal that
+  `resolve_external_event` didn't send, such as the `DeferredToolResults` JSON sent with a plain
+  `emit_signal`, ends the wait with an
+  [`ExternalEventError`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.ExternalEventError) instead of an answer.
+- **A `timeout` is the signal wait's timeout**. When it expires, pgtask wakes the task, the wait
+  raises `ExternalEventError`, and `HandleDeferredToolCalls` denies the pending calls. Without a
+  `timeout`, the task waits until the signal arrives.
+
+The event key is in the task's steps and isn't a secret: anyone who can write to the pgtask
+database can send the signal and resolve the wait without going through your approval endpoint, so
+protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
+
+The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep does; let it
+propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
+step names, so let in-flight tasks finish on the previous version before deploying it.
+
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
 
 ## Running tools at the same time
 
@@ -206,7 +255,7 @@ call of a tool gets which number, so after a crash a call could get another call
 With the harness `CodeMode` capability, each tool call made from `run_code` is saved as its own step. After a
 crash the code in `run_code` runs again, but its tool calls return their saved results.
 
-## Tracing
+## Telemetry
 
 `PGTaskDurability` adds no spans of its own: the usual agent run, model request, and tool spans
 cover the work. pgtask carries the OpenTelemetry trace from the code that added the task to the
