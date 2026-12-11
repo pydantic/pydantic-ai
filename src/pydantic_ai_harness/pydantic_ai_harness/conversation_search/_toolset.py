@@ -80,6 +80,14 @@ When NOT to use:
 - The information is still in the current conversation context
 - You need external or real-time information (use web tools instead)"""
 
+_DESCRIPTION_WHEN_ALWAYS = """\
+When to use:
+- Before acting, for what earlier work taught you
+- You need specific code, file paths, or decisions from a past run
+
+When NOT to use:
+- You need external or real-time information (use web tools instead)"""
+
 SEARCH_HISTORY_DESCRIPTION = (
     _DESCRIPTION_INTRO
     + """\
@@ -109,6 +117,7 @@ _CONVERSATION_SCOPE_NOTE = (
 )
 
 SearchScope = Literal['all', 'conversation']
+SearchWhen = Literal['when_needed', 'always']
 """How much of the store one search may reach.
 
 `conversation` restricts the corpus to runs whose `conversation_id` matches the calling
@@ -380,6 +389,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         bm25_b: float = DEFAULT_BM25_B,
         scope: SearchScope | None = None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
+        search_when: SearchWhen = 'when_needed',
     ) -> None:
         # `None` means the caller did not choose. It resolves to `conversation` and warns once
         # here, for the same reason `ConversationSearch` does: this default was `all`, and the
@@ -421,6 +431,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
         description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
+        if search_when == 'always':
+            description = description.replace(_DESCRIPTION_WHEN, _DESCRIPTION_WHEN_ALWAYS)
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(

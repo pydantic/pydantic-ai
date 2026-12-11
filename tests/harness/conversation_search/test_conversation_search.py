@@ -53,6 +53,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -916,6 +917,23 @@ class TestConversationSearch:
         source = SnapshotHistorySource(InMemoryStepStore())
         with pytest.raises(UserError, match="`domain` is only used with `search_when='always'`"):
             ConversationSearch(source, scope='conversation', domain='customer support')
+
+    @pytest.mark.parametrize('domain', ['', '  '])
+    def test_blank_domain(self, domain: str) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(UserError, match='`domain` must name what the past runs are about'):
+            ConversationSearch(source, scope='conversation', search_when='always', domain=domain)
+
+    @pytest.mark.parametrize('search_when', ['when_needed', 'always'])
+    def test_tool_description_follows_search_when(self, search_when: SearchWhen) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        toolset = ConversationSearch(source, scope='conversation', search_when=search_when).get_toolset()
+        assert isinstance(toolset, FunctionToolset)
+        description = toolset.tools['search_conversation_history'].description or ''
+        assert ('Before acting, for what earlier work taught you' in description) == (search_when == 'always')
+        assert ('The information is still in the current conversation context' in description) == (
+            search_when == 'when_needed'
+        )
 
     def test_unknown_search_when(self) -> None:
         source = SnapshotHistorySource(InMemoryStepStore())

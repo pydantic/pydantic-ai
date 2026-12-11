@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass
-from typing import Annotated, Any, Literal, TypeVar, assert_never, get_args
+from typing import Annotated, Any, TypeVar, assert_never, get_args
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
@@ -22,12 +22,9 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
     SearchScope,
+    SearchWhen,
     check_scope,
 )
-
-SearchWhen = Literal['when_needed', 'always']
-"""How readily the model is told to search earlier turns and past runs."""
-
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
 
@@ -148,7 +145,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     `when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
     specified, to check first if it names someone or something there's history with. `always` tells it to search
-    before acting, which costs more per task. Has no effect when `add_instructions` is `False`.
+    before acting, which costs more per task. With `add_instructions=False` no instruction is emitted, but `domain`
+    still requires `always`.
     """
 
     domain: str | None = None
@@ -188,6 +186,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {self.search_when!r}.")
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
+        if self.domain is not None and not self.domain.strip():
+            raise UserError('`domain` must name what the past runs are about, not be blank.')
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -220,6 +220,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             bm25_b=self.bm25_b,
             scope=self.effective_scope,
             max_scanned_messages=self.max_scanned_messages,
+            search_when=self.search_when,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:

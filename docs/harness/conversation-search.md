@@ -174,6 +174,8 @@ The instruction `ConversationSearch` adds follows `search_when`:
 - `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.
 - `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
 
+Both lines change what the model is told relative to earlier releases: `'when_needed'` now also asks it to check for relevant history on tasks that look fully specified, so expect more searches per task than a prompt that only mentions missing details.
+
 For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting. [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off: the `'always'` line costs more per task. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
 
 ```python {run_agent="agent"}
@@ -247,7 +249,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
 | `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. |
 | `search_when` | `'when_needed'` | How readily the model is told to search: `'when_needed'` or `'always'`. |
-| `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`. |
+| `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`, or when blank. |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 
