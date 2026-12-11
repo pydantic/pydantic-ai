@@ -361,7 +361,8 @@ def _fake_opencode(
     go: str,
     refuseless: str = f'printf "%s\\n" {shlex.quote(_step(10))}',
 ) -> Path:
-    """Put an `opencode` on `PATH` that runs `go` for OpenCode Go and `refuseless`, by default one step, on Refuseless.
+    """Put an `opencode` on `PATH` that runs `go` for OpenCode Go and `refuseless`, by default one step, on Refuseless,
+    and name Go then Refuseless in `PR_REVIEW_MODEL_CHAIN`.
 
     Each launch appends its model and the keys it received to the returned file.
     """
@@ -382,11 +383,16 @@ def _fake_opencode(
     monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
+    chain = [
+        {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
+        {'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'},
+    ]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
     return launches
 
 
 def _review(tmp_path: Path) -> tuple[Usage, Provider]:
-    """Review the way `main` does: on Go, then on Refuseless."""
+    """Review the way `main` does: on the default chain: Refuseless, then Go."""
     return run_with_fallback(
         lambda command, env, log, _provider: run_opencode(command, '', cwd=tmp_path, env=env, log=log, seconds=300),
         agent='reviewer',
@@ -395,55 +401,61 @@ def _review(tmp_path: Path) -> tuple[Usage, Provider]:
     )
 
 
-def test_go_refusal_reruns_the_review_on_refuseless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A review Go refused before its first step did no work, so Refuseless reviews with only its own key."""
-    error = json.dumps({'type': 'error', 'error': {'type': 'provider.go-limit', 'status': 429}})
-    launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(error)}; exit 1')
+def test_refuseless_refusal_reruns_the_review_on_go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A review Refuseless refused before its first step did no work, so Go reviews with only its own key."""
+    error = json.dumps({'type': 'error', 'error': {'type': 'provider.quota', 'status': 429}})
+    launches = _fake_opencode(
+        tmp_path,
+        monkeypatch,
+        f'printf "%s\\n" {shlex.quote(_step(10))}',
+        f'printf "%s\\n" {shlex.quote(error)}; exit 1',
+    )
     usage, provider = _review(tmp_path)
-    assert (provider, usage.steps, usage.tokens, usage.stopped) == (REFUSELESS, 1, 21, False)
+    assert (provider, usage.steps, usage.tokens, usage.stopped) == (OPENCODE_GO, 1, 21, False)
     assert launches.read_text().splitlines() == [
-        'opencode-go/deepseek-v4.1-flash go-key ',
         'refuseless/deepseek-v4.1-flash-fast  refuseless-key',
+        'opencode-go/deepseek-v4.1-flash go-key ',
     ]
 
 
-def test_refuseless_failure_names_its_error_type(
+def test_go_failure_after_refuseless_names_its_error_type(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A review Refuseless fails names its error type in the job log, and fails the job."""
-    refused = json.dumps({'type': 'error', 'error': {'type': 'provider.go-limit', 'status': 429}})
+    """A review Go fails after Refuseless refused it names its error type in the job log, and fails the job."""
+    refused = json.dumps({'type': 'error', 'error': {'type': 'provider.quota', 'status': 429}})
     failed = json.dumps({'type': 'error', 'error': {'type': 'unknown', 'message': 'Model not found'}})
     launches = _fake_opencode(
         tmp_path,
         monkeypatch,
-        f'printf "%s\\n" {shlex.quote(refused)}; exit 1',
         f'printf "%s\\n" {shlex.quote(failed)}; exit 1',
+        f'printf "%s\\n" {shlex.quote(refused)}; exit 1',
     )
     with pytest.raises(subprocess.CalledProcessError):
         _review(tmp_path)
     assert len(launches.read_text().splitlines()) == 2
     assert capsys.readouterr().out.splitlines()[-1] == (
-        'OpenCode run on refuseless/deepseek-v4.1-flash-fast on Refuseless failed with error type unknown.'
+        'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with error type unknown.'
     )
 
 
-def test_go_failure_after_a_step_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A run that finished a step did work on Go, so its failure fails the review as before."""
-    launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(_step(10))}; exit 1')
+def test_refuseless_failure_after_a_step_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that finished a step did work on Refuseless, so its failure fails the review."""
+    failed = f'printf "%s\\n" {shlex.quote(_step(10))}; exit 1'
+    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', failed)
     with pytest.raises(subprocess.CalledProcessError):
         _review(tmp_path)
-    assert launches.read_text().splitlines() == ['opencode-go/deepseek-v4.1-flash go-key ']
+    assert launches.read_text().splitlines() == ['refuseless/deepseek-v4.1-flash-fast  refuseless-key']
 
 
 def test_time_budget_stop_is_not_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire_budget: list[float]
 ) -> None:
-    """A review the time budget stopped is incomplete on Go; it never starts again on the Coding Plan."""
+    """A review the time budget stopped is incomplete on Refuseless; it never starts again on Go."""
     # `exec`, so the kill reaches the process that holds the stream open.
-    _fake_opencode(tmp_path, monkeypatch, 'exec sleep 30')
-    # The timer kills Go before its script can record the launch; one budget and Go's usage show Z.AI never ran.
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1', 'exec sleep 30')
+    # The timer kills Refuseless's run before its script can record the launch; one budget shows Go never ran.
     usage, provider = _review(tmp_path)
-    assert (provider, usage.stopped, expire_budget) == (OPENCODE_GO, True, [300])
+    assert (provider, usage.stopped, expire_budget) == (REFUSELESS, True, [300])
 
 
 def test_review_step_execs_the_runner() -> None:

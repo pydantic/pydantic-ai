@@ -6,7 +6,7 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 
 | Name | Where | Runs when |
 |------|-------|-----------|
-| `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `opencode-go/deepseek-v4.1-flash` and its [Refuseless fallback](#opencode-falls-back-from-opencode-go-to-refuseless). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
+| `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `refuseless/deepseek-v4.1-flash-fast` and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
 `douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
@@ -387,14 +387,14 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   head. A change only to the documentation `is_content` lists selects no security check and passes, but still gets the `area-labeler`. Files
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
-- Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Refuseless fallback](#opencode-falls-back-from-opencode-go-to-refuseless), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
+- Each review job runs OpenCode with `refuseless/deepseek-v4.1-flash-fast`, its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
   or a Mistral link of that chain on Mistral's Vibe CLI with only `read_file`, in the douwebot layout: the head is
   confined to `pr-head/` and its agent instruction files are deleted. The prompt lists and diffs only its check's files; the read tools reach both checkouts
   and the gathered PR context, so the model can trace callers. The job validates the model's answer
   against its schema. As in douwebot, the job unwraps a Markdown code fence that ends the answer, then
   validates the JSON object that ends the answer, so prose before the object passes; text after the
   object or the fence still fails. On a link other than the last, an answer that fails the schema first gets one
-  [correction turn](#opencode-falls-back-from-opencode-go-to-refuseless) in its own session. A rejected
+  [correction turn](#opencode-falls-back-from-refuseless-to-opencode-go) in its own session. A rejected
   answer reruns the review on the next link of its chain, from scratch; on the last link it fails the review. The
   check's `max_steps` and
   `max_minutes` end a review as `INCOMPLETE`; the defaults are permissive starting values, to be
@@ -411,7 +411,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   run's process failed, the span adds the type, status and provider code of its stream's last
   `error` event, and whether the stream holds a `step_finish`. As each OpenCode run of the review
   ends, a run the chain moved past included, it exports a child
-  [`OpenCode run` span](#opencode-falls-back-from-opencode-go-to-refuseless) with the same
+  [`OpenCode run` span](#opencode-falls-back-from-refuseless-to-opencode-go) with the same
   failure fields, a Go limit's window and retry-after, and its own steps and tokens. When Actions
   cancels a job, it sends SIGINT to the step's entry process and SIGTERM 7.5 s later, then kills
   the process tree 2.5 s after that; see
@@ -470,7 +470,7 @@ copy of this workflow but the default branch's scripts, so it cannot test its ow
 
 `category-classify` in `bots.yml` asks Claude Code for the PR's category, and `category-apply` applies it.
 When the Claude subscription rejects a five-hour or seven-day window, `category-classify-opencode` reruns the
-classification with OpenCode and its [Refuseless fallback](#opencode-falls-back-from-opencode-go-to-refuseless).
+classification with OpenCode on Refuseless and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go).
 `category-classify` detects that rejection with douwebot's step, `Detect Claude subscription limit`, which runs
 `.github/scripts/douwebot_usage_limit.py`. Every other Claude failure fails `category-classify`, a revoked or expired
 credential included. On such a failure, the script's job-log error names each of `api_error_status`, `api_error` and
@@ -491,16 +491,18 @@ the message sets. When the execution file is missing or unreadable, the error sa
   and so does a Markdown code fence that wraps the object and ends the answer, as in `PR Review Checks`. Any other
   answer fails the job, and no label is applied. `category-apply` applies the category from whichever job set it.
 
-# OpenCode falls back from OpenCode Go to Refuseless
+# OpenCode falls back from Refuseless to OpenCode Go
 
 douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
-OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Console key for the Go workspace.
-`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
+OpenCode run on `refuseless/deepseek-v4.1-flash-fast` with `REFUSELESS_API_KEY`.
+`PR Review Checks`, `Community Demand`, and `Feature Digest` start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain. OpenCode
+threat detection holds no Refuseless key, so its default chain is `opencode-go/deepseek-v4.1-flash` alone.
+Every one of them requires `OPENCODE_API_KEY`, a Console key for the Go workspace.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
-1. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
-2. `refuseless/deepseek-v4.1-flash-fast` on Refuseless, with `REFUSELESS_API_KEY`.
+1. `refuseless/deepseek-v4.1-flash-fast` on Refuseless, with `REFUSELESS_API_KEY`.
+2. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
 
 A run moves to the next link when OpenCode exited non-zero and one of these holds:
 
@@ -558,9 +560,9 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
     normally, hands the run on without a turn. The job log says the turn started.
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
-`douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Go hands a run on only before its
-first step, and a `provider.quota` after a step fails the job. Refuseless, the last link there, never restarts
-a run. The chain leaves out a link without its key.
+`douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Refuseless hands a run on before its
+first step, or restarts it after a `provider.rate-limit`, and a `provider.quota` after a step fails the job. Go,
+the last link there, never restarts a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
 `provider.quota`. It types any other 429 `provider.rate-limit` and retries it within the run; see `classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
@@ -719,7 +721,8 @@ the `PR Review Checks` cases included:
     its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel → Privacy), which are
     [separate](https://help.mistral.ai/en/articles/455207).
 
-This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
+This value runs DeepSeek on Go, then on Refuseless, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free
+tier:
 
 ```json
 [

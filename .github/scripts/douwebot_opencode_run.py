@@ -117,7 +117,7 @@ MISTRAL = Provider(
 )
 # A second Mistral Pro subscription, which only a configured chain runs.
 MISTRAL_2 = replace(MISTRAL, secret_variable='MISTRAL_API_KEY_2', plan='Mistral Vibe 2')
-# Refuseless's OpenAI-compatible API, the default chain's last link. Its 402 codes `insufficient_credits`,
+# Refuseless's OpenAI-compatible API, the default chain's first link. Its 402 codes `insufficient_credits`,
 # `insufficient_credits_for_hold`, `key_budget_exceeded` and `key_daily_budget_exceeded` come out of OpenCode 2.2.5 as
 # `provider.quota`. Its 429 codes `rate_limit_exceeded`, `model_busy` and `model_warming` come out as
 # `provider.rate-limit` once they outlast OpenCode's retries. See https://docs.refuseless.com/guides/errors.md
@@ -792,7 +792,7 @@ def run_with_fallback(
     validate: Callable[[T], object] = lambda result: None,
     correct: Callable[[list[str], dict[str, str], TextIO, T, AnswerInvalid], T] | None = None,
 ) -> tuple[T, Provider]:
-    """Launch OpenCode on Go, then on Refuseless, while Go refuses the run.
+    """Launch OpenCode on Refuseless, then on Go, while Refuseless refuses the run.
 
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
@@ -913,9 +913,10 @@ def run_with_fallback(
     keyed = _keyed_links(configured_chain) if configured_chain else []
     if not keyed:
         # Every workflow that runs the default chain passes Go's key, so an empty one is a broken secret binding.
+        # Not every one passes Refuseless's, which gh-aw threat detection lacks.
         if not _has_key(OPENCODE_GO):
             raise ValueError(f'{OPENCODE_GO.secret_variable} is empty')
-        keyed = [link for link in (OPENCODE_GO, REFUSELESS) if _has_key(link)]
+        keyed = [link for link in (REFUSELESS, OPENCODE_GO) if _has_key(link)]
     # Run numbers count up within a workflow, so a burst of runs, and the checks of one matrix, take turns.
     turn = int(os.environ['GITHUB_RUN_NUMBER']) + matrix_index
     chain: list[Provider] = []

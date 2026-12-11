@@ -296,6 +296,11 @@ def test_retry_recovers_from_an_incomplete_stream(
 def test_go_refusal_runs_detection_on_refuseless(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Detection that Go refused before its first step runs on Refuseless within the same attempt and deadline."""
     monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    chain = [
+        {'model': 'opencode-go/deepseek-v4.1-flash', 'secret': 'OPENCODE_API_KEY'},
+        {'model': 'refuseless/deepseek-v4.1-flash-fast', 'secret': 'REFUSELESS_API_KEY'},
+    ]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
     clock = [1000.0]
     invoked = answer(monkeypatch, 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN), refused_runs=1, clock=clock)
     stub = SimpleNamespace(monotonic=lambda: clock[0], time_ns=douwebot_opencode_run.time.time_ns)
@@ -327,6 +332,11 @@ def test_refuseless_failure_names_its_error_type(
 ) -> None:
     """Detection that Refuseless fails names its error type in the job log, then concludes as an engine error."""
     monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    chain = [
+        {'model': 'opencode-go/deepseek-v4.1-flash', 'secret': 'OPENCODE_API_KEY'},
+        {'model': 'refuseless/deepseek-v4.1-flash-fast', 'secret': 'REFUSELESS_API_KEY'},
+    ]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
     monkeypatch.setenv('GH_AW_HARNESS_MAX_RETRIES', '0')
 
     def failed_run(

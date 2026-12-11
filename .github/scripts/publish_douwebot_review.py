@@ -15,7 +15,7 @@ APPROVAL_BODY = 'No blocking findings.'
 DOUWEBOT_MARKER = re.compile(
     r'\n\n<!-- douwebot:review run=([1-9][0-9]*) head=([a-f0-9]{40})(?: engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\Z'
 )
-# `opencode` is OpenCode on the OpenCode Go subscription; `opencode-refuseless` is its fallback on Refuseless.
+# `opencode-refuseless` is OpenCode on Refuseless; `opencode` is its fallback on the OpenCode Go subscription.
 # Nothing publishes `opencode-zai` or `opencode-deepinfra` any more; they mark reviews the GLM Coding Plan and DeepInfra
 # served as that fallback.
 ReviewEngine = Literal['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra', 'opencode-refuseless']

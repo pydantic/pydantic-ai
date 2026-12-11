@@ -360,19 +360,19 @@ def test_launcher_sends_shared_review_and_restricts_environment(
         'run',
         '--standalone',
         '--model',
-        'opencode-go/deepseek-v4.1-flash',
+        'refuseless/deepseek-v4.1-flash-fast',
         '--agent',
         'reviewer',
         '--format',
         'json',
     ]
-    assert_runs_on(call, OPENCODE_GO)
+    assert_runs_on(call, REFUSELESS)
     assert 'What to look for' in call.input
     assert 'Live GitHub and Git commands are unavailable' in call.input
     assert 'Before returning the structured result, run `gh pr view' not in call.input
     assert 'Use the `gh` CLI only when' not in call.input
-    assert review_env.read_text(encoding='utf-8') == 'engine=opencode\n'
-    assert capsys.readouterr().out == 'OpenCode run served by opencode-go/deepseek-v4.1-flash on OpenCode Go.\n'
+    assert review_env.read_text(encoding='utf-8') == 'engine=opencode-refuseless\n'
+    assert capsys.readouterr().out == 'OpenCode run served by refuseless/deepseek-v4.1-flash-fast on Refuseless.\n'
     assert not [name for name in call.env if name.startswith('OTEL_')]
 
 
@@ -380,7 +380,9 @@ def test_logfire_token_tags_each_runs_telemetry_with_its_plan(
     exported: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With `LOGFIRE_TOKEN`, each run exports OpenCode's telemetry, tagged with its workflow run, plan and place."""
-    invoked = fake_opencode(monkeypatch, (REFUSED, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    invoked = fake_opencode(
+        monkeypatch, (QUOTA_REFUSED, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None)
+    )
     douwebot_opencode_run.main()
     run = 'github.repository=pydantic/pydantic-ai,github.run_id=43168376242,github.run_attempt=2'
     assert [{name: value for name, value in launch.env.items() if name.startswith('OTEL_')} for launch in invoked] == [
@@ -390,7 +392,7 @@ def test_logfire_token_tags_each_runs_telemetry_with_its_plan(
             'OTEL_RESOURCE_ATTRIBUTES': f'{run},github.job=douwebot-opencode,'
             f'opencode_fallback.plan={quote(plan)},opencode_fallback.attempt={attempt}',
         }
-        for attempt, plan in enumerate([OPENCODE_GO.plan, REFUSELESS.plan], start=1)
+        for attempt, plan in enumerate([REFUSELESS.plan, OPENCODE_GO.plan], start=1)
     ]
 
 
@@ -412,13 +414,14 @@ GO_LIMIT_LOG = (
     f'{GO_RUN_LOG} failed with error type provider.go-limit, status 429, 5 hour limit, retry after 120000 ms.'
 )
 NO_TYPE_LOG = 'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with no error type.'
-TO_REFUSELESS_LOG = (
-    'opencode-go/deepseek-v4.1-flash refused the run before its first step; '
-    'retrying on refuseless/deepseek-v4.1-flash-fast on Refuseless.'
+TO_GO_LOG = (
+    'refuseless/deepseek-v4.1-flash-fast refused the run before its first step; '
+    'retrying on opencode-go/deepseek-v4.1-flash on OpenCode Go.'
 )
 REFUSELESS_LOG = 'OpenCode run on refuseless/deepseek-v4.1-flash-fast on Refuseless'
+QUOTA_LOG = f'{REFUSELESS_LOG} failed with error type provider.quota, status 429.'
 # What OpenCode 2.2.5 writes when a provider's quota refuses the first request.
-PLAN_REFUSED: list[dict[str, object]] = [
+QUOTA_REFUSED: list[dict[str, object]] = [
     REFUSED[0],
     {'type': 'error', 'error': {'type': 'provider.quota', 'message': 'Usage limit reached for 5 hour.', 'status': 429}},
 ]
@@ -431,11 +434,11 @@ def api_error(kind: str, code: object) -> dict[str, object]:
     return {'type': kind, 'message': message, 'status': 429, 'response': {'body': body}}
 
 
-@pytest.mark.parametrize('kind', ['provider.go-limit', 'provider.quota'])
-def test_go_refusal_reruns_the_review_on_refuseless(
+@pytest.mark.parametrize('kind', ['provider.quota', 'provider.rate-limit'])
+def test_refuseless_refusal_reruns_the_review_on_go(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
 ) -> None:
-    """A run Go refused before its first step did no work, so Refuseless reviews and the receipt says so."""
+    """A run Refuseless refused before its first step did no work, so Go reviews and the receipt says so."""
     refused: list[dict[str, object]] = [
         REFUSED[0],
         {'type': 'error', 'error': {'type': kind, 'message': LIMIT, 'status': 429}},
@@ -443,26 +446,26 @@ def test_go_refusal_reruns_the_review_on_refuseless(
     invoked = fake_opencode(monkeypatch, (refused, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
     douwebot_opencode_run.main()
     assert invoked[1].input == invoked[0].input
-    assert_runs_on(invoked[0], OPENCODE_GO)
-    assert_runs_on(invoked[1], REFUSELESS)
-    assert review_env.read_text(encoding='utf-8') == 'engine=opencode-refuseless\n'
+    assert_runs_on(invoked[0], REFUSELESS)
+    assert_runs_on(invoked[1], OPENCODE_GO)
+    assert review_env.read_text(encoding='utf-8') == 'engine=opencode\n'
     assert capsys.readouterr().out == (
-        f'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with error type {kind}, status 429.\n'
-        f'{TO_REFUSELESS_LOG}\n'
-        'OpenCode run served by refuseless/deepseek-v4.1-flash-fast on Refuseless.\n'
+        f'{REFUSELESS_LOG} failed with error type {kind}, status 429.\n'
+        f'{TO_GO_LOG}\n'
+        'OpenCode run served by opencode-go/deepseek-v4.1-flash on OpenCode Go.\n'
     )
 
 
 @pytest.mark.parametrize(
     ('events', 'described'),
     [
-        pytest.param(PLAN_REFUSED, 'error type provider.quota, status 429', id='quota'),
         pytest.param(
-            [REFUSED[0], {'type': 'error', 'error': api_error('provider.rate-limit', '1302')}],
-            'error type provider.rate-limit, status 429, code 1302',
-            id='rate-limit',
+            REFUSED,
+            'error type provider.go-limit, status 429, 5 hour limit, retry after 120000 ms',
+            id='go-limit',
         ),
-        pytest.param([*FINISHED, PLAN_REFUSED[1]], 'error type provider.quota, status 429', id='quota-after-a-step'),
+        pytest.param(QUOTA_REFUSED, 'error type provider.quota, status 429', id='quota'),
+        pytest.param([*FINISHED, QUOTA_REFUSED[1]], 'error type provider.quota, status 429', id='quota-after-a-step'),
         # OpenCode retried the 429 within the run before it failed.
         pytest.param(
             [*FINISHED, {'type': 'error', 'error': api_error('provider.rate-limit', '1305')}],
@@ -471,26 +474,21 @@ def test_go_refusal_reruns_the_review_on_refuseless(
         ),
     ],
 )
-def test_refuseless_refusal_or_failure_fails_the_job(
+def test_go_refusal_or_failure_after_refuseless_fails_the_job(
     review_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     events: list[dict[str, object]],
     described: str,
 ) -> None:
-    """Refuseless is the default chain's last link, so its quota or rate limit fails the job, before a step or after.
-
-    Each link runs the review at most once, so a rate limit after steps does not restart the review on Refuseless.
-    """
+    """Go is the default chain's last link, so its refusal or failure fails the job, before a step or after."""
     refusal = subprocess.CalledProcessError(1, 'opencode')
-    invoked = fake_opencode(monkeypatch, (REFUSED, refusal), (events, refusal))
+    invoked = fake_opencode(monkeypatch, (QUOTA_REFUSED, refusal), (events, refusal))
     with pytest.raises(subprocess.CalledProcessError):
         douwebot_opencode_run.main()
     assert len(invoked) == 2
     assert review_env.read_text(encoding='utf-8') == ''
-    assert (
-        capsys.readouterr().out == f'{GO_LIMIT_LOG}\n{TO_REFUSELESS_LOG}\n{REFUSELESS_LOG} failed with {described}.\n'
-    )
+    assert capsys.readouterr().out == f'{QUOTA_LOG}\n{TO_GO_LOG}\n{GO_RUN_LOG} failed with {described}.\n'
 
 
 RATE_LIMITED_AFTER_A_STEP: list[Mapping[str, object]] = [
@@ -533,7 +531,7 @@ def test_logfire_token_exports_a_span_per_run(
 ) -> None:
     """Each run exports a span as it ends, with its plan, place, usage and how it failed, even when the chain raised."""
     refusal = subprocess.CalledProcessError(1, 'opencode')
-    fake_opencode(monkeypatch, (REFUSED, refusal), (last_run, refusal if raised else None))
+    fake_opencode(monkeypatch, (QUOTA_REFUSED, refusal), (last_run, refusal if raised else None))
     with pytest.raises(raised) if raised else contextlib.nullcontext():
         douwebot_opencode_run.main()
     runs = exported
@@ -544,28 +542,26 @@ def test_logfire_token_exports_a_span_per_run(
     assert [span_attributes(span) for span in runs] == [
         {
             **RUN,
-            'opencode_fallback.plan': 'OpenCode Go',
+            'opencode_fallback.plan': 'Refuseless',
             'opencode_fallback.attempt': '1',
-            'opencode_fallback.provider': 'opencode-go',
-            'opencode_fallback.model': 'opencode-go/deepseek-v4.1-flash',
+            'opencode_fallback.provider': 'refuseless',
+            'opencode_fallback.model': 'refuseless/deepseek-v4.1-flash-fast',
             'opencode_fallback.steps': '0',
             'opencode_fallback.tokens': '0',
             'opencode_fallback.input_tokens': '0',
             'opencode_fallback.output_tokens': '0',
             'opencode_fallback.cache_read_tokens': '0',
             'opencode_fallback.reasoning_tokens': '0',
-            'opencode_fallback.error_type': 'provider.go-limit',
+            'opencode_fallback.error_type': 'provider.quota',
             'opencode_fallback.error_status': '429',
-            'opencode_fallback.limit_name': '5 hour',
-            'opencode_fallback.retry_after_ms': '120000',
             'opencode_fallback.step_finish': False,
         },
         {
             **RUN,
-            'opencode_fallback.plan': 'Refuseless',
+            'opencode_fallback.plan': 'OpenCode Go',
             'opencode_fallback.attempt': '2',
-            'opencode_fallback.provider': 'refuseless',
-            'opencode_fallback.model': 'refuseless/deepseek-v4.1-flash-fast',
+            'opencode_fallback.provider': 'opencode-go',
+            'opencode_fallback.model': 'opencode-go/deepseek-v4.1-flash',
             'opencode_fallback.steps': '1',
             'opencode_fallback.tokens': '0',
             'opencode_fallback.input_tokens': '0',
@@ -584,7 +580,7 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
     tokens = {'input': 30, 'output': 4, 'reasoning': 2, 'cache': {'read': 8, 'write': 1}}
     step = {'type': 'step_finish', 'part': {'messageID': 'msg_1', 'reason': 'stop', 'tokens': tokens}}
     stream = [b'\xff not an event', step, '{"type": "step_finish", "part": []}', step]
-    fake_opencode(monkeypatch, (REFUSED, subprocess.CalledProcessError(1, 'opencode')), (stream, None))
+    fake_opencode(monkeypatch, (QUOTA_REFUSED, subprocess.CalledProcessError(1, 'opencode')), (stream, None))
     douwebot_opencode_run.main()
     _, served = exported
     usage = {
@@ -601,92 +597,89 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
 
 
 @pytest.mark.parametrize(
-    ('refuseless_key', 'events', 'error', 'log'),
+    ('events', 'error', 'log'),
     [
-        pytest.param(None, REFUSED, subprocess.CalledProcessError(1, 'opencode'), GO_LIMIT_LOG, id='no-refuseless-key'),
         pytest.param(
-            '', REFUSED, subprocess.CalledProcessError(1, 'opencode'), GO_LIMIT_LOG, id='empty-refuseless-key'
-        ),
-        pytest.param(
-            'refuseless-key',
-            [*FINISHED, REFUSED[1]],
+            [*FINISHED, QUOTA_REFUSED[1]],
             subprocess.CalledProcessError(1, 'opencode'),
-            GO_LIMIT_LOG,
-            id='after-a-step',
+            QUOTA_LOG,
+            id='quota-after-a-step',
         ),
+        # Only `PR Review Checks` restarts a run on a transport failure.
         pytest.param(
-            'refuseless-key',
-            [*FINISHED, {'type': 'error', 'error': {'type': 'provider.rate-limit', 'status': 429}}],
-            subprocess.CalledProcessError(1, 'opencode'),
-            'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with error type provider.rate-limit, status 429.',
-            id='rate-limit-after-a-step',
-        ),
-        # Only `PR Review Checks` restarts a run on a Go transport failure.
-        pytest.param(
-            'refuseless-key',
             [*FINISHED, {'type': 'error', 'error': {'type': 'provider.transport', 'status': 200}}],
             subprocess.CalledProcessError(1, 'opencode'),
-            'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with error type provider.transport, status 200.',
+            f'{REFUSELESS_LOG} failed with error type provider.transport, status 200.',
             id='transport-after-a-step',
         ),
         pytest.param(
-            'refuseless-key', [], subprocess.CalledProcessError(1, 'opencode'), NO_TYPE_LOG, id='no-error-event'
+            [],
+            subprocess.CalledProcessError(1, 'opencode'),
+            f'{REFUSELESS_LOG} failed with no error type.',
+            id='no-error-event',
         ),
         pytest.param(
-            'refuseless-key',
             [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'message': 'Invalid', 'status': 401}}],
             subprocess.CalledProcessError(1, 'opencode'),
-            'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with error type provider.auth, status 401.',
+            f'{REFUSELESS_LOG} failed with error type provider.auth, status 401.',
             id='rejected-key',
         ),
         pytest.param(
-            'refuseless-key',
-            [REFUSED[0], {'type': 'error', 'error': {'type': ['provider.go-limit'], 'status': 429}}],
+            [REFUSED[0], {'type': 'error', 'error': {'type': ['provider.quota'], 'status': 429}}],
             subprocess.CalledProcessError(1, 'opencode'),
-            'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with no error type, status 429.',
+            f'{REFUSELESS_LOG} failed with no error type, status 429.',
             id='error-type-not-a-string',
         ),
         pytest.param(
-            'refuseless-key',
             [REFUSED[0], '{"type": "text", "part"'],
             subprocess.CalledProcessError(1, 'opencode'),
-            NO_TYPE_LOG,
+            f'{REFUSELESS_LOG} failed with no error type.',
             id='cut-off-event',
         ),
         pytest.param(
-            'refuseless-key',
             [REFUSED[0], b'\xff'],
             subprocess.CalledProcessError(1, 'opencode'),
-            NO_TYPE_LOG,
+            f'{REFUSELESS_LOG} failed with no error type.',
             id='undecodable',
         ),
-        pytest.param('refuseless-key', REFUSED[:1], subprocess.TimeoutExpired('opencode', 1), None, id='timeout'),
+        pytest.param(REFUSED[:1], subprocess.TimeoutExpired('opencode', 1), None, id='timeout'),
     ],
 )
-def test_go_failure_stays_on_go(
+def test_refuseless_failure_stays_on_refuseless(
     review_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    refuseless_key: str | None,
     events: Sequence[Mapping[str, object] | str | bytes],
     error: BaseException,
     log: str | None,
 ) -> None:
-    """Only a refusal before the first step falls back, and only with a Refuseless key; the job fails as before.
+    """Only a refusal or rate limit falls back to Go; the job fails as before.
 
     A failed process names its error type in the job log. A timeout is not a failed process.
     """
-    if refuseless_key is None:
-        monkeypatch.delenv('REFUSELESS_API_KEY')
-    else:
-        monkeypatch.setenv('REFUSELESS_API_KEY', refuseless_key)
     invoked = fake_opencode(monkeypatch, (events, error))
     with pytest.raises(type(error)):
         douwebot_opencode_run.main()
     [call] = invoked
-    assert_runs_on(call, OPENCODE_GO)
+    assert_runs_on(call, REFUSELESS)
     assert review_env.read_text(encoding='utf-8') == ''
     assert capsys.readouterr().out == ('' if log is None else log + '\n')
+
+
+@pytest.mark.parametrize('refuseless_key', [None, ''])
+def test_default_chain_without_a_refuseless_key_runs_go_alone(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, refuseless_key: str | None
+) -> None:
+    """A caller that passes no Refuseless key, as gh-aw threat detection does, starts on Go."""
+    if refuseless_key is None:
+        monkeypatch.delenv('REFUSELESS_API_KEY')
+    else:
+        monkeypatch.setenv('REFUSELESS_API_KEY', refuseless_key)
+    invoked = fake_opencode(monkeypatch, (FINISHED, None))
+    douwebot_opencode_run.main()
+    [call] = invoked
+    assert_runs_on(call, OPENCODE_GO)
+    assert review_env.read_text(encoding='utf-8') == 'engine=opencode\n'
 
 
 @pytest.mark.parametrize(
@@ -779,26 +772,24 @@ def test_go_limit_names_its_window_and_retry_after(
         ),
     ],
 )
-def test_refuseless_failure_names_its_error_type(
+def test_go_failure_after_refuseless_names_its_error_type(
     review_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     error: dict[str, object],
     described: str,
 ) -> None:
-    """A failed Refuseless run fails the job and names its error type and status, never its message or body."""
+    """A failed second run fails the job and names its error type and status, never its message or body."""
     invoked = fake_opencode(
         monkeypatch,
-        (REFUSED, subprocess.CalledProcessError(1, 'opencode')),
+        (QUOTA_REFUSED, subprocess.CalledProcessError(1, 'opencode')),
         ([REFUSED[0], {'type': 'error', 'error': error}], subprocess.CalledProcessError(1, 'opencode')),
     )
     with pytest.raises(subprocess.CalledProcessError):
         douwebot_opencode_run.main()
-    assert_runs_on(invoked[1], REFUSELESS)
+    assert_runs_on(invoked[1], OPENCODE_GO)
     assert review_env.read_text(encoding='utf-8') == ''
-    assert (
-        capsys.readouterr().out == f'{GO_LIMIT_LOG}\n{TO_REFUSELESS_LOG}\n{REFUSELESS_LOG} failed with {described}.\n'
-    )
+    assert capsys.readouterr().out == f'{QUOTA_LOG}\n{TO_GO_LOG}\n{GO_RUN_LOG} failed with {described}.\n'
 
 
 # The example value `.github/workflows/AGENTS.md` gives for `PR_REVIEW_MODEL_CHAIN`, so the tests keep it valid.
@@ -1306,8 +1297,8 @@ def test_invalid_configured_chain_runs_the_default_chain(
     """An entry that is not a known provider with a secret it accepts warns, without the value, and changes nothing."""
     value = entries if isinstance(entries, str) else json.dumps(entries)
     invoked = fake_opencode(monkeypatch, (FINISHED, None))
-    assert review_on(review_env, value) == OPENCODE_GO
-    assert_runs_on(invoked[0], OPENCODE_GO)
+    assert review_on(review_env, value) == REFUSELESS
+    assert_runs_on(invoked[0], REFUSELESS)
     out = capsys.readouterr().out
     assert out.splitlines()[0] == INVALID_CHAIN_WARNING
     assert value not in out
@@ -1350,7 +1341,7 @@ def test_classifier_reads_only_the_prefetched_context(
     invoked = fake_opencode(monkeypatch, (classifier_answer('{"category": "chore"}'), None))
     category_classify_opencode.main()
     [call] = invoked
-    assert_runs_on(call, OPENCODE_GO)
+    assert_runs_on(call, REFUSELESS)
     assert call.args[call.args.index('--agent') + 1] == 'classifier'
     assert call.cwd == tmp_path / 'runner-temp' / 'category-context'
     workflow = yaml.load(WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
