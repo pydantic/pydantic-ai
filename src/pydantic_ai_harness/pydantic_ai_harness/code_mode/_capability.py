@@ -430,7 +430,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         if self.eager:
             return EagerCodeModeToolset(
                 wrapped=toolset,
-                tool_selector=self.tools,
+                tools=self.tools,
                 max_retries=self.max_retries,
                 max_tool_calls=self.max_tool_calls,
                 resource_limits=self.resource_limits,
@@ -447,7 +447,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             )
         return CodeModeToolset(
             wrapped=toolset,
-            tool_selector=self.tools,
+            tools=self.tools,
             max_retries=self.max_retries,
             max_tool_calls=self.max_tool_calls,
             resource_limits=self.resource_limits,

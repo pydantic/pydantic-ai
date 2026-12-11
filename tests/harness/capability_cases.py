@@ -461,7 +461,7 @@ def _check_planning(merged: Planning[None]) -> None:
 
 
 def _check_spend_limits(merged: SpendLimits[None]) -> None:
-    assert merged.expose_tools is False
+    assert tuple(merged.tools) == ('get_spend',)
 
 
 def _flat_price(response: ModelResponse) -> Decimal:
@@ -837,7 +837,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpendLimits': CapabilityCase(
         Combines(
             'one spend authority per agent',
-            lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
+            lambda: (SpendLimits[None](), SpendLimits[None](tools=['get_spend'])),
             _check_spend_limits,
         ),
         calls=Calls(
@@ -1024,7 +1024,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ToolOutputLimits': CapabilityCase(
         Combines(
-            'one output-limit policy; `tool_filter`/`per_tool` are how one instance varies by tool',
+            'one output-limit policy; `tools`/`per_tool` are how one instance varies by tool',
             lambda: (ToolOutputLimits[None](), ToolOutputLimits[None](strip_ansi=True)),
             _check_tool_output_limits,
         ),
@@ -1333,7 +1333,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: OutputGuardrail(guard=lambda output: True),
     ),
     'PromptInjectionDefender': CapabilityCase(
-        Anonymous('one per `tool_filter`; several scopes compose'),
+        Anonymous('one per `tools`; several scopes compose'),
         requires='stackone_defender',
         # It declares durable operations and no default id, so a durable agent needs one given.
         calls=Calls(
@@ -1977,7 +1977,9 @@ CASES: dict[str, CapabilityCase] = {
                 ('get_page', {'url': 'https://a.dev'}),
                 ('deep_search', {'question': 'q'}),
             ),
-            lambda _: pydantic_ai_harness.ExaSearch(client=ExaClient(), include_deep_search=True),
+            lambda _: pydantic_ai_harness.ExaSearch(
+                client=ExaClient(), tools=['web_search', 'get_page', 'deep_search']
+            ),
             durable_steps=DurableSteps(
                 dbos=(
                     'capability__exa_search.web_search',

@@ -18,6 +18,7 @@ from pydantic_ai.messages import TextContent, ToolCallPart, ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
+from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -193,7 +194,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     Cannot be combined with `defense`; configure Tier 2 on the `PromptDefense` instead.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability classifies. Non-matching tools always pass through."""
 
     on_detection: OnDetection[AgentDepsT] | None = None
@@ -204,6 +205,9 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
+
+    tool_filter: ToolSelector[AgentDepsT] | None = None
+    """Deprecated: renamed to `tools`."""
 
     _defense: PromptDefense = field(init=False, repr=False)
 
@@ -219,9 +223,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         defer_loading: bool = False,
         block_high_risk: bool | None = None,
         semantic_detection: bool = False,
-        tool_filter: SerializableToolSelector = 'all',
+        tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
+        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -231,9 +236,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             defer_loading=defer_loading,
             block_high_risk=block_high_risk,
             semantic_detection=semantic_detection,
-            tool_filter=tool_filter,
+            tools=tools,
             on_detection=on_detection,
             blocked_message=blocked_message,
+            tool_filter=tool_filter,
         )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -241,6 +247,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
+        self.tools, self.tool_filter = (
+            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
+            None,
+        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
@@ -315,7 +325,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Classify each model-visible part; withhold the whole result when any part is blocked."""
-        if not await matches_tool_selector(self.tool_filter, ctx, tool_def):
+        if not await matches_tool_selector(self.tools, ctx, tool_def):
             return result
         payloads = [_payload(value) for value in _model_visible_values(result)]
         # A supplied defense may run Tier 2 or Tier 3, which can't run in workflow code either.

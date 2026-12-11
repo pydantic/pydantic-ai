@@ -177,7 +177,7 @@ async def report(limits: SpendLimits[None]) -> None:
 
 Without a run context, `run` and `conversation` budgets are omitted, as are budgets with a callable ceiling, and scoped budgets unless `scope=` names the partition. Inside a run, pass `ctx` instead and every budget resolves; passing both is refused.
 
-`expose_tools=True` gives the agent a `get_spend` tool. It is off by default: a tool costs schema tokens on every request, and most applications want the number on a screen, not in the model's context. To show the model its remaining budget on every request, use [Report Remaining Budget](../report_remaining_budget/).
+`tools=['get_spend']` gives the agent a `get_spend` tool; `expose_tools=True` is its deprecated form and still works, with a warning. It is off by default: a tool costs schema tokens on every request, and most applications want the number on a screen, not in the model's context. To show the model its remaining budget on every request, use [Report Remaining Budget](../report_remaining_budget/).
 
 ## Reacting to a threshold
 

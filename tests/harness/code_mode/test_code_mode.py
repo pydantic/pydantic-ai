@@ -3989,7 +3989,7 @@ class TestCodeMode:
             ) -> Any:
                 return await self._inner.call_tool(name, tool_args, ctx, tool)
 
-        wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tool_selector='all')
+        wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tools='all')
         ctx = await build_ctx(None, wrapper)
         tools = await wrapper.get_tools(ctx)
 
@@ -4072,7 +4072,7 @@ class TestCodeMode:
             ) -> Any:
                 return await self._inner.call_tool(name, tool_args, ctx, tool)
 
-        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tool_selector='all')
+        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tools='all')
         ctx = await build_ctx(None, seq_wrapper)
         tools = await seq_wrapper.get_tools(ctx)
         run_code = tools['run_code']
@@ -4130,7 +4130,7 @@ class TestCodeMode:
             ) -> Any:
                 return await self._inner.call_tool(name, tool_args, ctx, tool)
 
-        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tool_selector='all')
+        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tools='all')
         ctx = await build_ctx(None, seq_wrapper)
         tools = await seq_wrapper.get_tools(ctx)
 
@@ -4184,7 +4184,7 @@ class TestCodeMode:
             ) -> Any:
                 return await self._inner.call_tool(name, tool_args, ctx, tool)
 
-        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tool_selector='all')
+        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tools='all')
         ctx = await build_ctx(None, seq_wrapper)
         tools = await seq_wrapper.get_tools(ctx)
         run_code = tools['run_code']
@@ -4240,7 +4240,7 @@ class TestCodeMode:
             ) -> Any:
                 return await self._inner.call_tool(name, tool_args, ctx, tool)
 
-        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tool_selector='all')
+        seq_wrapper = CodeModeToolset[object](wrapped=_SeqToolset(), tools='all')
         ctx = await build_ctx(None, seq_wrapper)
 
         with ToolManager.parallel_execution_mode('sequential'):
@@ -4286,7 +4286,7 @@ class TestToolSearchIntegration:
         search_toolset = _StaticToolset([_search_tool_def()])
         func_toolset = _build_function_toolset(add)
         combined = CombinedToolset([search_toolset, func_toolset])
-        code_mode = CodeModeToolset(wrapped=combined, tool_selector='all')
+        code_mode = CodeModeToolset(wrapped=combined, tools='all')
         ctx = build_run_context(None)
         tools = await code_mode.get_tools(ctx)
 
@@ -4303,7 +4303,7 @@ class TestToolSearchIntegration:
 
         original_desc = 'There are additional tools. Search here.'
         toolset = _StaticToolset([_search_tool_def(description=original_desc)])
-        code_mode = CodeModeToolset(wrapped=toolset, tool_selector='all')
+        code_mode = CodeModeToolset(wrapped=toolset, tools='all')
         ctx = build_run_context(None)
         tools = await code_mode.get_tools(ctx)
 
@@ -4315,7 +4315,7 @@ class TestToolSearchIntegration:
     async def test_run_code_description_includes_search_note(self) -> None:
         """run_code description includes tool search addendum when search_tools present."""
         toolset = _StaticToolset([_search_tool_def()])
-        code_mode = CodeModeToolset(wrapped=toolset, tool_selector='all')
+        code_mode = CodeModeToolset(wrapped=toolset, tools='all')
         ctx = build_run_context(None)
         tools = await code_mode.get_tools(ctx)
 
@@ -4326,7 +4326,7 @@ class TestToolSearchIntegration:
     async def test_renamed_search_tool_is_found_by_kind(self) -> None:
         """A prefixed search tool is recognized by its `tool_kind`, and the note uses its name."""
         toolset = _StaticToolset([_search_tool_def(name='mcp_search_tools')])
-        code_mode = CodeModeToolset(wrapped=toolset, tool_selector='all')
+        code_mode = CodeModeToolset(wrapped=toolset, tools='all')
         tools = await code_mode.get_tools(build_run_context(None))
 
         search_desc = tools['mcp_search_tools'].tool_def.description
@@ -4338,7 +4338,7 @@ class TestToolSearchIntegration:
     async def test_run_code_description_no_search_note_without_search_tools(self) -> None:
         """run_code description does NOT include search addendum when no search_tools."""
         toolset = _build_function_toolset(add)
-        code_mode = CodeModeToolset(wrapped=toolset, tool_selector='all')
+        code_mode = CodeModeToolset(wrapped=toolset, tools='all')
         ctx = build_run_context(None)
         tools = await code_mode.get_tools(ctx)
 
@@ -4361,7 +4361,7 @@ class TestToolSearchIntegration:
             return str(x)  # pragma: no cover - tool body is not invoked in this test
 
         base = FunctionToolset[object](tools=[Tool(add), Tool(later, defer_loading=True)])
-        code_mode = CodeModeToolset(wrapped=ToolSearchToolset(wrapped=base), tool_selector='all')
+        code_mode = CodeModeToolset(wrapped=ToolSearchToolset(wrapped=base), tools='all')
         tools = await code_mode.get_tools(build_run_context(None))
 
         description = tools['run_code'].tool_def.description
@@ -4466,7 +4466,7 @@ class TestDynamicCatalog:
     # -- catalog placement -------------------------------------------------
 
     async def test_description_drops_signatures_keeps_base_prose(self) -> None:
-        toolset = CodeModeToolset(wrapped=_build_function_toolset(add), tool_selector='all', dynamic_catalog=True)
+        toolset = CodeModeToolset(wrapped=_build_function_toolset(add), tools='all', dynamic_catalog=True)
         tools = await toolset.get_tools(build_run_context(None))
 
         description = tools['run_code'].tool_def.description
@@ -4477,7 +4477,7 @@ class TestDynamicCatalog:
         assert 'sandboxed environment' in description
 
     async def test_catalog_surfaces_as_dynamic_instruction_part(self) -> None:
-        toolset = CodeModeToolset(wrapped=_build_function_toolset(add), tool_selector='all', dynamic_catalog=True)
+        toolset = CodeModeToolset(wrapped=_build_function_toolset(add), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         await toolset.get_tools(ctx)
         instructions = await toolset.get_instructions(ctx)
@@ -4493,9 +4493,7 @@ class TestDynamicCatalog:
             async def get_instructions(self, ctx: RunContext[object]) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
                 return 'wrapped instructions'
 
-        toolset = CodeModeToolset(
-            wrapped=_UpstreamToolset(tools=[Tool(add)]), tool_selector='all', dynamic_catalog=True
-        )
+        toolset = CodeModeToolset(wrapped=_UpstreamToolset(tools=[Tool(add)]), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         await toolset.get_tools(ctx)
         instructions = await toolset.get_instructions(ctx)
@@ -4512,9 +4510,7 @@ class TestDynamicCatalog:
             ) -> list[str | InstructionPart]:
                 return ['a', InstructionPart(content='b')]
 
-        toolset = CodeModeToolset(
-            wrapped=_UpstreamToolset(tools=[Tool(add)]), tool_selector='all', dynamic_catalog=True
-        )
+        toolset = CodeModeToolset(wrapped=_UpstreamToolset(tools=[Tool(add)]), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         await toolset.get_tools(ctx)
         instructions = await toolset.get_instructions(ctx)
@@ -4527,7 +4523,7 @@ class TestDynamicCatalog:
 
     async def test_default_keeps_catalog_in_description_and_no_instructions(self) -> None:
         """With `dynamic_catalog=False` (default) the catalog stays in the description."""
-        toolset = CodeModeToolset(wrapped=_build_function_toolset(add), tool_selector='all')
+        toolset = CodeModeToolset(wrapped=_build_function_toolset(add), tools='all')
         ctx = build_run_context(None)
         tools = await toolset.get_tools(ctx)
 
@@ -4560,7 +4556,7 @@ class TestDynamicCatalog:
 
     async def test_empty_catalog_is_an_empty_append_block(self) -> None:
         """No sandboxed tools yet: the catalog block is still returned, empty, so its first content can be appended."""
-        toolset = CodeModeToolset(wrapped=_build_function_toolset(), tool_selector='all', dynamic_catalog=True)
+        toolset = CodeModeToolset(wrapped=_build_function_toolset(), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         tools = await toolset.get_tools(ctx)
 
@@ -4573,9 +4569,7 @@ class TestDynamicCatalog:
 
     async def test_search_addendum_stays_in_description(self) -> None:
         """The (cache-stable) search addendum stays in `run_code.description` even in dynamic mode."""
-        toolset = CodeModeToolset(
-            wrapped=_StaticToolset([_search_tool_def()]), tool_selector='all', dynamic_catalog=True
-        )
+        toolset = CodeModeToolset(wrapped=_StaticToolset([_search_tool_def()]), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         tools = await toolset.get_tools(ctx)
 
@@ -4592,9 +4586,7 @@ class TestDynamicCatalog:
                 # branch by returning a distinct (but equivalent) wrapped instance.
                 return type(self)(tools=list(self.tools.values()))
 
-        toolset = CodeModeToolset(
-            wrapped=_ChangingToolset(tools=[Tool(add)]), tool_selector='all', dynamic_catalog=True
-        )
+        toolset = CodeModeToolset(wrapped=_ChangingToolset(tools=[Tool(add)]), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         await toolset.get_tools(ctx)
         stashed = toolset._last_catalog  # pyright: ignore[reportPrivateUsage]

@@ -196,7 +196,7 @@ def _toolset(
         max_results=max_results,
         max_text_chars=max_text_chars,
         text_summary=text_summary,
-        include_deep_search=include_deep_search,
+        tools=('web_search', 'get_page', 'deep_search') if include_deep_search else ('web_search', 'get_page'),
         include_domains=include_domains,
         exclude_domains=exclude_domains,
         client=client,
@@ -555,15 +555,11 @@ class TestExaSearch:
     async def test_toolset_num_results_is_a_deprecated_alias(self) -> None:
         client = _FakeExaClient(search_response=_response())
         with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearchToolset\(num_results=\.\.\.\)`'):
-            toolset = ExaSearchToolset[None](
-                client=client, num_results=2, max_text_chars=10_000, include_deep_search=False
-            )
+            toolset = ExaSearchToolset[None](client=client, num_results=2, max_text_chars=10_000)
         await toolset.web_search('q')
         assert client.search_calls[0]['num_results'] == 2
         with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            ExaSearchToolset[None](
-                client=client, max_results=4, num_results=2, max_text_chars=10_000, include_deep_search=False
-            )
+            ExaSearchToolset[None](client=client, max_results=4, num_results=2, max_text_chars=10_000)
 
     @pytest.mark.parametrize('max_text_chars', [0, 10_001])
     def test_max_text_chars_out_of_bounds_rejected(self, max_text_chars: int) -> None:
@@ -584,13 +580,15 @@ class TestExaSearch:
 
     def test_instructions_cover_deep_search_when_enabled(self) -> None:
         base = ExaSearch[None]().get_instructions()
-        instructions = ExaSearch[None](include_deep_search=True).get_instructions()
+        instructions = ExaSearch[None](tools=['web_search', 'get_page', 'deep_search']).get_instructions()
         assert isinstance(base, str) and isinstance(instructions, str)
         assert instructions.startswith(base)
         assert 'escalate to `deep_search`' in instructions
 
     def test_custom_guidance_replaces_default(self) -> None:
-        capability = ExaSearch[None](include_deep_search=True, guidance='Research with the Exa tools.')
+        capability = ExaSearch[None](
+            tools=['web_search', 'get_page', 'deep_search'], guidance='Research with the Exa tools.'
+        )
         assert capability.get_instructions() == 'Research with the Exa tools.'
 
     def test_empty_guidance_disables_instructions(self) -> None:
@@ -602,7 +600,9 @@ class TestExaSearch:
             contents_response=_response(_result('https://b.dev', title='B', text='beta')),
             deep_response=_deep_response('Deep answer.', citations=[('https://c.dev', 'C')]),
         )
-        agent = Agent(TestModel(), capabilities=[ExaSearch(include_deep_search=True, client=client)])
+        agent = Agent(
+            TestModel(), capabilities=[ExaSearch(tools=['web_search', 'get_page', 'deep_search'], client=client)]
+        )
 
         result = await agent.run('Research something.')
 
@@ -809,17 +809,22 @@ class TestAgentSpec:
         capability = ExaSearch[None].from_spec(
             max_results=3,
             text_summary=True,
-            include_deep_search=True,
+            tools=['web_search', 'get_page', 'deep_search'],
             include_domains=['a.dev'],
             native=True,
         )
         assert capability.native is True
         assert capability.max_results == 3
         assert capability.text_summary is True
-        assert capability.include_deep_search is True
+        assert capability.tools == ('web_search', 'get_page', 'deep_search')
         assert capability.include_domains == ['a.dev']
         assert capability.client is None
         assert capability.id == 'exa_search'
+
+    def test_from_spec_maps_deprecated_include_deep_search(self) -> None:
+        with pytest.warns(HarnessDeprecationWarning):
+            capability = ExaSearch[None].from_spec(include_deep_search=True)
+        assert capability.tools == ('web_search', 'get_page', 'deep_search')
 
     def test_from_spec_sets_a_distinct_id(self) -> None:
         """A second instance next to `PrefixTools` needs its own `id`, so a spec has to be able to set one."""

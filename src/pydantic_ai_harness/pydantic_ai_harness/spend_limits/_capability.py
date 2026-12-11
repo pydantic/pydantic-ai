@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from pydantic import TypeAdapter
 
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
@@ -24,7 +25,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
+from pydantic_ai_harness._warn import NO_TOOLS, HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
@@ -148,12 +149,15 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     incomplete, they are lower bounds.
     """
 
-    expose_tools: bool = False
-    """Offer the agent a `get_spend` tool.
+    tools: Sequence[str] = NO_TOOLS
+    """Optional tools to offer the agent: `'get_spend'`.
 
     Off by default: a tool costs schema tokens on every request, and most
     applications want the number on a screen rather than in the model's context.
     """
+
+    expose_tools: bool | None = None
+    """Deprecated: name `'get_spend'` in `tools` instead."""
 
     clock: Callable[[], datetime] = utc_now
     """Supplies the time that day and month windows are derived from.
@@ -185,6 +189,16 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 HarnessDeprecationWarning,
                 stacklevel=2,
             )
+        self.tools = tools_from_flag(
+            'SpendLimits',
+            'expose_tools',
+            self.expose_tools,
+            self.tools,
+            default=NO_TOOLS,
+            tool='get_spend',
+            available=('get_spend',),
+        )
+        self.expose_tools = None
 
         if self.defer_loading is True:
             raise UserError(
@@ -257,6 +271,13 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 seen.add(slot)
 
     @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Merge field by field, except that the last stated `tools` replaces the others, so a later opt-out holds."""
+        merged = super().combine(capabilities)
+        stated = [c.tools for c in capabilities if isinstance(c, SpendLimits) and c.tools is not NO_TOOLS]
+        return replace_no_init(merged, tools=stated[-1]) if stated else merged
+
+    @classmethod
     def get_serialization_name(cls) -> str | None:
         """Serialization name for agent-spec support."""
         return 'SpendLimits'
@@ -266,8 +287,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='innermost')
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Offer `get_spend` when `expose_tools` is set."""
-        if not self.expose_tools:
+        """Offer `get_spend` when `tools` names it."""
+        if 'get_spend' not in self.tools:
             return None
         from pydantic_ai_harness.spend_limits._toolset import make_toolset
 
@@ -654,7 +675,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         *,
         budgets: Sequence[BudgetSpec] = (),
         on_unpriced: Literal['zero', 'raise'] = 'zero',
-        expose_tools: bool = False,
+        tools: Sequence[str] = NO_TOOLS,
+        expose_tools: bool | None = None,
         id: str | None = 'spend_limits',
         description: str | None = None,
         defer_loading: bool = False,
@@ -684,6 +706,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return cls(
             budgets=[_budget_from_spec(entry) for entry in budgets],
             on_unpriced=on_unpriced,
+            tools=tools,
             expose_tools=expose_tools,
             id=id,
             description=description,

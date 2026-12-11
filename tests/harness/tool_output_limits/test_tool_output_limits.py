@@ -586,7 +586,7 @@ class TestPassthrough:
 
     async def test_tool_filter_skips_unmatched(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
-            bands=[Band(over=1, action=Truncate(max_chars=2))], tool_filter=['other']
+            bands=[Band(over=1, action=Truncate(max_chars=2))], tools=['other']
         )
         out = await _run(cap, 'x' * 100)
         assert out == 'x' * 100
@@ -594,7 +594,7 @@ class TestPassthrough:
     async def test_callable_filter(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
             bands=[Band(over=1, action=Truncate(max_chars=150))],
-            tool_filter=lambda ctx, td: td.name == 'big_tool',
+            tools=lambda ctx, td: td.name == 'big_tool',
         )
         out = await _run(cap, 'x' * 300)
         assert isinstance(out, str) and 'truncated' in out

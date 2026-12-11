@@ -6,7 +6,9 @@ module keeps a shim package at its old path, and a renamed class keeps a module-
 `warn_default_changed` covers an option whose default moved, where existing callers keep
 working but get different behavior, `warn_argument_ignored` an argument that is still
 accepted but no longer does anything, `warn_argument_renamed` an argument still accepted
-under its old name, `warn_callable_renamed` a method still callable under its old name, and
+under its old name, `renamed_selector` a tool selector now named `tools`, `tools_from_flag` a bool that turned
+on an optional tool `tools=` now names,
+`warn_callable_renamed` a method still callable under its old name, and
 `renamed_duration_limit` a `resource_limits` dict still using the `max_duration_secs` key, and
 `positional_args_deprecated` a constructor that went keyword-only but still takes its old positional calls.
 """
@@ -17,7 +19,7 @@ import functools
 import inspect
 import warnings
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import copy
 from types import CodeType, FunctionType
 from typing import Literal, TypeVar
@@ -157,6 +159,64 @@ def warn_argument_ignored(owner: str, argument: str, fix: str, *, stacklevel: in
         category=HarnessDeprecationWarning,
         stacklevel=stacklevel_past_positional_shim(stacklevel),
     )
+
+
+_SelectorT = TypeVar('_SelectorT')
+
+
+def renamed_selector(
+    owner: str, old: str, value: _SelectorT | None, tools: _SelectorT, *, stacklevel: int = 5
+) -> _SelectorT:
+    """Return `tools`, or a deprecated `<old>` tool selector in its place when one was passed, warning when it was.
+
+    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
+    """
+    if value is None:
+        return tools
+    if tools != 'all':
+        raise TypeError(f'Pass `tools` only: `{old}` is its deprecated name.')
+    warn_argument_renamed(owner, old, 'tools', stacklevel=stacklevel)
+    return value
+
+
+class _NoTools(tuple[str, ...]):
+    """A `tools` field's default when not passed: its own object, as every plain `()` is one."""
+
+
+NO_TOOLS = _NoTools()
+
+
+def tools_from_flag(
+    owner: str,
+    flag: str,
+    value: bool | None,
+    tools: Sequence[str],
+    *,
+    default: Sequence[str],
+    tool: str,
+    available: Sequence[str],
+    stacklevel: int = 4,
+) -> Sequence[str]:
+    """Return `tools`, checked against `available`, with a deprecated `<flag>` bool that turned `tool` on folded in.
+
+    `tools` is taken as passed when it isn't the `default` object. `stacklevel` defaults to reporting the caller of a
+    dataclass `__post_init__`.
+    """
+    if value is not None:
+        if tools is not default:
+            raise TypeError(f'Pass `tools` only: `{flag}` is its deprecated form.')
+        warnings.warn(
+            f'`{owner}({flag}=...)` is deprecated: pass `{owner}(tools={(*default, tool) if value else tuple(default)!r})` instead. '
+            'Update the call; this deprecated argument will be removed in 1.0.',
+            category=HarnessDeprecationWarning,
+            stacklevel=stacklevel_past_positional_shim(stacklevel),
+        )
+        tools = (*default, tool) if value else tuple(default)
+    if not isinstance(tools, Sequence) or isinstance(tools, str):
+        raise TypeError(f'`{owner}.tools` must be a sequence of tool names, got {type(tools).__name__}.')
+    if unknown := sorted(set(tools) - set(available)):
+        raise ValueError(f'Unknown {owner} tools: {", ".join(unknown)}. Available: {", ".join(available)}.')
+    return tools if isinstance(tools, tuple) else tuple(tools)
 
 
 class _DurationLimit(TypedDict, total=False):
