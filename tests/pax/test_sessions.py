@@ -1,7 +1,5 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
-# pyright: reportPrivateUsage=false
-
 import logging
 import os
 import sqlite3
@@ -72,6 +70,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
@@ -483,7 +482,7 @@ async def test_a_save_failing_for_another_reason_still_fails(
 
     monkeypatch.setattr(conversations, 'save', failing_save)
     if retrying:
-        session._unsaved_turn = True
+        session._unsaved_turn = True  # pyright: ignore[reportPrivateUsage]
         saves = 1
         with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
             await session.save_unsaved_turn()
@@ -1302,10 +1301,18 @@ def test_session_without_a_conversation_store_has_no_write_diff_store() -> None:
         deps=None,
         message_history=[ModelRequest(parts=[UserPromptPart('hi')])],
     )
-    assert session._conversation_database() is None
-    assert session._write_diff_store() is None
-    assert session._write_diff_store_for('anywhere') is None
-    session._bind_write_diff_store(load=True)
-    session._rebind_write_diff_store_to('a', 'b', copied=[])
-    adopted = session._adopt_history([ModelRequest(parts=[UserPromptPart('again')])])
+    assert session._conversation_database() is None  # pyright: ignore[reportPrivateUsage]
+    assert session._write_diff_store() is None  # pyright: ignore[reportPrivateUsage]
+    assert session._write_diff_store_for('anywhere') is None  # pyright: ignore[reportPrivateUsage]
+    session._bind_write_diff_store(load=True)  # pyright: ignore[reportPrivateUsage]
+    session._rebind_write_diff_store_to('a', 'b', copied=[])  # pyright: ignore[reportPrivateUsage]
+    part = ToolReturnPart(
+        tool_name='write_file',
+        tool_call_id='w1',
+        content='ok',
+        metadata={WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}},
+    )
+    adopted = session._adopt_history([ModelRequest(parts=[part])])  # pyright: ignore[reportPrivateUsage]
     assert len(adopted) == 1
+    [adopted_part] = [p for p in adopted[0].parts if isinstance(p, ToolReturnPart)]
+    assert adopted_part.metadata is None or WRITE_DIFF not in adopted_part.metadata

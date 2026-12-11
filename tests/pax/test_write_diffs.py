@@ -1,10 +1,7 @@
 """`WriteDiffs`: announced writes are committed, stamped at save, and restored on reload."""
 
-# pyright: reportPrivateUsage=false
-
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -213,18 +210,8 @@ async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: 
     assert kept_after is None or WRITE_DIFF not in kept_after
 
 
-async def test_apply_saved_write_diffs_with_no_entries_is_noop() -> None:
-    """An empty side-store entry set leaves history untouched, and `_commit_part` drops a cancelled write."""
+async def test_empty_side_store_entries_leave_history_unstamped() -> None:
+    """An empty side-store entry set stamps nothing, and an unbound recorder loads its empty cache."""
     apply_saved_write_diffs([], {})
     assert stamped_history([], {}) == []
-
-    @dataclass
-    class FakeRequest:
-        cancelled: bool = True
-
-    bare = WriteDiffs()
-    bare.load_store()  # unbound: returns the empty cache
-    part = ToolReturnPart(tool_name='write_file', tool_call_id='x1', content='refused', outcome='success')
-    bare._writes['x1'] = FakeRequest()  # type: ignore[assignment]
-    bare._commit_part(part)
-    assert bare.committed_entries() == {}
+    assert WriteDiffs().load_store() == {}
