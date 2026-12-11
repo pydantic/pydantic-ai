@@ -1998,6 +1998,10 @@ async def test_usage_limit_on_a_continuation_is_not_acted_on_when_resumed() -> N
 
     The limit stopped the request before `after_model_request` saw the response, so a run resumed with no new
     prompt closes out its calls and sends a fresh request instead, and `deferred_tool_results` can't answer them.
+
+    It isn't a VCR test: what it checks is the agent graph's handling of a usage limit hit on a continued response
+    and of the history that leaves, which no provider exchange decides, and a recording couldn't hit the limit at
+    the same point mid-continuation on replay.
     """
     tools_run: list[str] = []
     calls = 0
