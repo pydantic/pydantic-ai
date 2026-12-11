@@ -379,12 +379,10 @@ def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyw
     if len(before) > len(after):
         return {keyword}
     removed: set[str] = set()
-    # `transform_schema()` keeps list order, so each item is compared with the one at its own position first;
-    # only an item that changed there is searched for in the rest of the list, which is quadratic in the worst case.
-    for index, before_item in enumerate(before):
-        changed = _removed_keywords(before_item, after[index], keyword)
-        if changed and all(_removed_keywords(before_item, after_item, keyword) for after_item in after):
-            removed |= changed
+    # `transform_schema()` keeps list order, so each item is compared with the one at its own position. A client can
+    # submit a list of any length, so the comparison stays linear.
+    for before_item, after_item in zip(before, after):
+        removed |= _removed_keywords(before_item, after_item, keyword)
     return removed
 
 

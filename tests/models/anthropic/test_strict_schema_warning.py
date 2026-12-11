@@ -538,7 +538,7 @@ def test_warning_escapes_control_characters_in_keywords():
         pytest.param({'enum': ['a', 'b']}, {'enum': ['a']}, {'enum'}, id='shorter-list'),
         pytest.param({'enum': ['a', 'b']}, {'enum': 'a'}, {'enum'}, id='list-replaced'),
         pytest.param({'enum': ['a', 'b']}, {'enum': ['a', 'c']}, {'enum'}, id='list-item-changed'),
-        pytest.param({'enum': ['a', 'b']}, {'enum': ['b', 'a']}, set[str](), id='list-reordered'),
+        pytest.param({'enum': ['a', 'b']}, {'enum': ['b', 'a']}, {'enum'}, id='list-reordered'),
         pytest.param({'items': {'type': 'string'}}, {'items': 'string'}, {'items'}, id='schema-replaced'),
         pytest.param({'minimum': 1}, {'minimum': 2}, {'minimum'}, id='value-changed'),
         pytest.param({'description': 'a'}, {'description': 'a, and more'}, set[str](), id='text-kept'),
@@ -553,3 +553,30 @@ def test_removed_keywords_compares_lists_schemas_and_values(
     the list guards, which stop the positional comparison from indexing past the end of a shorter list.
     """
     assert _removed_keywords(before, after, 'schema') == removed
+
+
+def test_removed_keywords_compares_each_list_item_once(monkeypatch: pytest.MonkeyPatch):
+    """A list a client submits costs one comparison per item, however many items lose a keyword.
+
+    A unit test of the comparison: counting calls at two sizes shows the cost is linear without timing it.
+    """
+    calls = 0
+
+    def counted(before: JsonValue, after: JsonValue, keyword: str, *, name_map: bool = False) -> set[str]:
+        nonlocal calls
+        calls += 1
+        return original(before, after, keyword, name_map=name_map)
+
+    original = _removed_keywords
+    monkeypatch.setattr('pydantic_ai.providers.anthropic._removed_keywords', counted)
+
+    def calls_for(size: int) -> int:
+        nonlocal calls
+        calls = 0
+        before: dict[str, JsonValue] = {'anyOf': [{'type': 'string', 'pattern': str(i)} for i in range(size)]}
+        after: dict[str, JsonValue] = {'anyOf': [{'type': 'string'} for _ in range(size)]}
+        assert counted(before, after, 'schema') == {'pattern'}
+        return calls
+
+    small, large = calls_for(100), calls_for(200)
+    assert large - small == 200
