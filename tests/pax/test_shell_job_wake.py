@@ -1231,7 +1231,7 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
-    shell.shell_jobs._liveness_check_interval = 0.05  # pyright: ignore[reportPrivateUsage]
+    shell.shell_jobs.liveness_check_interval = 0.05
     await shell.loader.load_all()
 
     async def drive() -> None:

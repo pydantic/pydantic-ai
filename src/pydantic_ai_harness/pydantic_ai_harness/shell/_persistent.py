@@ -33,7 +33,6 @@ from pydantic_ai_harness.shell._events import (
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
     EXIT_CODE_METADATA_KEY,
-    POLL_MAX,
     POLL_MIN,
     Job,
     past_secrets,
@@ -316,24 +315,6 @@ async def run_persistent_command(
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
 
 
-async def _format_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes], status: str | None) -> str:
-    """Build the `shell` tool's reply (output tail, handles, and status JSON)."""
-    # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
-    # result, and the PID and paths are what the model must not lose.
-    result = ''
-    if mode == 'foreground':
-        result = await _output_tail(job, secrets)
-        if result and not result.endswith('\n'):
-            result += '\n'
-    result += (
-        f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
-        f'Output: {job.output_path}\nStatus: {job.status_path}'
-    )
-    if status is not None:
-        result += f'\n{status}'
-    return result
-
-
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
     """Wait for the job to exit for up to `timeout` seconds slept between polls."""
     interval = POLL_MIN
@@ -343,7 +324,7 @@ async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: f
         pause = min(interval, timeout - waited)
         await anyio.sleep(pause)
         waited += pause
-        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+        interval = POLL_MIN if emitted else min(interval * 2, 60.0)
 
 
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
@@ -366,7 +347,7 @@ async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: 
         if not running or left <= 0:
             return
         await anyio.sleep(min(interval, left))
-        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+        interval = POLL_MIN if emitted else min(interval * 2, 60.0)
 
 
 async def _stop_failed_call(job: Job, error: BaseException) -> None:

@@ -483,8 +483,10 @@ class TestShellBackgroundEvents:
             conversation_id=lambda: 'conv-win',
             can_wake=lambda: True,
             wake=lambda: True,
+            poll_min=0.01,
+            poll_max=0.01,
+            liveness_check_interval=0.01,
         )
-        watcher._poll_min = 0.05  # pyright: ignore[reportPrivateUsage]
         agent = Agent(
             _streamed(respond),
             capabilities=[
@@ -702,6 +704,9 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: cid,
             can_wake=lambda: True,
             wake=lambda: True,
+            poll_min=0.01,
+            poll_max=0.01,
+            liveness_check_interval=0.01,
         )
         step = 0
 
@@ -765,6 +770,9 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: cid,
             can_wake=lambda: True,
             wake=lambda: True,
+            poll_min=0.01,
+            poll_max=0.01,
+            liveness_check_interval=0.01,
         )
         step = 0
 
@@ -873,10 +881,10 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: active_conv,
             can_wake=lambda: can_wake,
             wake=wake,
+            poll_min=0.01,
+            poll_max=0.01,
+            liveness_check_interval=0.01,
         )
-        watcher._poll_min = 0.05  # pyright: ignore[reportPrivateUsage]
-        watcher._poll_max = 0.05  # pyright: ignore[reportPrivateUsage]
-        watcher._liveness_check_interval = 0.05  # pyright: ignore[reportPrivateUsage]
 
         async def status_done() -> tuple[bool, int | None]:
             return False, 0

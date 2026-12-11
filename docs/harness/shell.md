@@ -340,12 +340,11 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` and `Shell
 |---|---|
 | `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (`job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path`, and in-process `job`). |
 | `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one (`job_id`). |
-| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
 | `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
-| `ShellJobReports` | Capability that observes `CommandBackgroundedEvent`/`CommandCollectedEvent`, states automatic notification guidance via an append-only instruction block while active, settles finished `shell` jobs when later tool calls complete, and delivers `ShellJobFinishedPart` notices via `ctx.enqueue()`. |
+| `ShellJobReports` | Capability that observes `CommandBackgroundedEvent`/`CommandCollectedEvent`, states automatic notification guidance via an append-only instruction block while active, and delivers `ShellJobFinishedPart` notices via `ctx.enqueue()`. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
-| `LIVENESS_CHECK_INTERVAL` | Default seconds (30.0) between `is_alive()` checks while a watched job's `status.json` still reports running. |
 
 ## Persistent commands
 

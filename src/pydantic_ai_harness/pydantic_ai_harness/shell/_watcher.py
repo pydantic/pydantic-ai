@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 
@@ -37,11 +37,11 @@ from pydantic_ai_harness.shell._events import (
     CommandCollectedEvent,
     ShellLaunchTool,
 )
+from pydantic_ai_harness.shell._jobs import POLL_MIN
 from pydantic_graph import End
 
 _LOGGER = logging.getLogger(__name__)
 
-POLL_MIN = 0.05
 
 _AUTOMATIC_NOTIFICATION_HINT = (
     'You are notified automatically when a background shell job finishes; do not poll in a loop waiting for it.'
@@ -144,13 +144,20 @@ class ShellJobWatcher:
         conversation_id: Callable[[], str],
         can_wake: Callable[[], bool],
         wake: Callable[[], bool],
+        poll_min: float = POLL_MIN,
+        poll_max: float = 60.0,
+        liveness_check_interval: float = 10.0,
+        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+        clock: Callable[[], float] = anyio.current_time,
     ) -> None:
         self._conversation_id = conversation_id
         self._can_wake = can_wake
         self._wake = wake
-        self._poll_min = POLL_MIN
-        self._poll_max = 60.0
-        self._liveness_check_interval = 10.0
+        self.poll_min = poll_min
+        self.poll_max = poll_max
+        self.liveness_check_interval = liveness_check_interval
+        self.sleep = sleep
+        self.clock = clock
         self._group: TaskGroup | None = None
         self._watched: dict[str, _WatchedJob] = {}
         self._settled_jobs: dict[str, set[str]] = {}
@@ -294,8 +301,8 @@ class ShellJobWatcher:
 
     async def _watch(self, watched: _WatchedJob) -> None:
         job = watched.job
-        delay = self._poll_min
-        last_liveness_check = anyio.current_time()
+        delay = self.poll_min
+        last_liveness_check = self.clock()
         try:
             with watched.scope:
                 while True:
@@ -304,8 +311,8 @@ class ShellJobWatcher:
                         if exit_code is None:
                             return
                         break
-                    await anyio.sleep(delay)
-                    delay = min(delay * 2, self._poll_max)
+                    await self.sleep(delay)
+                    delay = min(delay * 2, self.poll_max)
                 completion = _CompletedJob(
                     job_id=job.job_id,
                     pid=job.pid,
@@ -329,8 +336,8 @@ class ShellJobWatcher:
             if exit_code is None:
                 _LOGGER.debug('Stopping watch for shell job %s after process exited without status', job.job_id)
             return exit_code, True, last_liveness_check
-        now = anyio.current_time()
-        if now - last_liveness_check < self._liveness_check_interval:
+        now = self.clock()
+        if now - last_liveness_check < self.liveness_check_interval:
             return None, False, last_liveness_check
         last_liveness_check = now
         try:

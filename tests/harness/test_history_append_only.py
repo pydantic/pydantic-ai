@@ -665,8 +665,8 @@ def _shell_job_reports(
         conversation_id=lambda: 'parent',
         can_wake=lambda: True,
         wake=wake,
+        poll_min=0.01,
     )
-    watcher._poll_min = 0.01  # pyright: ignore[reportPrivateUsage]
     script = f'import os, time; exec("while not os.path.exists({str(gate)!r}): time.sleep(0.01)")'
     cmd = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
 
