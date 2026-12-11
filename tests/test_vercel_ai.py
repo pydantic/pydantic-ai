@@ -15303,6 +15303,15 @@ async def test_client_held_history_refuses_a_capability_whose_load_needs_approva
     assert tools_seen == []
 
 
+async def test_client_held_history_runs_a_capability_whose_load_needs_no_approval():
+    """Only `defer_loading='require_approval'` needs the history on the server: a plain deferred capability is unaffected."""
+    refunds = Capability[None](id='refunds', description='Refunds.', defer_loading=True)
+    agent = Agent(TestModel(call_tools=[]), capabilities=[refunds])
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[_HI]))
+
+    assert [event async for event in adapter.run_stream_native()]
+
+
 async def test_server_held_history_loads_a_capability_after_approval():
     """With the history on the server, the model's load waits on the approval, then the capability's tool is usable.
 

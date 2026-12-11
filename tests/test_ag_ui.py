@@ -78,7 +78,7 @@ from pydantic_ai import (
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrefixTools, PrepareTools, WrapModelRequestHandler
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -5667,6 +5667,47 @@ async def test_adapter_run_stream_native_capabilities_kwarg_merged_into_run() ->
         pass
 
     assert seen_tool_defs, 'PrepareTools capability passed via run_stream_native(capabilities=...) should fire'
+
+
+def _approval_gated_agent(*, defer_loading: Literal[True, 'require_approval']) -> Agent[None, str]:
+    """An agent whose `refunds` capability is nested in a wrapper, so the check has to walk into it."""
+    refunds = Capability[None](id='refunds', description='Refunds.', defer_loading=defer_loading)
+    return Agent(TestModel(call_tools=[]), capabilities=[PrefixTools[None](wrapped=refunds, prefix='pay')])
+
+
+async def test_adapter_client_held_history_refuses_a_capability_whose_load_needs_approval() -> None:
+    """A client holding the history could forge the load's result, so the run refuses to start, before a model request."""
+    agent = _approval_gated_agent(defer_loading='require_approval')
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg0', content='Hi')), accept=None)
+
+    with pytest.raises(
+        UserError, match="`defer_loading='require_approval'` on 'refunds' needs the conversation history"
+    ):
+        async for _ in adapter.run_stream_native():
+            pass  # pragma: no cover
+
+
+async def test_adapter_server_held_history_runs_a_capability_whose_load_needs_approval() -> None:
+    agent = _approval_gated_agent(defer_loading='require_approval')
+    adapter = AGUIAdapter(
+        agent=agent,
+        run_input=create_input(UserMessage(id='msg0', content='Hi')),
+        accept=None,
+        manage_message_history='server',
+    )
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert events
+
+
+async def test_adapter_client_held_history_runs_a_capability_whose_load_needs_no_approval() -> None:
+    agent = _approval_gated_agent(defer_loading=True)
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg0', content='Hi')), accept=None)
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert events
 
 
 async def test_adapter_explicit_run_id_propagates() -> None:
