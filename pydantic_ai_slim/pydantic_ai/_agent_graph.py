@@ -63,7 +63,7 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, process_tool_calls
+from pydantic_ai._tool_execution import last_response_index, pending_output, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -77,7 +77,10 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.capability import Capability
+from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.models import (
     CompletedStreamedResponse,
     ModelRequestContext,
@@ -108,7 +111,12 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state
+from ._capability_loads import (
+    deferred_capability_ids,
+    keep_loaded_state,
+    keep_lowered_instructions,
+    latest_compaction_index,
+)
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -132,6 +140,7 @@ from ._instructions import (
     loaded_part_capability_id,
     lowered_block_id,
     recorded_prefix,
+    restate_loaded_instructions,
     update_instruction_history,
     update_loaded_instruction_history,
     update_lowered_instruction_history,
@@ -196,8 +205,9 @@ from .toolsets._deferred_capability_loader import (
     resolve_loaded_capability_instructions,
 )
 from .toolsets._instruction_collection import collect_toolset_instructions
-from .toolsets.abstract import ToolsetTool
+from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .toolsets.combined import CombinedToolset
+from .toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -252,6 +262,13 @@ or image output it comes from the text or image the model returns in the same re
 Under `'graceful'` and `'exhaustive'`, a structured output (`NativeOutput`/`PromptedOutput` text, or an
 image) returned alongside function tool calls does *not* end the run early: the function tools run and
 the run continues, so their results can inform the model's eventual output. Only `'early'` skips them.
+
+Under every strategy, an output tool result doesn't end the run while `'drain'` work in
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] runs or content is queued for the model: it's refused,
+and the model gives its output again once it has that work's result or content. Under `'graceful'` and
+`'exhaustive'` that includes work a function tool in the same response started; under `'early'` those tools run
+only if the output is refused or fails, as with any failed output. See
+[Output while work or messages are pending](../output.md#output-while-work-is-pending).
 
 The default changed from `'early'` to `'graceful'` in v2. Set `end_strategy='early'` to keep the v1
 behavior where the run ends the instant an output tool succeeds.
@@ -1264,9 +1281,9 @@ def _compaction_timestamp(holder: _messages.ModelMessage, step_request: _message
 
 
 def _is_empty_summary(part: _messages.CompactionPart) -> bool:
-    """Whether `part` stands for nothing: it has neither a summary nor a provider's encrypted content."""
+    """Whether `part` stands for nothing: it has neither a summary (or a truncation's note) nor encrypted content."""
     has_summary = bool(part.content and part.content.strip())
-    return not has_summary and not (part.provider_details and 'encrypted_content' in part.provider_details)
+    return not has_summary and not part.encrypted_content
 
 
 def _default_kept_from(
@@ -1306,18 +1323,34 @@ def _keep_capability_loads(
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
     them, which ends the kept tail after them.
+
+    The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
+    compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
+    would otherwise go without them (#16742).
     """
     messages = keep_loaded_state(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
-    if messages is compacted:
-        return compacted, kept_from
-    inserted = len(messages) - len(compacted)
-    index = next(
-        (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
-        len(compacted),
+    messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
+    if messages is not compacted:
+        inserted = len(messages) - len(compacted)
+        index = next(
+            (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
+            len(compacted),
+        )
+        kept_from = kept_from + inserted if index <= kept_from else index + inserted
+    return restate_loaded_instructions(original, messages), kept_from
+
+
+def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
+    """Whether a capability of the run can compact for `requested`: one it's scoped to, unless it has a fallback."""
+    if not root._handles_compact_history(ctx):  # pyright: ignore[reportPrivateUsage]
+        return False
+    return (
+        requested.capabilities is None
+        or requested.fallback
+        or root._handles_compaction_for(ctx, requested.capabilities)  # pyright: ignore[reportPrivateUsage]
     )
-    return messages, (kept_from + inserted if index <= kept_from else index + inserted)
 
 
 def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | None:
@@ -1545,6 +1578,13 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     Not persisted and not needed to be: it is re-derived the same way when a run is revived, and
     durable replay re-executes the same steps against the same history.
+    """
+
+    may_add_deferred_tools: bool | None = dataclasses.field(default=None, repr=False)
+    """Whether the run's deferred capabilities may reveal tools, decided at the run's first model request.
+
+    Kept for the rest of the run, so a tool added to an instructions-only capability mid-run can't change the request
+    prefix. Not persisted: a later run decides afresh from its configuration.
     """
 
     # Resolved once before the graph starts; never changes during the run.
@@ -1968,6 +2008,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             last_model_response,
             tool_call_results=tool_call_results,
             tool_call_metadata=deferred_tool_results.metadata or None,
+            tool_call_answered_by=deferred_tool_results.answered_by or None,
             user_prompt=self.user_prompt,
         )
 
@@ -2388,6 +2429,62 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     return [] if loader is None else await loader.catalog(run_context)
 
 
+def _run_may_add_deferred_tools(
+    deps: GraphAgentDeps[Any, Any], run_context: RunContext[Any], deferred_capability_ids: set[str]
+) -> bool:
+    """Decide `may_add_deferred_tools` at the run's first request and reuse it for the rest of the run."""
+    if deps.may_add_deferred_tools is None:
+        deps.may_add_deferred_tools = any(
+            _may_add_deferred_tools(run_context.capabilities[capability_id])
+            for capability_id in deferred_capability_ids
+        )
+    return deps.may_add_deferred_tools
+
+
+def _may_add_deferred_tools(capability: AbstractCapability[Any]) -> bool:
+    """Whether a deferred capability may reveal tools, judged from its configuration alone.
+
+    Called once per run, at its first model request (see `GraphAgentDeps.may_add_deferred_tools`), so a tool added to an
+    instructions-only capability mid-run doesn't change the answer.
+
+    A capability that only loads instructions or settings contributes no toolset (a `Capability` without tools hands
+    over only its own empty function toolset), so it can never reveal a deferred tool. Any toolset it was given may,
+    even an empty one: a tool can be added to it mid-run, and an MCP server's or a dynamic toolset's tools aren't known
+    until it runs. A wrapper toolset may add tools too, so a capability that overrides `get_wrapper_toolset` counts.
+    """
+    may_add = False
+    empty_own_toolsets: list[AbstractToolset[Any]] = []
+
+    def visit_capability(leaf: AbstractCapability[Any]) -> None:
+        nonlocal may_add
+        if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
+            may_add = True
+        if isinstance(leaf, Capability) and (own := leaf._empty_own_toolset()) is not None:  # pyright: ignore[reportPrivateUsage]
+            empty_own_toolsets.append(own)
+
+    def visit_toolset(toolset: AbstractToolset[Any]) -> None:
+        nonlocal may_add
+        # `apply` also visits what a wrapper wraps, so only the leaves decide.
+        if not isinstance(toolset, WrapperToolset) and not any(toolset is own for own in empty_own_toolsets):
+            may_add = True
+
+    capability.apply(visit_capability)
+    toolset = capability.get_toolset()
+    if isinstance(toolset, AbstractToolset):
+        # Pyright can't narrow Callable type aliases out of unions after isinstance check
+        toolset.apply(visit_toolset)  # pyright: ignore[reportUnknownMemberType]
+    elif toolset is not None:
+        may_add = True  # A toolset function: its tools are known only once it runs.
+    return may_add
+
+
+_DELEGATING_GET_WRAPPER_TOOLSET = (
+    AbstractCapability.get_wrapper_toolset,
+    WrapperCapability.get_wrapper_toolset,
+    CombinedCapability.get_wrapper_toolset,
+)
+
+
 async def _prepare_request_parameters(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     instruction_parts: list[_messages.InstructionPart] | None,
@@ -2435,6 +2532,7 @@ async def _prepare_request_parameters(
         _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(ctx.deps.tool_manager.toolset),
         deferred_capability_ids=deferred_capability_ids,
         deferred_capabilities=await _deferred_capability_catalog(run_context),
+        may_add_deferred_tools=_run_may_add_deferred_tools(ctx.deps, run_context, deferred_capability_ids),
         revealed_tool_names=_revealed_tool_names(
             run_context.discovered_tool_names,
             function_tools,
@@ -4316,6 +4414,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
         )
         self._capability_load_records = _deliver_capability_loads(ctx, self.request)
+        self._capability_load_records = _keep_loaded_state_across_response_compaction(
+            ctx, self.request, self._capability_load_records
+        )
 
         ctx.state.run_step += 1
 
@@ -5105,9 +5206,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # also covers a batch request waiting for its batch's result: it's a suspended response the step resumes.
         if requested is None or resumed_response(prepared.messages) is not None:
             return
-        if not ctx.deps.root_capability._handles_compact_history(run_context):  # pyright: ignore[reportPrivateUsage]
+        root = ctx.deps.root_capability
+        if not _can_serve(root, run_context, requested):
             # Nothing could serve it, so no compaction starts: a start event would never be followed by an end.
-            # An overflow only gets here when a hook can run (see `_overflow_retry`), so this is a pending request.
+            # An overflow only gets here when a hook can run (see `_overflow_retry`), and any capability may
+            # serve it, so this is a pending request.
             assert pending is not None
             requests.drop_unserved(pending)
             return
@@ -5138,13 +5241,15 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request = CompactionRequest(
             reason=requested.reason,
             focus=requested.focus,
+            capabilities=requested.capabilities,
+            fallback=requested.fallback,
             messages=list(view.messages),
             conversation_request=CompactionModelRequest(
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
         )
         try:
-            result = await ctx.deps.root_capability.compact_history(run_context, request)
+            result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
             # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
             compaction.error = error
@@ -5914,6 +6019,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None = None
     tool_call_metadata: dict[str, dict[str, Any]] | None = None
     """Metadata for deferred tool calls, keyed by `tool_call_id`."""
+    tool_call_answered_by: dict[str, str] | None = field(default=None, kw_only=True)
+    """Who answered each deferred tool call, keyed by `tool_call_id`.
+
+    Keyword-only, so the positional parameters that predate it keep their positions.
+    """
     user_prompt: str | Sequence[_messages.UserContent] | None = None
     """Optional user prompt to include alongside tool call results.
 
@@ -5927,7 +6037,6 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     Listed by tool name and ID, once per answered call. A model can give several calls the same ID; ones that
     also share a tool name are matched to their results in order.
     """
-
     _wrapped_events_iterator: AsyncIterator[_messages.AgentStreamEvent] | None = field(
         default=None, init=False, repr=False
     )
@@ -6315,6 +6424,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                     tool_calls=self._unanswered(tool_calls),
                     tool_call_results=self.tool_call_results,
                     tool_call_metadata=self.tool_call_metadata,
+                    tool_call_answered_by=self.tool_call_answered_by,
                     final_result=final_result,
                     ctx=ctx,
                     output_parts=output_parts,
@@ -6665,6 +6775,43 @@ def _deliver_capability_loads(
     if loads := queue.pop_capability_loads():
         request.parts = [*request.parts, *loads]
     return loads
+
+
+def _keep_loaded_state_across_response_compaction(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    request: _messages.ModelRequest,
+    delivered: list[_enqueue.CapabilityLoadRecord],
+) -> list[_enqueue.CapabilityLoadRecord]:
+    """Record on `request` the capability loads and tool discoveries a compaction inside a model request dropped.
+
+    Such a compaction's part comes back in the response, so no `compact_history` hook runs to record them again (see
+    `_keep_capability_loads`). Restored when the next request is prepared rather than when the response is committed,
+    which would put a request between the response's tool calls and their results, or after a final answer. A no-op
+    once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
+    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed.
+    """
+    history = ctx.state.message_history
+    index = latest_compaction_index(history)
+    # Only a response a run committed, which has its `run_id`: a history assembled by hand keeps what it records.
+    if index is None or not isinstance(response := history[index], _messages.ModelResponse) or response.run_id is None:
+        return delivered
+    restored = keep_loaded_state(
+        history[:index],
+        history,
+        kept_from=len(history),
+        deferred_ids=deferred_capability_ids(build_run_context(ctx)),
+    )
+    existing = {id(message) for message in history}
+    records = [
+        part
+        for message in restored
+        if id(message) not in existing
+        for part in message.parts
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
+    ]
+    kept = len(request.parts) - len(delivered)
+    request.parts = [*request.parts[:kept], *records, *request.parts[kept:]]
+    return [*records, *delivered]
 
 
 def _reveal_tools_of_loads_before_run(
@@ -7137,6 +7284,13 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             raise exceptions.UserError(f'Tool call {tool_call_id!r} already submitted an output with `submit_output`.')
         # Recorded before processing, so a concurrent second submission from the same call is refused too.
         submission = submissions[tool_call_id] = _output.OutputSubmission()
+        if (pending := await pending_output(self.ctx.deps, ctx)) is not None:
+            # Not processed, so an output function with side effects doesn't run for an output that isn't used.
+            # The tool returns as usual, and its return is replaced by the refusal.
+            submission.status = 'refused'
+            submission.refusal = pending.refusal(None)
+            submission.refused_for = pending.refused_for
+            return
 
         target = _output.output_submission_targets(self.ctx.deps.output_schema).get(tool_name)
         try:

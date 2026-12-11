@@ -182,16 +182,8 @@ async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backen
         ),
         pytest.param(
             'shared_capabilities',
-            {
-                'shared_capabilities': [
-                    SummarizingCompaction(model=TestModel(settings={'temperature': 0.0}), max_messages=10)
-                ]
-            },
-            {
-                'shared_capabilities': [
-                    SummarizingCompaction(model=TestModel(settings={'temperature': 1.0}), max_messages=10)
-                ]
-            },
+            {'shared_capabilities': [SummarizingCompaction(model=TestModel(settings={'temperature': 0.0}))]},
+            {'shared_capabilities': [SummarizingCompaction(model=TestModel(settings={'temperature': 1.0}))]},
             id='shared_capabilities_model_settings',
         ),
     ],

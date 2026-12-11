@@ -152,6 +152,10 @@ with a rate-limit error before anything generates. Complex prompts can take up t
 
 `OpenAIProvider` lists JPEG, PNG, GIF and WebP as the images OpenAI models read. OpenAI's API rejects others, such as HEIC, AVIF, BMP and TIFF. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). The list applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads more formats, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_image_media_types=frozenset({...}))` to the model.
 
+## Document input {#document-input}
+
+Over Chat Completions, OpenAI takes PDF as its only document file and answers Word, Excel and PowerPoint files with an error, so `OpenAIChatModel` with `OpenAIProvider` reads PDFs and text documents, which it inlines into the prompt as text. [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] reads Word and Excel files too. A document of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). This applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads Office files, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_document_media_types=frozenset({...}))` to the model.
+
 ## Structured output schemas
 
 For ordinary, non-fine-tuned models used with [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] or
@@ -230,7 +234,7 @@ For GPT-5.6 and later, OpenAI deprecates `prompt_cache_retention` in favor of th
 
 GPT-5.6 and GPT-6 models support OpenAI's [implicit and explicit prompt cache breakpoints](https://developers.openai.com/api/docs/guides/prompt-caching#choose-a-caching-mode) with both the Responses and Chat Completions APIs. OpenAI creates an implicit breakpoint by default. To control the cacheable prefix precisely, insert [`CachePoint`][pydantic_ai.messages.CachePoint] after the user content block that should end the prefix:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
@@ -251,7 +255,7 @@ A `CachePoint` that opens a user message marks the end of the previous message i
 
 To cache the instructions without the unified setting, set [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_cache_instructions]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
@@ -296,7 +300,7 @@ To help explain cache misses, Pydantic AI requests OpenAI's [prompt cache diagno
 
 Both the Responses and Chat Completions APIs can run [moderation](https://platform.openai.com/docs/guides/moderation) on the input and output of a request. Moderation is off by default; enable it with [`openai_moderation`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_moderation]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 
@@ -479,7 +483,7 @@ Don't continue, through `openai_previous_response_id`, a response from a model b
 
 OpenAI's [Conversations API](https://platform.openai.com/docs/guides/conversation-state?api-mode=responses#using-the-conversations-api) works with the Responses API to persist conversation state in a durable conversation object. If you already have an OpenAI conversation ID, pass it with [`openai_conversation_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_conversation_id]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 
@@ -489,6 +493,7 @@ agent = Agent(model=model)
 model_settings = OpenAIResponsesModelSettings(openai_conversation_id='conv_...')
 result = agent.run_sync('What did we discuss last time?', model_settings=model_settings)
 print(result.output)
+#> We planned the Q3 launch and agreed to ship the beta first.
 ```
 
 When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items.
@@ -502,7 +507,7 @@ The check can't tell when the response has no output items to look up, or when t
 
 When message-level [`conversation_id`][pydantic_ai.messages.ModelResponse.conversation_id] values are available, `auto` only reuses an OpenAI conversation from the current Pydantic AI conversation; pass a concrete OpenAI conversation ID to reuse one explicitly:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 
@@ -519,6 +524,7 @@ result2 = agent.run_sync(
     model_settings=follow_up_settings,
 )
 print(result2.output)
+#> Ship the beta to the first ten customers.
 ```
 
 Pydantic AI does not create OpenAI conversations for you. Use the OpenAI client to create the conversation, then pass its ID to `openai_conversation_id`. The `conversation` and `previous_response_id` parameters are mutually exclusive in the OpenAI API, so `openai_conversation_id` cannot be combined with [`openai_previous_response_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id].
@@ -529,7 +535,7 @@ The Responses API supports [compacting message history](https://developers.opena
 
 The easiest way to enable compaction is with the [`OpenAICompaction`][pydantic_ai.models.openai.OpenAICompaction] capability:
 
-```python {title="openai_compaction.py" test="skip"}
+```python {title="openai_compaction.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAICompaction
 
@@ -545,7 +551,7 @@ After compaction, subsequent requests send only the compacted window, from the l
 
 To override the threshold, pass [`token_threshold`][pydantic_ai.models.openai.OpenAICompaction]:
 
-```python {title="openai_compaction_token_threshold.py" test="skip"}
+```python {title="openai_compaction_token_threshold.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAICompaction
 
@@ -557,7 +563,7 @@ agent = Agent(
 
 As an alternative, `OpenAICompaction` supports a **stateless mode** (`stateless=True`) that calls the stateless `/responses/compact` endpoint when your trigger condition is met. Use this in [ZDR](https://openai.com/enterprise-privacy/) environments where OpenAI must not retain conversation data, when using [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], when you need explicit out-of-band control over when compaction runs, or when the per-request cost of stateful mode matters. Stateful mode sends `context_management` on every `/responses` request, not only once the conversation nears the threshold; in our measurements, that added roughly 50 ms of server processing time per request, and setting `token_threshold` didn't reduce it. Stateless mode sends no `context_management`, and instead makes a separate `/responses/compact` request before the model request whenever its trigger fires. Stateless mode requires you to specify either a [`message_count_threshold`][pydantic_ai.models.openai.OpenAICompaction] or a custom `trigger` callable:
 
-```python {title="openai_compaction_stateless.py" test="skip"}
+```python {title="openai_compaction_stateless.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAICompaction
 
