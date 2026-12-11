@@ -2029,6 +2029,7 @@ def _record_ended(
     name_attributes, name_content = telemetry.agent_name_attributes(agent_name)
     attributes = {**name_attributes, **attributes}
     instrumentation = ctx.instrumentation
+    # Private until core makes this public: https://github.com/pydantic/pydantic-ai/issues/17357
     if instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
         instrumentation.annotate_tool_call(attributes, content=name_content)
     elif (tool_call := instrumentation.tool_call_span) is not None:
