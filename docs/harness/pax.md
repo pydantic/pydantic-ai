@@ -221,7 +221,8 @@ These are on from the start:
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
 conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
+`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+and `macroscope` (local Macroscope code review with `/review`).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -295,6 +296,10 @@ before the model has finished writing.
 Press <kbd>Ctrl</kbd>+<kbd>X</kbd> <kbd>Ctrl</kbd>+<kbd>S</kbd> to turn on speculative execution as well. Pax then starts file
 reads and searches the moment their line appears. A row above the status line counts how
 many early starts paid off, and the time they saved.
+
+Install Pax with the `ipython` extra and run `/set run.code_mode_backend ipython` to use a
+persistent local IPython kernel instead of the Monty sandbox. It runs Python on your machine with
+your own permissions, not in a sandbox, so it requires `/permissions full`.
 
 ![A run_code call reading files, with the Speculative Execution row showing hits](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/code-mode.png)
 
@@ -447,6 +452,12 @@ settings first, such as reasoning effort or thinking.
 Each model keeps its own settings. Change them later with `/model settings`, or use the
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
+
+Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
+`deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
+or set the service's `PROVIDER_API_KEY` environment variable. See the
+[hosted provider reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#orcarouter-refuseless-synthetic-and-deepinfra)
+for endpoints, named accounts, and per-model overrides.
 
 ### Sign in: `/login` and `/accounts`
 

@@ -1512,6 +1512,47 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
         assert responses[1].cancelled
 
 
+async def test_question_controls_ignore_what_they_cannot_act_on() -> None:
+    async with editor() as (live, _, _):
+        questions = live.questions
+        questions.submit('no question')  # Nothing waits for an answer.
+        questions.answer_draft(live.buffer)
+        questions.approval = True
+        live.buffer.replace('answer')
+        questions.answer_draft(live.buffer)
+        assert live.buffer.text == 'answer'
+        questions.approval = False
+        live.buffer.reset()
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            questions.answer_draft(live.buffer)  # An empty draft answers nothing.
+            live.feed('f2')
+            assert questions.focused
+            # Typeahead decoded before the focused question arms goes to the composer.
+            live.feed('x')
+            live.feed('paste', 'y')
+            assert live.buffer.text == 'xy'
+            await anyio.lowlevel.checkpoint()
+            live.feed('escape')
+            assert not questions.focused
+            live.bindings = lambda: InputBindings(send='ctrl-s', newline='shift-enter')
+            live.feed('f2')
+            await anyio.lowlevel.checkpoint()
+            live.feed('enter')  # Enter picks nothing once Send is another key.
+            assert questions.menu is not None and questions.focused
+            questions.menu.editing_custom = True
+            live.feed('escape')  # Leaves the custom answer, not the question.
+            assert not questions.menu.editing_custom and questions.focused
+            live.feed('ctrl-c')
+        assert responses == [AskUserResponse(cancelled=True)]
+
+
 async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_command_steer(tmp_path: Path) -> None:
     """Pin F4 queue panel behavior end-to-end (not a VCR test: pure composer key/state machine, no provider requests)."""
     store = SettingsStore(tmp_path / 'settings.db')

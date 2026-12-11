@@ -2124,3 +2124,11 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
     assert handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()
+
+
+async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:
+    """The SDK passes defaults rather than `None` over the wire, so the adapter is initialized directly."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
+    assert not response.auth_methods
