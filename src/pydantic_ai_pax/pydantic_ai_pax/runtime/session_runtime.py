@@ -1256,6 +1256,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._question_status = QuestionStatus(self.live_session)
         if self.session.write_diffs is None:
             self.session.write_diffs = WriteDiffs()
+            self.session._bind_write_diff_store()
         self._write_diffs = self.session.write_diffs
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
@@ -1390,6 +1391,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
         child.write_diffs = child_write_diffs
+        child._bind_write_diff_store()
         child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model

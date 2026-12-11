@@ -10,7 +10,7 @@ import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from copy import copy as shallow_copy
+from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
@@ -43,6 +43,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ToolReturnPart,
     UserContent,
     UserPromptPart,
 )
@@ -96,7 +97,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     registered_local_workspaces,
     works_in,
 )
-from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, unstamped_history
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -1215,7 +1216,8 @@ class Session(Generic[DepsT, OutputT]):
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
         self.on_stream_event = on_stream_event
-        self._messages: list[ModelMessage] = list(message_history)
+        self._messages: list[ModelMessage] = unstamped_history(list(message_history))
+        self._bind_write_diff_store()
         self._running = False
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
@@ -1247,6 +1249,60 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    def _conversation_database(self) -> Path | None:
+        """The saved-history database behind `conversations`, when this is a saved session."""
+        conversations = self.conversations
+        return conversations.database if conversations is not None else None
+
+    def _write_diff_store(self) -> SqliteWriteDiffs | None:
+        """The durable side store for this conversation's write diffs, when saved."""
+        database = self._conversation_database()
+        if database is None:
+            return None
+        return SqliteWriteDiffs(database=database, conversation_id=self.summary.id)
+
+    def _write_diff_store_for(self, conversation_id: str) -> SqliteWriteDiffs | None:
+        """The durable side store for `conversation_id` in this session's database, when saved."""
+        database = self._conversation_database()
+        if database is None:
+            return None
+        return SqliteWriteDiffs(database=database, conversation_id=conversation_id)
+
+    def _bind_write_diff_store(self, *, load: bool = False) -> None:
+        """Bind the recorder to this conversation's side store; `load` seeds the cache from it."""
+        if self.write_diffs is None:
+            return
+        store = self._write_diff_store()
+        self.write_diffs.bind_store(store)
+        if load and store is not None:
+            self.write_diffs.load_store()
+
+    def _rebind_write_diff_store_to(self, source_id: str, target_id: str, *, copied: list[ModelMessage]) -> None:
+        """Copy this side-store subset for `copied` into the fork/clear target and bind to it.
+
+        Full-history forks copy every row; callers pass a subset through `write_diffs.commit`, so passing
+        the copied messages here prunes absent calls before copying. Clear passes an empty list.
+        """
+        if self.write_diffs is None:
+            return
+        database = self._conversation_database()
+        if database is None:
+            return
+        source = SqliteWriteDiffs(database=database, conversation_id=source_id)
+        entries = source.load()
+        keep = {
+            part.tool_call_id
+            for message in copied
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        subset = {tool_call_id: entry for tool_call_id, entry in entries.items() if tool_call_id in keep}
+        target = SqliteWriteDiffs(database=database, conversation_id=target_id)
+        target.replace(subset)
+        self.write_diffs.seed_committed(subset)
+        self.write_diffs.bind_store(target)
 
     @property
     def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
@@ -1345,12 +1401,17 @@ class Session(Generic[DepsT, OutputT]):
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
+            if self.write_diffs is not None:
+                self.write_diffs.seed_committed({})
+                if conversation_id is not None and (store := self._write_diff_store_for(conversation_id)) is not None:
+                    await to_thread.run_sync(store.delete)
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+            await to_thread.run_sync(lambda: self._bind_write_diff_store(load=True))
         finally:
             self._running = False
         if conversation_id is not None and notify:
@@ -1404,9 +1465,14 @@ class Session(Generic[DepsT, OutputT]):
                 title_source=source.title_source,
                 model=self.model,
             )
-            saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
+            saved_clean = unstamped_history(copied)
+            saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=saved_clean)
             self.summary = saved
-            self._messages = copied
+            self._messages = saved_clean
+            if self.write_diffs is not None:
+                await to_thread.run_sync(
+                    lambda: self._rebind_write_diff_store_to(source.id, saved.id, copied=saved_clean)
+                )
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1444,11 +1510,43 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = replace(self.summary, title=title)
             await self._publish()
 
+    def _adopt_history(
+        self, messages: Sequence[ModelMessage], *, clean: list[ModelMessage] | None = None
+    ) -> list[ModelMessage]:
+        """Adopt `messages` as retained history, unstamping write diffs in place.
+
+        In place (no deep copy) so part identity the web image cache relies on survives compaction.
+        Returns the adopted list; `clean` overrides it when a saved copy was unstamped separately.
+        """
+        adopted = list(messages) if clean is None else clean
+        for message in adopted:
+            if isinstance(message, ModelRequest):
+                for part in message.parts:
+                    if (
+                        isinstance(part, ToolReturnPart)
+                        and isinstance(part.metadata, dict)
+                        and WRITE_DIFF in part.metadata
+                    ):
+                        part.metadata = {k: v for k, v in part.metadata.items() if k != WRITE_DIFF} or None
+        return adopted
+
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Swap the retained history, as `/compact` does after summarising it."""
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
-        self._messages = list(messages)
+        self._messages = self._adopt_history(messages)
+        if self.write_diffs is not None:
+            present = {
+                part.tool_call_id
+                for m in self._messages
+                if isinstance(m, ModelRequest)
+                for part in m.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            self.write_diffs.seed_committed(
+                {k: v for k, v in self.write_diffs.committed_entries().items() if k in present}
+            )
+            self.write_diffs.sync_store()
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
@@ -1458,11 +1556,24 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if self.conversations is not None:
                 summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-                self.summary = await self.conversations.save(
-                    summary=await self._with_checkout(summary), messages=messages
-                )
+                clean = unstamped_history(list(messages))
+                self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=clean)
                 self._unsaved_turn = False
-            self._messages = list(messages)
+            else:
+                clean = unstamped_history(list(messages))
+            self._messages = self._adopt_history(messages, clean=list(messages))
+            if self.write_diffs is not None:
+                present = {
+                    part.tool_call_id
+                    for m in clean
+                    if isinstance(m, ModelRequest)
+                    for part in m.parts
+                    if isinstance(part, ToolReturnPart)
+                }
+                self.write_diffs.seed_committed(
+                    {k: v for k, v in self.write_diffs.committed_entries().items() if k in present}
+                )
+                await to_thread.run_sync(self.write_diffs.sync_store)
         finally:
             self._running = False
         if self.on_usage_changed is not None:
@@ -1524,6 +1635,26 @@ class Session(Generic[DepsT, OutputT]):
         if self._record_resumed is not None:
             self._record_resumed()
 
+    async def _restorable_messages(self, saved) -> tuple[list[ModelMessage], str]:
+        """The messages to resume from `saved`: snapshot/interrupted handling, with write diffs unstamped."""
+        messages = unstamped_history(list(saved.messages))
+        interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
+        if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
+            snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
+            if snapshot is not None:
+                messages = snapshot.messages
+        warning = ''
+        if interrupted:
+            warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
+            messages = interrupted_history(messages)
+        return messages, warning
+
+    async def _copy_write_diffs_for_fork(self, source_id: str, target_id: str, copied: list[ModelMessage]) -> None:
+        """Copy the source conversation's write-diff rows for `copied` into the fork, off the event loop."""
+        if self.write_diffs is None:
+            return
+        await to_thread.run_sync(lambda: self._rebind_write_diff_store_to(source_id, target_id, copied=copied))
+
     async def _restore(
         self,
         conversation_id: str,
@@ -1549,16 +1680,7 @@ class Session(Generic[DepsT, OutputT]):
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
-            messages = saved.messages
-            interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
-                snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
-                if snapshot is not None:
-                    messages = snapshot.messages
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
-                messages = interrupted_history(messages)
+            messages, warning = await self._restorable_messages(saved)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
@@ -1576,6 +1698,7 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
+                await self._copy_write_diffs_for_fork(saved.summary.id, summary.id, messages)
                 notice = (
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
@@ -1584,6 +1707,8 @@ class Session(Generic[DepsT, OutputT]):
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self.summary = summary
+            if forking is None:
+                await to_thread.run_sync(lambda: self._bind_write_diff_store(load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
             self._record_resumed = partial(
@@ -1622,13 +1747,32 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = interrupted_history(self._messages)
 
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
+        was_stamped = any(
+            (
+                _ := [
+                    p
+                    for p in getattr(m, 'parts', [])
+                    if isinstance(p, ToolReturnPart) and isinstance(p.metadata, dict) and WRITE_DIFF in p.metadata
+                ]
+            )
+            for m in self._messages
+            if isinstance(m, ModelRequest)
+        )
         if self.write_diffs is not None:
-            self.write_diffs.stamp(self._messages)
+            before = len(self.write_diffs.committed_entries())
+            self.write_diffs.commit(self._messages)
+            if len(self.write_diffs.committed_entries()) != before or self._unsaved_turn:
+                await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
-        self.summary = await self.conversations.save(
-            summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
-        )
+        clean = unstamped_history(self._messages) if was_stamped else self._messages
+        try:
+            self.summary = await self.conversations.save(
+                summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=clean
+            )
+        finally:
+            if was_stamped:
+                self._messages = clean
         self._unsaved_turn = False
 
     async def _save_completed_turn(self) -> None:
@@ -2027,6 +2171,20 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
+    def _stamp_result_for_display(self, result: AgentRunResult[OutputT]) -> None:
+        """Stamp write diffs onto a deep copy held by the live result; retained history stays unstamped."""
+        if self.write_diffs is None:
+            return
+        display = deepcopy(self._messages)
+        self.write_diffs.stamp(display)
+        try:
+            state = getattr(result, '_state', None)
+            if state is not None:
+                state.message_history = display
+        except (AttributeError, TypeError, ValueError):
+            pass
+        self.write_diffs.unstamp(self._messages)
+
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
         if self._running:
@@ -2080,6 +2238,7 @@ class Session(Generic[DepsT, OutputT]):
                         self._accepting_steering = False
                         self._messages = result.all_messages()
                         await self._save_completed_turn()
+                        self._stamp_result_for_display(result)
                         return result
                     except get_cancelled_exc_class() as cancelled:
                         self._accepting_steering = False

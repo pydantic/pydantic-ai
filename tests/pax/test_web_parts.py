@@ -127,7 +127,7 @@ from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
@@ -404,7 +404,12 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
         ModelMessagesTypeAdapter.dump_json(web_.shell.session.messages)
     )
     [from_json] = [item for item in history_entries(round_tripped) if isinstance(item, Item) and item.id == 'w1']
-    assert from_json.diffs == [live_diff]
+    # Retained/fetched history carries no write diff; transcripts rebuild it from the side-store cache.
+    assert from_json.diffs == []
+    assert web_.shell.session.write_diffs is not None
+    stamped = stamped_history(round_tripped, web_.shell.session.write_diffs.committed_entries())
+    [rebuilt] = [item for item in history_entries(stamped) if isinstance(item, Item) and item.id == 'w1']
+    assert rebuilt.diffs == [live_diff]
 
 
 def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web: MakeWeb) -> None:
@@ -500,6 +505,7 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
         capabilities=[FileSystem(root_dir=tmp_path), write_diffs, CancelA()],
     )
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    write_diffs.commit(list(result.all_messages()))
     write_diffs.stamp(list(result.all_messages()))
     returns = {
         part.tool_call_id: part
@@ -563,6 +569,7 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
     assert returns['none'].metadata is None
     assert returns['dict'].metadata == {'other': 1}
     assert returns['opaque'].metadata == 'keep'
+    write_diffs.commit(list(result.all_messages()))
     write_diffs.stamp(list(result.all_messages()))
     assert returns['none'].metadata == {
         WRITE_DIFF: {'path': 'none.py', 'diff': '--- a/none.py\n+++ b/none.py\n@@ -1 +1 @@\n-a\n+b', 'truncated': False}
