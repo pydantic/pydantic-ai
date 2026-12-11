@@ -23,6 +23,7 @@ from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
+    CapabilitySource,
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
@@ -91,7 +92,7 @@ class Recorded(AbstractCapability[None]):
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.authorities = {
-            capability_id: capability._effective_authority
+            capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
             for capability_id, capability in ctx.capabilities.items()
             if capability_id.startswith('mcp_')
         }
@@ -223,7 +224,11 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         if isinstance(part, InstructionDeltaPart)
     ]
     assert stated == [
-        InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp_repo')), content=NOTE, authority='none')
+        InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('mcp_repo')),
+            content=NOTE,
+            source=CapabilitySource('mcp_repo', authority='none'),
+        )
     ]
     assert all(NOTE not in instructions for instructions in recorded.instructions)
     received = [
