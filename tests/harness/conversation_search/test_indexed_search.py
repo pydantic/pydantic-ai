@@ -288,6 +288,5 @@ User: unlabeled\
             Agent(TestModel(), deps_type=type(None), capabilities=[capability])
 
         assert str(exc_info.value) == (
-            f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches; '
-            'configure the source itself instead.'
+            f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
         )

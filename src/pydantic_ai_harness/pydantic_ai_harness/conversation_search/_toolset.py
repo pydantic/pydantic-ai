@@ -15,7 +15,7 @@ import json
 import math
 import typing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, assert_never, get_args
+from typing import TYPE_CHECKING, Literal, Protocol, assert_never, get_args, runtime_checkable
 
 from pydantic_core import ErrorDetails
 
@@ -392,7 +392,16 @@ def _construction_stacklevel() -> int:
     return level
 
 
-def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: float) -> None:
+@runtime_checkable
+class _BoundsItsScan(Protocol):
+    """A searchable source with its own `max_scanned_messages`, such as `ConversationStoreHistorySource`."""
+
+    max_scanned_messages: int
+
+
+def _reject_scan_options(
+    source: SearchableHistorySource, *, max_scanned_messages: int, bm25_k1: float, bm25_b: float
+) -> None:
     """Raise if an option that only configures the scan was set for a `SearchableHistorySource`."""
     scan_options = (
         ('max_scanned_messages', max_scanned_messages, DEFAULT_MAX_SCANNED_MESSAGES),
@@ -401,10 +410,10 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
     )
     ignored = ', '.join(f'`{name}`' for name, value, default in scan_options if value != default)
     if ignored:
-        raise UserError(
-            f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches; '
-            'configure the source itself instead.'
-        )
+        hint = ''
+        if max_scanned_messages != DEFAULT_MAX_SCANNED_MESSAGES and isinstance(source, _BoundsItsScan):
+            hint = f' Set `max_scanned_messages` on `{type(source).__name__}(...)` instead.'
+        raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.{hint}')
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
@@ -454,7 +463,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         searchable = isinstance(source, SearchableHistorySource)
         if searchable:
-            _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
+            _reject_scan_options(source, max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
         self._max_matches = max_matches

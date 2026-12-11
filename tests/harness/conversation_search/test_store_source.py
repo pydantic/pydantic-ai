@@ -5,6 +5,7 @@ Not VCR tests: the behavior is what the source reads from a store and how it ran
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -220,5 +221,7 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
         ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=0)
 
     source = ConversationStoreHistorySource(store, conversation_scope=None)
-    with pytest.raises(UserError, match='configure the source itself instead'):
+    with pytest.raises(
+        UserError, match=re.escape('Set `max_scanned_messages` on `ConversationStoreHistorySource(...)` instead.')
+    ):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()

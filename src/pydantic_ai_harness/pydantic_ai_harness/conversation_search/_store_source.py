@@ -73,7 +73,8 @@ class ConversationStoreHistorySource:
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         self._store = store
         self._conversation_scope = conversation_scope
-        self._max_scanned_messages = max_scanned_messages
+        self.max_scanned_messages = max_scanned_messages
+        """How many of the newest in-scope messages one search scores."""
 
     async def search(
         self,
@@ -109,7 +110,7 @@ class ConversationStoreHistorySource:
         return loaded
 
     def _rank(self, query: str, loaded: _Loaded, limit: int, context_lines: int) -> HistoryMatches:
-        sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
+        sections, total_messages = newest_sections(loaded, self.max_scanned_messages)
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         _, windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines)
         return HistoryMatches(
