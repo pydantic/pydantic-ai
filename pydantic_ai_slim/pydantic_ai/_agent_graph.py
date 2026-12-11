@@ -2320,6 +2320,8 @@ async def _get_lowered_instructions(
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
     for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
+        if source.loaded_with is not None and source.loaded_with.id not in run_context.loaded_capability_ids:
+            continue
         capability = source.capability
         block_id = lowered_block_id(capability)
         parts.setdefault(block_id, []).extend(
