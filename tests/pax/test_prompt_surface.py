@@ -5,6 +5,7 @@ import gc
 import io
 import weakref
 from collections.abc import Callable
+from typing import SupportsIndex
 
 import pytest
 from rich.console import Console
@@ -31,6 +32,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
+from tests._regex_steps import GROWTH_LIMIT
 from tests.pax.surface_terminal import SurfaceTerminal
 
 ROWS = ('TOP', 'DRAFT', 'BOTTOM', 'FOOTER')
@@ -683,19 +685,54 @@ def test_title_stack_csi_split_across_writes_forwards_whole(control: str) -> Non
         ]
 
 
+class _TrackedStr(str):
+    """String subclass that counts characters touched by `find`, `startswith`, and indexing/slicing."""
+
+    chars: int
+
+    def __new__(cls, value: str) -> '_TrackedStr':
+        obj = super().__new__(cls, value)
+        obj.chars = 0
+        return obj
+
+    def find(self, sub: str, start: SupportsIndex | None = None, end: SupportsIndex | None = None, /) -> int:
+        s = 0 if start is None else int(start)
+        e = len(self) if end is None else min(int(end), len(self))
+        idx = super().find(sub, s, e)
+        self.chars += (e - s) if idx == -1 else (idx - s + len(sub))
+        return idx
+
+    def startswith(
+        self, prefix: str | tuple[str, ...], start: SupportsIndex | None = None, end: SupportsIndex | None = None, /
+    ) -> bool:
+        self.chars += len(prefix) if isinstance(prefix, str) else max(len(p) for p in prefix)
+        return super().startswith(prefix, start, end)
+
+    def __getitem__(self, key: SupportsIndex | slice) -> str:
+        res = super().__getitem__(key)
+        self.chars += len(res)
+        return res
+
+
 def test_terminal_control_scanning_is_linear_and_handles_malformed_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Repeated ESC pairs, tmux prefixes, ordinary CSIs, non-tmux DCS, and ST-terminated OSC 8 scan cleanly across sizes.
-    for n in (8, 16, 32):
-        repeated_esc = '\x1bPtmux;' + '\x1b\x1b' * n
-        assert scan_terminal_controls(repeated_esc) == ([], '', repeated_esc)
-        repeated_prefix = '\x1bPtmux;\x1b' * n
-        assert scan_terminal_controls(repeated_prefix) == ([], '', repeated_prefix)
-        many_csi = '\x1b[31m' * n
-        assert scan_terminal_controls(many_csi) == ([], many_csi, '')
-        many_dcs = '\x1bP+q1234567' * n
-        assert scan_terminal_controls(many_dcs) == ([], many_dcs, '')
-        many_st_links = '\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\' * n
-        assert scan_terminal_controls(many_st_links) == ([], many_st_links, '')
+    # Repeated ESC pairs, tmux prefixes, ordinary CSIs, non-tmux DCS, and ST-terminated OSC 8 scan linearly.
+    cases: tuple[tuple[Callable[[int], str], bool], ...] = (
+        (lambda n: '\x1bPtmux;' + '\x1b\x1b' * n, True),
+        (lambda n: '\x1bPtmux;\x1b' * n, True),
+        (lambda n: '\x1b[31m' * n, False),
+        (lambda n: '\x1bP+q1234567' * n, False),
+        (lambda n: '\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\' * n, False),
+    )
+    for build, expect_tail in cases:
+        steps: list[int] = []
+        for n in (8, 16, 32):
+            raw = build(n)
+            tracked = _TrackedStr(raw)
+            expected: tuple[list[str], str, str] = ([], '', raw) if expect_tail else ([], raw, '')
+            assert scan_terminal_controls(tracked) == expected
+            steps.append(tracked.chars)
+        assert 0 < steps[1] - steps[0]
+        assert steps[2] - steps[1] <= GROWTH_LIMIT * (steps[1] - steps[0])
     # Repeated split writes of an unterminated OSC remain bounded by `MAX_HELD_OSC`.
     monkeypatch.setattr(prompt_surface, 'MAX_HELD_OSC', 16)
     screen = Screen()
