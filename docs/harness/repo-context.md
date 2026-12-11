@@ -53,7 +53,7 @@ result = agent.run_sync('Summarize the coding-assistant setup in this repo.')
 print(result.output)
 ```
 
-`RepoContext` reads from the run's [workspace](../workspace.md), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots`, `autoload_symlink_roots` and `extra_sources` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start.
+`RepoContext` reads from the run's [workspace](../workspace.md), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots`, `autoload_symlink_roots` and `extra_sources` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start. [Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
 
 ### 1. Instruction autoload (on by default)
 
@@ -251,7 +251,7 @@ A `'contents'` note is a `ContextFilePart` that sends the file in a `<context_fi
 
 An app that asks the user to accept a workspace's instruction files, skills or sub-agent definitions before trusting them can pin what was accepted. Record [`file_digest(workspace, path)`][pydantic_ai_harness.repo_context.file_digest] when the user accepts a file, and before each run pass the recorded digests to [`pin_accepted_files`][pydantic_ai_harness.repo_context.pin_accepted_files]. A file whose content no longer matches is capped at `changed` (`'none'` by default) through an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace], so [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] reports the lower level until the user accepts the new content and the app records its new digest. Showing the user what changed is up to the app, which holds the accepted content.
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level, on a ./project directory"}
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import file_digest, pin_accepted_files
 
@@ -278,7 +278,7 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 
 ## Configuration
 
-```python {test="skip"}
+```python {test="skip - signature listing with defaults, not a complete call"}
 RepoContext(
     walk_up=None,                   # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
@@ -312,6 +312,10 @@ RepoContext(
 Nested traversal no longer surfaces instruction files under `node_modules`, `.venv`, `venv` or `site-packages` below the working directory, nor anything beneath them; pass `nested_exclude=()` to surface them again. It also skips the workspace calls it used to make for those directories, so a durable run that read a file under one of them before the upgrade records more workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
+
+## Telemetry
+
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. These reads are not traced separately. Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
 
 ## Further reading
 

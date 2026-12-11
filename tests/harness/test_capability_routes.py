@@ -25,7 +25,7 @@ from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
-from pydantic_ai.messages import CapabilitySource, ModelMessagesTypeAdapter
+from pydantic_ai.messages import CapabilitySource, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
@@ -103,17 +103,12 @@ _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
     'capability that wrote it (`background_tools/_capability.py`, `_format_background_result`)'
 )
-_PLAN_IN_BACKGROUND = (
-    f'{_ISSUE}14441: `BackgroundTools` discards `ToolReturn.metadata` and updates the plan store before its '
-    '`BackgroundToolResultPart` arrives, so `Planning` records the plan again in a `<plan_reminder>`'
-)
 
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
-    ('Planning', 'background_tools'): (_PLAN_IN_BACKGROUND, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
 check fails with."""
@@ -158,9 +153,15 @@ async def _through(
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
         first = (await run_through_ui(protocol, agent, 'go')).all_messages()
-        # The client sends the whole conversation back, and the server keeps the history it stored.
-        second = await run_through_ui(protocol, agent, 'next', message_history=first)
-        return RouteRun(second.all_messages()[: len(first)], tools_ran(calls, observer))
+        # The client sends the whole conversation back, and the server keeps the history it stored, up to the second
+        # prompt's request: one with a compaction ahead of the prompt's is stored as one request with it.
+        second = (await run_through_ui(protocol, agent, 'next', message_history=first)).all_messages()
+        prompts = [
+            i
+            for i, message in enumerate(second)
+            if isinstance(message, ModelRequest) and any(isinstance(part, UserPromptPart) for part in message.parts)
+        ]
+        return RouteRun(second[: prompts[-1]], tools_ran(calls, observer))
     if route == 'sub_agent':
         child = Agent(script.model, deps_type=type(None), name='child', capabilities=[observer])
         parent = Agent(

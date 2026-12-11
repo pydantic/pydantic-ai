@@ -35,8 +35,14 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
+from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
-from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -71,6 +77,143 @@ def test_response_token_limit() -> None:
 
     with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the output_tokens_limit of 5 (output_tokens=11)')):
         test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5))
+
+
+def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
+    """Not a VCR test: the refusal happens before any request is sent, so there is no provider exchange to record."""
+    test_agent = Agent(TestModel(custom_output_text='This response exceeds the response tokens limit by a few!'))
+
+    usage = RunUsage(output_tokens=11)
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    assert usage.requests == 0
+
+
+def test_output_tokens_limit_allows_carried_in_usage_at_the_limit() -> None:
+    """Not a VCR test: pins the strict `>` boundary with a stub response that reports zero output tokens, which a recorded response cannot."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1))
+
+    usage = RunUsage(output_tokens=5)
+    result = Agent(FunctionModel(respond)).run_sync(
+        'Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage
+    )
+
+    assert result.output == 'ok'
+    assert usage.requests == 1
+
+
+def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
+    """Not a VCR test: the parent's second request must never be sent, so there is nothing to record for it."""
+    delegate_agent = Agent(TestModel(custom_output_text='this response has more than five tokens!'))
+    parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))
+
+    @parent_agent.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        await delegate_agent.run('go', usage=ctx.usage)
+        return 'delegated'
+
+    usage = RunUsage()
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=9)'),
+    ):
+        parent_agent.run_sync('go', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    # One request each for the parent and the delegate: the parent's second request is never sent.
+    assert usage.requests == 2
+
+
+async def test_output_tokens_limit_refuses_compact_history_before_compaction() -> None:
+    """Not a VCR test: the refusal happens before the compaction hook, so there is no provider exchange to record."""
+    compacted: list[CompactionRequest] = []
+
+    class DeclineCompaction(AbstractCapability[object]):
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+            compacted.append(request)  # pragma: no cover
+
+    agent = Agent(TestModel(), capabilities=[DeclineCompaction()])
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('a')]), ModelResponse(parts=[TextPart('b')])]
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        await agent.compact_history(
+            history, usage=RunUsage(output_tokens=11), usage_limits=UsageLimits(output_tokens_limit=5)
+        )
+
+    assert compacted == []
+
+
+class SubmittedValue(BaseModel):
+    value: str
+
+
+class SubmitOutputIn(AbstractCapability[object]):
+    def __init__(self, hook: str):
+        self.hook = hook
+        self.submitted: list[str] = []
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        if self.hook == 'before_run':
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
+
+    async def before_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object, object]
+    ) -> AgentNode[object, object]:
+        if self.hook == 'before_node_run' and isinstance(node, UserPromptNode):
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
+        return node
+
+
+@pytest.mark.parametrize(
+    'hook, streamed',
+    [
+        ('before_run', False),
+        ('before_run', True),
+        ('before_node_run', False),
+        ('before_node_run', True),
+    ],
+)
+async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, streamed: bool) -> None:
+    """Not a VCR test: the run must refuse before sending any request, so there is no provider exchange to record."""
+    sent: list[int] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(1)  # pragma: no cover
+        return ModelResponse(parts=[TextPart('hi')])  # pragma: no cover
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.append(1)  # pragma: no cover
+        yield 'hi'  # pragma: no cover
+
+    submit_output = SubmitOutputIn(hook)
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream),
+        output_type=SubmittedValue,
+        capabilities=[submit_output],
+    )
+    limits = UsageLimits(output_tokens_limit=5)
+    match = re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)')
+
+    with pytest.raises(UsageLimitExceeded, match=match):
+        if streamed:
+            async with agent.run_stream('go', usage=RunUsage(output_tokens=11), usage_limits=limits) as result:
+                await result.get_output()  # pragma: no cover
+        else:
+            await agent.run('go', usage=RunUsage(output_tokens=11), usage_limits=limits)
+
+    assert submit_output.submitted == [hook]
+    assert sent == []
 
 
 def test_total_token_limit() -> None:
@@ -1242,11 +1385,12 @@ def test_usage_limits_explicit_zero():
     ('stream', 'usage_limits'),
     [
         (False, UsageLimits(input_tokens_limit=10)),
+        (False, UsageLimits(output_tokens_limit=1)),
         (False, UsageLimits(cost_limit=Decimal('0.00001'))),
         # Token limits are also checked while a response streams, so only the cost limit reaches the post-stream check.
         (True, UsageLimits(cost_limit=Decimal('0.00001'))),
     ],
-    ids=['input-tokens', 'cost', 'cost-streamed'],
+    ids=['input-tokens', 'output-tokens', 'cost', 'cost-streamed'],
 )
 @pytest.mark.parametrize('prompt', [None, 'Carry on.'], ids=['resume', 'new-prompt'])
 async def test_response_over_limit_is_kept_in_captured_messages(

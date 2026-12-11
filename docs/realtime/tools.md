@@ -87,6 +87,11 @@ When one response calls several tools, each result goes back to the model as its
 model is asked to answer only once all of them are in, so it answers them together, once, rather than
 answering the first result while its siblings are still running.
 
+On OpenAI, Azure, xAI and Eleven Realtime, a request to answer results that arrives while a response is active is
+held until that response completes, and skipped if nothing joined the conversation since the last response was
+requested: a response answers the conversation as it stands when it starts, so one with nothing new would only repeat
+the last.
+
 Whether the *model* keeps the conversation going while a tool runs — speaking (typically saying
 what it's doing) and answering the user before the result is back — depends on the model. Its
 profile's [`async_tool_call_mode`][pydantic_ai.realtime.RealtimeModelProfile.async_tool_call_mode]
@@ -95,7 +100,7 @@ says which:
 | Mode | Models | Tool calls |
 | --- | --- | --- |
 | `'always'` | OpenAI (GPT-Live and gpt-realtime), Azure OpenAI, xAI, `gemini-3.8-live-extended-thinking` | The model keeps talking; there's no mode that waits |
-| `'optional'` | Gemini native-audio models, `gemini-3.8-live` | The model waits for the result, unless the session asks otherwise |
+| `'optional'` | Gemini native-audio models, `gemini-3.8-live`, `gemini-4-live` | The model waits for the result, unless the session asks otherwise |
 | `'never'` | Other Gemini Live models, ElevenLabs Agents | The model waits for the result |
 
 On an `'optional'` model, set the shared
@@ -116,7 +121,38 @@ realtime = agent.realtime(
 
 Async tool calls pay off for tools that take a noticeable moment. With a fast tool, the result can
 arrive just as the model starts speaking, cutting that reply short. See
-[Asynchronous tool calls](gemini.md#asynchronous-tool-calls) for how Gemini runs them.
+[Asynchronous tool calls](gemini.md#asynchronous-tool-calls) for how Gemini runs them. To make only
+your slow tools asynchronous, mark them as [long-running](#long-running-tools) instead.
+
+### Long-running tools
+
+Mark a tool that typically takes seconds or more with
+[`long_running=True`][pydantic_ai.tools.ToolAnnotations.long_running] (one of its
+[behavior annotations](../tools.md#behavior-annotations)), and the session keeps the conversation going
+while it runs, in the way each provider supports:
+
+```python {title="realtime_long_running_tool.py"}
+from pydantic_ai import Agent, ToolAnnotations
+
+agent = Agent(instructions='Help the caller book flights.')
+
+
+@agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+async def search_flights(origin: str, destination: str) -> str:
+    """Search the flights between two airports."""
+    return f'3 flights from {origin} to {destination}'
+```
+
+| Provider | What `long_running=True` does |
+| --- | --- |
+| OpenAI, Azure OpenAI (including Voice Live), xAI, Eleven Realtime | A line after the instructions names the long-running tools, and asks the model to say one short sentence before calling one of them and to call the others without announcing them. It's a hint the model may not follow: see the [OpenAI](openai.md#gpt-realtime-provider-specific-quirks) and [xAI](xai.md#provider-specific-quirks) quirks |
+| Gemini Live models where [asynchronous tool calls](gemini.md#asynchronous-tool-calls) are optional | The tool is declared `NON_BLOCKING`, so the model keeps talking while it runs and its result cuts in when it's ready, while the other tools still wait for their results. An explicit `async_tool_calls=False` keeps every tool blocking. See [Asynchronous tool calls](gemini.md#asynchronous-tool-calls) |
+| ElevenLabs Agents | With [tool sync](elevenlabs.md#settings) on, the synced tool's pre-tool speech is set to `force`, unless it was set to anything but the default on the ElevenLabs side |
+| OpenAI GPT-Live, other Gemini Live models | Nothing: GPT-Live's voice model keeps talking while its backend runs tools, and the other Gemini Live models either run every call [asynchronously](gemini.md#asynchronous-tool-calls) already or always wait for a tool's result |
+
+A tool that leaves `long_running` unset, or sets it to `False`, runs exactly as it would without it. On ElevenLabs Agents, a `force` that an earlier sync set stays until it's reset on the ElevenLabs side (see [tool sync](elevenlabs.md#settings)).
+The instruction line names the tools the session opens with, so a long-running tool
+[revealed later in the session](#tools-revealed-mid-session) isn't in it.
 
 ## Native tools
 

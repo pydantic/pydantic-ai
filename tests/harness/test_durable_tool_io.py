@@ -45,9 +45,19 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL
-from ._contracts import CASES, assert_holds, contract_cases
-from ._durable_cases import build_case, counting_requests, installed, journal_breaks, one_call_per_response
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
+from ._contracts import CASES, assert_cell_holds, contract_cases
+from ._durable_cases import (
+    assert_scenario_cell,
+    build_case,
+    counting_requests,
+    installed,
+    journal_breaks,
+    observe_run,
+    one_call_per_response,
+    scenario_agent,
+    scenario_breaks,
+)
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
 try:
@@ -111,7 +121,7 @@ def _case_agent(name: str) -> Agent[None, str] | str:
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, for every case `DURABLE_DBOS` applies to whose dependency is installed."""
 _BUILD_ERRORS: dict[str, str] = {}
-"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_DBOS.exempt`."""
+"""The refusal each case's agent raised when it was built, which the case's `refused` cell must name."""
 for _name, _case in CASES.items():
     if not (DURABLE_DBOS.applies(_name, _case) and installed(_name)):
         continue
@@ -138,14 +148,11 @@ def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[
     return counting_requests(monkeypatch, tmp_path)
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
-async def test_dbos_recovery_does_not_repeat_tool_requests(
+async def _run_and_recover(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
-) -> None:
+) -> tuple[Counter[str], Counter[str], list[str]]:
+    """The requests the case's first run made, those made by then and on recovery, and the steps the run recorded."""
     skip_unless_installed(name, CASES[name].requires)
-    if name in _BUILD_ERRORS:
-        assert_holds(DURABLE_DBOS, name, [f'agent construction refused: {_BUILD_ERRORS[name]}'])
-        return
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = str(uuid.uuid4())
@@ -162,17 +169,68 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     # The default 1s result poll would add up to a second on top of the internal queue's own poll.
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
-    recovered = count_requests()
+    return first_run, count_requests(), [step['function_name'] for step in steps]
+
+
+@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
+async def test_dbos_recovery_does_not_repeat_tool_requests(
+    name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
+) -> None:
+    if name in _BUILD_ERRORS:
+        assert_cell_holds('dbos', DURABLE_DBOS, name, [f'agent construction refused: {_BUILD_ERRORS[name]}'])
+        return
+    first_run, recovered, steps = await _run_and_recover(name, dbos, count_requests)
+    calls = CASES[name].calls
+    assert calls is not None
     breaks = [] if recovered == first_run else [f'recovery made a request again: {first_run} became {recovered}']
     breaks += journal_breaks(
-        [step['function_name'] for step in steps],
+        steps,
         prefix=f'{_AGENTS[name].name}__',
         model_request='model.request',
         calls=len(calls.made),
         expected=calls.durable_steps.dbos,
         engine='dbos',
     )
-    assert_holds(DURABLE_DBOS, name, breaks)
+    assert_cell_holds('dbos', DURABLE_DBOS, name, breaks)
+
+
+def _scenario_workflow(scenario: Scenario) -> Callable[[], Awaitable[list[str]]]:
+    agent = scenario_agent(scenario, DBOSDurability[None]())
+
+    @DBOS.workflow(name=f'{agent.name}_workflow')
+    async def run() -> list[str]:
+        return await observe_run(agent)
+
+    return run
+
+
+_SCENARIO_WORKFLOWS = {scenario: _scenario_workflow(scenario) for scenario in SCENARIO_RUNS}
+
+
+@pytest.mark.parametrize('scenario', sorted(SCENARIO_RUNS))
+async def test_a_scenario_observes_the_same_after_dbos_recovery(scenario: Scenario, dbos: DBOS) -> None:
+    """The events and enqueued messages a run observes come back the same, each once, when recovery re-executes it."""
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        first = await _SCENARIO_WORKFLOWS[scenario]()
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    recovered = await handle.get_result(polling_interval_sec=0.01)
+    assert_scenario_cell('dbos', scenario, scenario_breaks(scenario, first, recovered))
+
+
+# Parametrized, so the browser-use CI job's `-k BrowserUse` selects it.
+@pytest.mark.parametrize('name', ['BrowserUse'])
+async def test_dbos_recovery_sends_the_browser_agents_requests_again(
+    name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
+) -> None:
+    """The break `DURABLE_DBOS` exempts `BrowserUse` for: recovery sends both browser-agent requests again (#14885).
+
+    Once #14885 is fixed this fails, along with the exemption: delete both.
+    """
+    first_run, recovered, _ = await _run_and_recover(name, dbos, count_requests)
+    assert name in DURABLE_DBOS.exempt
+    assert recovered - first_run == Counter({'model.unprompted_request.3': 1, 'model.unprompted_request.4': 1})
 
 
 _SHELL_DIRECTORY = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_shell_'))

@@ -125,10 +125,9 @@ class PromptSurface(io.StringIO):
         self._transcript_rows = 0
         """How many of the frame's top rows show the transcript."""
         self._joins: tuple[bool, ...] = ()
-        """Which of the frame's transcript rows wrap on from the row above, for a selection.
+        """The transcript's `joins()` for the frame, for a selection or a click.
 
         Read when the frame paints, since output before the next paint can change the rows.
-        Pinned rows never wrap on, and neither does a row `SCROLLED_HINT` covers.
         """
         self._hint_on_transcript = False
         """Whether `SCROLLED_HINT` covers the last transcript row, as when no editor rule is pinned."""
@@ -227,9 +226,7 @@ class PromptSurface(io.StringIO):
     ) -> MarkdownBlock:
         """Start a Markdown part that renders again for a new width or theme; see `MarkdownBlock` for `streaming` and `expanded`."""
         with self._lock:
-            return self.transcript.markdown(
-                render=render, width=width, changed=self.changed, streaming=streaming, expanded=expanded
-            )
+            return self.transcript.markdown(render=render, width=width, streaming=streaming, expanded=expanded)
 
     def toggle_details(self) -> bool:
         """Expand or collapse the output of every finished command in the transcript, for Ctrl+O; returns whether they are expanded.
@@ -286,7 +283,7 @@ class PromptSurface(io.StringIO):
                 text = self.selection.text(
                     self._frame,
                     rows=self._frame.height if self._select_pinned else self._transcript_rows,
-                    joins=self._joins,
+                    joins=self._selection_joins(),
                 )
                 if text.strip():
                     copy_text(text, output=self.output)
@@ -298,10 +295,14 @@ class PromptSurface(io.StringIO):
         self._paint_soon()
         return None
 
+    def _selection_joins(self) -> tuple[bool, ...]:
+        """Pinned rows never wrap on, and neither does a row `SCROLLED_HINT` covers."""
+        return self._joins[: self._transcript_rows - self._hint_on_transcript]
+
     def _url_at(self, cell: tuple[int, int]) -> str | None:
         assert self._frame is not None
         return link_at(self._links, cell) or url_at(
-            self._frame, cell, rows=self._transcript_rows - self._hint_on_transcript, joins=self.view.joins()
+            self._frame, cell, rows=self._transcript_rows - self._hint_on_transcript, joins=self._joins
         )
 
     def _paint_soon(self) -> None:
@@ -373,10 +374,15 @@ class PromptSurface(io.StringIO):
             )
             self._rows = pinned
             self._live = True
+            self.transcript.changed = self.changed
             if not unchanged:
                 self._paint(modes=True)
 
     def _paint(self, *, modes: bool = False) -> None:
+        with self.transcript.painting():
+            self._paint_inner(modes=modes)
+
+    def _paint_inner(self, *, modes: bool = False) -> None:
         width, height = self._geometry()
         if not self.full_screen and self._paint_compact(modes=modes, width=width, height=height):
             return
@@ -402,14 +408,13 @@ class PromptSurface(io.StringIO):
             paint_row(frame.region(Rect(0, bottom + index, width, 1)), y=0, row=row, links=links)
         # A URL the hint covers part of is not opened.
         self._hint_on_transcript = self.view.anchor is not None and _show_scrolled_hint(frame, top=bottom)
-        self._joins = self.view.joins()[: bottom - self._hint_on_transcript]
+        self._joins, self._transcript_rows = self.view.joins(), bottom
         self.selection.highlight(
-            frame, rows=height if self._select_pinned else bottom, joins=self._joins, previous=self._frame
+            frame, rows=height if self._select_pinned else bottom, joins=self._selection_joins(), previous=self._frame
         )
         parts.append(render_diff(self._previous, frame))
         self._previous = self._frame = frame
         self._links = links
-        self._transcript_rows = bottom
         self._dirty = False
         self._painted_at = self.clock()
         self._painted_as = (width, height, theme.name())
@@ -441,10 +446,11 @@ class PromptSurface(io.StringIO):
     def _unprinted(self, *, width: int, limit: int) -> list[str] | None:
         """The transcript rows not yet in the terminal's scrollback, or `None` once there are `limit` of them."""
         shown: list[str] = []
-        for item in self.transcript.unprinted():
-            shown += self.transcript.rows(item, width=width)
-            if len(shown) >= limit:
-                return None
+        with self.transcript.painting():
+            for item in self.transcript.unprinted():
+                shown += self.transcript.rows(item, width=width)
+                if len(shown) >= limit:
+                    return None
         return shown
 
     def _paint_inline(self, lines: list[str], *, modes: bool, width: int, height: int) -> None:
