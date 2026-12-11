@@ -1370,7 +1370,14 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_collected('z' * 32, conversation_id='conv-other')
             watcher.clear()
 
-            # `clear()` drops observed jobs, so a later run cannot settle them undelivered.
-            watcher._observed['conv-a'] = {'3' * 32}  # pyright: ignore[reportPrivateUsage]
+            # `clear()` drops the settled registry, so a settled job id that `clear()` is called on is watched
+            # again afterwards (the public consequence of dropping the bookkeeping).
+            watcher.on_job_collected('3' * 32, conversation_id='conv-a')
+            watcher.on_job_started(_fake_job(job_id='3' * 32, conversation_id='conv-a', status=status_done))
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert not watcher.waiting('conv-a')
             watcher.clear(conversation_id='conv-a')
-            assert 'conv-a' not in watcher._observed  # pyright: ignore[reportPrivateUsage]
+            watcher.on_job_started(_fake_job(job_id='3' * 32, conversation_id='conv-a', status=status_done))
+            await anyio.lowlevel.checkpoint()
+            assert watcher.waiting('conv-a')

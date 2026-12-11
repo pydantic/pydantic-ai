@@ -702,8 +702,13 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
+_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: None)
+_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: None)
+
+
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    assert merged.watcher._poll_max == 9.0  # pyright: ignore[reportPrivateUsage]
+    # The last watcher wins: the merged surface is the second watcher's reports.
+    assert merged.watcher is _SHELL_JOB_WATCHER_SECOND
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -1234,14 +1239,7 @@ CASES: dict[str, CapabilityCase] = {
     'ShellJobReports': CapabilityCase(
         Combines(
             'two for one conversation are one delivery surface stated twice; the last watcher wins',
-            make=lambda: (
-                ShellJobWatcher(
-                    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: None, poll_max=5.0
-                ).reports(),
-                ShellJobWatcher(
-                    conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: None, poll_max=9.0
-                ).reports(),
-            ),
+            make=lambda: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
             check=_check_shell_job_reports,
         ),
         build=lambda _: ShellJobWatcher(

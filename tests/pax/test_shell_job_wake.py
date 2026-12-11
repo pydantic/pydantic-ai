@@ -1463,9 +1463,8 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
 
             gate.set()
-            # real-wait: waiting for the watcher task to detect the dead supervisor and exit
-            while not dropped.is_set():
-                await anyio.sleep(0.01)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await dropped.wait()
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
