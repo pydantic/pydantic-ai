@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import ast
 import asyncio
 import importlib
 import json
@@ -867,6 +868,231 @@ def test_run_agent_setting():
     conflicting = Agent(tools=[lookup], toolsets=[FunctionToolset([lookup])])
     with pytest.raises(UserError, match='lookup'):
         _run_agent_setting({'run_agent': 'agent'}, {'agent': conflicting})
+
+
+AGENTS_NOT_RUN_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        'docs/agent.md',
+        'docs/build-coding-agent.md',
+        'docs/capabilities/caching.md',
+        'docs/capabilities/compaction.md',
+        'docs/capabilities/custom.md',
+        'docs/capabilities/file-understanding.md',
+        'docs/capabilities/handle-deferred-tool-calls.md',
+        'docs/capabilities/image-generation.md',
+        'docs/capabilities/instrumentation.md',
+        'docs/capabilities/mcp.md',
+        'docs/capabilities/model-fallback.md',
+        'docs/capabilities/on-demand.md',
+        'docs/capabilities/overview.md',
+        'docs/capabilities/prefix-tools.md',
+        'docs/capabilities/process-event-stream.md',
+        'docs/capabilities/process-history.md',
+        'docs/capabilities/resolve-model-id.md',
+        'docs/capabilities/retry-on-model-errors.md',
+        'docs/capabilities/select-model.md',
+        'docs/capabilities/thinking.md',
+        'docs/capabilities/thread-executor.md',
+        'docs/capabilities/tool-search.md',
+        'docs/capabilities/x-search.md',
+        'docs/cli.md',
+        'docs/deferred-tools.md',
+        'docs/durable_execution/dbos.md',
+        'docs/durable_execution/overview.md',
+        'docs/durable_execution/prefect.md',
+        'docs/durable_execution/temporal.md',
+        'docs/evals/how-to/metrics-attributes.md',
+        'docs/evals/online-evaluation.md',
+        'docs/harness/adaptive-reasoning.md',
+        'docs/harness/cdp-browser.md',
+        'docs/harness/compaction.md',
+        'docs/harness/firecrawl-search.md',
+        'docs/harness/keenable-search.md',
+        'docs/harness/peers.md',
+        'docs/harness/permissions.md',
+        'docs/harness/plan-mode.md',
+        'docs/harness/skills.md',
+        'docs/hooks.md',
+        'docs/logfire.md',
+        'docs/mcp/client.md',
+        'docs/mcp/overview.md',
+        'docs/message-history.md',
+        'docs/models/anthropic.md',
+        'docs/models/azure.md',
+        'docs/models/bedrock.md',
+        'docs/models/cerebras.md',
+        'docs/models/cohere.md',
+        'docs/models/compatible-apis.md',
+        'docs/models/crusoe.md',
+        'docs/models/decision.md',
+        'docs/models/deepseek.md',
+        'docs/models/github-copilot.md',
+        'docs/models/google-cloud.md',
+        'docs/models/google.md',
+        'docs/models/groq.md',
+        'docs/models/huggingface.md',
+        'docs/models/meta.md',
+        'docs/models/mistral.md',
+        'docs/models/moonshotai.md',
+        'docs/models/ollama.md',
+        'docs/models/openai-codex.md',
+        'docs/models/openai.md',
+        'docs/models/openrouter.md',
+        'docs/models/overview.md',
+        'docs/models/snowflake.md',
+        'docs/models/typesafe.md',
+        'docs/models/xai.md',
+        'docs/models/zai.md',
+        'docs/production.md',
+        'docs/realtime/audio.md',
+        'docs/realtime/azure.md',
+        'docs/realtime/capabilities.md',
+        'docs/realtime/deployment.md',
+        'docs/realtime/elevenlabs.md',
+        'docs/realtime/gemini.md',
+        'docs/realtime/history.md',
+        'docs/realtime/lifecycle.md',
+        'docs/realtime/observability.md',
+        'docs/realtime/openai.md',
+        'docs/realtime/overview.md',
+        'docs/realtime/tools.md',
+        'docs/realtime/turns.md',
+        'docs/retries.md',
+        'docs/timeouts.md',
+        'docs/tools-advanced.md',
+        'docs/tools.md',
+        'docs/toolsets.md',
+        'docs/ui/ag-ui.md',
+        'docs/ui/overview.md',
+        'docs/ui/vercel-ai.md',
+        'docs/workspace-custom.md',
+        'docs/workspace.md',
+        'pydantic_ai_slim/pydantic_ai/agent/__init__.py',
+        'pydantic_ai_slim/pydantic_ai/agent/abstract.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/_tool_search.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/batch_model_requests.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/compaction_threshold.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/deferred_tool_handler.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/include_return_schemas.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/local_workspace.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/model_fallback.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/native_compaction.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/prefix_tools.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/prepare_tools.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/retry_on_model_errors.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/set_tool_metadata.py',
+        'pydantic_ai_slim/pydantic_ai/capabilities/thread_executor.py',
+        'pydantic_ai_slim/pydantic_ai/models/concurrency.py',
+        'pydantic_ai_slim/pydantic_ai/models/google_decisions.py',
+        'pydantic_ai_slim/pydantic_ai/models/openai_decisions.py',
+        'pydantic_ai_slim/pydantic_ai/models/openrouter_decisions.py',
+        'pydantic_ai_slim/pydantic_ai/models/system_one.py',
+        'pydantic_ai_slim/pydantic_ai/models/typesafe.py',
+        'pydantic_ai_slim/pydantic_ai/providers/anthropic.py',
+        'pydantic_ai_slim/pydantic_ai/realtime/_session.py',
+        'pydantic_ai_slim/pydantic_ai/tools.py',
+        'pydantic_evals/pydantic_evals/online_capability.py',
+    }
+)
+"""Pages whose examples build a module-level `Agent` without running it or saying `run_agent="skip - <reason>"`.
+
+This list may only shrink: fix a page by adding `run_agent` to its fences, then remove it here.
+Agent-facing pages (`.agents/skills` and `docs/harness/`) go first, since agents copy what they read.
+"""
+
+_RUN_METHODS = frozenset(
+    {'run', 'run_sync', 'run_stream', 'run_stream_sync', 'run_stream_events', 'iter', 'to_cli', 'to_cli_sync', 'to_web'}
+)
+
+
+def _is_agent_call(node: ast.expr) -> bool:
+    """Whether `node` is `Agent(...)`, `Agent[...](...)` or `<module>.Agent(...)`."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Subscript):
+        func = func.value
+    return (isinstance(func, ast.Name) and func.id == 'Agent') or (
+        isinstance(func, ast.Attribute) and func.attr == 'Agent'
+    )
+
+
+def _agents_built_but_not_run(source: str) -> list[str]:
+    """Names of module-level agents in `source` that are never run, iterated or served."""
+    tree = ast.parse(source)
+    built = [
+        target.id
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and _is_agent_call(node.value)
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    ]
+    used = {
+        node.value.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr in _RUN_METHODS and isinstance(node.value, ast.Name)
+    }
+    return [name for name in built if name not in used]
+
+
+def test_agents_built_but_not_run():
+    assert _agents_built_but_not_run('agent = Agent("test")\nagent.run_sync("hi")') == []
+    assert _agents_built_but_not_run('agent = Agent("test")') == ['agent']
+    assert _agents_built_but_not_run('agent = Agent("test")\nasync def main():\n    await agent.run("hi")') == []
+    assert (
+        _agents_built_but_not_run('agent = Agent("test")\nasync def main():\n    async with agent.iter("hi") as r: ...')
+        == []
+    )
+    assert _agents_built_but_not_run('agent = Agent("test")\nagent.to_cli_sync()') == []
+    assert _agents_built_but_not_run('async def main():\n    agent = Agent("test")\n    await agent.run("hi")') == []
+    assert _agents_built_but_not_run('import pydantic_ai\nagent = pydantic_ai.Agent("test")') == ['agent']
+    assert _agents_built_but_not_run('agent: Agent[None, str] = Agent[None, str]("test")') == ['agent']
+    assert _agents_built_but_not_run('other = Agent("test")\nagent = Agent("test")\nagent.run_sync("hi")') == ['other']
+
+
+def test_examples_that_build_an_agent_run_it():
+    """Docs examples that build a module-level `Agent` must run it or say why not.
+
+    An agent that is only constructed never assembles its toolsets and capabilities, so conflicts
+    that a run would hit go unnoticed. Add `run_agent="<variable>"` to the fence, or
+    `run_agent="skip - <reason>"` when the agent can't run here.
+    """
+    offenders: list[str] = []
+    pages: set[str] = set()
+    for param in find_filter_examples():
+        ex = param.values[0]
+        assert isinstance(ex, CodeExample)
+        settings = ex.prefix_settings()
+        if settings.get('test', '').startswith('skip') or 'run_agent' in settings:
+            continue
+        try:
+            names = _agents_built_but_not_run(ex.source)
+        except SyntaxError:  # pragma: no cover
+            continue
+        if not names:
+            continue
+        root_dir = Path(__file__).parent.parent
+        try:
+            page = ex.path.relative_to(root_dir).as_posix()
+        except ValueError:  # pragma: no cover
+            page = ex.path.as_posix()
+        pages.add(page)
+        if page not in AGENTS_NOT_RUN_ALLOWLIST:
+            offenders.extend(f'{page}:{ex.start_line} ({name})' for name in names)
+
+    stale = sorted(AGENTS_NOT_RUN_ALLOWLIST - pages)
+    problems: list[str] = []
+    if offenders:
+        problems.append(
+            'These examples build an `Agent` without running it. Add `run_agent="<variable>"` to the fence, or '
+            '`run_agent="skip - <reason>"` with a reason:\n' + '\n'.join(offenders)
+        )
+    if stale:
+        problems.append(
+            'These pages no longer have an offending example, so remove them from `AGENTS_NOT_RUN_ALLOWLIST`:\n'
+            + '\n'.join(stale)
+        )
+    assert not problems, '\n\n'.join(problems)
 
 
 def print_callback(s: str) -> str:
