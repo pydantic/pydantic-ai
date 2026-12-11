@@ -294,6 +294,31 @@ async def test_a_second_note_in_the_same_turn_gets_a_fresh_id(tmp_path: Path, mo
     assert await store.pending('c1') == []
 
 
+async def test_a_note_sent_mid_turn_survives_an_exit_before_the_turn_is_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row goes once the saved history holds the note, not when a request carries it."""
+    plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
+    answering(monkeypatch, '+')
+    seen: list[list[ModelMessage]] = []
+    agent = agent_with(plugin, recording(seen))
+
+    @agent.tool_plain
+    async def step() -> str:
+        await plugin.dispatch(selection(conversation))
+        return 'stepped'
+
+    await agent.run('next', message_history=conversation.messages, conversation_id='c1')
+    assert shown_quotes(seen[1]) == ['<quote id="q1" reaction="thumbs_up" sent="mid_turn">']
+    assert [a.id for a in await store.pending('c1')] == ['q1']
+
+    # Pax exits here: the turn was never saved, so the resumed conversation has only the earlier history.
+    resumed, _, _ = loaded(tmp_path, messages=history(ANSWER))
+    again: list[list[ModelMessage]] = []
+    await agent_with(resumed, recording(again)).run('again', message_history=history(ANSWER), conversation_id='c1')
+    assert shown_quotes(again[0]) == ['<quote id="q1" reaction="thumbs_up">']
+
+
 async def test_a_fork_does_not_copy_pending_notes(tmp_path: Path) -> None:
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
     await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))

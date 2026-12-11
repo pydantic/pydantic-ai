@@ -145,9 +145,12 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
             return []
 
     async def _settle(self, conversation_id: str, messages: Sequence[ModelMessage]) -> list[Annotation]:
-        """Drop the notes already in `messages` and those quoting text no longer there; return the rest."""
+        """Drop the notes the saved history holds and those quoting text no longer there; return those still to send."""
         assert self._store is not None
         delivered = _delivered(messages)
+        # A note in the running turn's history is only held back: the row goes once the saved history holds it too,
+        # so an exit before the turn is saved leaves the note pending for the resumed conversation.
+        saved = _delivered(self.host.conversation.messages)
         texts = [
             (message.run_id, part.content)
             for message in messages
@@ -160,7 +163,8 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         cut = 0
         for annotation in await self._store.pending(conversation_id):
             if annotation.id in delivered:
-                done.append(annotation.id)
+                if annotation.id in saved:
+                    done.append(annotation.id)
             elif not any(
                 annotation.quote in text
                 # A rewind cuts whole runs, so a note holds only while the run it quotes does.
