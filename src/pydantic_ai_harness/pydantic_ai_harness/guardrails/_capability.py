@@ -231,8 +231,13 @@ def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data:
             # text, so a run resuming from its history without a prompt screens each of them, as it screened the task
             # as a prompt before. They're all the user's authority on entering a request, so none is left out for
             # another being the latest.
-            if skip_harness_data and isinstance(part, _parent_message_type()):
-                return _delegated_and_user_messages(messages)
+            if isinstance(part, _parent_message_type()):
+                if skip_harness_data:
+                    return _delegated_and_user_messages(messages)
+                # A sub-agent run's task is recorded this way from its first request on, so with a prompt and no user
+                # prompt beside it in that request, it is the task the run started from.
+                if not any(isinstance(other, UserPromptPart) for other in message.parts):
+                    return [part]
     return []
 
 
@@ -566,8 +571,14 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             )
             return await handler(request_context)
         if ctx.prompt is not None:
-            # A user prompt doesn't leave out the delegating agent's messages that enter the same request.
-            await self._screen_delegated(ctx, request_context.messages, _delegated_in_latest_request(ctx.messages))
+            # A user prompt doesn't leave out the delegating agent's messages that enter the same request. A sub-agent
+            # run's task is one of them and is the prompt screened below, so it isn't screened twice.
+            prompt_parts_held = {id(part) for part in (*parts, original) if part is not None}
+            await self._screen_delegated(
+                ctx,
+                request_context.messages,
+                [part for part in _delegated_in_latest_request(ctx.messages) if id(part) not in prompt_parts_held],
+            )
         prompt = _prompt_text(content)
         if not self.parallel:
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)

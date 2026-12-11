@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, get_args
 
-from pydantic_ai import RunContext
+from pydantic_ai import ModelRequestNode, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
     DataCapabilityPart,
-    ModelMessage,
-    ModelRequest,
     ModelRequestPart,
     ModelSource,
     UserPromptPart,
@@ -21,7 +19,7 @@ from pydantic_ai.messages import (
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai.capabilities import AgentNode
 
 TaskAuthority: TypeAlias = Literal['none', 'user']
 """How much [authority][pydantic_ai.messages.Authority] the delegating model's task and messages carry with a sub-agent.
@@ -92,9 +90,10 @@ class DelegatedTask(AbstractCapability[Any]):
     It tells the sub-agent, in the operator's voice, that a message from an agent is never its user's consent, and
     with task authority `'none'` that its task comes from another agent. With task authority
     `'none'`, or `instructions` the delegating model wrote for an agent it created, it also gives the run's prompt
-    the delegating agent's voice. The run starts from the task as any run starts from its prompt, so system prompts,
-    `ctx.prompt` and other capabilities see it as before, and before the first model request the prompt part is
-    swapped for the parts the sub-agent reads instead.
+    the delegating agent's voice. The run starts from the task as any run starts from its prompt, so system prompts
+    and `ctx.prompt` see it as before. The first request is recorded with the parts the sub-agent reads in place of
+    the prompt part, before any request hook or wrapper runs, so the task is never in history as its user's words:
+    not even when an input guardrail blocks it and a later message resumes the task from that history.
     """
 
     # It contributes no tools or durable operations, and changes the request deterministically, so it can be added to a
@@ -117,56 +116,28 @@ class DelegatedTask(AbstractCapability[Any]):
         # Read on each call: an event listener may have changed the authority of a resumed task.
         return AGENT_TASK_INSTRUCTIONS if self.task_authority == 'none' else AGENT_CONSENT_INSTRUCTION
 
-    async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        if ctx.run_step != 1 or not self._delivers():
-            return request_context
-        # The run's first request holds the prompt part it started from, after any system prompts. Content queued
-        # before the run started may already follow it, and an input guardrail may have redacted its text.
-        request = next(
-            message for message in ctx.messages if isinstance(message, ModelRequest) and message.run_id == ctx.run_id
-        )
-        prompt = next(part for part in request.parts if isinstance(part, UserPromptPart))
+    async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        # The first request node, before it records its request in history and before the request hooks and
+        # wrappers run. Its request holds the prompt part the run started from, after any system prompts; content
+        # queued before the run started may already follow it.
+        if ctx.run_step != 0 or not isinstance(node, ModelRequestNode) or not self._delivers():
+            return node
+        prompt = next(part for part in node.request.parts if isinstance(part, UserPromptPart))
         assert isinstance(prompt.content, str), 'the run started from a text prompt'
-        # In history, and in the request about to be sent, which an earlier hook may have given a copy of it.
-        _replace_part(prompt, self._delivered, [*ctx.messages, *request_context.messages])
-        return request_context
+        delivered = self._delivered(prompt, prompt.content)
+        node.request.parts = [
+            part for current in node.request.parts for part in (delivered if current is prompt else [current])
+        ]
+        return node
 
     def _delivers(self) -> bool:
         """Whether the run starts from a prompt that the sub-agent reads as something other than its user's."""
         return self.prompt is not None and (self.task_authority == 'none' or self.instructions is not None)
 
-    def _delivered(self, prompt: UserPromptPart) -> Sequence[ModelRequestPart]:
-        """The parts the sub-agent reads in place of `prompt`, the run's prompt or a copy an earlier hook made of it."""
-        task = prompt.content if isinstance(prompt.content, str) else ''.join(map(str, prompt.content))
+    def _delivered(self, prompt: UserPromptPart, task: str) -> Sequence[ModelRequestPart]:
+        """The parts the sub-agent reads in place of `prompt`, the prompt part the run started from with `task`."""
         if self.task_authority == 'user':
             # The instructions of a created agent can't carry the user's authority any more than the operator's.
             assert self.instructions is not None
             return [parent_message(self.instructions), prompt]
         return [parent_message(task if self.instructions is None else f'{self.instructions}\n\n{task}')]
-
-
-def _replace_part(
-    old: UserPromptPart, new: Callable[[UserPromptPart], Sequence[ModelRequestPart]], messages: Sequence[ModelMessage]
-) -> None:
-    """Put `new` of `old`, or of a copy an earlier hook made, in its place in every request of `messages` holding it.
-
-    A copy keeps the prompt's timestamp even when a hook changed its text, so it is found by that, and framed with
-    its own text: a rewritten task is still the delegating agent's, never the user's.
-    """
-
-    def is_old(part: ModelRequestPart) -> bool:
-        return part is old or (isinstance(part, UserPromptPart) and part.timestamp == old.timestamp)
-
-    holders = {
-        id(message): message
-        for message in messages
-        if isinstance(message, ModelRequest) and any(is_old(part) for part in message.parts)
-    }
-    for holder in holders.values():
-        holder.parts = [
-            part
-            for current in holder.parts
-            for part in (new(current) if isinstance(current, UserPromptPart) and is_old(current) else [current])
-        ]
