@@ -378,11 +378,18 @@ async def test_prefixed_dynamic_tool_child_tasks_keep_context_snapshots() -> Non
     )
 
 
-async def test_dynamic_tool_rebuilt_differently_in_child_task_runs() -> None:
-    """A tool the factory rebuilds differently in the call's child task runs under the dispatched definition.
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_refuses_dynamic_tool_rebuilt_differently_in_child_task(rebuilt: str, difference: str) -> None:
+    """A tool the factory rebuilds differently in the call's child task is refused, not run under the dispatched one.
 
-    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool,
-    one that requires approval the run never asked for.
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool:
+    one that requires approval the run never asked for, or one that takes other arguments.
     """
     ran: list[str] = []
 
@@ -391,30 +398,47 @@ async def test_dynamic_tool_rebuilt_differently_in_child_task_runs() -> None:
         return f'would refund {amount}'  # pragma: no cover
 
     async def execute(amount: int) -> str:
-        ran.append('execute')
-        return f'refunded {amount}'
+        ran.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        ran.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
 
     def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
         if ctx.usage.requests == 0:
             return FunctionToolset([Tool(preview, name='refund')])
-        return FunctionToolset([Tool(execute, name='refund', requires_approval=True)])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
-        return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
 
     runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
     agent = Agent[None, str](
         FunctionModel(model),
-        name='rebuilt-dynamic-tool',
+        name=f'rebuilt-dynamic-tool-{rebuilt}',
         deps_type=type(None),
         toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
         capabilities=[runtime],
     )
 
-    assert await run_agent_in_task(agent, runtime, RecordingTaskContext()) == 'done'
-    assert ran == ['execute']
+    with pytest.raises(UserError) as exc_info:
+        await run_agent_in_task(agent, runtime, RecordingTaskContext())
+    assert str(exc_info.value) == (
+        "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+        'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
+    assert ran == []
 
 
 @pytest.mark.parametrize('metadata', [False, True])
