@@ -699,6 +699,56 @@ async def test_an_operator_container_that_writes_its_own_instructions_warns_it_r
     assert len([w for w in caught if 'contained_child' in str(w.message)]) == 1
 
 
+async def test_a_deferred_lowered_wrapper_states_each_of_its_containers_children_once_loaded():
+    """Loading a deferred wrapper lowered with `with_authority` states each lowered child's block, as if it weren't."""
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.messages.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    children = [
+        Capability[None](
+            id=name, instructions=f'Note {name}.', toolsets=[FunctionToolset[None](instructions=f'Toolset {name}.')]
+        )
+        for name in ('a', 'b')
+    ]
+    wrapper = WrapperCapability[None](
+        CombinedCapability[None](children), id='w', defer_loading=True, description='Children.'
+    ).with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[wrapper])
+    result = await agent.run('Hi')
+
+    assert statements(received.messages[0]) == []
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('a')), 'Note a.\n\nToolset a.', 'none'),
+        (InstructionId(CapabilityInstructionSource('b')), 'Note b.\n\nToolset b.', 'none'),
+    ]
+    texts = last_request_texts(received.messages[-1])
+    for name in ('a', 'b'):
+        assert f'<capability_instructions>\nNote {name}.\n\nToolset {name}.\n</capability_instructions>' in texts
+
+
+async def test_a_deferred_lowered_wrapper_over_one_capability_states_one_block_once_loaded():
+    """What a deferred wrapper relays directly is its own load's block, not stated again as the wrapped capability's."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    child = Capability[None](id='a', instructions='Note a.')
+    wrapper = WrapperCapability[None](child, id='w', defer_loading=True, description='A.').with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[wrapper])
+    result = await agent.run('Hi')
+
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('w')), 'Note a.', 'none')
+    ]
+
+
 def _loading_agent(authority: Authority) -> Agent[None, str]:
     """An agent whose model loads a deferred `plugin` capability at `authority` on its first request."""
 

@@ -353,7 +353,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
         # A wrapper with less authority than what it wraps, through its class's `authority`, states what it relays as
         # one block at its own.
-        if self.defer_loading is True or self._effective_authority != self.wrapped._effective_authority:
+        if self._effective_authority != self.wrapped._effective_authority:
             return super()._lowered_instruction_sources()
         # Otherwise the wrapped tree's capabilities below operator authority are the sources, each stating its own
         # block, as `with_authority` lowers the wrapped tree with the wrapper: a wrapped container's children aren't
@@ -363,6 +363,18 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         sources = self.wrapped._lowered_instruction_sources()
         if overrides:
             sources = self._replace_lowered_instructions(sources)
+        if self.defer_loading is True:
+            # A deferred wrapper's own block is the one its load states, which relays what it wraps through any wrappers
+            # in between. The lowered capabilities that leaves out, such as a wrapped container's children, state their
+            # own blocks once it's loaded, as they do when it isn't deferred.
+            relayed: list[AbstractCapability[AgentDepsT]] = [wrapped := self.wrapped]
+            while isinstance(wrapped, WrapperCapability):
+                relayed.append(wrapped := wrapped.wrapped)
+            return [
+                replace(source, loaded_with=source.loaded_with or self)
+                for source in sources
+                if not any(source.capability is capability for capability in relayed)
+            ]
         # Below operator authority, this wrapper's own block states the toolset it contributes, which the agent binds
         # to it rather than to what it wraps, and what its override says.
         return [*sources, *(replace(source, own=overrides) for source in super()._lowered_instruction_sources())]
