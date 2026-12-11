@@ -858,8 +858,13 @@ async def test_openrouter_summary_false_does_not_read_as_reasoning(
 
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+# `google-genai` releases before 3.3 don't list `XHIGH`: they warn and send the value anyway.
+@pytest.mark.filterwarnings('ignore:XHIGH is not a valid ThinkingLevel')
 async def test_google_thinking_config(allow_model_requests: None, request_capture: RequestCapture):
-    """The `thinkingConfig` each Gemini model sends for `thinking`, `thinking_summary` and `google_thinking_config`."""
+    """The `thinkingConfig` each Gemini model sends for `thinking`, `thinking_summary` and `google_thinking_config`.
+
+    Not a VCR test for the reason `_rejecting_client` gives.
+    """
     client = _rejecting_client(request_capture)
     google = GoogleProvider(api_key='key', http_client=client)
     cloud = GoogleCloudProvider(api_key='key', http_client=client)
@@ -1017,7 +1022,10 @@ async def test_google_thinking_config(allow_model_requests: None, request_captur
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
 async def test_google_malformed_thinking_levels(allow_model_requests: None, request_capture: RequestCapture):
-    """A `google_thinking_levels` profile that is empty or can't be ordered fails before any request."""
+    """A `google_thinking_levels` profile that is empty or can't be ordered fails before any request.
+
+    Not a VCR test: there is no request to record.
+    """
     provider = GoogleProvider(api_key='key', http_client=_rejecting_client(request_capture))
     cases: dict[str, frozenset[str]] = {
         'must contain at least one level': frozenset(),
@@ -1034,7 +1042,10 @@ async def test_google_malformed_thinking_levels(allow_model_requests: None, requ
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
 async def test_google_interactions_thinking(allow_model_requests: None, request_capture: RequestCapture):
-    """The Interactions API's `generation_config` for every unified `thinking` value."""
+    """The Interactions API's `generation_config` for every unified `thinking` value.
+
+    Not a VCR test for the reason `_rejecting_client` gives.
+    """
     provider = GoogleProvider(api_key='key', http_client=_rejecting_client(request_capture))
     model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
     sent: dict[str, JsonValue] = {}
@@ -1137,7 +1148,10 @@ async def test_groq_reasoning_fields(allow_model_requests: None):
 
 @pytest.mark.skipif(not xai_imports(), reason='xai_sdk not installed')
 async def test_xai_reasoning_effort(allow_model_requests: None):
-    """The `reasoning_effort` each Grok model sends. xAI is gRPC, so this reads the SDK call."""
+    """The `reasoning_effort` each Grok model sends. xAI is gRPC, so this reads the SDK call.
+
+    Not a VCR test: an HTTP cassette can't record gRPC, and this asserts on the arguments the code builds.
+    """
     sent: dict[str, JsonValue] = {}
     for name in (
         'grok-4.3',
