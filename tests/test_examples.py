@@ -1071,28 +1071,23 @@ def test_examples_that_build_an_agent_run_it():
             continue
         if not names:
             continue
-        root_dir = Path(__file__).parent.parent
         try:
-            page = ex.path.relative_to(root_dir).as_posix()
+            page = ex.path.relative_to(Path(__file__).parent.parent).as_posix()
         except ValueError:  # pragma: no cover
             page = ex.path.as_posix()
         pages.add(page)
         if page not in AGENTS_NOT_RUN_ALLOWLIST:
             offenders.extend(f'{page}:{ex.start_line} ({name})' for name in names)
 
+    assert not offenders, (
+        'These examples build an `Agent` without running it. Add `run_agent="<variable>"` to the fence, or '
+        '`run_agent="skip - <reason>"` with a reason:\n' + '\n'.join(offenders)
+    )
     stale = sorted(AGENTS_NOT_RUN_ALLOWLIST - pages)
-    problems: list[str] = []
-    if offenders:
-        problems.append(
-            'These examples build an `Agent` without running it. Add `run_agent="<variable>"` to the fence, or '
-            '`run_agent="skip - <reason>"` with a reason:\n' + '\n'.join(offenders)
-        )
-    if stale:
-        problems.append(
-            'These pages no longer have an offending example, so remove them from `AGENTS_NOT_RUN_ALLOWLIST`:\n'
-            + '\n'.join(stale)
-        )
-    assert not problems, '\n\n'.join(problems)
+    assert not stale, (
+        'These pages no longer have an offending example, so remove them from `AGENTS_NOT_RUN_ALLOWLIST`:\n'
+        + '\n'.join(stale)
+    )
 
 
 def print_callback(s: str) -> str:
