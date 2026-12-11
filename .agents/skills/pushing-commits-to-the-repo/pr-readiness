@@ -70,7 +70,8 @@ NOT_STARTED = '9999-12-31T23:59:59Z'
 # The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
 # an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
 # Add an app here when the ruleset pins a status to it: until then its statuses are ignored, so the check blocks.
-STATUS_APPS: dict[int, str] = {6050624: 'pydantic-ai-review-gates', 15368: 'github-actions'}
+REVIEW_GATES_APP = 6050624
+STATUS_APPS: dict[int, str] = {REVIEW_GATES_APP: 'pydantic-ai-review-gates', 15368: 'github-actions'}
 # The conclusions GitHub counts as passing for a required check: a job skipped by `if:` still satisfies the rule.
 PASSING = frozenset({'SUCCESS', 'NEUTRAL', 'SKIPPED'})
 # Every control character but tab, newlines included: one printed item must stay one line, so untrusted text
@@ -383,8 +384,11 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
     if pull['baseRefName'] != snap['default_branch']:
         block('base', f'base is {pull["baseRefName"]}, not {snap["default_branch"]}')
 
-    # The dispositions gate keeps its own pin when the ruleset has one, else borrows the douwebot gate's publisher.
-    gates_app = snap['required'].get(DISPOSITIONS, snap['required'].get('Gate: clean douwebot approval'))
+    # The dispositions gate keeps its own pin when the ruleset has one, else borrows the douwebot gate's publisher,
+    # else the review-gates app: it is always pinned, so a same-named job from another publisher can't pass it.
+    gates_app = (
+        snap['required'].get(DISPOSITIONS) or snap['required'].get('Gate: clean douwebot approval') or REVIEW_GATES_APP
+    )
     contexts, ignored = latest_contexts(snap['contexts'], {**snap['required'], DISPOSITIONS: gates_app})
     for name in sorted(set(ignored)):
         result['notes'].append(f'ignored {name!r} results from another publisher than the one the ruleset names')

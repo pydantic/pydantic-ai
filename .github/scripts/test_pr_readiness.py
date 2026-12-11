@@ -255,6 +255,12 @@ def test_the_dispositions_gate_keeps_its_own_pin():
     assert checks(result) == ['dispositions']
 
 
+def test_the_dispositions_gate_is_pinned_even_when_no_gate_is_required():
+    contexts = [check('check'), status(pr_readiness.DISPOSITIONS, creator=bot('impostor')), review_checks()]
+    result = pr_readiness.evaluate(snap(contexts=contexts, required={'check': ACTIONS}), {})
+    assert checks(result) == ['dispositions']
+
+
 def test_a_status_pinned_to_an_unlisted_app_fails_closed():
     required = {'Gate: clean douwebot approval': GATES, 'check': ACTIONS, 'new gate': 42}
     contexts = [*CONTEXTS, status('new gate', creator=bot('some-app'))]
