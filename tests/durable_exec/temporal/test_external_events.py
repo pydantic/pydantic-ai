@@ -973,12 +973,16 @@ async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
 
     assert output == 'done'
     assert records.deleted == ['a.txt']
-    assert [
-        ((span.attributes or {}).get('gen_ai.operation.name'), dict(event.attributes or {}))
-        for span in spans.get_finished_spans()
-        for event in span.events
-        if event.name == 'pydantic_ai.approval.decision'
-    ] == [
+    # Sorted by call id: eviction, not the run, decides the order the spans are exported in.
+    assert sorted(
+        (
+            ((span.attributes or {}).get('gen_ai.operation.name'), dict(event.attributes or {}))
+            for span in spans.get_finished_spans()
+            for event in span.events
+            if event.name == 'pydantic_ai.approval.decision'
+        ),
+        key=lambda decision: str(decision[1]['gen_ai.tool.call.id']),
+    ) == [
         (
             'execute_tool',
             {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': True},

@@ -30,7 +30,7 @@ from pydantic_core import PydanticSerializationError, to_json
 
 from pydantic_graph._utils import get_traceparent
 
-from ._durable_replay import ReplaySnapshot, _is_replaying, snapshot as replay_snapshot_now, start_as_current_span  # pyright: ignore[reportPrivateUsage]
+from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .exceptions import ModelHTTPError
@@ -1650,7 +1650,7 @@ def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> 
     was already recorded when the run first ran, and the replayed run's span can still
     be exported once the engine catches up, so recording again would duplicate it.
     """
-    if _is_replaying():
+    if (replay := replay_snapshot_now()) is not None and replay.replayed():
         return
     if isinstance(ctx.tracer, NoOpTracer):
         return
