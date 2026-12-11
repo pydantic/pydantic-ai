@@ -321,6 +321,11 @@ ROLE_SITES: dict[Site, str] = {
         'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
         'summarizer transcript; below it the transcript uses a `<harness_data>` element'
     ),
+    (HARNESS + 'conversation_search/_logfire.py', '_request_part', SYSTEM_PART): (
+        'rebuilds a `role: system` entry of a run history read back from Logfire traces, for search excerpts and '
+        '`run_history`; conversation search renders it as a `System:` text line inside a tool result, never as a '
+        'system message, and `otel_to_messages` documents the result is for reading, not for continuing a run'
+    ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'
     ),

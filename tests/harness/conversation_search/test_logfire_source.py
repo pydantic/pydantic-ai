@@ -452,6 +452,14 @@ class TestLogfireHistorySource:
         assert sorted(positions) == [0, 1, 2, 3, 4]
         assert len(positions) == len(set(positions))
 
+    async def test_a_later_match_stops_before_an_earlier_window(self) -> None:
+        # 'alpha alpha' at 2 ranks first and shows 1 to 3; the match at 0 must stop at 1, not reach over it.
+        texts = ['alpha', 'x', 'alpha alpha', 'y']
+        client = FakeClient([_run(SPAN, 'c1', [_user(t) for t in texts])])
+        source = LogfireHistorySource(client, service_name='svc', agents='all')
+        matches = await source.search('alpha', conversation_id=None, run_id=None, limit=5, context_lines=1)
+        assert [(m.first_index, len(m.messages)) for m in matches] == [(1, 3), (0, 1)]
+
     async def test_text_only_thinking_holds_is_not_matched(self) -> None:
         thinking: dict[str, object] = {'role': 'assistant', 'parts': [{'type': 'thinking', 'content': 'use freight'}]}
         client = FakeClient([_run('span-1', 'c1', [_user('hi'), thinking])])
@@ -500,8 +508,17 @@ class TestFromLogfireConfiguration:
         OwnedClient.made = []
         monkeypatch.setattr(logfire.query_client, 'AsyncLogfireQueryClient', OwnedClient)
 
-    def _instance(self, **kwargs: str) -> logfire.Logfire:
-        return logfire.configure(local=True, send_to_logfire=False, console=False, **kwargs)
+    def _instance(
+        self, *, service_name: str | None = None, environment: str | None = None, api_key: str | None = None
+    ) -> logfire.Logfire:
+        return logfire.configure(
+            local=True,
+            send_to_logfire=False,
+            console=False,
+            service_name=service_name,
+            environment=environment,
+            api_key=api_key,
+        )
 
     async def test_uses_the_instance_key_service_and_environment(self) -> None:
         instance = self._instance(service_name='support', environment='prod', api_key='pylf_v1_eu_key')
