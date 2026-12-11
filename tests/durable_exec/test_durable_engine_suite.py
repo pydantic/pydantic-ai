@@ -389,6 +389,31 @@ async def test_a_pinned_run_must_make_exactly_its_requests(tmp_path: Path) -> No
     ]
 
 
+async def test_a_request_pinned_twice_is_no_repeat(tmp_path: Path) -> None:
+    """A case whose run makes a request once per model request pins it at that count, and making it so passes.
+
+    Only the pinned count is checked then: one more is a wrong count, not a repeat. It judges synthetic runs from a
+    stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_requests(self: DurableEngineSuite, name: str) -> dict[str, int]:
+        return {'spend.accrue': 2}
+
+    async def breaks(made: dict[str, int]) -> list[str]:
+        run = EngineRun('', ANSWER, ['model'])
+        return await _breaks(
+            _Engine([run, run]),
+            made,
+            made,
+            made,
+            directory=tmp_path,
+            overrides={'expected_requests': expected_requests},
+        )
+
+    assert await breaks({'spend.accrue': 2}) == []
+    assert await breaks({'spend.accrue': 3}) == ["the run made {'spend.accrue': 3}, not {'spend.accrue': 2}"]
+
+
 async def test_a_replayed_recovery_must_be_the_same_and_repeat_no_request(tmp_path: Path) -> None:
     """A replayed recovery, whole or from part way, keeps the output, units and observations, and repeats no request.
 

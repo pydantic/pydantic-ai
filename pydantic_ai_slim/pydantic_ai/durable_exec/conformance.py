@@ -232,11 +232,11 @@ class DurableEngineSuite:
     the agent, recovers the run, and checks the cell's level in `support`. A cell `support` doesn't list is
     `supported`:
 
-    - `supported`: the run returns the answer and makes each counted request once. Recovery from the whole record
-      returns the same, records the same units, observes the same, and makes no counted request again. With
-      `can_fork_mid_run`, recovery from the middle of the record returns and observes the same, and keeps the units
-      before the cut. When `expected_units` names the units, the run records exactly those, and when
-      `expected_requests` names the requests, it makes exactly those.
+    - `supported`: the run returns the answer and makes each counted request once, or as many times as
+      `expected_requests` pins it. Recovery from the whole record returns the same, records the same units, observes
+      the same, and makes no counted request again. With `can_fork_mid_run`, recovery from the middle of the record
+      returns and observes the same, and keeps the units before the cut. When `expected_units` names the units, the
+      run records exactly those.
     - `limited`: the same, and the cell's `check` asserts the limit.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
       refused operation records anything: at build or run start, or mid-run. A refused operation that runs in a unit
@@ -297,8 +297,9 @@ class DurableEngineSuite:
         They're counted as `count_requests` counts them, together with the suite's own count of the model requests a
         capability's own run makes (`model.unprompted_request`).
 
-        `None`, the default, only checks that the run makes none twice. Pinning them fails a stand-in that stops making
-        its request, which would otherwise leave recovery nothing to repeat.
+        `None`, the default, only checks that the run makes none twice. Pinned, the run makes exactly those, so a case
+        whose run makes a request once per model request, say, pins it at that count. Pinning them also fails a
+        stand-in that stops making its request, which would otherwise leave recovery nothing to repeat.
         """
         return None
 
@@ -386,10 +387,11 @@ class DurableEngineSuite:
     ) -> list[str]:
         """How the first run breaks the cell: its answer, its requests, its units and what it observed."""
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        if repeated := _repeated(first):
-            breaks.append(f'a request was made more than once: {repeated}')
         expected_requests = self.expected_requests(name)
-        if expected_requests is not None and first != Counter(expected_requests):
+        if expected_requests is None:
+            if repeated := _repeated(first):
+                breaks.append(f'a request was made more than once: {repeated}')
+        elif first != Counter(expected_requests):
             breaks.append(f'the run made {dict(first)}, not {dict(expected_requests)}')
         if observed is not None and tuple(run.observed) != observed:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')

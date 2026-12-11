@@ -206,8 +206,8 @@ class DurableSteps:
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
     unit flips between the two fails."""
     requests: tuple[str, ...] = ()
-    """The requests the calls make once each, as the built-in engines' suites count them in `REQUESTS`: a case's
-    stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+    """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
+    a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
 
 @dataclass(frozen=True)
