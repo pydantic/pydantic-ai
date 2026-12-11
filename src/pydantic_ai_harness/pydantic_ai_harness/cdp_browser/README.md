@@ -273,8 +273,9 @@ browser = CDPBrowser(policy=EgressPolicy(allowed_domains=['example.com'], blocke
 The guard sits in Chrome itself. Every target Chrome opens, the tab and its out-of-process frames, popups and
 workers, is held until CDP's `Fetch` interception is on for it, and each request it makes is paused until the
 policy allows or refuses it. That covers navigations a page script starts and requests the page makes on its own,
-not only `Page.navigate`. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`, and pages cannot register
-service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
+not only `Page.navigate`. Opening a URL the policy refuses returns the policy's refusal; other requests it
+refuses, such as a redirect, fail with `net::ERR_BLOCKED_BY_CLIENT`. Pages cannot register service workers. A target
+whose requests cannot be intercepted is never resumed, so it makes none.
 
 With the private-address block on, Chrome also sends its `http` and `https` connections through a local SOCKS5
 proxy, so it does not resolve names itself. The proxy resolves each name, reusing the answer the guard looked up,
@@ -429,7 +430,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 
 ## Telemetry
 
-`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused navigation already shows in its tool result as `net::ERR_BLOCKED_BY_CLIENT`.
+`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused `Page.navigate` already shows in its tool result, as the policy's refusal or as `net::ERR_BLOCKED_BY_CLIENT`.
 
 Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
 
