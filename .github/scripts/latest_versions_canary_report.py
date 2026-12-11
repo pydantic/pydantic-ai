@@ -249,16 +249,6 @@ def collect(reports: Path, root: Path) -> Observation:
     )
 
 
-def _no_failure_note(observation: Observation, result: str) -> str:
-    """What the legs showed, for a canary job that did not succeed with no failure reported."""
-    reported = observation.reported
-    if not reported:
-        return 'no leg left a report'
-    if (missing := observation.expected - len(reported)) > 0:
-        return f'{missing} of {observation.expected} legs left no report; Python {", ".join(reported)} passed'
-    return f'all {len(reported)} legs reported success, though the canary job ended `{result}`'
-
-
 def _children(directory: Path) -> list[Path]:
     return sorted(directory.iterdir()) if directory.is_dir() else []
 
@@ -654,7 +644,14 @@ def main() -> int:
         observation = Observation(failures={}, complete=True)
     elif not observation.failures:
         # Every leg that reported claims success, yet the job did not: nothing here passed.
-        failure = Failure(note=_no_failure_note(observation, result))
+        reported = observation.reported
+        if not reported:
+            note = 'no leg left a report'
+        elif (missing := observation.expected - len(reported)) > 0:
+            note = f'{missing} of {observation.expected} legs left no report; Python {", ".join(reported)} passed'
+        else:
+            note = f'all {len(reported)} legs reported success, though the canary job ended `{result}`'
+        failure = Failure(note=note)
         observation = Observation(failures={'canary run fails with no readable report': failure}, complete=False)
     log = reconcile(attention.GitHubClient(token), run, observation, read_moved(args.reports))
     for line in log or ['nothing to report']:
