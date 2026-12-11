@@ -96,6 +96,8 @@ _ENCRYPTED = "[Encrypted by Codex for OpenAI's models, and left out.]"
 
 _RETAINED_USER = 'compaction_retained:user'
 """The kind of a prompt compaction kept, which Codex counts as the turn it started."""
+_RETAINED_USER_CONTINUED = 'compaction_retained:user_continued'
+"""The kind of what the user typed in a kept message after context Codex added to it, which starts no turn of its own."""
 _RETAINED_AGENT_MESSAGE = 'compaction_retained:agent_message'
 _RETAINED_CONTEXT = 'compaction_retained:context'
 """The kind of the context compaction kept on the user's channel, which starts no turn."""
@@ -511,11 +513,15 @@ def _retained_prompt(history: HistoryBuilder, item: JsonObject, *, at: datetime)
     kinds = _kinds(item)
     typed: list[str] = []
     files: list[UserContent] = []
+    kind = _RETAINED_USER
 
     def prompt() -> None:
+        nonlocal kind
         if typed or files:
-            part = imported_context('\n\n'.join(typed), source=SOURCE, kind=_RETAINED_USER, files=files, at=at)
+            part = imported_context('\n\n'.join(typed), source=SOURCE, kind=kind, files=files, at=at)
             history.request(part, at=at)
+            # The message is one turn to Codex, however much context it holds between what the user typed.
+            kind = _RETAINED_USER_CONTINUED
         typed.clear()
         files.clear()
 

@@ -1286,6 +1286,25 @@ def test_codex_compaction_kept_message_skips_a_block_with_no_text(tmp_path: Path
     assert [(type(p).__name__, context(p)[1]) for p in retained] == [('UserPromptPart', 'fix the parser')]
 
 
+def test_codex_rollback_drops_a_compaction_kept_message_split_around_context(tmp_path: Path) -> None:
+    def block(text: str) -> dict[str, object]:
+        return {'type': 'input_text', 'text': text}
+
+    # One message, so one turn to Codex: typed text, context Codex added, then typed text.
+    kept = {
+        'type': 'message',
+        'role': 'user',
+        'content': [block('first half'), block('<environment_context>cwd</environment_context>'), block('second half')],
+    }
+    summary = 'Another language model started to solve this problem. Summary'
+    lines: list[dict[str, object]] = [
+        {'type': 'compacted', 'payload': {'replacement_history': [kept, {**kept, 'content': [block(summary)]}]}},
+        {'type': 'event_msg', 'payload': {'type': 'thread_rolled_back', 'num_turns': 1}},
+    ]
+    path = write_jsonl(tmp_path / 'split.jsonl', lines)
+    assert 'half' not in str(codex_sessions.messages(path))
+
+
 def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
     day = Path.home() / '.codex' / 'sessions' / '2026' / '10' / '01'
 
