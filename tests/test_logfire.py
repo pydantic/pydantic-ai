@@ -17,7 +17,6 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from opentelemetry.util.types import AttributeValue
 from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
@@ -76,6 +75,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage
+from tests.durable_exec.span_utils import approval_decision_events
 from tests.function_model_prefix import HOOK_REWRITES_REQUEST, INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
@@ -4750,21 +4750,6 @@ def _approval_test_agent(
     return agent
 
 
-def _decision_events(spans: Sequence[ReadableSpan], operation_name: str) -> list[tuple[str, dict[str, AttributeValue]]]:
-    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`.
-
-    Approvals are recorded on `execute_tool` spans. A denied call gets no span of its own, so the batch
-    path records its event on the `invoke_agent` run span.
-    """
-    return [
-        (span.name, dict(event.attributes or {}))
-        for span in spans
-        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
-        for event in span.events
-        if event.name == 'pydantic_ai.approval.decision'
-    ]
-
-
 def _execute_tool_span_names(spans: Sequence[ReadableSpan]) -> list[str]:
     """The names of the exported `execute_tool` spans, in the order they finished."""
     return [
@@ -4795,7 +4780,7 @@ def test_deferred_tool_approval_recorded_on_tool_span(capfire: CaptureLogfire):
     )
     assert result.output == 'Done!'
     assert executed == [True]
-    assert _decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool my_tool',
@@ -4829,7 +4814,7 @@ def test_deferred_tool_denial_recorded_on_run_span(capfire: CaptureLogfire, end_
     )
     assert result.output == 'Done!'
     assert executed == []
-    assert _decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
         [
             (
                 'invoke_agent agent',
@@ -4929,7 +4914,7 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises(capfire: Capture
             deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
         )
     assert executed == ['other_tool']
-    assert _decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
         [
             (
                 'invoke_agent agent',
@@ -4941,7 +4926,7 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises(capfire: Capture
             )
         ]
     )
-    assert _decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool other_tool',
@@ -5017,7 +5002,7 @@ def test_deferred_tool_approvals_recorded_for_whole_batch(capfire: CaptureLogfir
     )
     assert result.output == 'Done!'
     assert sorted(executed) == ['my_tool', 'other_tool']
-    events = _decision_events(capfire.exporter.exported_spans, 'execute_tool')
+    events = approval_decision_events(capfire.exporter.exported_spans, 'execute_tool')
     assert len(events) == 2
     assert (
         'execute_tool my_tool',
@@ -5048,7 +5033,7 @@ def test_approval_decision_recorded_on_validation_failure_span(capfire: CaptureL
     )
     assert result.output == 'Done!'
     assert executed == []
-    assert _decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool my_tool',
@@ -5078,7 +5063,7 @@ def test_deferred_tool_denial_recorded_when_handler_denies_inline(capfire: Captu
     result = agent.run_sync('Hello')
     assert result.output == 'Done!'
     assert executed == []
-    assert _decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
         [
             (
                 'invoke_agent agent',
@@ -5133,7 +5118,7 @@ def test_deferred_tool_denial_recorded_on_single_call_path(capfire: CaptureLogfi
     result = agent.run_sync('Hello')
     assert result.output == 'Done!'
     assert executed == []
-    assert _decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool outer',

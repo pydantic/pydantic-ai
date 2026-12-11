@@ -6,7 +6,12 @@ typed against the shape rather than any one of those classes.
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.util.types import AttributeValue
 
 
 class _SpanNode(Protocol):
@@ -27,3 +32,16 @@ def drop_fastmcp_client_spans(span: _SpanNode) -> None:
     span.children = [child for child in span.children if not child.content.startswith('MCP send ')]
     for child in span.children:
         drop_fastmcp_client_spans(child)
+
+
+def approval_decision_events(
+    spans: Sequence[ReadableSpan], operation_name: str
+) -> list[tuple[str, dict[str, AttributeValue]]]:
+    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`."""
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ]

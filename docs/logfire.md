@@ -35,14 +35,6 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
 
-### Approval decisions
-
-An instrumented run records each [deferred tool call](deferred-tools.md)'s approval decision as a `pydantic_ai.approval.decision` event when the decision is applied, with `gen_ai.tool.call.id`, `gen_ai.tool.name` and `pydantic_ai.approval.approved` attributes:
-
-- An approved call has the event on its `execute_tool` span.
-- A denied call has no span of its own, so the event goes on the run span, or on the calling tool's span when the call goes through `handle_call`.
-- A call that [`end_strategy='early'`](output.md#parallel-output-tool-calls) skips gets no event, and neither does a denial in a [realtime session](realtime/observability.md#logfire-instrumentation).
-
 ## Using Logfire
 
 The quickest way to start is the Logfire wizard. Run it from your project:
@@ -331,6 +323,14 @@ Each metric point carries the `gen_ai.provider.name` (and legacy `gen_ai.system`
 
 !!! note "Stability and histogram buckets"
     `gen_ai.client.operation.time_to_first_chunk` is currently at **Development** stability in the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md#metric-gen_aiclientoperationtime_to_first_chunk), so its name or shape may change before stabilization. Both `gen_ai.client.token.usage` and `gen_ai.client.operation.time_to_first_chunk` advise the explicit bucket boundaries specified by the conventions. These are only advisories: you can override them by configuring a [View](https://opentelemetry.io/docs/specs/otel/metrics/sdk/#view) on your `MeterProvider`, and SDKs configured for exponential histogram aggregation (such as Logfire) ignore them entirely.
+
+### Approval decisions
+
+An instrumented run records each [deferred tool call](deferred-tools.md)'s approval decision as a `pydantic_ai.approval.decision` event when the decision is applied, with `gen_ai.tool.call.id`, `gen_ai.tool.name` and `pydantic_ai.approval.approved` attributes:
+
+- An approved call has the event on its `execute_tool` span.
+- A denied call has no span of its own, so the event goes on the run span, or on the calling tool's span when the call goes through [`ToolManager`][pydantic_ai.tool_manager.ToolManager]'s `handle_call`.
+- A call that [`end_strategy='early'`](output.md#parallel-output-tool-calls) skips gets no event, and neither does a denial in a [realtime session](realtime/observability.md#logfire-instrumentation).
 
 ### Aggregated usage attribute names
 
