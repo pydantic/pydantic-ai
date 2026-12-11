@@ -1,0 +1,90 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "388"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        model: gemini-4-hydrogen
+        store: false
+        system_instruction: You are a support bot.
+        input:
+        - type: user_input
+          content:
+          - type: text
+            text: Hi
+        - type: model_output
+          content:
+          - type: text
+            text: Hello!
+        - type: system_input
+          content:
+          - type: text
+            text: Answer in French from now on.
+        - type: user_input
+          content:
+          - type: text
+            text: And now?
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json
+      server-timing:
+      - gfet4t7; dur=2174
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        status: completed
+        usage:
+          total_tokens: 339
+          total_input_tokens: 73
+          input_tokens_by_modality:
+          - modality: text
+            tokens: 73
+          total_cached_tokens: 0
+          total_output_tokens: 21
+          output_tokens_by_modality:
+          - modality: text
+            tokens: 21
+          total_tool_use_tokens: 0
+          total_thought_tokens: 245
+          initial_input_tokens: 73
+        created: 2026-12-11T08:42:12Z
+        updated: 2026-12-11T08:42:12Z
+        service_tier: standard
+        steps:
+        - signature: >-
+            EusICugIAVjVB3tmXm76AY24Hx6EQJb/xDPAEIB0PTVgob2Ff1NTFDPwQUMV6IZLWZ3NkgkxMz1ZGj5tbPzcTh8hmMeAQnf57N075bGPCKdH2po3rRdUPNZjyxZzZwnwPWnXT8wkb5nyL7tixjil0qnOsf+qaQ5p692otSZ09VC2ZbWTgq+IFHAsxI0qrHay4RU/SPE96ybwPy8jJXqLraCyVk30bEDMNbE89Nqk0FHuWesXcJexDxLtB6Vn3wCyas8mCIGeSQehF+7TYDeGCy0JtRf4AoulinNMAJ/+SKZdQWNWFCSkXAlObheeWx+EnvfGYbb40YCuH1JF/s1vz3j5UQOqNEP99kuE7vLVa0hjmT0+wWh57DEphBvMINckMJ+KHgj9R1BY/1Bppf5b8uNhCHgh/9XCFyQ4yTIs6L0eeqeTPtPsogdr/Fhw4pd40rAqEdDG8Uj15wqfzGjdGyyopXUS0wmHiqtD3UAgoDAvUB2126sEmfUwMaDglaRli4VAhx7M/f6OCOAp8GrCis6AfLg91nCZFuZasxuLNwNb8Wj8bB0Xcd2J8sPOTYSSu0QU0ZdHff4jr0csrdD+njab8ckxHVamM/P3YD91ktCgun5SrHV0nW6QT0EvX8Zsuft8e8hSw0sHQnez+sS3KQ8NFNxVHl+fvdxIGG4zrqulvWYOVFT5sgJwwq8mdiPdVXmWTB8dXuRK0goWNQ2nJGNIZyD2OPshipGfuZqgU0kU48+xMPLqJqa2hJbhke7MwBEMlaC5wWnVGj0+0CiUq7+J62GN9ebh5uRE/VCtGaacF3At1weLM4CaWhKBRU4OtxXLOjLFD4l3uLQh70Yf/C863YlmMXOHXc8CRkLW2GdB2/0Qvv1bnfAWLK7o4dpu9ncDhTvepflAwfhbmAxW9jX66zvGg9Ka7MyL1xUtpGmQuHLWTq+SXw31TMAIMkj7AZ8jEDvExC0mRft6D7zQwUArqU2xe6gHU79BxYBqwg8cBjSsmAMz9iSFJ2ttQUKbQ9z8kp5svoS/Op0A9ckwio89kBxcxZnpT4zNkitAnP3vdfalffHgP8MB5Y8uW4PSKMxQXWasMpDGzxnE4l5mBB4Jtctn6OCishgIoBF/TGM4dIe3I8EM+RKyq5cPE4BUBSfLjSmrb/sseeSu5Zxj6pduAV/E2QpwEnRkF0alEOpc9+Ia9A/x8kCLqVoNAbhLhU1Rm1GlS9nUyXLXcXAOVKA8SCUHDbW4QfJVJzw6DXTwyoRV59gMy8WuduL/52gXrHHge9vXvz1S4X6ZKAXTaenBRtc5JQQf/om+GqNVrxoeALlLzer7MtT8Db0qvZ4A9ddVK4Zbn8ZMmrBApUArauR4KWYd8Ac3TnH2dgMDqOZyXfbJrdX+SUBWFjrmpNkxLlrdT46M1lzVT+cSyLNoKaR8S8X97S3ewMHNIkRDSAnUiql+zsCO4KaABxfvpVBkCmLFtDddID8W1+G/iyAwWVj1sK++gcdVLtFqC6fL
+          type: thought
+        - content:
+          - text: >-
+              Maintenant, je vous réponds en français ! Comment puis-je vous aider
+              aujourd'hui ?
+            type: text
+          type: model_output
+        object: interaction
+        model: gemini-4-hydrogen
+  recorded_at: 2026-12-11T08:42:12.651464+00:00

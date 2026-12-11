@@ -12,6 +12,7 @@ import httpx2
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
+from pydantic_ai import Agent
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -31,7 +32,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters, infer_model_profile
 
 from .._inline_snapshot import snapshot
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
 from .test_google_interactions_unit import MockGoogle
 
 with try_import() as imports_successful:
@@ -90,6 +91,38 @@ async def test_system_prompt_before_a_user_turn_is_a_system_input_step(
             {'type': 'system_input', 'content': [{'type': 'text', 'text': 'Answer in French from now on.'}]},
             {'type': 'user_input', 'content': [{'type': 'text', 'text': 'And now?'}]},
         ]
+    )
+
+
+@pytest.mark.vcr
+async def test_system_input_step_before_a_user_input_step_is_accepted_live(
+    gemini_api_key: str, request_capture: RequestCapture, allow_model_requests: None
+):
+    """The Gemini API takes the `system_input` step right before a `user_input` step, and answers it."""
+    model = GoogleInteractionsModel(
+        'gemini-4-hydrogen',
+        provider=GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=120)),
+    )
+    agent = Agent(model, instructions='You are a support bot.')
+    result = await agent.run(
+        'And now?',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart('Hi')]),
+            ModelResponse(parts=[TextPart('Hello!')]),
+            ModelRequest(parts=[SystemPromptPart('Answer in French from now on.')]),
+        ],
+    )
+
+    assert request_capture.body()['input'] == snapshot(
+        [
+            {'type': 'user_input', 'content': [{'type': 'text', 'text': 'Hi'}]},
+            {'type': 'model_output', 'content': [{'type': 'text', 'text': 'Hello!'}]},
+            {'type': 'system_input', 'content': [{'type': 'text', 'text': 'Answer in French from now on.'}]},
+            {'type': 'user_input', 'content': [{'type': 'text', 'text': 'And now?'}]},
+        ]
+    )
+    assert result.output == snapshot(
+        "Maintenant, je vous réponds en français ! Comment puis-je vous aider aujourd'hui ?"
     )
 
 

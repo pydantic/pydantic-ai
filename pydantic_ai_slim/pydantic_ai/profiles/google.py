@@ -51,7 +51,11 @@ _INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = 
     ('gemini-4-neon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
 )
 _INTERACTIONS_SYSTEM_INPUT_MODELS = frozenset({'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'})
-"""The models whose Interactions API takes a `system_input` step, directly before a `user_input` step."""
+"""The models whose Interactions API takes a `system_input` step, directly before a `user_input` step.
+
+Verified live 2026-12-11 on the Gemini API: `gemini-4-hydrogen` accepts a `system_input` step directly before a
+`user_input` step (200, `completed`) and follows it; see `test_system_input_step_before_a_user_input_step_is_accepted_live`.
+"""
 
 _SCHEMA_VALUED_KEYWORDS = frozenset({'items', 'additionalProperties'})
 _SCHEMA_LIST_KEYWORDS = frozenset({'anyOf'})
