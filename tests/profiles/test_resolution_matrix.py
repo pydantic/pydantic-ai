@@ -793,6 +793,19 @@ def test_openai_gpt_6_2(model_name: str):
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_gpt_6_3_astra():
+    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects."""
+
+    profile = OpenAIProvider.model_profile('gpt-6.3-astra')
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is True
+    assert profile.get('openai_responses_supports_reasoning_mode') is False
+    assert _normalize(profile) == _normalize(
+        {**(OpenAIProvider.model_profile('gpt-6.2-astra') or {}), 'openai_responses_supports_reasoning_mode': False}
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
     ('model_name', 'expected'),
     [
@@ -3522,6 +3535,166 @@ def test_litellm_openai_gpt():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('litellm_name', 'vendor_name', 'expected'),
+    [
+        pytest.param(
+            'gemini/gemini-3.6-flash',
+            'google/gemini-3.6-flash',
+            snapshot(
+                {
+                    'json_schema_transformer': GoogleJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'supports_json_object_output': True,
+                    'supports_tool_return_schema': True,
+                    'supports_video_input': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'google_supports_tool_combination': True,
+                    'google_supports_server_side_tool_invocations': True,
+                    'google_supported_mime_types_in_tool_returns': (
+                        'image/png',
+                        'image/jpeg',
+                        'image/webp',
+                        'application/pdf',
+                        'text/plain',
+                    ),
+                    'google_supports_strict_tool_definition': True,
+                    'google_web_search_billed_per_prompt': False,
+                    'google_supports_penalties': False,
+                    'google_supports_computer_use': False,
+                    'supported_image_media_types': frozenset(
+                        {
+                            'image/avif',
+                            'image/bmp',
+                            'image/gif',
+                            'image/heic',
+                            'image/heif',
+                            'image/jpeg',
+                            'image/png',
+                            'image/webp',
+                        }
+                    ),
+                    'may_tokenize_special_tokens_in_content': False,
+                }
+            ),
+            id='gemini',
+        ),
+        pytest.param(
+            'vertex_ai/gemini-3.6-flash',
+            'google/gemini-3.6-flash',
+            snapshot(
+                {
+                    'json_schema_transformer': GoogleJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'supports_json_object_output': True,
+                    'supports_tool_return_schema': True,
+                    'supports_video_input': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'google_supports_tool_combination': True,
+                    'google_supports_server_side_tool_invocations': True,
+                    'google_supported_mime_types_in_tool_returns': (
+                        'image/png',
+                        'image/jpeg',
+                        'image/webp',
+                        'application/pdf',
+                        'text/plain',
+                    ),
+                    'google_supports_strict_tool_definition': True,
+                    'google_web_search_billed_per_prompt': False,
+                    'google_supports_penalties': False,
+                    'google_supports_computer_use': False,
+                    'supported_image_media_types': frozenset(
+                        {
+                            'image/avif',
+                            'image/bmp',
+                            'image/gif',
+                            'image/heic',
+                            'image/heif',
+                            'image/jpeg',
+                            'image/png',
+                            'image/webp',
+                        }
+                    ),
+                    'may_tokenize_special_tokens_in_content': False,
+                }
+            ),
+            id='vertex_ai-gemini',
+        ),
+        pytest.param(
+            'vertex_ai/claude-sonnet-5',
+            'anthropic/claude-sonnet-5',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+                    'thinking_tags': ('<thinking>', '</thinking>'),
+                    'mimics_assistant_message_formatting': True,
+                    'supports_json_schema_output': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'forced_tool_choice_disables_thinking': True,
+                    'anthropic_supports_adaptive_thinking': True,
+                    'anthropic_supports_effort': True,
+                    'anthropic_supports_dynamic_filtering': True,
+                    'anthropic_supports_xhigh_effort': True,
+                    'anthropic_supports_max_effort': True,
+                    'anthropic_disallows_budget_thinking': True,
+                    'anthropic_disallows_sampling_settings': True,
+                    'anthropic_disallows_temperature_with_top_p': False,
+                    'anthropic_restricts_sampling_with_thinking': True,
+                    'anthropic_disallows_top_effort_when_thinking_disabled': False,
+                    'anthropic_disables_thinking_with_between_tools': False,
+                    'anthropic_distrusts_system_after_tool_result': False,
+                    'needs_sealed_system_blocks': False,
+                    'anthropic_default_code_execution_tool_version': '20260120',
+                    'anthropic_supported_code_execution_tool_versions': ('20250825', '20260120'),
+                    'anthropic_supports_task_budgets': True,
+                    'anthropic_binds_thinking_blocks': False,
+                    'anthropic_max_output_tokens': 128000,
+                    'anthropic_rejects_max_tokens_beyond_context_window': False,
+                    'supported_native_tools': frozenset(
+                        {
+                            AdvisorTool,
+                            CodeExecutionTool,
+                            MCPServerTool,
+                            MemoryTool,
+                            ToolSearchTool,
+                            WebFetchTool,
+                            WebSearchTool,
+                        }
+                    ),
+                    'tool_deferral_mode': 'standalone',
+                    'may_tokenize_special_tokens_in_content': False,
+                }
+            ),
+            id='vertex_ai-claude',
+        ),
+    ],
+)
+def test_litellm_own_prefixes_resolve_like_the_vendor(litellm_name: str, vendor_name: str, expected: dict[str, object]):
+    """LiteLLM's own `gemini/` and `vertex_ai/` prefixes get the family profile the vendor's `google/` and
+    `anthropic/` names get, thinking included. https://github.com/pydantic/pydantic-ai/issues/12075"""
+    profile = LiteLLMProvider.model_profile(litellm_name)
+    assert profile is not None
+    assert profile == LiteLLMProvider.model_profile(vendor_name)
+    assert _normalize(profile) == expected
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_litellm_vertex_ai_other_models_keep_the_shared_profile():
+    """A `vertex_ai/` model that's neither Gemini nor Claude, and LiteLLM's prefixes on other OpenAI-compatible
+    providers, keep the profile OpenAI-compatible endpoints share."""
+    assert LiteLLMProvider.model_profile('vertex_ai/llama-4-maverick') == LiteLLMProvider.model_profile(
+        'llama-4-maverick'
+    )
+    assert OpenAICompatibleProvider.model_profile('gemini/gemini-3.6-flash') == (
+        OpenAICompatibleProvider.model_profile('gemini-3.6-flash')
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_litellm_magistral():
     """Magistral's always-on flags survive the LiteLLM route. The sparse family profile skips the
     OpenAI baseline (structured output), a pre-existing gap shared with deepseek and cohere."""
@@ -4483,6 +4656,37 @@ def test_meta_muse():
             'openai_chat_supports_web_search': True,
             'supported_native_tools': frozenset({WebSearchTool}),
             'context_window': 1048576,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_provider_muse_route():
+    """A Muse id on an OpenAI-compatible route turns forced tool choice off."""
+    assert _normalize(OpenAIProvider.model_profile('meta/muse-spark-open')) == snapshot(
+        {
+            'json_schema_transformer': _OpenAIJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supports_inline_system_prompts': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'tool_addition_mode': 'with_definitions',
+            'tool_deferral_mode': 'with_tool_search',
+            'supports_cache': False,
+            'supported_cache_retentions': (),
+            'supports_audio_file_input': False,
+            'openai_responses_supports_max_reasoning_effort': False,
+            'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_supports_batch_api': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'rejects_unpaired_tool_calls': True,
+            'may_tokenize_special_tokens_in_content': False,
+            'supports_forced_tool_choice': False,
         }
     )
 

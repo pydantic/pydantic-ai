@@ -25,6 +25,7 @@ from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
+from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai.exceptions import SkipToolExecution, UserError
 from pydantic_ai.messages import CapabilitySource, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo
@@ -32,12 +33,13 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
-from ..capability_cases import Calls
 from ..conftest import try_import
-from ._contracts import calls_marks
 from .capability_runs import (
+    CASES,
     PAYLOAD,
+    PROBE_MOVES_CACHE_PREFIX,
     PROBES,
+    PUBLIC,
     SUBJECTS,
     RouteRun,
     build_lowered,
@@ -221,9 +223,18 @@ async def _through(
 
 
 def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
-    for name, calls in SUBJECTS.items():
+    # Each subject's reasons to mark its runs: why they move the cache prefix, and why they launch Python.
+    subjects: dict[str, tuple[str | None, str | None]] = {
+        **{
+            name: (case.moves_cache_prefix, case.launches_python)
+            for name, case in sorted(CASES.items())
+            if name in PUBLIC and case.calls is not None
+        },
+        **{name: (PROBE_MOVES_CACHE_PREFIX.get(name), None) for name in PROBES},
+    }
+    for name, (moves_cache_prefix, launches_python) in subjects.items():
         for route in routes:
-            marks = calls_marks(calls, runs_calls=True)
+            marks: list[pytest.MarkDecorator] = []
             if (known := KNOWN.get((name, route))) is not None:
                 reason, raises = known
                 marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
@@ -232,6 +243,11 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
             if route == 'ag_ui':
                 # It loses only what the client sends back; the server-held history this route compares keeps it.
                 marks.append(pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`'))
+            if moves_cache_prefix is not None:
+                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+            if launches_python is not None:
+                # Conditional: a route that refuses the case may do so before the process starts.
+                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
             if (name, route) in _BRIDGED_BY_CODE_MODE:
                 marks.append(pytest.mark.filterwarnings(_BRIDGE_RETURN_SCHEMAS))
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')

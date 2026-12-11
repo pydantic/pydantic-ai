@@ -1549,7 +1549,8 @@ class TestSearchBounds:
         store = InMemoryStepStore()
         await _seed_run(store, 'r1', [_user('needle oldest'), _user('needle second')])
         await _seed_run(store, 'r2', [_user('needle third'), _user('needle fourth'), _user('needle newest')])
-        rendered = await _search(SnapshotHistorySource(store), 'needle', context_lines=0, max_scanned_messages=4)
+        with pytest.warns(UserWarning, match='older messages were not searched'):
+            rendered = await _search(SnapshotHistorySource(store), 'needle', context_lines=0, max_scanned_messages=4)
         assert rendered.startswith(
             "Found 4 match(es) for 'needle' in the newest 4 of 5 persisted messages; older messages were not searched:"
         )
@@ -1562,7 +1563,8 @@ class TestSearchBounds:
         store = InMemoryStepStore()
         await _seed_run(store, 'r1', [_user('needle oldest')])
         await _seed_run(store, 'r2', [_user('filler one'), _user('filler two')])
-        rendered = await _search(SnapshotHistorySource(store), 'needle', max_scanned_messages=2)
+        with pytest.warns(UserWarning, match='older messages were not searched'):
+            rendered = await _search(SnapshotHistorySource(store), 'needle', max_scanned_messages=2)
         assert rendered == (
             "No matches for 'needle' in the newest 2 of 3 persisted messages; older messages were not searched."
         )
@@ -1596,9 +1598,11 @@ class TestSearchBounds:
         default: Agent[None, str] = Agent(
             FunctionModel(model_fn), capabilities=[ConversationSearch(source, scope='conversation')]
         )
-        assert await search(default) == (
-            "No matches for 'ZEBRA' in the newest 2000 of 2001 persisted messages; older messages were not searched."
-        )
+        with pytest.warns(UserWarning, match='older messages were not searched'):
+            assert await search(default) == (
+                "No matches for 'ZEBRA' in the newest 2000 of 2001 persisted messages; "
+                'older messages were not searched.'
+            )
         raised: Agent[None, str] = Agent(
             FunctionModel(model_fn),
             capabilities=[ConversationSearch(source, scope='conversation', max_scanned_messages=2_001)],
@@ -1609,6 +1613,69 @@ class TestSearchBounds:
         source = SnapshotHistorySource(InMemoryStepStore())
         with pytest.raises(ValueError, match=re.escape('max_scanned_messages must be positive, got 0.')):
             ConversationSearch(source, scope='conversation', max_scanned_messages=0).get_toolset()
+
+    async def test_scan_limit_warning_once_per_toolset(self, recwarn: pytest.WarningsRecorder) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(store, 'r1', [_user('needle oldest')])
+        await _seed_run(store, 'r2', [_user('needle newest')])
+        toolset: ConversationSearchToolset[None] = ConversationSearchToolset(
+            SnapshotHistorySource(store),
+            tool_id='conversation-search',
+            max_matches=10,
+            context_lines=5,
+            scope='all',
+            max_scanned_messages=1,
+        )
+        context = _run_context(None)
+        first = await toolset.search_conversation_history(context, 'needle')
+        second = await toolset.search_conversation_history(context, 'needle')
+        # The tool result keeps telling the model, on every truncated search.
+        assert 'older messages were not searched' in first
+        assert 'older messages were not searched' in second
+        [warning] = [w for w in recwarn if issubclass(w.category, UserWarning)]
+        message = str(warning.message)
+        assert 'max_scanned_messages=1' in message
+        assert 'the newest 1 of 2 in-scope messages' in message
+        assert 'SqliteIndexedHistorySource' in message
+
+    async def test_scan_limit_warning_through_agent_capability(self, recwarn: pytest.WarningsRecorder) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(store, 'r1', [_user('the ZEBRA passphrase'), _user('filler')], conversation_id='conv')
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'ZEBRA'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                ConversationSearch(SnapshotHistorySource(store), scope='conversation', max_scanned_messages=1)
+            ],
+        )
+        # One warning for the capability, not one per search: `_search` builds a toolset per call.
+        await agent.run('find it', conversation_id='conv')
+        await agent.run('find it again', conversation_id='conv')
+        [warning] = [w for w in recwarn if issubclass(w.category, UserWarning)]
+        assert 'max_scanned_messages=1' in str(warning.message)
+
+    async def test_indexed_source_and_fully_scanned_history_emit_no_warning(
+        self, recwarn: pytest.WarningsRecorder, tmp_path: Path
+    ) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(store, 'r1', [_user('needle target')])
+        await _search(SnapshotHistorySource(store), 'needle')
+        assert [w for w in recwarn if issubclass(w.category, UserWarning)] == []
+
+        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+        await sqlite.register_run(RunRecord(run_id='r1'))
+        await sqlite.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[_user('needle oldest')]))
+        await sqlite.register_run(RunRecord(run_id='r2'))
+        await sqlite.save_snapshot(ContinuableSnapshot(run_id='r2', step_index=0, messages=[_user('needle newest')]))
+        rendered = await _search(SqliteIndexedHistorySource(sqlite), 'needle')
+        # An indexed source ranks its own index, so nothing is cut and nothing warns.
+        assert 'needle oldest' in rendered
+        assert [w for w in recwarn if issubclass(w.category, UserWarning)] == []
 
 
 class TestCapabilityPartsAreSearchable:
@@ -1705,6 +1772,66 @@ class TestCorpusAcrossRuns:
         )
         assert 'the ZEBRA passphrase is 42' in scoped
         assert f'run: {last_run.run_id}' in scoped
+
+    @pytest.mark.parametrize('indexed', [False, True], ids=['scan', 'sqlite-index'])
+    async def test_a_regenerated_dynamic_system_prompt_is_not_indexed_again(
+        self, tmp_path: Path, indexed: bool
+    ) -> None:
+        """Each run generates a dynamic system prompt again, in a part that differs only in its timestamp."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[StepPersistence(store=store)])
+
+        @agent.system_prompt(dynamic=True)
+        def persona() -> str:
+            return 'You are a PUFFIN expert.'
+
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        source = SqliteIndexedHistorySource(store) if indexed else SnapshotHistorySource(store)
+        rendered = await _search(source, 'PUFFIN', context_lines=0)
+
+        assert rendered.count('You are a PUFFIN expert.') == 1
+
+    @pytest.mark.parametrize('indexed', [False, True], ids=['scan', 'sqlite-index'])
+    async def test_a_dynamic_system_prompt_with_new_text_is_indexed_again(self, tmp_path: Path, indexed: bool) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[StepPersistence(store=store)])
+        versions = iter(range(3))
+
+        @agent.system_prompt(dynamic=True)
+        def persona() -> str:
+            return f'PUFFIN version {next(versions)}.'
+
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        source = SqliteIndexedHistorySource(store) if indexed else SnapshotHistorySource(store)
+        rendered = await _search(source, 'PUFFIN', context_lines=0)
+
+        for version in range(3):
+            assert rendered.count(f'PUFFIN version {version}.') == 1
+
+    async def test_a_restated_identical_dynamic_system_prompt_is_indexed_again(self) -> None:
+        """A prompt that goes back to an earlier text is a new statement, not the inherited one."""
+        store = InMemoryStepStore()
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[StepPersistence(store=store)])
+        versions = iter(['PUFFIN alpha.', 'PUFFIN beta.', 'PUFFIN alpha.'])
+
+        @agent.system_prompt(dynamic=True, on_change='append')
+        def persona() -> str:
+            return next(versions)
+
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        rendered = await _search(SnapshotHistorySource(store), 'PUFFIN', context_lines=0)
+
+        assert rendered.count('PUFFIN alpha.') == 2
+        assert rendered.count('PUFFIN beta.') == 1
 
     async def test_only_the_inherited_head_is_left_out(self) -> None:
         """A message that repeats after the run's own first message stays in the corpus.

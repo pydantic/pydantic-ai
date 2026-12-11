@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, Instrumentation, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -56,7 +56,7 @@ from tests.harness._recording_durability import (
     RestrictedRunContext,
 )
 from tests.harness._rendering import sent_messages
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import agent_run_names, enclosing_agent_runs
 
 if TYPE_CHECKING:
     from logfire.testing import CaptureLogfire
@@ -782,6 +782,21 @@ class TestLLMReminder:
         await agent.run('stay focused')
 
         assert 'system_reminders' in agent_run_names(capfire)
+
+    async def test_generation_run_is_traced_under_the_reminded_run(self, capfire: CaptureLogfire) -> None:
+        reminder = LLMReminder(
+            interval=1, model=FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('refocus')]))
+        )
+        agent = Agent(
+            TestModel(call_tools=[]),
+            name='outer',
+            capabilities=[SystemReminders(dynamic_reminders=[reminder]), Instrumentation()],
+        )
+
+        await agent.run('stay focused')
+
+        assert agent_run_names(capfire) == ['system_reminders', 'outer']
+        assert enclosing_agent_runs(capfire, 'system_reminders') == ['outer']
 
     async def test_generation_run_belongs_to_the_reminded_conversation(self) -> None:
         generation_conversations: set[str | None] = set()

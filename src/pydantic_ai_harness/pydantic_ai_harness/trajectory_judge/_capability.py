@@ -15,6 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -274,7 +275,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 instructions = f'{_JUDGE_INSTRUCTIONS}\n\nYour review focus:\n{self.instructions}'
             # No `output_type` here: `_evaluate` sets it per run, the one seam that
             # enforces the verdict contract for built-in and caller-supplied judges alike.
-            self._judge = Agent(self.model, instructions=instructions)
+            self._judge = Agent(self.model, name='trajectory_judge', instructions=instructions)
         else:
             if self.model is not None:
                 raise ValueError('Provide either a judge `model` or a full judge `agent`, not both.')
@@ -411,6 +412,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
                 usage_limits=usage_limits,
+                # The built-in judge is traced under the run's instrumentation; a caller-supplied `agent` keeps its own.
+                capabilities=parent_instrumentation(ctx) if self.agent is None else None,
             )
         return result.output, secrets.token_hex(8)
 
