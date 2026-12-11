@@ -6,7 +6,7 @@ from typing import Any
 from genai_prices import types as genai_types
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
-from pydantic_ai._utils import now_utc as _now_utc
+from pydantic_ai._utils import now_utc as _now_utc, redact_url
 from pydantic_ai.messages import BinaryImage
 from pydantic_ai.usage import RequestUsage
 
@@ -61,7 +61,14 @@ class ImageGenerationResult:
     """Unique identifier for this response from the provider, if available."""
 
     provider_url: str | None = None
-    """Provider API URL, if available."""
+    """Provider API URL, if available.
+
+    Any user info is removed and every query value is replaced with `REDACTED`.
+    """
+
+    def __post_init__(self) -> None:
+        if self.provider_url is not None:
+            self.provider_url = redact_url(self.provider_url)
 
     @property
     def image(self) -> BinaryImage:

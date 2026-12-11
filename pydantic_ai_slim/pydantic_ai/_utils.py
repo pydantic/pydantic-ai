@@ -48,7 +48,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 import anyio
 from anyio.to_thread import run_sync
@@ -1622,3 +1622,22 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def redact_url(url: str) -> str:
+    """`url` without its user info and with every query value replaced, so it can be recorded or printed.
+
+    A URL with neither is returned unchanged.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # a malformed stored URL, such as an unclosed IPv6 bracket
+        return url
+    if '@' not in parts.netloc and not parts.query:
+        return url
+    params: list[str] = []
+    for param in parts.query.split('&'):
+        key, separator, _ = param.partition('=')
+        # A parameter without `=` is all value.
+        params.append(f'{key}=REDACTED' if separator else 'REDACTED' if param else '')
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))

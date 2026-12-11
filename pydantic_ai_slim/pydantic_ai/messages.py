@@ -6373,7 +6373,10 @@ class ModelResponse:
     """The name of the LLM provider that generated the response."""
 
     provider_url: str | None = None
-    """The base URL of the LLM provider that generated the response."""
+    """The base URL of the LLM provider that generated the response.
+
+    Any user info is removed and every query value is replaced with `REDACTED`.
+    """
 
     pricing_provider: str | None = None
     """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
@@ -6497,6 +6500,8 @@ class ModelResponse:
         # This runs for every message, so parts that need no check are passed over in one C-level pass.
         if not _CHECKED_PART_TYPES.isdisjoint(map(type, self.parts)):
             self.parts = _check_parts(self.parts, 'assistant')
+        if self.provider_url is not None:
+            self.provider_url = _utils.redact_url(self.provider_url)
 
     @property
     def text(self) -> str | None:

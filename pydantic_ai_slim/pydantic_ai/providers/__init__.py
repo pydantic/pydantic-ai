@@ -17,6 +17,7 @@ import anyio
 from typing_extensions import TypeVar
 
 from .._http import AsyncHTTPClient
+from .._utils import redact_url
 from ..exceptions import UserError
 from ..profiles import ModelProfile
 
@@ -181,10 +182,10 @@ class Provider(ABC, Generic[InterfaceClient]):
         client tool calls, is sent either way.
 
         Defaults to comparing `provider_url` with [`base_url`][pydantic_ai.providers.Provider.base_url], ignoring
-        the case of the scheme and host, a default port and a trailing `/`. Override this when two URLs reach the
-        same stored state, like a proxy alias for the API.
+        the case of the scheme and host, a default port, a trailing `/`, user info and query values. Override this
+        when two URLs reach the same stored state, like a proxy alias for the API.
         """
-        return _normalized_url(provider_url) == _normalized_url(self.base_url)
+        return _normalized_url(redact_url(provider_url)) == _normalized_url(redact_url(self.base_url))
 
     @property
     def model_id_namespace(self) -> str:
@@ -284,7 +285,9 @@ class Provider(ABC, Generic[InterfaceClient]):
                     await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}(name={self.name}, base_url={self.base_url})'  # pragma: lax no cover
+        return (
+            f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url)})'  # pragma: lax no cover
+        )
 
 
 def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
