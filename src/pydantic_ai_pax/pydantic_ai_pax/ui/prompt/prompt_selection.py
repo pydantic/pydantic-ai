@@ -127,7 +127,7 @@ class Selection:
             start -= 1  # The right half of a double-width character holds no text; its left half does.
         span = range(start, end + 1)
         if self.clicks > 1:
-            return widen(frame, span, rows=rows, joins=joins, within=_in_word if self.clicks == 2 else _any_cell)
+            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else _any_cell)
         return span
 
     def highlight(
@@ -162,11 +162,6 @@ def widen(
     """`span` with each end moved out over the cells `within` accepts, staying in its line."""
     start = _reach(frame, span.start, -1, rows=rows, joins=joins, within=within)
     return range(start, _reach(frame, span.stop - 1, 1, rows=rows, joins=joins, within=within) + 1)
-
-
-def whole_words(frame: ScreenBuffer, span: range, *, rows: int, joins: Sequence[bool]) -> range:
-    """`span` widened to the words its ends are in, as a double-click widens them."""
-    return widen(frame, span, rows=rows, joins=joins, within=_in_word)
 
 
 def cells_text(frame: ScreenBuffer, span: range, *, joins: Sequence[bool]) -> str:
@@ -273,7 +268,7 @@ def _joined(joins: Sequence[bool], index: int) -> bool:
     return index < len(joins) and joins[index]
 
 
-def _in_word(char: str) -> bool:
+def in_word(char: str) -> bool:
     """Whether a cell belongs to a double-click's word; a double-width character's tail cell does."""
     return not char.isspace() and char not in WORD_BOUNDARIES
 

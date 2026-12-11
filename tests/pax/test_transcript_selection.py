@@ -28,15 +28,13 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.prompt.source_span import source_span
+from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor
-from tests.pax.test_prompt_surface import drag, release
-
-pytestmark = pytest.mark.anyio
+from tests.pax.test_prompt_surface import drag, press, release
 
 
 class Selections(Plugin):
@@ -54,10 +52,6 @@ class Selections(Plugin):
         self.selected.set()
 
 
-def press(column: int, row: int) -> str:
-    return f'\x1b[<0;{column};{row}M'
-
-
 @pytest.mark.parametrize(
     ('source', 'selected', 'preceding', 'expected'),
     [
@@ -73,6 +67,18 @@ def press(column: int, row: int) -> str:
         ('one two', 'absent', '', None),
         ('one two', ' -- ', '', None),
         ('one two', 'one three', '', None),
+        (
+            'See [the docs](http://x.example/a) first, and the docs first.',
+            'the docs first',
+            'See ',
+            'the docs](http://x.example/a) first',
+        ),
+        (
+            'See [the docs](http://x.example/a) first, and the docs first.',
+            'the docs first',
+            'See the docs first, and ',
+            'the docs first',
+        ),
     ],
 )
 def test_source_span(source: str, selected: str, preceding: str, expected: str | None) -> None:
@@ -258,3 +264,72 @@ async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_pat
         assert [listed.part for listed in host.transcript_blocks()] == [answer]
     await shown.close('exit')
     await loading.close('exit')
+
+
+def test_a_word_wrapped_mid_word_counts_once_in_the_rows_above() -> None:
+    assert flow_rows(['see lon', 'gword here', 'next'], [False, True, False]) == 'see longword here\nnext'
+    assert flow_rows(['see ', 'word'], [False, True]) == 'see \nword'
+
+
+class Slow(Plugin):
+    started: ClassVar[anyio.Event]
+    stopped: ClassVar[anyio.Event]
+
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            self.stopped.set()
+
+
+async def test_closing_the_session_ends_a_running_selection_handler(tmp_path: Path) -> None:
+    Slow.started, Slow.stopped = anyio.Event(), anyio.Event()
+    answer = TextPart('words')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='slow', factory=f'{__name__}:Slow')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    shell.select(lambda: [(answer, 0, 3)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Slow.started.wait()
+        await shell.close('exit')
+    assert Slow.stopped.is_set()
+
+
+async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(tmp_path: Path) -> None:
+    Selections.heard.clear()
+    Selections.selected = anyio.Event()
+    asked: list[str] = []
+
+    def spans() -> list[tuple[TextPart, int, int]]:
+        asked.append('asked')
+        return []
+
+    for plugins in ([], [PluginSettings(id='selections', factory=f'{__name__}:Selections')]):
+        shell = create_shell(
+            Agent(TestModel()),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=SettingsStore(tmp_path / f'config{len(plugins)}.db'),
+            builtin_plugins=plugins,
+            project=ProjectSettings(),
+            headless=True,
+        )
+        await shell.loader.load_all()
+        shell.select(spans)
+        await shell.loader.close('exit')
+        assert asked == (['asked'] if plugins else [])

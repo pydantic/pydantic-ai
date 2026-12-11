@@ -1,10 +1,22 @@
 """Find the Markdown source behind words selected in its rendering."""
 
 import re
+from collections.abc import Sequence
 
 _WORD = re.compile(r'\w+')
 _MAX_HIDDEN_WORDS = 20
 """Source words the rendering may hide inside a selection, such as those of a link's URL."""
+
+
+def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
+    """The rendering's rows as text: a row that wraps on mid-word joins the row above without a break."""
+    text = ''
+    for row, wraps in zip(rows, continued):
+        if text and wraps and not text[-1:].isspace() and not row[:1].isspace():
+            text += row
+        else:
+            text += ('\n' if text else '') + row
+    return text
 
 
 def source_span(source: str, *, selected: str, preceding: str) -> tuple[int, int] | None:
@@ -18,16 +30,20 @@ def source_span(source: str, *, selected: str, preceding: str) -> tuple[int, int
         return None
     above = _WORD.findall(preceding)
     rendered = [*above, *words]
-    occurrence = sum(rendered[start : start + len(words)] == words for start in range(len(above)))
+    occurrence = sum(
+        rendered[start : start + len(words)] == words for start in range(len(above)) if above[start] == words[0]
+    )
     matches = list(_WORD.finditer(source))
-    found = [
+    texts = [match[0] for match in matches]
+    found = {
         (matches[start].start(), matches[start + len(words) - 1].end())
-        for start in range(len(matches) - len(words) + 1)
-        if [match[0] for match in matches[start : start + len(words)]] == words
-    ]
-    if not found:
-        found = _across_hidden_words(matches, words=words)
-    return found[min(occurrence, len(found) - 1)] if found else None
+        for start, text in enumerate(texts)
+        if text == words[0] and texts[start : start + len(words)] == words
+    }
+    # An exact match and a match across hidden words can both start at one word; the exact one wins.
+    hidden = {span for span in _across_hidden_words(matches, words=words) if span[0] not in {s for s, _ in found}}
+    ranked = sorted(found | hidden)
+    return ranked[min(occurrence, len(ranked) - 1)] if ranked else None
 
 
 def _across_hidden_words(matches: list[re.Match[str]], *, words: list[str]) -> list[tuple[int, int]]:
