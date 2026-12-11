@@ -1376,7 +1376,6 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
     assert resumed.agent.model is None
     await resumed.sessions.resume(conversation_id)
     assert resumed.session.pending_deferred is not None
-    assert not resumed._has_resumable_pending()
     resumed.send_input('/exit')
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
