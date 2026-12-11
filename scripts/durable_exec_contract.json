@@ -8592,7 +8592,8 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::tool_def_fingerprint"
       ]
     },
     "ToolDefinition.metadata": {
@@ -8645,7 +8646,8 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::tool_def_fingerprint"
       ]
     },
     "ToolDefinition.sequential": {
@@ -8692,6 +8694,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
+    "ToolDefinitionKind": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
     "ToolFuncEither": {

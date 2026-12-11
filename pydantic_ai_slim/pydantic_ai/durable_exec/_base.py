@@ -158,6 +158,7 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    discovered_fingerprint_of,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
@@ -1932,6 +1933,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2092,6 +2094,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2142,7 +2145,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
@@ -2157,7 +2166,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)

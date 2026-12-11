@@ -52,6 +52,11 @@ class CallToolParams:
     tool_def: ToolDefinition | None
     original_name: str | None = None
     """The name the toolset holds the tool under, when a `prepare` function renamed it in `tool_def.name`."""
+    discovered_fingerprint: str | None = None
+    """For a dynamic toolset's tool, a fingerprint of the definition the toolset returned at discovery.
+
+    Like `original_name`, it decodes as `None` from a payload recorded before it existed, which skips the check.
+    """
 
 
 @asynccontextmanager

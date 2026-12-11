@@ -708,7 +708,7 @@ async def test_dynamic_tool_rebuilt_differently_in_activity_is_refused(
         with workflow_activity_raises(
             UserError,
             "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
-            f'the definition the run dispatched: {difference}. The dynamic toolset function returned a different tool '
+            f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
             'for the call than at discovery, so the call was refused rather than run under a definition it does not '
             'match. Make the function return the same tools for the whole run step.',
         ):

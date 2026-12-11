@@ -196,6 +196,7 @@ class _DynamicCallTransport(TemporalParameterTransport[DynamicToolsetCallToolPar
                 tool_args=params.tool_args,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
                 tool_def=params.tool_def,
+                discovered_fingerprint=params.discovered_fingerprint,
             ),
             params.ctx.deps,
         )
@@ -203,7 +204,13 @@ class _DynamicCallTransport(TemporalParameterTransport[DynamicToolsetCallToolPar
     def load(self, payload: tuple[CallToolParams, Any], *, runtime: object) -> DynamicToolsetCallToolParams:
         params, deps = payload
         ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return DynamicToolsetCallToolParams(params.name, tool_args=params.tool_args, ctx=ctx, tool_def=params.tool_def)
+        return DynamicToolsetCallToolParams(
+            params.name,
+            tool_args=params.tool_args,
+            ctx=ctx,
+            tool_def=params.tool_def,
+            discovered_fingerprint=params.discovered_fingerprint,
+        )
 
 
 class _DynamicGetToolsTransport(_GetToolsTransport):

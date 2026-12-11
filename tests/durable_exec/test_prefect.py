@@ -110,6 +110,7 @@ from pydantic_ai.durable_exec._toolset import (
     DurableDynamicToolset,
     DurableFunctionToolset,
     DurableMCPToolset,
+    tool_def_fingerprint,
     wrap_tool_call_result,
 )
 from pydantic_ai.exceptions import (
@@ -850,7 +851,7 @@ async def test_prefect_durability_refuses_dynamic_tool_rebuilt_differently_in_ta
         await run_durable_agent()
     assert str(exc_info.value) == (
         "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
-        f'the definition the run dispatched: {difference}. The dynamic toolset function returned a different tool '
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
         'for the call than at discovery, so the call was refused rather than run under a definition it does not '
         'match. Make the function return the same tools for the whole run step.'
     )
@@ -3475,6 +3476,32 @@ async def test_cache_policy_forks_identically_defined_tools_from_different_tools
         )
 
     assert key_for(alpha) != key_for(beta)
+
+
+def test_cache_policy_leaves_the_discovered_fingerprint_out_of_dynamic_tool_call_keys():
+    """A dynamic tool call keys the same with or without the fingerprint of its discovered definition.
+
+    The fingerprint is derived from the tool the call was dispatched for, so it says nothing a result depends on, and a
+    call recorded before it existed keeps its key.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = ToolDefinition(name='search')
+
+    def key_for(discovered_fingerprint: str | None, query: str) -> str | None:
+        params = DynamicToolsetCallToolParams(
+            'search',
+            tool_args={'query': query},
+            ctx=ctx,
+            tool_def=tool_def,
+            discovered_fingerprint=discovered_fingerprint,
+        )
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'params': params}, flow_parameters={})
+
+    assert key_for(tool_def_fingerprint(tool_def), 'x') == key_for(None, 'x')
+    # The call's own fields still key it.
+    assert key_for(None, 'x') != key_for(None, 'y')
 
 
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():
