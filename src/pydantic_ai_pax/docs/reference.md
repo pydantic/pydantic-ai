@@ -1040,6 +1040,23 @@ that override effort with `/model settings` first. Models without an effort
 control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
 model's next request.
 
+To override the model or effort for one turn without changing the session model or saved
+settings, include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare
+`+EFFORT` in a prompt sent as its own turn (interactive or headless; prompts steered into a
+running turn do not take overrides); a bare `+EFFORT` counts only as the first or last word
+of the prompt unless a `$MODEL` word is also present. At most one model word and one effort
+word apply per prompt; the matched words are stripped from the text sent to the model, and
+in interactive mode a muted line notes which model and effort the turn ran on (headless
+turns print no notice). A word is treated as an override only when the model resolves
+through Pax's resolver and any effort is one of the target model's supported values; words
+inside code spans are ignored, and a prompt made only of override words (with no image) is
+refused. A `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or
+whose account is signed out fails the turn instead of passing through. Everything else (such
+as `$PATH`, `$5`, `+1`, or extra override words) stays untouched in the prompt. Headless
+prompts need single quotes: `pax -p '$anthropic:claude-opus-4-6 explain'`; double quotes let
+the shell expand `$anthropic` to an empty string, so the turn silently runs on the session
+model with `:claude-opus-4-6 explain` as the prompt.
+
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
 `git push -u origin BRANCH`; on the default branch it asks for `/push confirm`.
@@ -5326,11 +5343,14 @@ asyncio.run(chat(agent, deps=None))
 `Session(agent, deps=..., plugins=..., on_stream_event=...)` is the noninteractive
 API. Call `await session.prompt(text)` for each turn, or
 `await session.prompt(text, images=[BinaryContent(data=png_bytes, media_type="image/png")])`
-for image input (`BinaryContent` comes from `pydantic_ai.messages`). Native `agent.run` drives the
-loop through tools to completion. Successful turns retain `result.all_messages()`;
-cancelled turns retain the prompt and messages captured by Pydantic AI, including
-interrupted responses and tool results. Failed turns leave the previous history
-intact. External tool side effects may already have occurred. History is in memory
+for image input (`BinaryContent` comes from `pydantic_ai.messages`).
+`await session.prompt(text, model='openai:gpt-5')` runs one turn on another model, chain,
+pool or group, with fallback through its members, sending that model's own saved settings;
+`model_settings=` merges over those for that turn (over the session's settings on a plain
+turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
+`result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
+including interrupted responses and tool results. Failed turns leave the previous history intact.
+External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 
 ## Working on Pax

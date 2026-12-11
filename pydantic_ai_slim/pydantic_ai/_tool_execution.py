@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import EventStreamBuffer
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall
@@ -647,6 +648,27 @@ def _event_content(tool_result: Any) -> str | Sequence[_messages.UserContent] | 
     if isinstance(tool_result, _messages.ToolReturn):
         return tool_result.content or None
     return None
+
+
+def _record_supplied_denials(
+    tool_manager: ToolManager[DepsT],
+    tool_calls: list[_messages.ToolCallPart],
+    tool_call_results: dict[str, DeferredToolResult],
+) -> None:
+    """Record the denial of every call in a batch that its supplied result denies.
+
+    The results supplied with the batch — on resume, or from an inline
+    `HandleDeferredToolCalls` handler — are the decisions for these calls, and they
+    are applied before any call in the batch runs. Record each denial now: a denied
+    call never executes, so nothing later would record it, and recording after the
+    batch would let a sibling's failure drop the event and would timestamp it only
+    once the other calls had finished.
+    """
+    run_ctx = tool_manager.ctx
+    assert run_ctx is not None  # A step's tool manager is always bound to the run.
+    for call in tool_calls:
+        if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
+            record_denied_tool_call(run_ctx, call)
 
 
 @dataclasses.dataclass
@@ -1362,6 +1384,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         deferred_metadata: dict[str, dict[str, Any]],
         deferred_validated_args: dict[str, dict[str, Any]],
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        _record_supplied_denials(self.tool_manager, tool_calls, tool_call_results)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()
         ordered_events = mode == 'parallel_ordered_events'
@@ -2040,6 +2063,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         ordered_events = mode == 'parallel_ordered_events'
         task_indices = sorted(set(executable_indices) - results.output_results.keys())
         segments = self._segment_calls(task_indices, self.tool_calls, mode=mode)
+        _record_supplied_denials(self.tool_manager, self.tool_calls, self.calls_to_run_results)
 
         try:
             for segment in segments:

@@ -14,7 +14,16 @@ from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry.baggage import get_baggage, remove_baggage
-from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, Status, StatusCode, Tracer, get_current_span
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    NoOpTracer,
+    Span,
+    SpanKind,
+    Status,
+    StatusCode,
+    Tracer,
+    get_current_span,
+)
 from opentelemetry.util.types import AttributeValue
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
@@ -31,6 +40,7 @@ if TYPE_CHECKING:
 
     from genai_prices.types import PriceCalculation
 
+    from pydantic_ai._run_context import RunContext
     from pydantic_ai.capabilities.abstract import AbstractCapability
     from pydantic_ai.messages import (
         BaseToolReturnPart,
@@ -39,6 +49,7 @@ if TYPE_CHECKING:
         ModelRequest,
         ModelResponse,
         MultiModalContent,
+        ToolCallPart,
         ToolResultAttachment,
     )
     from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
@@ -1735,3 +1746,54 @@ class InstrumentationNames:
         if self.output_tool_span_name == 'execute_tool':
             return f'execute_tool {tool_name}'
         return self.output_tool_span_name
+
+
+def record_approval_decision(span: Span, *, tool_name: str, tool_call_id: str, approved: bool) -> None:
+    """Record a deferred tool call's approval decision as an event on `span`.
+
+    The event's timestamp is when the decision took effect for the call. Only the decision is recorded;
+    who answered is the `pydantic_ai.approval.answered_by` span attribute.
+    """
+    span.add_event(
+        'pydantic_ai.approval.decision',
+        attributes={
+            'gen_ai.tool.call.id': tool_call_id,
+            'gen_ai.tool.name': tool_name,
+            'pydantic_ai.approval.approved': approved,
+        },
+    )
+
+
+def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
+    """Record a denied deferred tool call's approval decision on the run's own current span.
+
+    A denied call never executes, so it has no `execute_tool` span of its own to carry
+    the decision, and none is opened for it: the `pydantic_ai.approval.decision`
+    event, with `pydantic_ai.approval.approved=False`, goes on the span the run currently has open where the
+    denial is applied — the run span itself for a batch's supplied results, the calling
+    tool's span for a call resolved on its own through `handle_call` — so the trace shows
+    that a decision was obtained for the call and what it was. Only the decision is
+    recorded, never who made it: `DeferredToolResults.answered_by` is not read.
+
+    Nothing is recorded unless the current context belongs to the run. The run must be traced (its
+    tracer is not a `NoOpTracer`) and the baggage `Instrumentation.wrap_run` attaches for
+    the run's context must name this run, so an uninstrumented run never writes the event onto an
+    enclosing span, such as a host application's, and a span that cannot be attributed
+    to the run gets nothing.
+
+    Nothing is recorded while a durable engine is replaying the run either: the denial
+    was already recorded when the run first ran, and the replayed run's span can still
+    be exported once the engine catches up, so recording again would duplicate it. An
+    engine that reports no replay state can only drop replayed telemetry with the rest
+    of the run's spans, so the event follows them.
+    """
+    if (replay := replay_snapshot_now()) is not None and replay.replayed():
+        return
+    # A context rebuilt inside a durable unit may not carry `tracer`, and reading a field it doesn't carry raises.
+    if 'tracer' not in ctx.__dataclass_fields__ or isinstance(ctx.tracer, NoOpTracer):
+        return
+    if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
+        return
+    record_approval_decision(
+        get_current_span(), tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=False
+    )
