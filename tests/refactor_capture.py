@@ -244,7 +244,9 @@ references, durations a clock measured, like the evaluated call's in that dispat
 `DelegationFinishedEvent` reports, the time a streamed request's chat span records its first chunk took, the id a
 sub-agent's question to its parent gets, Temporal timers computed from a clock reading, and the `custom_id` of each batch
 request `InMemoryBatchModel` encodes, which hashes a random token, are normalized, so two runs of the same code compare
-equal. A version 5 UUID is normalized even where it hashes a fixed name, so a change to what it hashes doesn't show. A
+equal. A version 5 UUID is normalized even where it hashes a fixed name, so a change to what it hashes doesn't show. The
+pydantic minor version a `ValidationError`'s documentation link names is normalized too, so this module's own tests pass
+on each pydantic version the suite installs, the `test-lowest-versions` job's included. A
 step id a model echoes back isn't, in a tool call's arguments or where `Planning` renders it from them, as a subtask's
 parent or a dependency. Cassette playback hands a response's headers back in a different order each run, so the
 `HTTPHeaders` botocore copies into an error response's `ResponseMetadata` are sorted where an error message renders
@@ -399,6 +401,8 @@ GENERATED_VALUES = [
     (re.compile(r'(Cancelled via cancel scope )[0-9a-f]+'), r'\1ADDRESS'),
     # A `unittest.mock` repr gives the mock's `id()` in decimal.
     (re.compile(r"(<\w*Mock\b[^<>]* id=')\d+'"), r"\1ID'"),
+    # A `ValidationError`'s documentation link names the installed pydantic's minor version.
+    (re.compile(r'(errors\.pydantic\.dev/)\d+\.\d+(/v/)'), r'\1VERSION\2'),
     (re.compile(r'pyd_ai_[0-9a-f]{32}'), 'pyd_ai_ID'),
     (re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'), 'UUID'),
     # Also in JSON a value holds as text, like a Temporal workflow's result.

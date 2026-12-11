@@ -81,7 +81,7 @@ print(result.output)
 #> I've refunded $50 for order 1234.
 ```
 
-`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]. Pydantic AI does not check it.
+`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], and recorded as given, whatever `include_content` is set to, as the `pydantic_ai.approval.answered_by` attribute of the `execute_tool` span of each approved call. A denied call doesn't execute, so it has no span. An instrumented run records its decision as a `pydantic_ai.approval.decision` event instead, as [Logfire](../logfire.md#approval-decisions) describes. If your app treats its user IDs as sensitive, pass an opaque ID. Pydantic AI does not check it.
 
 To have a durable engine record the policy's answer, so a replay reuses it instead of deciding again, give the handler a `token` parameter: `def refund_policy(ctx, requests, token)`. It still answers in place.
 
@@ -272,6 +272,72 @@ class SupportWorkflow:
 
 A token handler that answers in place works the same on Temporal: its answer is recorded, and the workflow continues without waiting. See [Waiting for approvals and answers](../durable_execution/temporal.md#waiting-for-approvals-and-answers) for what the workflow history records.
 
+## Showing the wait in a stream
+
+A run that waits for a token holds its stream open. Two [events](../deferred-tools.md#observing-deferred-tool-calls-in-a-stream) tell a stream consumer, such as a [UI adapter](../ui/overview.md) or an [`event_stream_handler`](../agent.md#streaming-events-and-final-output), that calls are waiting and when the wait ends, while the run is still waiting:
+
+- [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] is emitted when the handler has handed the token on by returning `None`, right before the run waits. It carries the `requests` that are still pending, which you can tell apart with [`requests.kind(tool_call_id)`][pydantic_ai.tools.DeferredToolRequests.kind], and the wait's `name`. It carries no token.
+- [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] is emitted when the wait ends, with the same `name`, the `tool_call_ids` the wait was for, and an `error` when it timed out or the token was failed. It comes before the answer is checked, so a frontend can clear the waiting calls even if the answer turns out to be invalid.
+
+Neither event carries the token, on purpose: events reach every `event_stream_handler` and stream consumer, and a server that forwards raw events to a client would hand over the power to decide the calls. Match an end event to its start event by `name` and the tool call IDs. Neither event is emitted when the handler answers in place, when the token was already resolved by the time the handler returned, or when the run is cancelled while it waits. Events the run emitted before the wait started reach the stream first, and from then on events reach it as they're emitted, instead of after the wait.
+
+This example resolves the token when the start event arrives, as an approval endpoint would on a decision from the frontend:
+
+```python {title="deferred_tool_wait_events.py"}
+from datetime import timedelta
+
+from pydantic_ai import Agent, DeferredToolCallsWaitStartEvent, DeferredToolRequests, RunContext
+from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.external_events import resolve_external_event
+
+tokens: dict[str, str] = {}  # tool call ID -> resume token, kept on the server
+
+
+def ask(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
+    for call in (*requests.approvals, *requests.calls):
+        tokens[call.tool_call_id] = token  # (1)!
+
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[HandleDeferredToolCalls(ask, timeout=timedelta(hours=1))],
+)
+
+
+@agent.tool_plain(requires_approval=True)
+def issue_refund(order_id: str, amount: int) -> str:
+    return f'Refunded ${amount} for order {order_id}'
+
+
+async def main():
+    kinds: list[str] = []
+    async with agent.run_stream_events('Refund order 1234, it arrived broken.') as events:
+        async for event in events:
+            if event.event_kind.startswith(('deferred_', 'function_tool_result')):
+                kinds.append(event.event_kind)
+            if isinstance(event, DeferredToolCallsWaitStartEvent):  # (2)!
+                approvals = event.requests.approvals
+                decision = {'approvals': {call.tool_call_id: True for call in approvals}}
+                resolve_external_event(tokens[approvals[0].tool_call_id], decision)
+    for kind in kinds:
+        print(kind)
+        #> deferred_tool_requests
+        #> deferred_tool_calls_wait_start
+        #> deferred_tool_calls_wait_end
+        #> deferred_tool_results
+        #> function_tool_result
+```
+
+1. Hands the token on without answering, and keeps it on the server, keyed by tool call ID, which is enough for this one run. Tool call IDs can repeat across runs, so a server handling many runs stores each pending request under an ID of its own, such as a database row's, and authorizes and resolves the decision against that record. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does.
+2. The run is waiting now. A frontend would show the pending calls here, and your server would look up the token in its record of the pending request and resolve it once an approver it has authorized answers.
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
+
+Currently the events are emitted by the default in-process wait, in a run or a [realtime session](../realtime/events.md), and by Temporal with [`TemporalDurability`](../durable_execution/temporal.md#waiting-for-approvals-and-answers), where they're also published to the run's [Workflow Stream topic](../durable_execution/temporal.md#streaming-events-to-a-frontend-with-workflow-streams). On other engines that support waiting, the run waits without them.
+
+!!! warning "Keep the token on the server"
+    Whoever holds the token decides the calls, so it is never on a stream event. Don't forward it to a client, log it, or send it anywhere the handler wouldn't. Let the client answer by the ID your server gave the pending request, and look the token up on your server after checking that this user may decide those calls.
+
 ## The same agent on DBOS
 
 Under DBOS, add [`DBOSDurability`](../durable_execution/dbos.md) and run the agent from a workflow. The workflow records the answer and waits for a DBOS message, for as long as the timeout allows, and a recovered workflow keeps waiting without asking again. The token names the workflow, and the approval endpoint resolves it by sending the workflow a message with [`resolve_external_event`][pydantic_ai.durable_exec.dbos.resolve_external_event] from `pydantic_ai.durable_exec.dbos`:
@@ -363,7 +429,7 @@ Answer with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], or r
     - a [`ToolApproved`][pydantic_ai.tools.ToolApproved] with `override_args` to run the tool with instead of the model's arguments.
 - An external call's result or a question's answer is any JSON value the model is shown, or a [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] (`"kind": "tool-failed"`) or [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] (`"kind": "model-retry"`).
 - `metadata` reaches the tool as [`RunContext.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata].
-- `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent`.
+- `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent` and on the `execute_tool` span of an approved call.
 
 Whoever can resolve the token decides the calls. That includes their arguments, through `override_args`, the `metadata` tools read, and the `answered_by` the run reports. So a tool must not treat `metadata` or `answered_by` as proof of who approved. Pydantic AI checks only the answer's shape and that it names pending calls. In process and on AWS Lambda, treat the token as a bearer credential. On Temporal, the token is in the workflow history, so the boundary is permission to signal the workflow; see [Waiting for approvals and answers](../durable_execution/temporal.md#waiting-for-approvals-and-answers). On DBOS, the token is in the workflow's recorded steps, so the boundary is access to the application's system database, through which anyone can send the workflow a message; see [Waiting for approvals and answers](../durable_execution/dbos.md#waiting-for-approvals-and-answers). Either way, authorize the approver in the code that resolves it.
 
@@ -400,7 +466,7 @@ Several deferred tool call handlers can share an agent. Each gets the calls the 
 
 `HandleDeferredToolCalls` emits no telemetry of its own. The run's [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] and [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] mark the handler in the event stream, and a durable engine's execution history shows a wait.
 
-[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] ends the run on a call to a tool declared with `requires_approval=True` or as external without running deferred tool call handlers ([#12686](https://github.com/pydantic/pydantic-ai/issues/12686)). For those tools, use [`run()`][pydantic_ai.agent.AbstractAgent.run], [`iter()`][pydantic_ai.agent.AbstractAgent.iter] or [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events].
+[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] also gives the handlers a call to a tool declared with `requires_approval=True` or as external before ending the run on it, unless the model streamed text before the call: the run then ends on the unresolved [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests], or raises a `UserError` if `DeferredToolRequests` isn't in the agent's `output_type`.
 
 See [Resolving deferred calls with a handler](../deferred-tools.md#resolving-deferred-calls-with-a-handler) for how this fits into the wider deferred-tools flow.
 

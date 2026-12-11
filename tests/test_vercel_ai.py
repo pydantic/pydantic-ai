@@ -173,6 +173,7 @@ with try_import() as starlette_import_successful:
         SubmitMessage,
         TextUIPart,
         ToolApprovalRequested,
+        ToolApprovalRequestedPart,
         ToolApprovalResponded,
         ToolApprovalRespondedPart,
         ToolInputAvailablePart,
@@ -5537,6 +5538,47 @@ async def test_run_stream_with_explicit_deferred_tool_results():
 
 
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
+async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                metadata={'user_id': 'u-metadata'},
+                parts=[TextUIPart(text='Hello')],
+            ),
+        ],
+    )
+    body = {**request.model_dump(mode='json', by_alias=True), 'user_id': 'u-body', 'userId': 'u-body'}
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    for server_user_id in (None, 'u-server'):
+        starlette_request = Request(
+            scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+            receive=receive,
+        )
+        response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, user_id=server_user_id)
+        assert isinstance(response, StreamingResponse)
+        await response.stream_response(send)
+
+    assert seen == [None, 'u-server']
+
+
+@pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_adapter_dispatch_request():
     agent = Agent(model=TestModel())
     request = SubmitMessage(
@@ -6331,6 +6373,64 @@ async def test_adapter_dump_messages():
             },
         ]
     )
+
+
+async def test_adapter_dump_messages_when_a_response_reuses_a_tool_call_id():
+    """A `tool_call_id` is unique within a response, not within a conversation, so each call keeps its own result.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='first')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_0')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-ONE', tool_call_id='call_0')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 2}, tool_call_id='call_0')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-TWO', tool_call_id='call_0')]),
+    ]
+
+    outputs = [
+        part.output
+        for message in VercelAIAdapter.dump_messages(messages)
+        if message.role == 'assistant'
+        for part in message.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    ]
+
+    assert outputs == ['RESULT-ONE', 'RESULT-TWO']
+
+
+async def test_adapter_dump_messages_when_results_span_two_requests():
+    """One response's returns can ride in more than one consecutive request, so the dump keeps all of them.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='first')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_a'),
+                ToolCallPart(tool_name='lookup', args={'q': 2}, tool_call_id='call_b'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-A', tool_call_id='call_a')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-B', tool_call_id='call_b')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 3}, tool_call_id='call_a')]),
+    ]
+
+    # Reusing the first ID must leave the final call pending.
+    dumped = VercelAIAdapter.dump_messages(messages, sdk_version=5)
+    assert isinstance(dumped[-1].parts[-1], ToolInputAvailablePart)
+    assert isinstance(VercelAIAdapter.dump_messages(messages, sdk_version=6)[-1].parts[-1], ToolApprovalRequestedPart)
+
+    outputs = [
+        part.output
+        for message in dumped
+        if message.role == 'assistant'
+        for part in message.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    ]
+
+    assert outputs == ['RESULT-A', 'RESULT-B']
 
 
 async def test_adapter_dump_messages_omits_unset_optional_fields(tiny_image: BinaryImage):
@@ -9255,6 +9355,53 @@ async def test_from_request_threads_allow_uploaded_files(allow_uploaded_files: b
             sanitized = adapter.sanitize_messages(adapter.messages)
         sanitized_part = message_part(sanitized, UserPromptPart)
         assert sanitized_part.content == snapshot(['Quote the document exactly.'])
+
+
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        'https://GENERATIVELANGUAGE.googleapis.com/v1/files/abc123',
+        'files/abc123',
+        'https://storage.googleapis.com/bucket/uploads/u1/report.pdf',
+    ],
+)
+@pytest.mark.parametrize('allow_uploaded_files', [False, True])
+def test_provider_file_url_parts_follow_allow_uploaded_files(url: str, allow_uploaded_files: bool):
+    """A file part naming a file the model provider resolves with the application's credentials is dropped unless
+    `allow_uploaded_files` is set; a public file URL next to it is kept either way."""
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[
+            UIMessage(
+                id='msg1',
+                role='user',
+                parts=[
+                    FileUIPart(media_type='application/pdf', url=url),
+                    FileUIPart(media_type='application/pdf', url='https://example.com/report.pdf'),
+                    TextUIPart(text='Quote the documents exactly.'),
+                ],
+            )
+        ],
+    )
+    adapter = VercelAIAdapter(
+        agent=Agent(model=TestModel()), run_input=run_input, allow_uploaded_files=allow_uploaded_files
+    )
+
+    if allow_uploaded_files:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    content = message_part(sanitized, UserPromptPart).content
+    assert isinstance(content, list)
+    urls = [item.url for item in content if isinstance(item, DocumentUrl)]
+    expected = [url, 'https://example.com/report.pdf'] if allow_uploaded_files else ['https://example.com/report.pdf']
+    assert urls == expected
 
 
 async def test_from_request_preserve_file_data_deprecated_alias():
@@ -13342,13 +13489,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -13383,6 +13531,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                         'type': 'data-compaction',
                         'data': {
                             'content': 'Summary of the conversation.',
+                            'kind': 'summary',
                             'id': 'cmp-1',
                             'provider_name': 'openai',
                             'provider_details': {
@@ -13410,6 +13559,45 @@ def test_compaction_ui_round_trip_and_sanitization():
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
     )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+
+    assert [(part.kind, part.content, part.encrypted_content) for part in _compaction_parts(reloaded)] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    messages = VercelAIAdapter.load_messages(
+        [
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[DataUIPart(type='data-compaction', data={'kind': 'opaque'}), TextUIPart(text='hi')],
+            )
+        ]
+    )
+
+    assert [part for message in messages for part in message.parts if isinstance(message, ModelRequest)] == [
+        UserPromptPart('hi', timestamp=IsDatetime())
+    ]
+
+
+def _compaction_parts(messages: list[ModelMessage]) -> list[CompactionPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
 
 def test_canonical_system_round_trip():
@@ -13604,6 +13792,7 @@ async def test_canonical_system_stream_round_trip():
             (
                 'data-compaction',
                 {
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'stamped',
                     'provider_details': {'blob': 'x'},
@@ -13743,6 +13932,109 @@ async def test_mixed_custody_drops_client_compaction() -> None:
     async for _ in adapter.run_stream_native():
         pass
     assert any(isinstance(part, CompactionPart) for message in received[0] for part in message.parts)
+
+
+async def test_mixed_custody_drops_client_supplied_capability_unloads() -> None:
+    """An unload in client-supplied history can't deactivate a capability the server's history loaded.
+
+    Loads in the client's messages stay, but an `unloaded` entry is stripped when trusted server-side
+    history precedes it, as compaction boundaries are.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[
+                    DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']}),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream_native(message_history=server_history):
+        pass
+    assert 'guarded' in tools_seen[0]
+
+
+@pytest.mark.parametrize('with_history', [True, False])
+async def test_a_client_supplied_unload_has_no_effect(with_history: bool) -> None:
+    """An unload is never taken from a client's messages, with or without trusted history before them.
+
+    The server enforces an unload from the history it holds, so a client's record of one leaves the capability loaded,
+    whether the server's history or the client's own messages loaded it, and a part left with no loads is dropped.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
+    unload = DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']})
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(id='u1', role='user', parts=[*([] if with_history else [load]), TextUIPart(text='hi')]),
+            UIMessage(id='a1', role='assistant', parts=[TextUIPart(text='hello')]),
+            UIMessage(id='u2', role='user', parts=[unload, TextUIPart(text='more')]),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream(
+        message_history=server_history if with_history else None, on_complete=results.append
+    ):
+        pass
+
+    [result] = results
+    assert 'guarded' in tools_seen[0]
+    assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
+    assert not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+        for message in result.all_messages()
+        for part in message.parts
+    )
 
 
 async def test_compaction_stream_matches_dumped_data_part() -> None:

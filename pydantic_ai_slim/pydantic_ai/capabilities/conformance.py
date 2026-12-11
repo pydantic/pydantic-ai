@@ -35,11 +35,12 @@ from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, Function
 from ..models.wrapper import WrapperModel
 from ..profiles import ModelProfile
 from ..settings import ModelSettings
-from ..tools import RunContext
+from ..tools import DeferredToolRequests, DeferredToolResults, RunContext
 from ..toolsets import AbstractToolset, FunctionToolset
 from . import (
     MCP,
     AbstractCapability,
+    HandleDeferredToolCalls,
     IncludeToolReturnSchemas,
     Instrumentation,
     ModelFallback,
@@ -109,14 +110,14 @@ class ScenarioRun:
     `enqueued:<text>` per enqueued message's event, and `message:<text>` per enqueued message in the history."""
 
 
-def _echo_toolset(*, background: bool = False) -> FunctionToolset[None]:
+def _echo_toolset(*, requires_approval: bool = False) -> FunctionToolset[None]:
     """A toolset with one `echo` tool, with the `id` a durable engine names its units after."""
 
     def echo(text: str) -> str:
         """Return `text`."""
         return text
 
-    return FunctionToolset([echo], id='echo', metadata={'background': True} if background else None)
+    return FunctionToolset([echo], id='echo', requires_approval=requires_approval)
 
 
 _ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed back unchanged'}),)
@@ -129,6 +130,16 @@ words of the system prompt."""
 def _with_echo(build: Callable[[], AbstractCapability[None]]) -> CapabilityBuilder:
     """The capability beside a toolset with one `echo` tool, for a capability whose hooks run around other tools."""
     return lambda _: [build(), Toolset(_echo_toolset())]
+
+
+def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    """A deferred tool call handler that approves every call."""
+    return requests.build_results(approve_all=True)
+
+
+def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
+    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
+    return [HandleDeferredToolCalls(_approve_all), Toolset(_echo_toolset(requires_approval=True))]
 
 
 def _mcp(_: Path) -> list[AbstractCapability[None]]:
@@ -225,6 +236,7 @@ def _model_fallback(_: Path) -> list[AbstractCapability[None]]:
 
 
 CALLS: Mapping[str, Calls] = {
+    'HandleDeferredToolCalls': Calls((('echo', {'text': 'echoed once approved'}),), build=_approve_echo),
     'IncludeToolReturnSchemas': Calls(_ECHO, build=_with_echo(IncludeToolReturnSchemas)),
     'Instrumentation': Calls(_ECHO, build=_with_echo(Instrumentation)),
     'MCP': Calls((('extra_tool', {}),), build=_mcp),

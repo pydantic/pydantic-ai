@@ -3602,6 +3602,7 @@ async def test_canonical_system_stream_round_trip() -> None:
             {'signature': 'sig', 'provider_name': 'stamped', 'canonical_system': 'stamp-system'},
             {'signature': 'other', 'provider_name': 'other'},
             {
+                'kind': 'summary',
                 'id': 'cmp-1',
                 'provider_name': 'stamped',
                 'provider_details': {'blob': 'x'},
@@ -7238,6 +7239,49 @@ async def test_tool_call_delta_dict_args_are_serialized_compactly():
     assert [event['delta'] for event in events if event['type'] == 'TOOL_CALL_ARGS'] == [
         '{"type":"search","query":"weather","when":"2025-01-01T00:00:00Z"}'
     ]
+
+
+async def _dispatch_recording_user_id(body: dict[str, Any], *, user_id: str | None = None) -> list[str | None]:
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, user_id=user_id)
+    assert isinstance(response, StreamingResponse)
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    await response.stream_response(send)
+    return seen
+
+
+async def test_dispatch_request_user_id_is_set_by_the_server():
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    seen = await _dispatch_recording_user_id(run_input.model_dump(mode='json'), user_id='u-server')
+    assert seen == ['u-server']
+
+
+async def test_dispatch_request_ignores_client_supplied_user_id():
+    run_input = create_input(
+        UserMessage(id='msg_1', content='Hello'),
+        forwarded_props={'user_id': 'u-forwarded'},
+    )
+    body = {**run_input.model_dump(mode='json'), 'user_id': 'u-body'}
+    assert await _dispatch_recording_user_id(body) == [None]
+    # The server's own value stands against every client-supplied one.
+    assert await _dispatch_recording_user_id(body, user_id='u-server') == ['u-server']
 
 
 async def test_dispatch_request():
@@ -11137,6 +11181,63 @@ def test_tool_message_uploaded_file_is_dropped_by_sanitize_messages() -> None:
     assert message_part(sanitized, ToolReturnPart, message_index=1).content is None
 
 
+_PROVIDER_FILE_URL = 'https://generativelanguage.googleapis.com/v1/files/abc123'
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize('allow_uploaded_files', [False, True])
+def test_user_document_url_naming_a_provider_file_follows_allow_uploaded_files(allow_uploaded_files: bool) -> None:
+    """A user message URL source naming a file the model provider resolves with the application's credentials is
+    dropped unless `allow_uploaded_files` is set; a public URL next to it is kept either way."""
+    user = UserMessage(
+        id='m1',
+        content=[
+            DocumentInputContent(
+                source=InputContentUrlSource(type='url', value=_PROVIDER_FILE_URL, mime_type='application/pdf')
+            ),
+            DocumentInputContent(
+                source=InputContentUrlSource(
+                    type='url', value='https://example.com/report.pdf', mime_type='application/pdf'
+                )
+            ),
+        ],
+    )
+    adapter = AGUIAdapter(Agent(TestModel()), create_input(user), allow_uploaded_files=allow_uploaded_files)
+
+    if allow_uploaded_files:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    content = message_part(sanitized, UserPromptPart).content
+    assert isinstance(content, list)
+    urls = [item.url for item in content if isinstance(item, DocumentUrl)]
+    public = 'https://example.com/report.pdf'
+    assert urls == ([_PROVIDER_FILE_URL, public] if allow_uploaded_files else [public])
+
+
+@requires_ag_ui('1.0.0')
+def test_tool_message_url_naming_a_provider_file_is_dropped_by_sanitize_messages() -> None:
+    """Media in a tool message's parts passes the same checks as a user message's, so a URL naming a provider-held
+    file is dropped unless `allow_uploaded_files` is set."""
+    part = {'type': 'document', 'source': {'type': 'url', 'value': 'files/abc123', 'mimeType': 'application/pdf'}}
+    adapter = AGUIAdapter(Agent(TestModel()), create_input(*_tool_call_with_result([part])))
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+    assert message_part(sanitized, ToolReturnPart, message_index=1).content is None
+
+    allowing = AGUIAdapter(Agent(TestModel()), create_input(*_tool_call_with_result([part])), allow_uploaded_files=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        kept = allowing.sanitize_messages(allowing.messages)
+    assert message_part(kept, ToolReturnPart, message_index=1).content == DocumentUrl(
+        'files/abc123', media_type='application/pdf'
+    )
+
+
 @pytestmark_interrupts
 async def test_run_finished_success_outcome_on_modern_version() -> None:
     """On ag-ui-protocol >= 0.1.19, a normal run ends with `outcome.type == 'success'`."""
@@ -12314,13 +12415,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -12331,7 +12433,7 @@ def test_capability_load_record_ui_round_trip():
 
 
 def test_capability_load_delta_payload_hygiene():
-    """A malformed or empty load from the client is dropped, and a blank tool call id is cleared."""
+    """A malformed or empty load or unload from the client is dropped, and a blank tool call id is cleared."""
     loaded = AGUIAdapter.load_messages(
         [
             UserMessage(id='user-1', content='Hi'),
@@ -12342,6 +12444,7 @@ def test_capability_load_delta_payload_hygiene():
                         {'loaded': 'refunds'},
                         {'loaded': ['']},
                         {'loaded': ['refunds'], 'tool_call_id': '  '},
+                        {'loaded': [], 'unloaded': ['']},
                     ]
                 )
             ),
@@ -12423,6 +12526,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                 'activity_type': 'pydantic_ai_compaction',
                 'content': {
                     'content': 'Summary of the conversation.',
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'openai',
                     'provider_details': {
@@ -12446,6 +12550,39 @@ def test_compaction_ui_round_trip_and_sanitization():
         id='cmp-1',
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
+    )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+
+    parts = [part for message in reloaded for part in message.parts if isinstance(part, CompactionPart)]
+    assert [(part.kind, part.content, part.encrypted_content) for part in parts] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    activity = ActivityMessage(id='opaque', activity_type='pydantic_ai_compaction', content={'kind': 'opaque'})
+
+    loaded = AGUIAdapter.load_messages([activity, UserMessage(id='user-1', content='hi')])
+
+    assert not any(
+        isinstance(part, CompactionPart)
+        for message in loaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
     )
 
 

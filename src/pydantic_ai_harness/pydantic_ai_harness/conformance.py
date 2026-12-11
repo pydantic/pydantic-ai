@@ -11,36 +11,49 @@ can add cases. The stand-ins a `build` uses are internal: what they are and thei
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import io
+import threading
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import ClassVar, ParamSpec, TypeVar
 
 import pytest
 
-from pydantic_ai import BinaryContent, Tool
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, Toolset
+from pydantic_ai import Agent, BinaryContent, RunContext, Tool, UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+    Toolset,
+)
 from pydantic_ai.capabilities.conformance import (
     _ECHO,  # pyright: ignore[reportPrivateUsage]
     CALLS as _CORE_CALLS,
     Calls,
     CapabilityBuilder,
-    _echo_toolset,  # pyright: ignore[reportPrivateUsage]
+    ToolCall,
     _with_echo,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.durable_exec.conformance import (
     _NESTED as _SUITE_COUNTS,  # pyright: ignore[reportPrivateUsage]
     DurableEngineSuite,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolSelector
 from pydantic_ai.toolsets import FunctionToolset
 
 # A capability whose module needs an extra is imported in its builder instead, so this module imports without the
 # extra, and a suite skips only that capability's case.
+from .ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
 from .compaction import (
@@ -48,7 +61,6 @@ from .compaction import (
     CompactOnRequest,
     DeduplicateFileReads,
     PruneToolResults,
-    SlidingWindowCompaction,
     SummarizingCompaction,
 )
 from .conversation_search import ConversationSearch, SnapshotHistorySource
@@ -64,7 +76,9 @@ from .pydantic_ai_docs import PydanticAIDocs
 from .repo_context import RepoContext
 from .report_tool_errors import ReportToolErrors
 from .shell import Shell
+from .spend_limits import Budget, SpendLimits
 from .step_persistence import InMemoryStepStore, StepPersistence
+from .sub_agents import SubAgent, SubAgents
 from .system_reminders import Reminder, SystemReminders
 from .timers import Timers
 from .tool_bridge import ToolBridge
@@ -138,10 +152,21 @@ def _read_file_key(call: ToolCallPart) -> str | None:
     return str(args['path']) if call.tool_name == 'read_file' else None
 
 
+def _compacting(handler: Callable[[], AbstractCapability[None]]) -> CapabilityBuilder:
+    """A compaction handler beside an `echo` tool, with a threshold that requests compaction before every request."""
+    return lambda directory: [CompactionThreshold(tokens=1), *_with_echo(handler)(directory)]
+
+
 def _deduplicate_file_reads(directory: Path) -> list[AbstractCapability[None]]:
     """`DeduplicateFileReads`, keyed by `read_file`'s path, over a file system with one file."""
     (directory / 'notes.md').write_text('Sunny.\n')
-    return [DeduplicateFileReads(file_key=_read_file_key), FileSystem(), LocalWorkspace(directory)]
+    # A handler only compacts when something requests it; the threshold does before every request.
+    return [
+        CompactionThreshold(tokens=1),
+        DeduplicateFileReads(file_key=_read_file_key),
+        FileSystem(),
+        LocalWorkspace(directory),
+    ]
 
 
 def _pydantic_ai_docs(directory: Path) -> list[AbstractCapability[None]]:
@@ -206,12 +231,141 @@ class Marker(AbstractCapability):
 """A capability for `CapabilityCreation` to author."""
 
 
+class _Release:
+    """Whether a run has made the model request after the one that called the background `echo`.
+
+    It's shared by every copy of the capability that tracks it, as a run can use a copy of the instance it was given.
+    The request and the tool can run on different threads: under Temporal, the capability's hook runs in workflow code
+    on the workflow thread's own event loop, and `echo` in its activity on the worker's. So the flag and the event
+    change under a lock, and the event is set on the loop that waits on it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._released = False
+        # `asyncio`, not `anyio`: another thread's loop sets the event, through `call_soon_threadsafe`.
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []  # noqa: TID251
+
+    def start(self) -> None:
+        with self._lock:
+            self._released, self._waiters = False, []
+
+    def release(self) -> None:
+        with self._lock:
+            self._released = True
+            waiters, self._waiters = self._waiters, []
+        for loop, event in waiters:
+            loop.call_soon_threadsafe(event.set)
+
+    async def wait(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            event = asyncio.Event()  # noqa: TID251
+            self._waiters.append((asyncio.get_running_loop(), event))
+        await event.wait()
+
+
+@dataclass
+class _FinishAtNextRequest(AbstractCapability[None]):
+    """Lets the background `echo` finish only once the run makes its next model request.
+
+    Its result then always arrives as a follow-up, one more request later. A result that arrived before that request
+    would join the history as a second request in a row instead, which depends on how the tasks are scheduled.
+    """
+
+    release: _Release = field(default_factory=_Release)
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step <= 1:
+            # A new run, such as another run of an agent that a suite builds once: nothing is released yet.
+            self.release.start()
+            if not _tracks_in_flight_work(ctx):
+                # `BackgroundTools` runs `echo` in the foreground, as under DBOS: the run awaits it before its next
+                # request, so it must not wait for that request.
+                self.release.release()
+        else:
+            self.release.release()
+        return request_context
+
+
+def _tracks_in_flight_work(ctx: RunContext[None]) -> bool:
+    """Whether the run tracks work that outlives a step, as `BackgroundTools` needs to run a tool in the background."""
+    try:
+        _ = ctx.in_flight
+    except UserError:
+        return False
+    return True
+
+
+_BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
+"""`_ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the
+voice check finds on the wire by its text."""
+
+
 def _background_echo(_: Path) -> list[AbstractCapability[None]]:
     """`BackgroundTools` with its default selector, beside an `echo` tool marked to run in the background.
 
     Selecting by metadata rather than by name keeps the tool selected under a prefix.
     """
-    return [BackgroundTools(), Toolset(_echo_toolset(background=True))]
+    finish = _FinishAtNextRequest()
+
+    async def echo(ctx: RunContext[None], text: str) -> str:
+        """Return `text`."""
+        # Only a call that runs in the background waits: one the run awaits holds up the next request itself, such
+        # as one another tool dispatches (code mode's `run_code`), or any call of a run whose tools run sequentially.
+        tool_manager = ctx.tool_manager
+        dispatcher = tool_manager.ctx if tool_manager is not None else None
+        dispatched = dispatcher is not None and dispatcher.tool_call_id is not None
+        sequential = tool_manager is not None and tool_manager.get_parallel_execution_mode() == 'sequential'
+        if not dispatched and not sequential:
+            await finish.release.wait()
+        return text
+
+    return [
+        BackgroundTools(),
+        finish,
+        Toolset(FunctionToolset([echo], id='echo', metadata={'background': True})),
+    ]
+
+
+async def _pick_first(request: AskUserRequest) -> AskUserResponse:
+    """An answerer that picks each question's first option, counted once per call, which may hold several questions."""
+    _SUITE_COUNTS['ask_user.answer'] += 1
+    return AskUserResponse(
+        answers=tuple(AskUserAnswer(header=q.header, selected=(q.options[0].label,)) for q in request.questions)
+    )
+
+
+_QUESTION = {
+    'header': 'Format',
+    'question': 'Which format should the report use?',
+    'options': [{'label': 'Markdown'}, {'label': 'PDF'}],
+}
+"""A question for `AskUser`'s `ask_user_question` tool."""
+
+
+def _flat_price(response: ModelResponse) -> Decimal:
+    """A price for the scripted model, which `genai-prices` doesn't know: an unpriced response would warn."""
+    return Decimal('0.01')
+
+
+def _spend_limits(_: Path) -> list[AbstractCapability[None]]:
+    """`SpendLimits` with a daily counter and its `get_spend` tool, so the tool reads a budget the run accrues to."""
+    return [SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, expose_tools=True)]
+
+
+def _summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """The sub-agent's model: it answers with a summary, counted as a request recovery must not make again."""
+    _SUITE_COUNTS['sub_agents.helper'] += 1
+    return ModelResponse(parts=[TextPart('summary')])
+
+
+def _sub_agents(_: Path) -> list[AbstractCapability[None]]:
+    """`SubAgents` with one sub-agent, `helper`, whose model counts its requests."""
+    return [SubAgents[None](agents=[SubAgent(Agent(FunctionModel(_summarize), name='helper'))])]
 
 
 def _prompt_injection_defender() -> AbstractCapability[None]:
@@ -278,7 +432,10 @@ _FILE_EDITS = (
 
 
 CALLS: Mapping[str, Calls] = {
-    'BackgroundTools': Calls(_ECHO, build=_background_echo, follow_ups=1),
+    'AskUser': Calls(
+        (('ask_user_question', {'questions': [_QUESTION]}),), build=lambda _: [AskUser(answerer=_pick_first)]
+    ),
+    'BackgroundTools': Calls(_BACKGROUND_ECHO, build=_background_echo, follow_ups=1),
     'CapabilityCreation': Calls(
         (
             ('author_capability', {'name': 'marker', 'code': _AUTHORED}),
@@ -287,8 +444,8 @@ CALLS: Mapping[str, Calls] = {
         ),
         build=_capability_creation,
     ),
-    # The run's second request has the call and its result to clear, past `max_messages`.
-    'ClearToolResults': Calls(_ECHO, build=_with_echo(lambda: ClearToolResults(max_messages=2, keep_pairs=0))),
+    # The threshold requests compaction before each request: the second has the call's result to clear.
+    'ClearToolResults': Calls(_ECHO, build=_compacting(lambda: ClearToolResults(keep_pairs=0))),
     'CodeMode': Calls(
         # The program calls `echo` through the sandbox, which dispatches it to the host tool.
         (('run_code', {'code': "await echo(text='hi')"}),),
@@ -296,8 +453,12 @@ CALLS: Mapping[str, Calls] = {
     ),
     'Coder': Calls(_FILE_EDITS, build=_coder_repo),
     'CompactOnRequest': Calls(
-        (('compact_context', {}),),
-        build=lambda _: [CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2))],
+        (('compact_context', {'focus': 'the plan'}),),
+        # It only requests compaction: the agent's summarizer compacts, in the run's own compaction step.
+        build=lambda _: [
+            SummarizingCompaction(TestModel(custom_output_text='summary'), keep_messages=2),
+            CompactOnRequest(),
+        ],
     ),
     'ConvertFiles': Calls(
         (('snapshot', {}),),
@@ -376,11 +537,14 @@ CALLS: Mapping[str, Calls] = {
     'ReportToolErrors': Calls(_ECHO, build=_with_echo(ReportToolErrors)),
     'Shell': Calls((('run_command', {'command': 'echo hi'}),), build=_workspace(Shell)),
     'Skills': Calls((('list_skills', {}), ('load_skill', {'name': 'weather'})), build=_lowered_skills),
+    'SpendLimits': Calls((('get_spend', {}),), build=_spend_limits),
     'StepPersistence': Calls(_ECHO, build=_with_echo(StepPersistence)),
-    # The run's second request has the call and its result to summarize, past `max_messages`, with the run's model.
-    'SummarizingCompaction': Calls(
-        _ECHO, build=_with_echo(lambda: SummarizingCompaction(max_messages=2, keep_messages=1))
+    'SubAgents': Calls(
+        (('delegate_task', {'agent_name': 'helper', 'task': 'Summarize the notes.'}),), build=_sub_agents
     ),
+    # The threshold requests compaction before each request: the second has the call and its result to summarize,
+    # with the run's model.
+    'SummarizingCompaction': Calls(_ECHO, build=_compacting(lambda: SummarizingCompaction(keep_messages=1))),
     # The reminder fires on the run's second request, after the call, and on no request a route adds past it.
     'SystemReminders': Calls(
         _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', interval=2, tag=None)]))
