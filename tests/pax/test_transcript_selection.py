@@ -7,7 +7,7 @@ shell in process.
 
 import asyncio
 import io
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import IO, ClassVar
 
@@ -17,6 +17,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, PartEndEvent, PartStartEvent, TextPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
@@ -27,6 +28,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionStart,
     Transcript,
+    TranscriptBlock,
     TranscriptSelection,
     transcript_block,
 )
@@ -50,13 +52,15 @@ class Selections(Plugin):
     hosts: ClassVar[list[PluginHost[None]]] = []
     heard: ClassVar[list[TranscriptSelection]] = []
     selected: ClassVar[anyio.Event]
+    expected: ClassVar[int] = 1
 
     async def on_session_start(self, event: SessionStart) -> None:
         self.hosts.append(self.host)
 
     async def on_transcript_selection(self, event: TranscriptSelection) -> None:
         self.heard.append(event)
-        self.selected.set()
+        if len(self.heard) >= self.expected:
+            self.selected.set()
 
 
 @pytest.mark.parametrize(
@@ -75,6 +79,7 @@ class Selections(Plugin):
         ('one two', ' -- ', '', None),
         ('one two', 'one three', '', None),
         ('[go](go) go', 'go', 'go ', 'go'),
+        ('See [the docs][1] first', 'the docs first', '', 'the docs][1] first'),
         ('See [docs](first) first now', 'first now', 'See docs ', 'first now'),
         ('a [b](c) d [e](f) b', 'b', 'a b d e ', 'b'),
         ('a [b](c d', 'c', '', 'c'),
@@ -253,9 +258,12 @@ async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_pat
     surface = PromptSurface(output=SurfaceTerminal(width=80, height=12), size=lambda: (80, 12))
     answer = TextPart('words')
 
-    def session(output: IO[str], conversation: Transcript) -> PluginLoader[None]:
+    def session(
+        output: IO[str], conversation: Transcript, blocks: Callable[[], Sequence[TranscriptBlock]] | None = None
+    ) -> PluginLoader[None]:
         return PluginLoader[None](
             process=process,
+            transcript_blocks=blocks,
             console=Console(file=output, force_terminal=True, width=80),
             conversation=conversation,
             commands=Commands(),
@@ -263,7 +271,12 @@ async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_pat
         )
 
     loading = session(io.StringIO(), Transcript())
-    shown = session(surface, Transcript(messages=[ModelResponse(parts=[answer])]))
+    history = [ModelResponse(parts=[answer])]
+
+    def blocks() -> list[TranscriptBlock]:
+        return [block for part in surface.transcript.parts() if (block := transcript_block(part, history))]
+
+    shown = session(surface, Transcript(messages=history), blocks)
     await loading.load_all()
     await shown.load_all()
     [host] = Selections.hosts
@@ -368,7 +381,7 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Stubborn.started, Stubborn.release, Stubborn.finished = anyio.Event(), anyio.Event(), anyio.Event()
-    monkeypatch.setattr(session_runtime, 'SELECTION_DRAIN_SECONDS', 0.05)
+    monkeypatch.setattr(session_runtime.SessionRuntime, '_SELECTION_DRAIN_SECONDS', 0.05)
     answer = TextPart('words')
     shell = create_shell(
         Agent(TestModel()),
@@ -391,3 +404,83 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
     Stubborn.release.set()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Stubborn.finished.wait()
+
+
+async def test_a_part_the_running_turn_finished_receiving_is_reported(tmp_path: Path) -> None:
+    Selections.hosts.clear()
+    Selections.heard.clear()
+    Selections.selected = anyio.Event()
+    terminal = SurfaceTerminal(width=80, height=12)
+    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
+    heard_listing: list[list[TranscriptBlock]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) > 1:
+            yield 'Done.'
+            return
+        yield 'First I will check the config.'
+        yield {0: DeltaToolCall(name='look', json_args='{}', tool_call_id='c1')}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def look() -> str:
+        [response] = [m for m in shell.session.messages_so_far if isinstance(m, ModelResponse)]
+        part = response.parts[0]
+        assert isinstance(part, TextPart)
+        block = surface.markdown(render=markdown_rows, width=80)
+        block.extend(part.content)
+        block.part = part
+        heard_listing.append(list(Selections.hosts[0].transcript_blocks()))
+        shell.select(lambda: [(part, 0, 5)])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await Selections.selected.wait()
+        return 'ok'
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=surface, force_terminal=True, width=80),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await shell.session.prompt('look around')
+    [selection] = Selections.heard
+    assert selection.text == 'First'
+    assert [[listed.part.content for listed in listing] for listing in heard_listing] == [
+        ['First I will check the config.']
+    ]
+    await shell.loader.close('exit')
+
+
+async def test_a_selection_over_several_answers_reaches_the_plugin_in_order(tmp_path: Path) -> None:
+    Selections.heard.clear()
+    Selections.selected, Selections.expected = anyio.Event(), 2
+    first, second = TextPart('one'), TextPart('two')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[first]), ModelResponse(parts=[second])])
+    shell.select(lambda: [(first, 0, 3), (second, 0, 3)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Selections.selected.wait()
+    Selections.expected = 1
+    assert [event.text for event in Selections.heard] == ['one', 'two']
+    await shell.loader.close('exit')

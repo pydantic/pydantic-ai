@@ -50,7 +50,6 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
-from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
@@ -1390,15 +1389,9 @@ class PluginHost(Generic[DepsT]):
         """The assistant text parts of this conversation that the live transcript shows, oldest first.
 
         Empty without a live transcript, as in a headless run, and while the terminal shows another session.
-        A part still streaming is not listed.
+        A part is listed once its response has been received, so text of the response still streaming is not.
         """
-        if self._transcript_blocks is not None:
-            return self._transcript_blocks()
-        surface = self.console.file
-        if not isinstance(surface, PromptSurface):
-            return ()
-        messages = self.conversation.messages
-        return [block for part in surface.transcript.parts() if (block := transcript_block(part, messages))]
+        return () if self._transcript_blocks is None else self._transcript_blocks()
 
     def append_to_draft(self, text: str, /) -> bool:
         """Append `text` to the prompt's draft, after any text already there.

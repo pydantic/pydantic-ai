@@ -3519,8 +3519,8 @@ class QuoteSelection(Plugin):
 
 `host.transcript_blocks()` lists the answers of this conversation that the transcript shows, each
 with its response, part index, and part. Both cover finished assistant text only: not thinking,
-tool output, or a part still streaming, and not text the compact view folded into its summary.
-Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
+tool output, or a response still streaming (its parts count once the response ends, even while the turn runs tools), and not text the compact view folded into its summary.
+A handler still running when the session closes is cancelled. Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
 the Markdown source is not reported. The selection is copied to the clipboard either way.
 
 ## Image input

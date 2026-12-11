@@ -1330,6 +1330,12 @@ class Session(Generic[DepsT, OutputT]):
         return list(self._messages)
 
     @property
+    def messages_so_far(self) -> list[ModelMessage]:
+        """`messages`, with what a running turn has exchanged so far: the responses it has finished receiving."""
+        context = self._run_context
+        return list(context.messages) if context is not None else self.messages
+
+    @property
     def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
         """Recorded auxiliary model usage for the current conversation, in first-recorded source order."""
         return tuple(self._auxiliary_usage.values())
