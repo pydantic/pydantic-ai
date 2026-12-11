@@ -20,7 +20,6 @@ from ...messages import (
     ToolPartKind,
     ToolResultAttachment,
     ToolRetryCause,
-    _tool_output_with_files,  # pyright: ignore[reportPrivateUsage]
     _tool_return_text,  # pyright: ignore[reportPrivateUsage]
     parse_tool_kind,
     tool_return_content_ta,
@@ -427,10 +426,9 @@ def dump_tool_return_content(content: Any) -> str:
     back to the model on the next step.
 
     - A plain string is emitted verbatim, not JSON-wrapped, so the loader hands the original string back.
-    - A mapping or sequence — structured returns and anything carrying files — is dumped through
-      `tool_return_content_ta`, so `BinaryContent`/`ImageUrl`/... become base64/URL dicts. The loader restores
-      the content itself, or each item of a list it is, to its subclass; a file nested deeper comes back as the
-      data it was sent to the model as. Nested raw `bytes` use UTF-8, so they can change the
+    - A mapping or sequence — structured returns and anything carrying files at any depth — is dumped
+      through `tool_return_content_ta`, so nested `BinaryContent`/`ImageUrl`/... become base64/URL dicts
+      that the loader restores to their subclasses. Nested raw `bytes` use UTF-8, so they can change the
       model-facing text after a round trip; use `BinaryContent` for binary data.
       The reserved `__pydantic_ai__` namespace of `TextContent` metadata in it stays server-side.
     - A scalar is JSON-dumped too, but reloads as its string form because AG-UI content is text-only. A
@@ -449,20 +447,21 @@ def dump_tool_return_content(content: Any) -> str:
 
 
 def rehydrate_tool_return_content(content: Any) -> Any:
-    """Rehydrate an AG-UI tool-return `content` value into `ToolReturnContent`, restoring its file items.
+    """Rehydrate an AG-UI tool-return `content` value into `ToolReturnContent`, restoring multimodal subclasses.
 
-    Inverse of [`dump_tool_return_content`][pydantic_ai.ui.ag_ui._utils.dump_tool_return_content] for the files a
-    tool result holds: content is a string on the wire; for structured and file-bearing returns it's our own JSON
-    dump, parsed back so the content itself, or each item of a list it is, comes back as the multimodal item it
-    spells (`BinaryContent`, `ImageUrl`, `UploadedFile`, ...). A file shape nested deeper stays data, as it does in
-    stored history. Image `BinaryContent` is narrowed to `BinaryImage`.
+    Inverse of [`dump_tool_return_content`][pydantic_ai.ui.ag_ui._utils.dump_tool_return_content].
+    Content is a string on the wire; for structured and file-bearing returns it's our own JSON dump, parsed
+    back through `tool_return_content_ta` so multimodal items nested in a mapping or list (`BinaryContent`,
+    `ImageUrl`, `UploadedFile`, ...) come back as their subclasses. Image `BinaryContent` is narrowed to
+    `BinaryImage`.
 
-    Only a parsed mapping or sequence is rehydrated. A non-JSON string (plain-text return) and a parsed JSON scalar
-    (`'123'`, `'true'`) are returned as the original string: content is text-only, so a scalar is indistinguishable
+    Only a parsed mapping or sequence is run back through the union, since nested multimodal items can
+    only live inside those. A non-JSON string (plain-text return) and a parsed JSON scalar (`'123'`,
+    `'true'`) are returned as the original string: content is text-only, so a scalar is indistinguishable
     from a string on the wire and rehydrating it would silently turn `'123'` into `123`. JSON nested past
     the depth limit of `pydantic_core.from_json` is returned as the original string too, the same limit
     `RunAgentInput.model_validate_json` applies to the request body. An already-structured (non-string)
-    `content` is rehydrated directly.
+    `content` is validated directly.
     """
     if isinstance(content, str):
         try:
@@ -471,7 +470,7 @@ def rehydrate_tool_return_content(content: Any) -> Any:
             return content
         if not isinstance(parsed, (dict, list)):
             return content
-        return _tool_output_with_files(parsed)
+        return tool_return_content_ta.validate_python(parsed)
     if isinstance(content, (dict, list)):
-        return _tool_output_with_files(content)
+        return tool_return_content_ta.validate_python(content)
     return content

@@ -23,6 +23,7 @@ from pymongo.errors import BulkWriteError
 import pydantic_ai_harness.step_persistence as sp
 import pydantic_ai_harness.step_persistence._mongo as mongo_module
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -609,10 +610,12 @@ class TestMongoStepStoreStoresEachMessageOnce:
             }
         )
 
-        snap = await store.latest_snapshot(run_id='r1')
+        with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+            snap = await store.latest_snapshot(run_id='r1')
         assert snap is not None
         assert_record_less_tool_files_loaded(snap.messages)
-        [listed] = await store.list_snapshots(run_id='r1')
+        with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+            [listed] = await store.list_snapshots(run_id='r1')
         assert_record_less_tool_files_loaded(listed.messages)
 
     async def test_missing_message_raises_on_latest_and_is_skipped_by_list(
