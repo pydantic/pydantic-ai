@@ -207,10 +207,6 @@ class _CommandOutput(Generic[AgentDepsT]):
         )
 
 
-_LAUNCH_RESERVE = _UNIT_RESERVE_MIN + _UNIT_RESERVE_POLLS * POLL_MAX
-"""Seconds of a durable unit's time left for the reads after an attached launch, which waits on the clock."""
-
-
 async def _stop_launched(ctx: RunContext[AgentDepsT], directory: str, error: BaseException) -> None:
     """Stop the job launched into `directory`, if the launcher recorded its handle, for a call that is raising `error`."""
     with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
@@ -244,6 +240,34 @@ async def _emit_while_launching(
         await anyio.sleep(delay)
 
 
+async def _stream_task(
+    ctx: RunContext[AgentDepsT],
+    directory: str,
+    command: str,
+    output_for: Callable[[Job], _CommandOutput[AgentDepsT]],
+    streamed: list[_CommandOutput[AgentDepsT]],
+    failures: list[Exception],
+    scope: anyio.CancelScope,
+) -> None:
+    """Emit the job's output until `scope` is cancelled, ending the launch with the failure if emitting fails."""
+    try:
+        await _emit_while_launching(ctx, directory, command, output_for, streamed)
+    except Exception as exc:
+        failures.append(exc)
+        scope.cancel()
+
+
+async def _launch_task(
+    start: Callable[[], Awaitable[Job]], launched: list[Job], failures: list[Exception], scope: anyio.CancelScope
+) -> None:
+    """Run the launch, then cancel `scope` so the output task ends with it."""
+    try:
+        launched.append(await start())
+    except Exception as exc:
+        failures.append(exc)
+    scope.cancel()
+
+
 async def _launch_streaming(
     ctx: RunContext[AgentDepsT],
     directory: str,
@@ -261,24 +285,11 @@ async def _launch_streaming(
     launched: list[Job] = []
     launch_failures: list[Exception] = []
     stream_failures: list[Exception] = []
-
-    async def stream() -> None:
-        try:
-            await _emit_while_launching(ctx, directory, command, output_for, streamed)
-        except Exception as exc:
-            stream_failures.append(exc)
-            group.cancel_scope.cancel()
-
-    async def launch() -> None:
-        try:
-            launched.append(await start())
-        except Exception as exc:
-            launch_failures.append(exc)
-        group.cancel_scope.cancel()
-
     async with anyio.create_task_group() as group:
-        group.start_soon(stream)
-        group.start_soon(launch)
+        group.start_soon(
+            _stream_task, ctx, directory, command, output_for, streamed, stream_failures, group.cancel_scope
+        )
+        group.start_soon(_launch_task, start, launched, launch_failures, group.cancel_scope)
     if stream_failures:
         if not unit_abandoned(ctx):
             await _stop_launched(ctx, directory, stream_failures[0])
@@ -321,7 +332,9 @@ def _foreground_wait(ctx: RunContext[AgentDepsT], timeout: float) -> float:
     """Seconds the launcher waits for the command: `timeout`, cut to end in time for a durable unit's own timeout."""
     if (time_left := unit_time_left(ctx)) is None:
         return timeout
-    return max(POLL_MIN, min(timeout, time_left - _LAUNCH_RESERVE))
+    # Left for the reads after the launch: the slowest polls a retry's clock wait budgets for.
+    reserve = _UNIT_RESERVE_MIN + _UNIT_RESERVE_POLLS * POLL_MAX
+    return max(POLL_MIN, min(timeout, time_left - reserve))
 
 
 async def _result_text(job: Job, status: str | None, secrets: Sequence[bytes], *, foreground: bool) -> str:
@@ -394,22 +407,22 @@ async def run_persistent_command(
     name = uuid.uuid4().hex
     directory = ctx.workspace.paths.join(base, job_id or name)
 
-    def start() -> Awaitable[Job]:
-        return Job.launch(
-            ctx.workspace,
-            command,
-            base=base,
-            cwd=cwd,
-            env=env,
-            combined=True,
-            log_limit=log_limit,
-            job_id=job_id,
-            name=name,
-            wait=wait,
-        )
-
-    def output_for(job: Job) -> _CommandOutput[AgentDepsT]:
-        return _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
+    start = partial(
+        Job.launch,
+        ctx.workspace,
+        command,
+        base=base,
+        cwd=cwd,
+        env=env,
+        combined=True,
+        log_limit=log_limit,
+        job_id=job_id,
+        name=name,
+        wait=wait,
+    )
+    output_for = partial(
+        _CommandOutput[AgentDepsT], ctx=events, log_limited=log_limit is not None, secrets=secrets, redact=redact
+    )
 
     job, output = await _launch(
         ctx, directory, start, command=command, output_for=output_for, streaming=foreground and events is not None

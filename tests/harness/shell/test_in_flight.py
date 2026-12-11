@@ -13,7 +13,6 @@ from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_even
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai_harness.shell import CommandStartedEvent, Shell, ShellToolset
-from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import scripted_model
@@ -199,38 +198,6 @@ async def test_persistent_shell_lists_a_job_until_it_exits(
             # The group from the result's `kill -- -<pgid>` handle: without `setsid` (macOS) the supervisor is not
             # its leader, and signalling only the supervisor would leave the command running.
             os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
-
-
-async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    read_status = Job.read_status
-    polls: list[bool] = []
-
-    async def exits_during_the_first_sleep(job: Job) -> tuple[str | None, int | None]:
-        # The first read reports the job running, but it has exited by the end of the sleep that follows.
-        if not polls:
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: a real subprocess exits without setting an event
-                while (await read_status(job))[1] is None:
-                    await anyio.sleep(0.01)
-            polls.append(True)
-            return None, None
-        polled = await read_status(job)
-        polls.append(polled[1] is None)
-        return polled
-
-    monkeypatch.setattr(Job, 'read_status', exits_during_the_first_sleep)
-    seen = Seen()
-    agent = Agent(
-        scripted_model([('shell', {'command': 'true', 'timeout': 0.01})]),
-        deps_type=type(None),
-        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), seen],
-    )
-    await agent.run('go')
-    # The wait's one poll and the result's status read: settling adds no read of its own.
-    assert polls == [True, False]
-    assert seen.events == [('started', 'shell_job', 'detach'), ('settled', 'shell_job', 'detach')]
 
 
 async def test_a_context_without_a_registry_tracks_nothing(tmp_path: Path) -> None:

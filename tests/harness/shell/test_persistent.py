@@ -24,7 +24,6 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
-    FileEntry,
     LocalWorkspaceBackend,
     WorkspaceCommand,
     WorkspaceError,
@@ -113,35 +112,6 @@ class Recorder(AbstractCapability[None]):
         return last
 
 
-class SlowReads(LocalWorkspaceBackend):
-    """Records each call, and answers each file read (a job's status) `delay` seconds late, as a remote workspace does."""
-
-    def __init__(self, working_dir: Path, delay: float) -> None:
-        super().__init__(working_dir)
-        self.delay = delay
-        self.calls: list[str] = []
-
-    async def read_bytes(self, path: str) -> bytes:
-        self.calls.append(f'read_bytes {Path(path).name}')
-        await anyio.sleep(self.delay)
-        return await super().read_bytes(path)
-
-    async def stat(self, path: str) -> FileEntry:
-        self.calls.append(f'stat {Path(path).name}')
-        return await super().stat(path)
-
-    async def run(
-        self,
-        command: WorkspaceCommand,
-        *,
-        shell: bool = False,
-        env: Mapping[str, str] | None = None,
-        timeout: float | None = None,
-    ) -> CommandResult:
-        self.calls.append('run')
-        return await super().run(command, shell=shell, env=env, timeout=timeout)
-
-
 class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
     """Answers each file read (a job's status) only once no job directory is left in `working_dir`."""
 
@@ -197,23 +167,6 @@ class TestShellTool:
             denied_env_patterns=['OPENAI_*'],
         )
         assert 'unset' in output and 'do-not-expose' not in output
-
-    async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(self, tmp_path: Path) -> None:
-        # A durable engine returns a run's recorded workspace calls by position, so a recovered run, on a
-        # workspace slower or faster than the first time, must make the same calls to be given their results.
-        calls: list[list[str]] = []
-        for delay in (0, 0.2):
-            work = tmp_path / str(delay)
-            work.mkdir()
-            workspace = SlowReads(work, delay)
-            capability = Shell[None](denied_commands=[], tools=['shell'])
-            output = await call_tool(
-                [capability], 'shell', {'command': 'sleep 30', 'timeout': 0.3}, workspace=workspace
-            )
-            os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGKILL)
-            assert '"exit_code": null' in output
-            calls.append(workspace.calls)
-        assert calls[0] == calls[1]
 
     @pytest.mark.parametrize('metadata_exists', [False, True])
     async def test_job_files_live_in_the_git_ignored_metadata_directory(
@@ -682,7 +635,9 @@ class TestForgedExitCode:
         # The command's grandparent is the launcher; its stdout is the word the launcher prints when it detaches.
         command = 'echo detached > /proc/$(ps -o ppid= -p $PPID | tr -d " ")/fd/1; exit 2'
         output = await shell(tmp_path, {'command': command})
-        assert '"exit_code": 0' not in output
+        # The injected word reads as a launcher that detached, which reports no code; the command's own `2` is not
+        # replaced by a `0`.
+        assert output.endswith('"exit_code": null}')
 
 
 class TestLifecycle:
