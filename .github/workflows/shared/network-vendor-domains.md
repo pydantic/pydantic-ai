@@ -7,8 +7,7 @@
 # - provider model catalogs and related reference docs
 #
 # Sources:
-# - Existing allowlist from pydantic-ai-pr-review.md
-# - Domains referenced under docs/models/
+# - Domains referenced under docs/models/ and provider SDK/docs endpoints
 #
 # Keep this list host-only (no schemes/paths) and deduplicated.
 network:

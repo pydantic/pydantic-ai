@@ -1,6 +1,7 @@
 """Exercise the shipped UI and its real HTTP/WebSocket boundary without provider requests."""
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Dialog, Page, Route, expect
+from playwright.async_api import Dialog, Error as PlaywrightError, Page, Route, expect
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
@@ -1877,3 +1878,508 @@ async def test_new_worktree_is_of_the_row_chosen_not_the_last_one_hovered(
     finally:
         for name in ('plain', *names):
             runtimes[name].sessions.relocate = None
+
+
+async def _open_draft_session(page: Page, title: str) -> None:
+    await page.locator('.sidebar').get_by_text(title, exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text(title)
+    await expect(page.locator('.session[aria-busy="true"]')).to_have_count(0)
+    await expect(page.get_by_role('combobox', name='Message Pax')).to_be_enabled()
+
+
+async def _saved_drafts(page: Page) -> dict[str, str]:
+    return await page.evaluate(
+        """() => {
+            const drafts = {};
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (!key?.startsWith('clai-draft:')) continue;
+                try {
+                    const parsed = JSON.parse(localStorage.getItem(key) ?? '');
+                    if (parsed && typeof parsed.text === 'string') drafts[key.slice('clai-draft:'.length)] = parsed.text;
+                } catch {}
+            }
+            return drafts;
+        }"""
+    )
+
+
+async def _expect_no_saved_drafts(page: Page) -> None:
+    """Wait until no draft is saved: an accepted send clears its draft just after the server replies."""
+    await page.wait_for_function("() => !Object.keys(localStorage).some((key) => key.startsWith('clai-draft:'))")
+
+
+async def _seed_drafts(page: Page, entries: list[tuple[str, str, int]]) -> None:
+    """Store drafts edited `at` milliseconds after a minute ago."""
+    await page.evaluate(
+        """entries => {
+            const base = Date.now() - 60_000;
+            for (const [id, text, at] of entries) {
+                localStorage.setItem(`clai-draft:${id}`, JSON.stringify({ at: base + at, text }));
+            }
+        }""",
+        entries,
+    )
+
+
+async def _send_draft(page: Page, session_id: str, text: str, *, fill: bool = False) -> None:
+    composer = page.get_by_role('combobox', name='Message Pax')
+    if fill:
+        await composer.fill(text)
+    async with page.expect_response(f'**/api/sessions/{session_id}/input') as sent:
+        await composer.press('Enter')
+    assert (await sent.value).ok
+    await expect(composer).to_have_value('')
+    await expect(page.locator('.user-bubble').filter(has_text=text).last).to_be_visible()
+    await expect(page.locator('.topbar-status .activity')).to_have_text('ready')
+
+
+async def test_text_drafts_survive_reload_and_reopen(page: Page, web_ui: WebUI) -> None:
+    """Unsent text drafts stay isolated per session across reloads and reopening the address."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Gamma')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('  Gamma unsent\nsecond line  ')
+    await _open_draft_session(page, 'Browser Beta')
+    await expect(composer).to_have_value('')
+    await composer.fill('Beta draft')
+
+    await page.reload()
+    await expect(composer).to_have_value('Beta draft')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('  Gamma unsent\nsecond line  ')
+
+    context = page.context
+    await page.close()
+    reopened = await context.new_page()
+    await reopened.goto(f'{web_ui.url}/?token={TOKEN}')
+    reopened_composer = reopened.get_by_role('combobox', name='Message Pax')
+    await expect(reopened_composer).to_have_value('  Gamma unsent\nsecond line  ')
+
+    # Clearing one session's draft removes only its saved entry.
+    await reopened_composer.fill('')
+    assert await _saved_drafts(reopened) == {web_ui.beta: 'Beta draft'}
+    await reopened.reload()
+    await expect(reopened_composer).to_have_value('')
+    await _open_draft_session(reopened, 'Browser Beta')
+    await expect(reopened_composer).to_have_value('Beta draft')
+
+
+async def test_sent_draft_clears_only_after_ack_and_preserves_newer_edits(page: Page, web_ui: WebUI) -> None:
+    """Persisted drafts survive reload while a send is pending, protect newer edits on failure, and clear on ack."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('in-flight draft')
+
+    # 1. Reloading while the send request is still pending restores the unacknowledged draft.
+    hold_abort = asyncio.Event()
+
+    async def stall(route: Route) -> None:
+        await hold_abort.wait()
+        with contextlib.suppress(PlaywrightError):
+            await route.abort()
+
+    await page.route(f'**/api/sessions/{web_ui.beta}/input', stall)
+    try:
+        async with page.expect_request(f'**/api/sessions/{web_ui.beta}/input'):
+            await composer.press('Enter')
+        await expect(composer).to_have_value('')
+        assert await _saved_drafts(page) == {web_ui.beta: 'in-flight draft'}
+        await page.reload()
+    finally:
+        hold_abort.set()
+        await page.unroute(f'**/api/sessions/{web_ui.beta}/input', stall)
+    await expect(composer).to_have_value('in-flight draft')
+
+    # 2. Editing while a send is pending keeps the newer draft even if the older request fails with 503.
+    release_error = asyncio.Event()
+
+    async def hold_then_reject(route: Route) -> None:
+        await release_error.wait()
+        await route.fulfill(status=503, json={'detail': 'Rejected'})
+
+    await page.route(f'**/api/sessions/{web_ui.beta}/input', hold_then_reject)
+    try:
+        async with page.expect_request(f'**/api/sessions/{web_ui.beta}/input'):
+            await composer.press('Enter')
+        await expect(composer).to_have_value('')
+        await composer.fill('newer draft while waiting')
+        async with page.expect_response(f'**/api/sessions/{web_ui.beta}/input'):
+            release_error.set()
+    finally:
+        release_error.set()
+        await page.unroute(f'**/api/sessions/{web_ui.beta}/input', hold_then_reject)
+    await expect(composer).to_have_value('newer draft while waiting')
+    await page.reload()
+    await expect(composer).to_have_value('newer draft while waiting')
+
+    # 3. A failed send with no newer edit restores the draft; an accepted send clears it.
+    async def reject_once(route: Route) -> None:
+        await route.fulfill(status=503, json={'detail': 'Rejected'})
+
+    await page.route(f'**/api/sessions/{web_ui.beta}/input', reject_once)
+    try:
+        async with page.expect_response(f'**/api/sessions/{web_ui.beta}/input'):
+            await composer.press('Enter')
+    finally:
+        await page.unroute(f'**/api/sessions/{web_ui.beta}/input', reject_once)
+    await expect(composer).to_have_value('newer draft while waiting')
+    await page.reload()
+    await expect(composer).to_have_value('newer draft while waiting')
+
+    # 4. Editing while a send is pending keeps the newer draft even after the server accepts the earlier request.
+    release_ack = asyncio.Event()
+
+    async def hold_then_continue(route: Route) -> None:
+        await release_ack.wait()
+        await route.continue_()
+
+    await page.route(f'**/api/sessions/{web_ui.beta}/input', hold_then_continue)
+    try:
+        async with page.expect_request(f'**/api/sessions/{web_ui.beta}/input'):
+            await composer.press('Enter')
+        await expect(composer).to_have_value('')
+        await composer.fill('newer draft surviving ack')
+        async with page.expect_response(f'**/api/sessions/{web_ui.beta}/input') as acked:
+            release_ack.set()
+        assert (await acked.value).ok
+    finally:
+        release_ack.set()
+        await page.unroute(f'**/api/sessions/{web_ui.beta}/input', hold_then_continue)
+    await expect(page.locator('.topbar-status .activity')).to_have_text('ready')
+    await expect(composer).to_have_value('newer draft surviving ack')
+    assert await _saved_drafts(page) == {web_ui.beta: 'newer draft surviving ack'}
+    await page.reload()
+    await expect(composer).to_have_value('newer draft surviving ack')
+
+    # 5. An accepted send with no newer edit clears the saved draft.
+    await _send_draft(page, web_ui.beta, 'newer draft surviving ack')
+    await _expect_no_saved_drafts(page)
+    await page.reload()
+    await expect(composer).to_have_value('')
+
+
+async def test_text_drafts_evict_oldest_beyond_limit(page: Page, web_ui: WebUI) -> None:
+    """Saved drafts stay bounded to the 50 most recently edited sessions."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    seeded = [
+        ('seed-0', 'oldest', 1),
+        (web_ui.gamma, 'gamma old', 2),
+        *[(f'seed-{i}', f'draft {i}', i + 1) for i in range(2, 50)],
+    ]
+    await _seed_drafts(page, seeded)
+    await page.reload()
+
+    await _open_draft_session(page, 'Browser Gamma')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await expect(composer).to_have_value('gamma old')
+    await composer.fill('gamma refreshed')
+
+    await _open_draft_session(page, 'Browser Beta')
+    await composer.fill('beta newest')
+
+    saved = await _saved_drafts(page)
+    assert len(saved) == 50
+    assert 'seed-0' not in saved
+    assert saved[web_ui.gamma] == 'gamma refreshed'
+    assert saved[web_ui.beta] == 'beta newest'
+
+
+async def test_stale_and_deleted_session_drafts_are_removed(page: Page, web_ui: WebUI) -> None:
+    """Drafts untouched for 30 days are dropped on load, and deleting a session drops its draft."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    month = 30 * 24 * 60 * 60 * 1000
+    hour = 60 * 60 * 1000
+    # `stale` is already past 30 days; `expiring` passes them once the open tab's clock moves on an hour.
+    await _seed_drafts(
+        page, [('stale', 'abandoned', -month), ('expiring', 'old', hour - month), (web_ui.moved, 'moved draft', 0)]
+    )
+    await page.reload()
+    await _open_draft_session(page, 'Browser Beta')
+    assert await _saved_drafts(page) == {'expiring': 'old', web_ui.moved: 'moved draft'}
+    await page.evaluate('hour => { const now = Date.now; Date.now = () => now() + 2 * hour }', hour)
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('beta edit')
+    await composer.fill('')
+    assert await _saved_drafts(page) == {web_ui.moved: 'moved draft'}
+
+    async def accept(dialog: Dialog) -> None:
+        await dialog.accept()
+
+    async def fake_delete(route: Route) -> None:
+        if route.request.method == 'DELETE':
+            await route.fulfill(status=204)
+        else:
+            await route.fallback()
+
+    page.on('dialog', accept)
+    await page.route(f'**/api/sessions/{web_ui.moved}', fake_delete)
+    try:
+        row = page.locator('.sidebar .session').filter(has=page.get_by_text('Browser Moved', exact=True))
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+        async with page.expect_response(f'**/api/sessions/{web_ui.moved}'):
+            await row.get_by_role('menu').get_by_role('button', name='Delete').click()
+        await _expect_no_saved_drafts(page)
+    finally:
+        page.remove_listener('dialog', accept)
+        await page.unroute(f'**/api/sessions/{web_ui.moved}', fake_delete)
+
+
+async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(page: Page, web_ui: WebUI) -> None:
+    """Corrupt saved drafts are ignored without losing healthy drafts or blocking subsequent saves."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await page.evaluate(
+        """([betaId, gammaId]) => {
+            localStorage.setItem(`clai-draft:${betaId}`, '{not json');
+            localStorage.setItem('clai-draft:wrong', '{"wrong": 1}');
+            localStorage.setItem('clai-draft:bad-types', '{"at": "bad", "text": 42}');
+            localStorage.setItem(`clai-draft:${gammaId}`, JSON.stringify({ at: Date.now(), text: 'Gamma intact' }));
+        }""",
+        [web_ui.beta, web_ui.gamma],
+    )
+    await page.reload()
+
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await expect(composer).to_have_value('')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('Gamma intact')
+
+    await _open_draft_session(page, 'Browser Beta')
+    await composer.fill('Beta recovered')
+    await page.reload()
+    await _open_draft_session(page, 'Browser Beta')
+    await expect(composer).to_have_value('Beta recovered')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('Gamma intact')
+    assert await _saved_drafts(page) == {web_ui.beta: 'Beta recovered', web_ui.gamma: 'Gamma intact'}
+
+
+@pytest.mark.parametrize('block_reads', [False, True])
+async def test_blocked_draft_storage_keeps_in_memory_editing_available(
+    page: Page, web_ui: WebUI, block_reads: bool
+) -> None:
+    """Blocked `localStorage` reads and writes fall back silently to in-memory editing across session switches."""
+    if block_reads:
+        await page.add_init_script(
+            """
+            const getItem = Storage.prototype.getItem;
+            const setItem = Storage.prototype.setItem;
+            const removeItem = Storage.prototype.removeItem;
+            window.__readDraft = (id) => getItem.call(localStorage, `clai-draft:${id}`);
+            Object.defineProperty(Storage.prototype, 'length', {
+                configurable: true,
+                get() { throw new DOMException('Blocked', 'SecurityError'); },
+            });
+            Storage.prototype.key = function() {
+                throw new DOMException('Blocked', 'SecurityError');
+            };
+            Storage.prototype.getItem = function(key) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                return getItem.call(this, key);
+            };
+            Storage.prototype.setItem = function(key, value) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                return setItem.call(this, key, value);
+            };
+            Storage.prototype.removeItem = function(key) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                return removeItem.call(this, key);
+            };
+            """
+        )
+    else:
+        await page.add_init_script(
+            """
+            const setItem = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(key, value) {
+                if (key.startsWith('clai-draft:')) throw new DOMException('Full', 'QuotaExceededError');
+                return setItem.call(this, key, value);
+            };
+            """
+        )
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await expect(composer).to_have_value('')
+    await composer.fill('in-memory only')
+    if block_reads:
+        assert await page.evaluate('(id) => window.__readDraft(id)', web_ui.beta) is None
+    else:
+        assert await _saved_drafts(page) == {}
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('')
+    await _open_draft_session(page, 'Browser Beta')
+    await expect(composer).to_have_value('in-memory only')
+    await composer.fill('')
+    await expect(composer).to_have_value('')
+
+
+async def test_text_drafts_respect_character_budget(page: Page, web_ui: WebUI) -> None:
+    """Cumulative drafts over 200,000 chars evict older entries; one oversized draft stays in memory only."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    oldest_draft = 'a' * 55_000
+    older_draft = 'e' * 55_000
+    gamma_draft = 'b' * 90_000
+    await _seed_drafts(
+        page, [('seed-oldest', oldest_draft, 1), ('seed-older', older_draft, 2), (web_ui.gamma, gamma_draft, 3)]
+    )
+    await page.reload()
+
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    beta_draft = 'c' * 60_000
+    await composer.fill(beta_draft)
+    saved = await _saved_drafts(page)
+    assert saved == {web_ui.gamma: gamma_draft, web_ui.beta: beta_draft}
+    assert sum(len(text) for text in saved.values()) <= 200_000
+
+    # A single draft over the cap stays editable in memory without evicting Gamma or keeping stale Beta text.
+    oversized = 'd' * 200_001
+    await composer.fill(oversized)
+    assert await _saved_drafts(page) == {web_ui.gamma: gamma_draft}
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value(gamma_draft)
+    await _open_draft_session(page, 'Browser Beta')
+    await expect(composer).to_have_value(oversized)
+
+
+async def test_concurrent_tabs_preserve_each_others_drafts(page: Page, web_ui: WebUI) -> None:
+    """Concurrent editing and sending across tabs must not overwrite another session's saved draft."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Gamma')
+    second = await page.context.new_page()
+    try:
+        await second.goto(f'{web_ui.url}/?token={TOKEN}')
+        await _open_draft_session(second, 'Browser Beta')
+
+        tab1_composer = page.get_by_role('combobox', name='Message Pax')
+        tab2_composer = second.get_by_role('combobox', name='Message Pax')
+        await asyncio.gather(
+            tab1_composer.fill('Gamma concurrent draft'),
+            tab2_composer.fill('Beta concurrent draft'),
+        )
+
+        await asyncio.gather(page.reload(), second.reload())
+        await _open_draft_session(page, 'Browser Gamma')
+        await expect(tab1_composer).to_have_value('Gamma concurrent draft')
+        await _open_draft_session(second, 'Browser Beta')
+        await expect(tab2_composer).to_have_value('Beta concurrent draft')
+
+        await _send_draft(second, web_ui.beta, 'Beta concurrent draft')
+
+        await page.reload()
+        await _open_draft_session(page, 'Browser Gamma')
+        await expect(tab1_composer).to_have_value('Gamma concurrent draft')
+
+        # Growing an existing draft in tab 2 keeps `localStorage.length` unchanged, so tab 1 must invalidate its
+        # cached total via the `storage` event and prune overflow when its next edit exceeds the 200,000-char cap.
+        await _open_draft_session(second, 'Browser Beta')
+        await tab2_composer.fill('Beta baseline')
+        await page.reload()
+        await _open_draft_session(page, 'Browser Gamma')
+        await expect(tab1_composer).to_have_value('Gamma concurrent draft')
+        await page.evaluate(
+            """() => {
+                window.__sawStorage = new Promise(resolve => {
+                    window.addEventListener('storage', () => resolve(true), { once: true });
+                });
+            }"""
+        )
+        await tab2_composer.fill('b' * 180_000)
+        await page.evaluate('() => window.__sawStorage')
+        gamma_large = 'g' * 30_000
+        await tab1_composer.fill(gamma_large)
+        assert await _saved_drafts(page) == {web_ui.gamma: gamma_large}
+
+        # A send that fails after another tab cleared the same draft leaves it cleared in storage.
+        await tab1_composer.fill('Gamma to clear')
+        await second.reload()
+        await _open_draft_session(second, 'Browser Gamma')
+        await expect(tab2_composer).to_have_value('Gamma to clear')
+        release = asyncio.Event()
+
+        async def hold_then_reject(route: Route) -> None:
+            await release.wait()
+            await route.fulfill(status=503, json={'detail': 'Rejected'})
+
+        await page.route(f'**/api/sessions/{web_ui.gamma}/input', hold_then_reject)
+        try:
+            async with page.expect_request(f'**/api/sessions/{web_ui.gamma}/input'):
+                await tab1_composer.press('Enter')
+            await tab2_composer.fill('')
+            async with page.expect_response(f'**/api/sessions/{web_ui.gamma}/input'):
+                release.set()
+        finally:
+            release.set()
+            await page.unroute(f'**/api/sessions/{web_ui.gamma}/input', hold_then_reject)
+        await expect(tab1_composer).to_have_value('Gamma to clear')
+        assert web_ui.gamma not in await _saved_drafts(page)
+    finally:
+        await second.close()
+
+
+async def test_prompt_recall_preserves_saved_draft_until_edited(page: Page, web_ui: WebUI) -> None:
+    """Up recall keeps the saved draft until edited, exits on palette insert, and persists failed recalled sends."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Gamma')
+    composer = page.get_by_role('combobox', name='Message Pax')
+
+    # Create this test's own latest prompt so it never depends on earlier tests in the shared module fixture.
+    anchor = 'Recall anchor prompt'
+    await _send_draft(page, web_ui.gamma, anchor, fill=True)
+
+    await composer.fill('unsent wip draft')
+    await composer.press('ArrowUp')
+    await expect(composer).to_have_value(anchor)
+    assert await _saved_drafts(page) == {web_ui.gamma: 'unsent wip draft'}
+
+    await page.reload()
+    await expect(composer).to_have_value('unsent wip draft')
+
+    # Inserting a command from the command palette during recall replaces the visible text and exits recall.
+    await composer.press('ArrowUp')
+    await expect(composer).to_have_value(anchor)
+    await page.keyboard.press('ControlOrMeta+Shift+P')
+    palette = page.get_by_role('dialog', name='Commands')
+    search = palette.get_by_label('Search commands')
+    await search.fill('model')
+    await expect(palette.locator('#palette-model')).to_have_attribute('aria-selected', 'true')
+    await search.press('Tab')
+    await expect(palette).to_have_count(0)
+    await expect(composer).to_have_value('/model ')
+    assert await _saved_drafts(page) == {web_ui.gamma: '/model '}
+
+    # Sending a recalled prompt over an existing draft that fails with 503 persists the retried prompt across reload.
+    async def reject_503(route: Route) -> None:
+        await route.fulfill(status=503, json={'detail': 'Rejected'})
+
+    await composer.press('ArrowUp')
+    await expect(composer).to_have_value(anchor)
+    await page.route(f'**/api/sessions/{web_ui.gamma}/input', reject_503)
+    try:
+        async with page.expect_response(f'**/api/sessions/{web_ui.gamma}/input'):
+            await composer.press('Enter')
+    finally:
+        await page.unroute(f'**/api/sessions/{web_ui.gamma}/input', reject_503)
+    await expect(composer).to_have_value(anchor)
+    assert await _saved_drafts(page) == {web_ui.gamma: anchor}
+    await page.reload()
+    await expect(composer).to_have_value(anchor)
+    await _send_draft(page, web_ui.gamma, anchor)
+    await _expect_no_saved_drafts(page)
+
+    # Editing a recalled prompt turns it into the persisted draft.
+    await composer.press('ArrowUp')
+    await expect(composer).to_have_value(anchor)
+    await composer.press('End')
+    await page.keyboard.type(' edited')
+    await expect(composer).to_have_value(f'{anchor} edited')
+    await page.reload()
+    await expect(composer).to_have_value(f'{anchor} edited')

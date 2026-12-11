@@ -957,24 +957,31 @@ class _ContinuationStreamedResponse(StreamedResponse):
             return sub_response if merged is None else merge_responses(merged, sub_response)
         return merged
 
+    def _response_without_parts(self) -> ModelResponse:
+        merged = self._merged_response
+        if (sub := self._current_sub) is None:
+            return merged or ModelResponse(parts=[])
+        sub_response = sub._response_without_parts()
+        return sub_response if merged is None else merge_responses(replace(merged, parts=[]), sub_response)
+
     @property
     def usage(self) -> RequestUsage:
         """Live usage across all segments so far, including the in-flight sub-stream.
 
         The composite's `_usage` is only refreshed when a segment completes, so — unlike a
         plain segment, whose model updates `_usage` live during iteration — reading it mid
-        segment would omit the in-flight sub's usage. Fold in the current sub's live snapshot
+        segment would omit the in-flight sub's usage. Fold in the current sub's live usage
         so consumers (e.g. `AgentStream.usage`) see the running total at any point.
 
         When the stream resumes a suspended response from history, that response's usage was counted
         by the run that produced it, so this is only what was billed beyond it: see `billed_beyond`.
         """
-        snapshot = self._snapshot()
-        if snapshot is None:
+        if self._merged_response is None and self._current_sub is None:
             return self._usage
+        usage = self._response_without_parts().usage
         if (resumed := self.initial_suspended_response) is not None:
-            return usage_beyond(snapshot.usage, resumed.usage)
-        return snapshot.usage
+            return usage_beyond(usage, resumed.usage)
+        return usage
 
     def get(self) -> ModelResponse:
         """Build the live merged [`ModelResponse`][pydantic_ai.messages.ModelResponse] across all segments so far.

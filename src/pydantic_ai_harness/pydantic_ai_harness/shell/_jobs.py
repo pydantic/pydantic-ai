@@ -20,15 +20,54 @@ import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import AnyStr
+from typing import Any, AnyStr
 
 import anyio
 
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai import RunContext
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness.shell import _powershell
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
 from pydantic_ai_harness.shell._policy import run_model_command
+
+JOB_KIND = 'shell_job'
+"""The `kind` a job's work has on `ctx.in_flight`."""
+
+_WORK_NAME_CHARS = 100
+
+
+def track_job(ctx: RunContext[Any], command_id: str, command: str) -> None:
+    """List the job `command_id` on the run's `ctx.in_flight` as detached work.
+
+    A job outlives its run by design, so the run only lists it and never waits for or cancels it. Without a registry
+    (a context not backed by a running agent, or a durable unit, where work would be lost on replay) nothing is
+    tracked. A retried tool call names the job it launched before, which may still be listed.
+    """
+    try:
+        registry = ctx.in_flight
+    except UserError:
+        return
+    if any(work.id == command_id for work in registry.live(kind=JOB_KIND)):
+        return
+    registry.register(kind=JOB_KIND, name=command[:_WORK_NAME_CHARS], id=command_id, on_end='detach')
+
+
+def settle_job(ctx: RunContext[Any], command_id: str) -> None:
+    """Settle the job `command_id` on the run's `ctx.in_flight`, as it exited or was stopped.
+
+    Only a job this run listed is found: a later run that checks or stops a job an earlier run started has no entry
+    for it, and the earlier run's registry is gone.
+    """
+    try:
+        registry = ctx.in_flight
+    except UserError:
+        return
+    for work in registry.live(kind=JOB_KIND):
+        if work.id == command_id:
+            registry.settle(work)
+
 
 CONTROL_TIMEOUT = 30.0
 """Deadline in seconds for one control command (launch, read, signal).
@@ -424,6 +463,11 @@ class Job:
             return f'& {_powershell.literal(self.workspace.paths.join(self.directory, "stop.ps1"))}'
         return f'kill -- -{self.pgid}' if self.pgid is not None else f'kill {self.pid}'
 
+    @property
+    def exited(self) -> bool:
+        """Whether a status read has seen the job's exit code, without reading the status again."""
+        return self._final_status is not None
+
     async def status_text(self) -> str | None:
         """`status.json` as the wrapper published it, or `None` before the first publication."""
         if self._final_status is not None:
@@ -443,25 +487,20 @@ class Job:
                     raise
             attempts += 1
             await anyio.sleep(_STATUS_READ_DELAY)
-        try:
-            exit_code = json.loads(text)['exit_code']
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
         # A published exit code never changes; reuse it during drain and final rendering.
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if _parse_exit_code(text) is not None:
             self._final_status = text
         return text
 
+    async def read_status(self) -> tuple[str | None, int | None]:
+        """`(status_text, exit_code)` from one read of `status.json`, so callers report the same snapshot."""
+        text = await self.status_text()
+        return text, _parse_exit_code(text)
+
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
-        text = await self.status_text()
-        try:
-            exit_code = json.loads(text)['exit_code'] if text is not None else None
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-            return True, None
-        return False, exit_code
+        _, exit_code = await self.read_status()
+        return exit_code is None, exit_code
 
     async def size(self, path: str) -> int:
         try:
@@ -574,6 +613,28 @@ class Job:
             await self.workspace.remove(self.directory)
         except FileNotFoundError:
             pass
+
+
+EXIT_CODE_METADATA_KEY = 'exit_code'
+
+
+def metadata_exit_code(metadata: object) -> int | None:
+    """The integer `exit_code` in `metadata`, or `None` when absent, running, or malformed."""
+    if not is_mapping(metadata):
+        return None
+    exit_code = metadata.get(EXIT_CODE_METADATA_KEY)
+    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+
+
+def _parse_exit_code(text: str | None) -> int | None:
+    """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
+    if text is None:
+        return None
+    try:
+        payload: object = json.loads(text)
+    except ValueError:
+        return None
+    return metadata_exit_code(payload)
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

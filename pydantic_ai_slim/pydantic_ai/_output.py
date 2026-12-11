@@ -1057,7 +1057,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
     outer_typed_dict_key: str | None = None
     validator: SchemaValidator
     _function_schema: _function_schema.FunctionSchema | None = None
-    _choice_values: Mapping[str, Any] | None = None
+    _choice_values: Mapping[str | int, Any] | None = None
     """What each key of a `Choices` set with callable values stands for, resolved by `call()`."""
 
     def __init__(
@@ -1205,7 +1205,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             )
         elif self._choice_values is not None and not run_context.partial_output:
             # Until the pick is final the key stands in for itself: an action runs once, for the final output.
-            value = self._choice_values[cast(str, output)]
+            value = self._choice_values[cast('str | int', output)]
             output = await execute_choice_action(value) if callable(value) else value
 
         return output
@@ -1823,9 +1823,14 @@ class OutputToolset(AbstractToolset[AgentDepsT]):
 class OutputSubmission:
     """What became of a tool call's [`RunContext.submit_output`][pydantic_ai.tools.RunContext.submit_output], for the step's tool call processor."""
 
-    status: Literal['pending', 'accepted', 'rejected'] = 'pending'
+    status: Literal['pending', 'accepted', 'rejected', 'refused'] = 'pending'
     output: Any = None
     """The processed output, once `'accepted'`."""
+    refusal: str | None = None
+    """What replaces the tool's return, once `'refused'`: the run had work or content pending, so the output wasn't
+    processed."""
+    refused_for: frozenset[str] | None = None
+    """The pending work's IDs when a `'refused'` submission had nothing queued, for the registry's hold."""
     exhausted: UnexpectedModelBehavior | None = None
     """Set on a `'rejected'` submission that used up the output retries. Like a model's output tool call that
     does, it ends the run unless another output in the same response becomes the final result."""

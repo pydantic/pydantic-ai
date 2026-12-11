@@ -31,6 +31,7 @@ from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, r
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, open_add_model_menu, run_model_flow
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
@@ -302,7 +303,7 @@ async def test_saved_model_picker_and_completion(tmp_path: Path) -> None:
     original = context.settings.model
     assert original is not None
     context.store.add_model(name='test')
-    assert model_completions(context, ['']) == ['add', 'settings', 'chains', *sorted([original, 'test'])]
+    assert model_completions(context, ['']) == ['add', 'decision', 'settings', 'chains', *sorted([original, 'test'])]
     assert model_completions(context, ['settings', '']) == sorted([original, 'test'])
     assert 'openai-codex:' in model_completions(context, ['add', ''])
     assert model_completions(context, ['test', 'extra']) == []
@@ -345,11 +346,61 @@ async def test_model_settings_subcommand(tmp_path: Path) -> None:
     assert context.store.model_settings(model) == {'max_tokens': 42}
     picked = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
     assert await model_command(context, ['settings'], console=QUIET, runners=picked.runners) == 'No changes.'
-    with pytest.raises(ValueError, match=r'Model not added: unsaved:model. Use /model add unsaved:model first.'):
-        await model_command(context, ['settings', 'unsaved:model'], console=QUIET)
     with pytest.raises(ValueError, match=r'Usage: /model settings \[NAME\]'):
         await model_command(context, ['settings', model, 'extra'], console=QUIET)
     assert context.settings.model == model and applied == []
+
+
+@pytest.mark.parametrize('confirmation', [pick(True), pick(False), MenuResult(cancelled=True)])
+async def test_model_settings_offers_to_add_model(tmp_path: Path, confirmation: MenuResult) -> None:
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    name = 'openai-chat@custom:example/model'
+    accepted = confirmation.item is not None and confirmation.item.value is True
+    script = Script(
+        lists=[pick('max_tokens'), MenuResult(cancelled=True)] if accepted else [],
+        choices=[confirmation],
+        texts=[typed('42')] if accepted else [],
+    )
+    result = await model_command(context, ['settings', name], console=QUIET, runners=script.runners)
+    reopened = SettingsStore(context.store.path)
+    assert (name in reopened.models()) is accepted
+    assert reopened.model_settings(name) == ({'max_tokens': 42} if accepted else {})
+    assert result == (
+        f'Saved max_tokens for {name}. Applies when this model is selected.' if accepted else 'No changes.'
+    )
+    assert script.opened == (['choice', 'list', 'text', 'list'] if accepted else ['choice'])
+    assert context.settings.model == original and reopened.load().model == original and applied == []
+
+
+async def test_model_settings_rejects_missing_sdk_before_prompting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, 'typesafe_sdk', None)
+    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.typesafe', raising=False)
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    name = 'typesafe:jev-latest'
+    with pytest.raises(ValueError, match='not installed') as direct:
+        await model_command(context, [name], console=QUIET)
+    script = Script(lists=[MenuResult(cancelled=True)], choices=[pick(True)], texts=[])
+    with pytest.raises(ValueError) as settings:
+        await model_command(context, ['settings', name], console=QUIET, runners=script.runners)
+    assert str(settings.value) == str(direct.value)
+    assert script.opened == []
+    assert name not in context.store.models()
+    assert context.settings.model == original and context.store.load().model == original and applied == []
+
+
+async def test_model_settings_rejects_unsaved_chain_before_prompting(tmp_path: Path) -> None:
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    script = Script(lists=[MenuResult(cancelled=True)], choices=[pick(True)], texts=[])
+    with pytest.raises(ValueError, match='No chain named'):
+        await model_command(context, ['settings', 'chain:missing'], console=QUIET, runners=script.runners)
+    assert script.opened == []
+    assert 'chain:missing' not in context.store.models() and context.store.chains() == {}
+    assert context.settings.model == original and context.store.load().model == original and applied == []
 
 
 @pytest.mark.parametrize('result', [MenuResult(cancelled=True), MenuResult(), pick(0)])
@@ -368,7 +419,7 @@ def test_empty_model_picker(tmp_path: Path) -> None:
         store=SettingsStore(tmp_path / 'empty.db'),
         apply_setting=lambda key, settings: None,
     )
-    assert model_completions(context, []) == ['add', 'settings', 'chains']
+    assert model_completions(context, []) == ['add', 'decision', 'settings', 'chains']
     widget = build_model_picker(context)
     assert widget.highlighted is not None
     assert not widget.highlighted.disabled
@@ -728,7 +779,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert '/add_model: Deprecated: use /model add' in help_text
     assert '/model_settings: Deprecated: use /model settings' in help_text
     assert '/chain: Alias of /model chains' in help_text
-    assert completions('/model ') == ['add', 'settings', 'chains', 'test']
+    assert completions('/model ') == ['add', 'decision', 'settings', 'chains', 'test']
     assert completions('/model settings ') == completions('/model_settings ') == ['test']
     assert 'openai-codex:' in completions('/model add ') and completions('/model add ') == completions('/add_model ')
     mid_turn = ('/model', '/model add', '/model settings', '/model chains', '/add_model', '/model_settings', '/chain')
@@ -737,8 +788,10 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert await commands.execute_async('/model unsaved:one') == 'Saved model. Applied.'
     assert await commands.execute_async('/add_model unsaved:two') == 'Saved model. Applied.'
     assert store.models() == ['test', 'unsaved:one', 'unsaved:two'] and store.load().model == 'unsaved:two'
-    with pytest.raises(ValueError, match='Use /model add unsaved:three first'):
-        await commands.execute_async('/model_settings unsaved:three')
+    with without_terminal('/model_settings unsaved:three'):
+        with pytest.raises(ValueError, match='opens a terminal menu or prompt'):
+            await commands.execute_async('/model_settings unsaved:three')
+    assert 'unsaved:three' not in store.models()
 
 
 @pytest.mark.parametrize(

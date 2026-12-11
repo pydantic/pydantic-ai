@@ -53,7 +53,7 @@ from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
-from pydantic_ai._run_context import with_tool_name_layer
+from pydantic_ai._run_context import get_current_run_context, with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -245,6 +245,7 @@ with workflow.unsafe.imports_passed_through():
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsStr, try_import
+    from ...unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
     from ..responses_websocket import responses_reply, websocket_model
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
@@ -1246,6 +1247,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
         '_run_held_toolsets',
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
+        '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
@@ -1490,6 +1492,53 @@ async def test_unknown_custom_event_recovers_across_workers() -> None:
         assert recovered.step == 'one'
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_cross_worker', None)
+
+
+unbuildable_event_agent = Agent(
+    TestModel(),
+    name='unbuildable_event_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@unbuildable_event_agent.tool_plain
+def charge() -> str:
+    return 'charged'
+
+
+@workflow.defn
+class UnbuildableEventWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await unbuildable_event_agent.run(prompt)
+        return result.output
+
+
+# The workflow builds its adapters in the worker, outside the test's `pytest.warns`.
+@pytest.mark.filterwarnings(f'ignore:{UNBUILDABLE_EVENT_WARNING}:UserWarning')
+async def test_unbuildable_event_class_does_not_fail_the_workflow(client: Client) -> None:
+    """A registered event class whose schema can't be built doesn't fail decoding activity results (#16264).
+
+    Every tool activity's result carries the event family union, and the workflow decodes it in the sandbox. Before
+    the class was left out of that union, the decode failed the workflow task, which Temporal retries until the
+    `execution_timeout` fails the test.
+    """
+    with unbuildable_event_registered():
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[UnbuildableEventWorkflow],
+            plugins=[AgentPlugin(unbuildable_event_agent)],
+        ):
+            output = await client.execute_workflow(
+                UnbuildableEventWorkflow.run,
+                args=['Charge it'],
+                id=UnbuildableEventWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert output == snapshot('{"charge":"charged"}')
 
 
 # Multi-Model Support Tests
@@ -2784,6 +2833,36 @@ async def test_temporal_model_cancel_suspended_response_accepts_legacy_payload()
 
     infer.assert_called_once_with('runtime-provider:model')
     assert cancelled == [response]
+
+
+async def test_temporal_model_cancel_suspended_response_installs_the_current_run_context() -> None:
+    """The `TemporalAgent` cancel activity makes the rebuilt run context current, and none for a payload without one."""
+    seen: list[str | None] = []
+
+    class ContextRecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            ctx = get_current_run_context()
+            seen.append(None if ctx is None else ctx.run_id)
+
+    temporal_model = TemporalModel(
+        ContextRecordingModel(),
+        activity_name_prefix='test__cancel_run_context',
+        activity_config=BASE_ACTIVITY_CONFIG,
+        deps_type=type(None),
+    )
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='the-run')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['the-run', None]
+    assert get_current_run_context() is None
 
 
 # Module-level so the `@workflow.defn` below can bind to it (mirrors `simple_temporal_agent`). The

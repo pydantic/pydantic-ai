@@ -6,11 +6,11 @@ What every session shares, the declarations, the change lock, and process-scoped
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, Literal
+from typing import Generic, Literal, cast
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -18,9 +18,10 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_pax.commands import Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
@@ -35,6 +36,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
 from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.plugins import (
+    _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
     ComposerAnswerer,
     Conversation,
     DepsT,
@@ -61,17 +63,29 @@ from pydantic_ai_pax.plugins import (
     SidePanel,
     TaskCatalog,
     TaskRenderer,
+    Transcript,
     TurnStart,
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import INCLUDED, Binds, included_by
+from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions, is_plain
+from pydantic_ai_pax.plugins.compatibility import (
+    AGENT_OWNER,
+    INCLUDED,
+    agent_skip_notice,
+    binds,
+    filter_yielded,
+    included_by,
+    parts,
+    yielded_to,
+)
 from pydantic_ai_pax.plugins.describe import describe
-from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
+from pydantic_ai_pax.plugins.factories import CapabilitySettingsError, build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
     DeclaredPlugin,
+    HostBinding,
     LiveRuntime,
     ProcessPlugins,
     PromptInputs,
@@ -82,6 +96,7 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
+from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -188,6 +203,7 @@ class SessionPlugins(Generic[DepsT]):
         send_input: SendInput | None = None,
         wake: Callable[[], bool] | None = None,
         can_wake: Callable[[], bool] | None = None,
+        idle: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -197,12 +213,17 @@ class SessionPlugins(Generic[DepsT]):
         queued: Callable[[], int] = lambda: 0,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
+        title_state: Callable[[], TerminalTitleState | None] = lambda: None,
         live_id: str | None = None,
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
+        settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
+        append_to_draft: Callable[[str], bool] | None = None,
+        agent_includes: frozenset[str] = frozenset(),
+        agent_yields: frozenset[str] = frozenset(),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -214,8 +235,8 @@ class SessionPlugins(Generic[DepsT]):
         in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
-        `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `interrupt`, `sessions`,
-        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, and `commands`
+        `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `idle`, `interrupt`, `sessions`,
+        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, `append_to_draft`, and `commands`
         are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
@@ -238,6 +259,7 @@ class SessionPlugins(Generic[DepsT]):
         self._send_input = send_input
         self._wake = wake
         self._can_wake = can_wake
+        self._idle = idle
         self._interrupt = interrupt
         self._sessions = sessions
         self._setting = setting
@@ -248,6 +270,10 @@ class SessionPlugins(Generic[DepsT]):
         self._resolve_model = resolve_model
         self._model_settings = model_settings
         self._composer = composer
+        self._settings_overrides: dict[str, dict[str, JsonValue]] = {
+            name: dict(values) for name, values in (settings_overrides or {}).items()
+        }
+        self._append_to_draft = append_to_draft
         self._project = canonical_plugin_declarations(project)
         self._entries: dict[str, PluginEntry[DepsT]] = {}
         self._loaded: dict[str, LoadedPlugin[DepsT]] = {}
@@ -256,11 +282,19 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
+        # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the wrapper
+        # built for each of their capabilities, so the snapshot a run binds keeps its identity.
+        self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
+        # The plugin `reload_here` loads and the file it was approved as: a process-scoped plugin is refused before it
+        # joins other sessions, and so is a different file found under the name.
+        self._session_only: tuple[str, Path | None] | None = None
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
+        self._agent_includes = agent_includes
+        self._agent_yields = agent_yields
         self.kept: frozenset[str] = frozenset()
-        """With `enabled=False`, the plugins still listed, as their declarations say; ignored otherwise."""
+        """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
             name='',
             console=console,
@@ -274,6 +308,8 @@ class SessionPlugins(Generic[DepsT]):
             send_input=send_input,
             wake=wake,
             can_wake=can_wake,
+            idle=idle,
+            process_idle=self._process_idle,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -281,9 +317,12 @@ class SessionPlugins(Generic[DepsT]):
             plugins=self,
             tasks=tasks,
             workspace=workspace,
+            default_model=default_model,
+            default_model_name=default_model_name,
             resolve_model=resolve_model,
             model_settings=model_settings,
             composer=composer,
+            append_to_draft=append_to_draft,
         )
         self.live_session = LiveRuntime(
             live_id=live_id or uuid4().hex,
@@ -293,8 +332,14 @@ class SessionPlugins(Generic[DepsT]):
             changed=lambda: self._process.live.changed(self.live_session),
             inputs=inputs,
             forks=forks,
+            idle=idle,
+            consoles=lambda: (session.live_session.host.console for session in self._process.sessions),
+            title_state=title_state,
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
+
+    def _process_idle(self) -> bool:
+        return self.live_session.idle and all(session.idle for session in self._process.live.listing())
 
     @property
     def process(self) -> ProcessPlugins[DepsT]:
@@ -307,14 +352,16 @@ class SessionPlugins(Generic[DepsT]):
         return self._process.plugins_dir
 
     def _kept_entries(self, declared: Sequence[DeclaredPlugin]) -> list[DeclaredPlugin]:
-        """The `kept` plugins of `declared`, never a declaration only the project makes, which needs approving first.
+        """Apply `kept` to `declared`: drop unkept names when disabled, and never take an unapproved project declaration.
 
-        A repository can declare a kept name with its own factory; the shipped plugin stands in for it, and a
-        name only the project declares is left out.
+        A repository can declare a kept name with its own factory; the shipped plugin stands in for it until
+        `/plugins enable` approves the project's declaration, and a name only the project declares is left out.
         """
         kept: list[DeclaredPlugin] = []
         for item in declared:
             if item.name not in self.kept:
+                if self.enabled:
+                    kept.append(item)
                 continue
             if item.declaration is self._project.get(item.name):
                 if (shipped := self._process.builtin.get(item.name)) is None:
@@ -328,7 +375,7 @@ class SessionPlugins(Generic[DepsT]):
         if not (self.enabled or self.kept):
             return []
         declared = self._process.declared_entries(self._project, console=self._console)
-        if not self.enabled:
+        if not self.enabled or self.kept:
             declared = self._kept_entries(declared)
         refreshed: dict[str, PluginEntry[DepsT]] = {}
         for item in declared:
@@ -353,12 +400,15 @@ class SessionPlugins(Generic[DepsT]):
         return list(refreshed.values())
 
     def _loaded_includes(self) -> dict[str, frozenset[str]]:
-        """Each loaded plugin's name, with the factories it includes, from this session's own entries."""
-        return {
+        """Each loaded plugin's name, and the agent's own capabilities, mapped to the factories they include."""
+        includes = {
             name: _includes(entry.declaration.factory, entry.loaded)
             for name, entry in self._entries.items()
             if entry.loaded is not None
         }
+        if self._agent_includes:
+            includes[AGENT_OWNER] = self._agent_includes
+        return includes
 
     def _registration_order(self) -> list[PluginEntry[DepsT]]:
         """Shipped plugins first, in declaration order, then everything else by name.
@@ -395,23 +445,66 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
         """
-        return [self._guarded(name, capability) for name, capability in self._active_capabilities()]
+        return [
+            self._appended(name, capability, self._guarded(name, capability))
+            for name, capability in self._active_capabilities()
+        ]
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
-        if built is None or capability is not built or _binds(built, Hooks):
+        if built is None or capability is not built or binds(built, Hooks):
             return capability
         if name not in self._guards:
             self._guards[name] = PluginGuard[DepsT](built, plugin=name)
         return self._guards[name]
 
-    def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
+    def _raw_active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
         return [
             (name, capability)
             for name, host in self._loaded.items()
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
         ]
+
+    def append_instructions(self, name: str) -> None:
+        """Bind `name`'s capabilities with their instructions appended to the conversation from now on."""
+        self._appending.setdefault(name, {})
+
+    def loaded_names(self) -> frozenset[str]:
+        """The plugins loaded now."""
+        return frozenset(self._loaded)
+
+    def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
+        """What `name` contributes while it is loaded, else `None`."""
+        return self._loaded.get(name)
+
+    def _appended(
+        self, name: str, capability: AgentCapability[DepsT], bound: AgentCapability[DepsT]
+    ) -> AgentCapability[DepsT]:
+        """`bound` (the plugin's `capability`, guarded or not) with its instructions appended, when the plugin was model-loaded."""
+        wrappers = self._appending.get(name)
+        # One that hooks the run, has an id its tools are owned by, or an ordering (such as `requires`) keeps its
+        # identity for the checks that look for it.
+        if (
+            wrappers is None
+            or not is_plain(capability)
+            or any(part.id is not None or part.get_ordering() is not None for part in parts(capability))
+        ):
+            return bound
+        kept = wrappers.get(id(bound))
+        if kept is None or kept[0] is not bound:
+            # Keyed by position, so two capabilities' unnamed blocks get distinct ids.
+            own = cast('AbstractCapability[DepsT]', bound)  # `capability` or its guard
+            kept = (bound, AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}'))
+            wrappers[id(bound)] = kept
+        return kept[1]
+
+    def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
+        return filter_yielded(self._raw_active_capabilities(), self._factory, agent_yields=self._agent_yields)
+
+    def _factory(self, name: str) -> str | None:
+        entry = self._entries.get(name)
+        return None if entry is None else entry.declaration.factory
 
     def suspend(self, error: CapabilitySetupError) -> str:
         """Leave the failed capability out of later runs until its plugin loads again; return the notice."""
@@ -457,9 +550,10 @@ class SessionPlugins(Generic[DepsT]):
             return model
         return f'{provider.settings_from}:{name}'
 
-    async def load_all(self, *, fresh: bool = False) -> None:
+    async def load_all(self, *, fresh: bool = False, exclude: Collection[str] = ()) -> None:
         """Load enabled plugins, re-importing after a shell reload so host event types match.
 
+        `exclude` names plugins to skip even when enabled or launched (such as `ask_user` without a terminal).
         A declaration whose own module is not installed, such as a built-in saved by another Pax
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
@@ -469,28 +563,22 @@ class SessionPlugins(Generic[DepsT]):
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
         for entry in self._registration_order():
-            if not self._loads_at_start(entry):
-                continue
-            try:
-                await self.load(entry.name, fresh=fresh)
-            except PluginError as exc:
-                if not _module_absent(entry, exc.error):
-                    failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
-                    self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
-            # Settings another build saved are expected in a shared database, not a problem to
-            # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
-            ignored = self._entries[entry.name].ignored
-            if ignored is not None:
-                _LOGGER.debug('%s', ignored)
+            await self._start_entry(entry, fresh=fresh, failures=failures, exclude=exclude)
         # A process-scoped plugin loaded for this launch alone, as `--web` loads `web`, joins every session.
+        await self._attach_shared(exclude=exclude)
+        # Observers can load after a failing plugin, so report only once startup loading finishes.
+        for failure in failures:
+            await self.fire(failure)
+
+    async def _attach_shared(self, *, exclude: Collection[str] = ()) -> None:
+        """Attach already-running process-scoped plugins to this session, skipping any in `exclude`."""
         for name, loaded in self._process.shared_plugins():
+            if name in exclude:
+                continue
             # After it has started: one that fails to start is not joined.
             async with self._process.loading(name):
                 if self._process.shared(name) is loaded:
                     await self.attach(name, loaded)
-        # Observers can load after a failing plugin, so report only once startup loading finishes.
-        for failure in failures:
-            await self.fire(failure)
 
     def wanted(self, entry: PluginEntry[DepsT]) -> bool:
         """Whether `entry` should be loaded: enabled, or named by `pax -x` for this launch.
@@ -502,14 +590,33 @@ class SessionPlugins(Generic[DepsT]):
             entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
         )
 
-    def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
-        """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
-        # From what is loaded now: a plugin loaded earlier in this loop may include this one.
-        return (
-            self.wanted(entry)
-            and entry.loaded is None
-            and included_by(entry.declaration.factory, self._loaded_includes()) is None
-        )
+    async def _start_entry(
+        self,
+        entry: PluginEntry[DepsT],
+        *,
+        fresh: bool,
+        failures: list[PluginLoadFailed],
+        exclude: Collection[str] = (),
+    ) -> None:
+        """Load one wanted, non-excluded, unloaded startup entry, or notice once when the agent already provides it."""
+        if entry.name in exclude or not self.wanted(entry) or entry.loaded is not None:
+            return
+        # From what is loaded now: a plugin loaded earlier in `load_all` may include this one.
+        if (owner := included_by(entry.declaration.factory, self._loaded_includes())) is not None:
+            if owner == AGENT_OWNER and self._process.note_agent_skip(entry.name):
+                self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
+            return
+        try:
+            await self.load(entry.name, fresh=fresh)
+        except PluginError as exc:
+            if not _module_absent(entry, exc.error):
+                failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
+                self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+        # Settings another build saved are expected in a shared database, not a problem to
+        # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
+        ignored = self._entries[entry.name].ignored
+        if ignored is not None:
+            _LOGGER.debug('%s', ignored)
 
     async def load(self, name: str, *, fresh: bool = False) -> None:
         """Import, build the plugin, collect its contributions, and fire `session_start`.
@@ -525,6 +632,8 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _load_one(self, name: str, *, fresh: bool) -> None:
         entry = self._entry(name)
+        if (here := self._session_only) is not None and here[0] == name and here[1] not in (None, entry.path):
+            raise ValueError(f'The file of {name} changed after it was approved.')
         if entry.loaded is not None:
             return
         _check_not_included(entry)
@@ -540,6 +649,8 @@ class SessionPlugins(Generic[DepsT]):
             module = self._process.import_module(name, entry.declaration, fresh=fresh)
             activating = True
             process = scope(module, declaration) == 'process'
+            if process and self._session_only is not None:
+                raise _SharedOnly(name)
             plugin = build(module, declaration, self._host(entry, declaration, process=process))
             built = settings_capability(plugin)
             if built is not None:
@@ -560,7 +671,7 @@ class SessionPlugins(Generic[DepsT]):
         except Exception as exc:
             await self._failed_load(entry, plugin, loaded)
             entry.error = f'{type(exc).__name__}: {exc}'
-            if activating and isinstance(exc, ValidationError):
+            if activating and isinstance(exc, ValidationError | CapabilitySettingsError):
                 raise PluginSettingsError(name, exc) from exc
             raise PluginError(name, exc) from exc
         entry.error = None
@@ -574,12 +685,21 @@ class SessionPlugins(Generic[DepsT]):
         # Taken now: `/plugins disable` or `remove` drops the name from the launch before other sessions unload it.
         launched = entry.name in self._process.launch
 
+        # A process-scoped host reaches sessions through `process_plugins` only, so none it outlives stays pinned.
+        process_plugins, name = self._process, entry.name
+        binding = process_plugins.bind(name, self) if process else HostBinding(self)
+
+        overrides = self._settings_overrides.get(name)
+
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
-            self._save(entry, host, settings, launched=launched)
+            _save(process_plugins, entry, host, settings, launched=launched, overrides=overrides)
+
+        def here_plugins() -> SessionPlugins[DepsT]:
+            return process_plugins.here(binding.session)
 
         def here() -> PluginHost[None]:
-            return self._process.here(self)._base
+            return here_plugins()._base
 
         async def ask_here(
             request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
@@ -591,7 +711,7 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
-            full_screen=self._full_screen,
+            full_screen=(lambda: here().full_screen()) if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,
             session_id=(lambda: here().session_id) if process else self._session_id,
@@ -604,19 +724,24 @@ class SessionPlugins(Generic[DepsT]):
             else send_input,
             wake=(lambda: here().wake()) if process and wake else wake,
             can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
+            idle=(lambda: here().idle) if process and self._idle else self._idle,
+            process_idle=(lambda: binding.session._process_idle()) if process else self._process_idle,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
-            commands=self._commands,
+            commands=(lambda: binding.session._commands if binding.holding else None) if process else self._commands,
             sessions=self._sessions,
             setting=(lambda key: here().setting(key)) if process and setting else setting,
-            plugins=_HerePlugins(lambda: self._process.here(self)) if process else self,
+            plugins=_HerePlugins(here_plugins) if process else self,
             tasks=(lambda: here().tasks) if process else self._tasks,
             workspace=(lambda: here().workspace) if process else self._workspace,
             live=self._process.live if process else None,
-            default_model=self._default_model,
-            default_model_name=self._default_model_name,
+            default_model=(lambda: binding.session._base.default_model()) if process else self._default_model,
+            default_model_name=(lambda: binding.session._base.default_model_name())
+            if process
+            else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
+            append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
         )
         return host
 
@@ -648,7 +773,21 @@ class SessionPlugins(Generic[DepsT]):
         entry.loaded = loaded
         entry.error = None
         self._loaded[name] = loaded
+        self._process.claim(name, self)
         await self._unload_included(entry, loaded)
+
+    def adopt(self, loaded: LoadedPlugin[DepsT], *, holding: bool) -> None:
+        """Take over a process-scoped plugin's host from the session it was bound to.
+
+        Its routed callbacks, such as `full_screen` and the command registry, already follow the session being handled.
+        A session not `holding` the plugin lends it nothing: a detached console, `Transcript` and status row, and no catalog.
+        """
+        host, base = loaded.host, self._base
+        if holding:
+            host.console, host.conversation, host.status = base.console, base.conversation, base.status
+        else:
+            host.console, host.conversation, host.status = Console(quiet=True), Transcript(), Status()
+        host.sessions = base.sessions if holding else None
 
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
         """Whether this session has `loaded` as its plugin `name`."""
@@ -659,49 +798,31 @@ class SessionPlugins(Generic[DepsT]):
         if self.holds(name, loaded):
             self._drop(self._entries[name])
 
+    def _with_override(self, name: str, declaration: PluginSettings) -> PluginSettings:
+        """Apply any host-level per-plugin settings override without mutating saved declarations."""
+        if (override := self._settings_overrides.get(name)) is None:
+            return declaration
+        return declaration.model_copy(update={'settings': {**declaration.settings, **override}})
+
     def _applied(self, entry: PluginEntry[DepsT]) -> tuple[PluginSettings, str | None]:
         """The declaration to load, without saved settings that need features this build lacks, and the notice.
 
         A dropped setting takes the shipped declaration's value, else the plugin's own default. Shipped
         and staged declarations are this build's own or the user's just now, so they are taken as they are.
+        Host-level `settings_overrides` merge last, after feature requirements are applied.
         """
         saved = entry.declaration
         if entry.name in self._process.staged or entry.shipped or not saved.settings:
-            return saved, None
+            return self._with_override(entry.name, saved), None
         shipped = self._project.get(entry.name) or self._process.builtin.get(entry.name)
         defaults = shipped.settings if shipped is not None and shipped.factory == saved.factory else {}
         requirements = stored_requirements(self._process.store.plugin_requirements(entry.name), saved.settings)
         applied = apply_requirements(saved.settings, requirements, defaults=defaults)
         if not applied.ignored:
-            return saved, None
+            return self._with_override(entry.name, saved), None
         # Validated again so the declaration's own defaults, such as `Coder`'s `sub_agents`, apply.
         declaration = PluginSettings.model_validate({**saved.model_dump(), 'settings': applied.settings})
-        return declaration, ignored_notice(entry.name, applied.ignored)
-
-    def _save(
-        self, entry: PluginEntry[DepsT], host: PluginHost[DepsT], settings: dict[str, JsonValue], *, launched: bool
-    ) -> None:
-        """Persist a host's saved settings, or, while `/plugins add` is trying them, update what it will save.
-
-        Saved values this build ignored are written back unchanged, with their tags: it cannot judge them.
-        A plugin `launched` for this launch only leaves the saved declaration as enabled or disabled as it is.
-        """
-        update: dict[str, object] = {'settings': settings, 'enabled': True}
-        store = self._process.store
-        staged = self._process.staged.get(entry.name)
-        if staged is not None:
-            self._process.staged[entry.name] = staged.model_copy(update=update)
-            return
-        # The declaration saved now, not at load: another Pax process may have replaced it since.
-        stored = self._process.stored(entry.name)
-        if launched:
-            update['enabled'] = (stored or entry.declaration).enabled
-        if stored is None:
-            store.save_plugin(entry.declaration.model_copy(update=update), requires=host.requirements)
-            return
-        tags = stored_requirements(store.plugin_requirements(entry.name), stored.settings)
-        update['settings'] = {**settings, **withheld(stored.settings, tags)}
-        store.save_plugin(stored.model_copy(update=update), requires=host.requirements)
+        return self._with_override(entry.name, declaration), ignored_notice(entry.name, applied.ignored)
 
     def _requirements(self, entry: PluginEntry[DepsT]) -> Requirements:
         """What the plugin declares for its settings: its host's, or the capability table's while it is not loaded."""
@@ -800,6 +921,8 @@ class SessionPlugins(Generic[DepsT]):
         self._suspended.pop(entry.name, None)
         self._from_settings.pop(entry.name, None)
         self._guards.pop(entry.name, None)
+        if entry.name in self._appending:
+            self._appending[entry.name] = {}
 
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
@@ -839,7 +962,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def handles(self, event: type[HostEvent]) -> bool:
         """Whether a loaded plugin handles `event`, so a caller can skip building one that nothing reads."""
-        return any(loaded.handles(event) for loaded in self._loaded.values())
+        return any(plugin_handles(loaded, event) for loaded in self._loaded.values())
 
     async def fire(self, event: HostEvent) -> None:
         """Dispatch to every loaded plugin. `turn_start` fails closed; the rest report and continue.
@@ -981,6 +1104,37 @@ class SessionPlugins(Generic[DepsT]):
         """Unload, re-import the module, and load again, in every live session."""
         await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
 
+    async def reload_here(
+        self,
+        name: str,
+        *,
+        by: AgentCapability[DepsT] | None = None,
+        refuse: Callable[[], str | None] | None = None,
+        path: Path | None = None,
+    ) -> None:
+        """`reload` in this session only, for a load the model asked for through capability `by`.
+
+        A process-scoped plugin is refused, and so is the load once `by`'s plugin is unloaded, when `refuse`,
+        checked under the same lock, returns a reason, or when the file found as `name` is no longer `path`.
+        """
+        async with self._process.changing:
+            if refuse is not None and (reason := refuse()) is not None:
+                raise ValueError(reason)
+            # Under the lock, so a user's reload of a shared plugin, or disable of `by`'s, can't be mid-way.
+            if by is not None and not any(by in loaded.capabilities for loaded in self._loaded.values()):
+                raise ValueError('The plugin that asked for this load was unloaded.')
+            if self._process.shared(name) is not None:
+                raise _SharedOnly(name)
+            self._session_only = (name, path)
+            try:
+                await self._reload(name)
+            except PluginError as exc:
+                if isinstance(exc.__cause__, _SharedOnly):
+                    raise exc.__cause__ from None
+                raise
+            finally:
+                self._session_only = None
+
     async def _reload(self, name: str) -> None:
         if not self.wanted(self._entry(name)):
             raise ValueError(f'Plugin {name} is disabled; enable it before reloading.')
@@ -1028,7 +1182,16 @@ class SessionPlugins(Generic[DepsT]):
 
     def listing(self) -> list[PluginInfo]:
         """Every plugin as `/plugins` shows it, for `host.plugins`; see `PluginCatalog`."""
-        return [_info(entry) for entry in self.entries()]
+        active = self._raw_active_capabilities()
+        return [
+            _info(
+                entry,
+                yielded_to=yielded_to(
+                    entry.declaration.factory, active, self._factory, agent_yields=self._agent_yields
+                ),
+            )
+            for entry in self.entries()
+        ]
 
     async def save_settings(self, name: str, settings: BaseModel) -> None:
         """Save a loaded plugin's settings through its host, then load it again if they changed, as `configure` does."""
@@ -1216,16 +1379,62 @@ class _HerePlugins(Generic[DepsT]):
         return await self._here().edit_settings(name, edit)
 
 
-def _binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
-    """Whether any part of `capability` is a `kind`."""
-    if isinstance(capability, kind):
-        return True
-    # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
-    if isinstance(capability, WrapperCapability) and _binds(capability.wrapped, kind):
-        return True
-    parts: list[AbstractCapability[DepsT]] = []
-    capability.apply(parts.append)
-    return any(part is not capability and _binds(part, kind) for part in parts)
+class _SharedOnly(ValueError):
+    """`reload_here` refused a process-scoped plugin, which only the user reloads."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.')
+
+
+def _without_overrides(
+    settings: dict[str, JsonValue],
+    saved: Mapping[str, JsonValue],
+    overrides: Mapping[str, JsonValue] | None,
+) -> dict[str, JsonValue]:
+    """Restore `saved` values for host-overridden keys so saving never persists a host override."""
+    if not overrides:
+        return settings
+    cleaned = {key: value for key, value in settings.items() if key not in overrides}
+    for key in overrides:
+        if key in saved:
+            cleaned[key] = saved[key]
+    return cleaned
+
+
+def _save(
+    process: ProcessPlugins[DepsT],
+    entry: PluginEntry[DepsT],
+    host: PluginHost[DepsT],
+    settings: dict[str, JsonValue],
+    *,
+    launched: bool,
+    overrides: Mapping[str, JsonValue] | None = None,
+) -> None:
+    """Persist a host's saved settings, or, while `/plugins add` is trying them, update what it will save.
+
+    Saved values this build ignored are written back unchanged, with their tags: it cannot judge them.
+    Host-level `settings_overrides` are not persisted; any saved values for those keys stay intact.
+    A plugin `launched` for this launch only leaves the saved declaration as enabled or disabled as it is.
+    """
+    update: dict[str, object] = {'settings': settings, 'enabled': True}
+    store = process.store
+    staged = process.staged.get(entry.name)
+    if staged is not None:
+        update['settings'] = _without_overrides(settings, staged.settings, overrides)
+        process.staged[entry.name] = staged.model_copy(update=update)
+        return
+    # The declaration saved now, not at load: another Pax process may have replaced it since.
+    stored = process.stored(entry.name)
+    cleaned = _without_overrides(settings, (stored or entry.declaration).settings, overrides)
+    if launched:
+        update['enabled'] = (stored or entry.declaration).enabled
+    if stored is None:
+        update['settings'] = cleaned
+        store.save_plugin(entry.declaration.model_copy(update=update), requires=host.requirements)
+        return
+    tags = stored_requirements(store.plugin_requirements(entry.name), stored.settings)
+    update['settings'] = {**cleaned, **withheld(stored.settings, tags)}
+    store.save_plugin(stored.model_copy(update=update), requires=host.requirements)
 
 
 def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
@@ -1236,12 +1445,14 @@ def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
     return frozenset(
         included
         for included, kind in INCLUDED.get(factory, {}).items()
-        if any(_binds(capability, kind) for capability in bound)
+        if any(binds(capability, kind) for capability in bound)
     )
 
 
 def _check_not_included(entry: PluginEntry[DepsT]) -> None:
-    """Refuse to turn on a plugin that a loaded plugin already includes."""
+    """Refuse to turn on a plugin that the agent or a loaded plugin already includes."""
+    if entry.included_in == AGENT_OWNER:
+        raise ValueError(f'{entry.name} is already provided by the agent.')
     if entry.included_in is not None:
         raise ValueError(f'{entry.name} is included in {entry.included_in}; disable {entry.included_in} to use it.')
 
@@ -1262,7 +1473,7 @@ def _has_render_task(plugin: Plugin[BaseModel, DepsT]) -> bool:
     return type(plugin).render_task is not Plugin.render_task
 
 
-def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
+def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
@@ -1274,9 +1485,10 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
         source=entry.declaration.factory if entry.path is None else str(entry.path),
         status=entry.status,
         included_in=entry.included_in,
+        yielded_to=yielded_to,
         error=entry.error,
         notice=entry.ignored,
-        provides=loaded.summary() if loaded is not None else '',
+        provides=plugin_summary(loaded) if loaded is not None else '',
         has_menu=loaded is not None and _has_configure(loaded.plugin),
         settings_menu=loaded is not None and loaded.plugin.settings_menu() is not None,
         settings_model=None if settings is None else model,
@@ -1305,3 +1517,66 @@ async def _end_failed_session(plugin: Plugin[BaseModel, DepsT]) -> BaseException
     except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 -- reported by the caller.
         return exc
     return None
+
+
+def plugin_handles(loaded: LoadedPlugin[DepsT], event: type[HostEvent]) -> bool:
+    """Whether `loaded`'s plugin overrides the `on_*` method for `event`, rather than inheriting the no-op."""
+    name = _HANDLERS[event]
+    return getattr(type(loaded.plugin), name) is not getattr(Plugin, name)
+
+
+def plugin_summary(loaded: LoadedPlugin[DepsT]) -> str:
+    """One line for the `/plugins` menu, naming only what `loaded` contributes."""
+    plugin_type = type(loaded.plugin)
+    has_render = plugin_type.render is not Plugin.render or plugin_type.render_task is not Plugin.render_task
+    counts = (
+        (len(list(loaded.commands)), 'command', 'commands'),
+        (sum(plugin_handles(loaded, event) for event in _HANDLERS), 'hook', 'hooks'),
+        (len(loaded.capabilities), 'capability', 'capabilities'),
+        (int(has_render), 'renderer', 'renderers'),
+        (len(loaded.status_segments), 'status segment', 'status segments'),
+    )
+    parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
+    return ', '.join(parts) or 'nothing yet'
+
+
+def plugin_tool_names(loaded: LoadedPlugin[DepsT]) -> list[str] | None:
+    """The function tools `loaded`'s capabilities declare, by the names the model sees, without running anything.
+
+    `None` when some of the names can't be told before a run, so a list is never missing a tool: a capability
+    or toolset function, built per run; a toolset other than a `FunctionToolset`, such as an MCP server;
+    a wrapper toolset, such as `prefixed()`, that can rename its tools; or a capability whose `get_toolset`
+    fails before `for_agent` binds it, such as `Peers` over an in-memory network.
+    """
+    capabilities: list[AbstractCapability[DepsT]] = []
+    for contributed in loaded.capabilities:
+        # A capability function builds its capability per run, so its tools aren't known yet.
+        if callable(contributed):
+            return None
+        contributed.apply(capabilities.append)
+    names: list[str] = []
+    return names if all(_declared_tool_names(found, names) for found in capabilities) else None
+
+
+def _declared_tool_names(capability: AbstractCapability[DepsT], names: list[str]) -> bool:
+    """Add the function tools `capability` declares to `names`; `False` if they can't be told before a run."""
+    try:
+        declared = capability.get_toolset()
+    except Exception:
+        # Only informational, so a capability that can't answer before `for_agent` never fails a launch.
+        # The type only: a capability's repr can hold credentials, such as an MCP server's headers.
+        _LOGGER.debug('Could not list the tools of %s before a run', type(capability).__name__, exc_info=True)
+        return False
+    # A toolset function builds its toolset per run, so its tools aren't known yet.
+    return declared is None or (not callable(declared) and _toolset_tool_names(declared, names))
+
+
+def _toolset_tool_names(toolset: AbstractToolset[DepsT], names: list[str]) -> bool:
+    """Add `toolset`'s function tools to `names`; `False` for any toolset that isn't made of `FunctionToolset`s."""
+    if isinstance(toolset, CombinedToolset):
+        return all(_toolset_tool_names(member, names) for member in toolset.toolsets)
+    if not isinstance(toolset, FunctionToolset):
+        # A wrapper can rename its tools, and another toolset, such as an MCP server, lists them only in a run.
+        return False
+    names.extend(name for name in toolset.tools if name not in names)
+    return True

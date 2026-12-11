@@ -87,7 +87,7 @@ else:
 
 # after mcp imports so any import error maps to this file, not _mcp.py
 from . import _mcp, _utils, exceptions, messages, models
-from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
+from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -926,7 +926,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """Log level requested from the server via `logging/setLevel` after initialization.
 
     This is supported by FastMCP 3, and by FastMCP 4 on legacy protocol sessions; a modern session
-    warns and leaves it unapplied. `None` (default) leaves the server's default log level alone.
+    warns and leaves it unapplied, as does a server that doesn't handle `logging/setLevel`.
+    `None` (default) leaves the server's default log level alone.
     Combine with `log_handler` to receive log messages.
     """
 
@@ -962,6 +963,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # Same guard for the resource and prompt listings, bumped by their matching `list_changed` notifications.
+    _resources_cache_generation: int = 0
+    _prompts_cache_generation: int = 0
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
@@ -1056,7 +1060,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             log_level: Log level requested via `logging/setLevel` after initialization. A modern MCP
                 session warns and skips it because the method is handshake-era only, and expects the
                 client to filter in `log_handler`; legacy sessions remain supported despite the
-                upstream deprecation.
+                upstream deprecation. A server that answers `logging/setLevel` with "method not
+                found" also warns, and the connection continues.
             progress_handler: A FastMCP-shaped progress handler.
             message_handler: A FastMCP-shaped message handler called for every server-sent message.
                 Pydantic AI installs its own message handler internally to invalidate caches on
@@ -1410,9 +1415,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._cached_tools = None
 
     def _invalidate_resources_cache(self) -> None:
+        self._resources_cache_generation += 1
         self._cached_resources = None
 
     def _invalidate_prompts_cache(self) -> None:
+        self._prompts_cache_generation += 1
         self._cached_prompts = None
 
     def _server_metadata(
@@ -1515,7 +1522,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                             message='The logging capability is deprecated.*',
                             category=Warning,
                         )
-                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        try:
+                            await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        except McpError as e:
+                            if e.error.code != mcp_types.METHOD_NOT_FOUND:
+                                raise
+                            warnings.warn(
+                                f'`log_level` was not applied: {self.label} does not handle `logging/setLevel`.',
+                                UserWarning,
+                                stacklevel=3,
+                            )
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
@@ -1806,7 +1822,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # `get_tools()` resolves the server's `execution.taskSupport` and the client's
         # `prefer_tasks` preference into the effective task path for this tool.
         use_task = bool((tool.tool_def.metadata or {}).get('task'))
-        resource_uri = _app_resource_uri(tool.tool_def)
+        resource_uri = app_resource_uri(tool.tool_def)
         if resource_uri is None:
             if self.process_tool_call is not None:
                 return await self.process_tool_call(
@@ -1830,9 +1846,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 sent = copy.deepcopy(result)
             return _map_mcp_call_tool_result(result)
 
-        # The app gets the model's arguments, which the frontend already has, not ones a hook added (such as a key).
-        # A copy, as a hook may edit them in place.
-        model_args = copy.deepcopy(tool_args)
+        model_args = _app_tool_input(ctx, tool_args)
         if self.process_tool_call is not None:
             return_value = await self.process_tool_call(ctx, call_tool_func, name, tool_args)
         else:
@@ -1868,12 +1882,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
+            generation = self._prompts_cache_generation
             try:
                 mcp_prompts = await self.client.list_prompts()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
             return prompts
 
@@ -1923,12 +1939,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.resources:
                 return []
+            generation = self._resources_cache_generation
             try:
                 mcp_resources = await self.client.list_resources()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
             return resources
 
@@ -2305,13 +2323,13 @@ def _raise_mcp_tool_error(
         assert_never(behavior)
 
 
-def _app_resource_uri(tool_def: ToolDefinition) -> str | None:
-    """Return the MCP Apps UI resource a tool renders with, from `_meta.ui.resourceUri` or the deprecated flat key."""
-    match (tool_def.metadata or {}).get('meta'):
-        case {'ui': {'resourceUri': str(uri)}} | {'ui/resourceUri': str(uri)}:
-            return uri
-        case _:
-            return None
+def _app_tool_input(ctx: RunContext[Any], tool_args: dict[str, Any]) -> dict[str, Any]:
+    # Only the arguments that reach the tool as the model sent them. A copy, as the history owns the originals.
+    return {
+        key: copy.deepcopy(value)
+        for key, value in ctx._model_call_args.items()  # pyright: ignore[reportPrivateUsage]
+        if key in tool_args and tool_args[key] == value
+    }
 
 
 def _is_visible_to(tool: mcp_types.Tool, audience: Literal['model', 'app']) -> bool:
