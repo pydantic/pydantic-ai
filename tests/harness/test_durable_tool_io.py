@@ -22,6 +22,7 @@ import asyncio
 import json
 import tempfile
 import uuid
+import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
@@ -156,20 +157,23 @@ async def _run_and_recover(
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id):
-        output = await _WORKFLOWS[name]()
-    assert output == 'done'
-    first_run = count_requests()
-    assert first_run == Counter(calls.durable_steps.requests), (
-        f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
-    )
+    with warnings.catch_warnings():
+        if 'dbos' in calls.foreground_under:
+            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+            warnings.filterwarnings('ignore', message=r'.* in the foreground', category=UserWarning)
+        with SetWorkflowID(workflow_id):
+            assert await _WORKFLOWS[name]() == 'done'
+        first_run = count_requests()
+        assert first_run == Counter(calls.durable_steps.requests), (
+            f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
+        )
 
-    steps = await dbos.list_workflow_steps_async(workflow_id)
-    # Re-execute the workflow function from after its last step, the way recovery does. Calling it
-    # again under the same ID is no replay: DBOS returns the stored result without running it.
-    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
-    # The default 1s result poll would add up to a second on top of the internal queue's own poll.
-    assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        # Re-execute the workflow function from after its last step, the way recovery does. Calling it
+        # again under the same ID is no replay: DBOS returns the stored result without running it.
+        handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+        # The default 1s result poll would add up to a second on top of the internal queue's own poll.
+        assert await handle.get_result(polling_interval_sec=0.01) == 'done'
     return first_run, count_requests(), [step['function_name'] for step in steps]
 
 
@@ -189,6 +193,7 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
         prefix=f'{_AGENTS[name].name}__',
         model_requests=('model.request_stream',) if calls.durable_steps.streams else ('model.request',),
         calls=len(calls.made),
+        follow_ups=calls.follow_ups_under('dbos'),
         expected=calls.durable_steps.dbos,
         engine='dbos',
     )

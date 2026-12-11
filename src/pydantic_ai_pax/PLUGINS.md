@@ -1367,6 +1367,7 @@ settings using the former import paths are redirected to the new modules.
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
+| `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
 are built in too, but start disabled because they need your Day AI or Grain
@@ -1379,9 +1380,10 @@ deferred-capability catalog instead of its tools and instructions. The model
 loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
-[`web_search`](#web_search-keyless-web-search-through-keenable) and
-[`browser`](#browser-a-headless-chromium-the-model-drives) are deferred the same
-way.
+[`web_search`](#web_search-keyless-web-search-through-keenable),
+[`browser`](#browser-a-headless-chromium-the-model-drives), and
+[`macroscope`](#macroscope-local-code-review-through-macroscope) are deferred
+the same way.
 
 ### Other harness capabilities
 
@@ -2987,6 +2989,28 @@ the same id, which takes the built-in's place. Replacing the built-in bypasses
 Pax's approval hold and Chromium check, and puts its tools in every request unless
 you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
 
+### `macroscope`: local code review through Macroscope
+
+`macroscope` (`pydantic_ai_pax.builtin_plugins.macroscope`) gives the agent harness's
+[`Macroscope`](../pydantic_ai_harness/pydantic_ai_harness/macroscope/README.md)
+capability (`run_macroscope_review` tool), deferred under the `macroscope` catalog
+entry, plus a `/review [base or focus]` command that asks the model to run a
+review on the current branch, validate each finding against the real code, and fix
+confirmed issues.
+
+It starts disabled; `/plugins enable macroscope` turns it on for the next prompt. Like the
+browser built-ins, the review tool is held for approval outside `full` permission mode or
+while plan mode is on. It needs the `macroscope` CLI installed and signed in, in the workspace
+(run `macroscope` once to finish setup). The harness runs it through a POSIX `sh`, so the
+workspace needs one. Loading never installs the CLI or opens a sign-in flow, and a missing or
+unsigned-in CLI surfaces harness `UserError` when the tool runs.
+Running a review uploads the current branch's diff to Macroscope's service.
+
+The plugin has no settings. To pass `Macroscope` options such as `base`, `command`,
+or `timeout`, declare `pydantic_ai_harness.macroscope:Macroscope` under the same id
+(which replaces the built-in and its `/review` command, and is eager unless you add
+`"defer_loading": true`); `/plugins remove macroscope` brings the built-in back.
+
 ## Managing plugins
 
 `/plugins` on its own opens a full-screen menu, the same kind Code Puppy uses
@@ -3481,3 +3505,36 @@ plugins never load. Each plugin gets `session_start` when the context opens and
 `session_end` when it closes, with reason `error` if the block raised. No turn hooks
 fire, no `/commands` run, and nothing renders: the host runs the agent. See
 [The stock agent in your own code](docs/reference.md#the-stock-agent-in-your-own-code).
+
+## Serving over ACP
+
+`pax acp` loads the user's enabled saved plugins, drop-in plugins, and `-x` / `--plugin`
+launches using the same `SessionPlugins` loader as the shell, excluding `ask_user` and
+`project_hooks`, without reading project `.pax/settings.json` (each ACP session opens a folder of its own).
+`coder`'s `sub_agents` is overridden to `false` unless the user-only `acp.sub_agents`
+setting is `true`. Pass `--stock` to opt out to `open_stock_agent` alone.
+
+What applies under `pax acp`:
+
+- `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
+  a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
+  `get_model_providers()`
+- Loaded per ACP session with `host.workspace` set to the folder the client opened
+  (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
+  plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
+
+What does not apply under `pax acp`:
+
+- `ask_user` (skipped before loading), plus any plugin `ApprovalHandler` (such as `web`'s) or
+  `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
+  stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
+  calls, with `approvals` masked so held writes and commands always reach the ACP client
+- `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
+  and `configure()`
+- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
+- Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
+  (skipped before loading and rejected via `-x project_hooks`)
+
+See [Serving it over ACP](docs/reference.md#serving-it-over-acp).

@@ -1113,4 +1113,24 @@ class TestIPythonCodeModeKernelLifecycle:
 
     async def test_the_kernel_runs_in_its_working_directory(self, tmp_path: Path) -> None:
         async with IPythonKernel(cwd=tmp_path) as kernel:
-            assert await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getcwd()') == [str(tmp_path)]
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\nos.getcwd()',
+                {'code': 'import os\nos.getcwd()', 'restart': True},
+            ) == [str(tmp_path), str(tmp_path)]
+
+    async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        filtered_env = {key: value for key, value in os.environ.items() if key != 'IPYTHON_PARENT_ONLY'}
+        filtered_env['IPYTHON_CUSTOM_KEEP'] = 'from-env'
+        kernel = IPythonKernel(env=filtered_env)
+        assert 'from-env' not in repr(kernel)
+        async with kernel:
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                {
+                    'code': 'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                    'restart': True,
+                },
+            ) == [[None, 'from-env'], [None, 'from-env']]

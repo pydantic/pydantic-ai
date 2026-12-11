@@ -102,30 +102,30 @@ def test_every_cell_is_a_case_with_calls() -> None:
         assert CASES[name].calls is not None, f'`ENGINE_SUPPORT` names {name}, which has no `calls` to run'
 
 
-def test_untested_cells_are_pinned() -> None:
-    """How many cases with `calls` each engine runs no suite for.
+def test_measured_cells_only_go_up() -> None:
+    """How many cases each engine runs a suite for: a PR may raise an engine's count, never lower it.
 
-    Testing a cell lowers its engine's count. A case that gains `calls` raises the count of every engine without a
-    suite, and the PR that adds them updates the pin.
-
-    It reads test tables, with no provider exchange to record, so it isn't a VCR test.
+    A new case can add `untested` cells, tracked through their issue; what this guards is that no measured cell is
+    lost. It reads test tables or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    untested = Counter(
+    measured = Counter(
         engine
         for name, case in CASES.items()
         if name in PUBLIC and case.calls is not None
         for engine in ENGINES
-        if engine_support(name, engine).level == 'untested'
+        if engine_support(name, engine).level != 'untested'
     )
-    assert dict(untested) == snapshot(
+    assert dict(measured) == snapshot(
         {
-            'prefect': 56,
-            'aws_lambda': 56,
-            'absurd': 56,
-            'pgtask': 56,
-            'azure_durable_task': 56,
-            'render': 56,
-            'hatchet': 56,
+            'dbos': 58,
+            'temporal': 58,
+            'prefect': 1,
+            'aws_lambda': 1,
+            'absurd': 1,
+            'pgtask': 1,
+            'azure_durable_task': 1,
+            'render': 1,
+            'hatchet': 1,
         }
     )
 

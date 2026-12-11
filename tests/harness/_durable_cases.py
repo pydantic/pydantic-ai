@@ -68,10 +68,11 @@ one a run makes gets a key of its own, and a recovery that makes them again coun
 def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
     """A model that makes the calls in order, one per response, then answers; call `i` gets the ID `call_{i}`.
 
-    It doesn't stream, so a run makes one model request per call and one to answer. A request whose first message
-    isn't the run's `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the
-    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the
-    model's profile, for a case whose capability reads it.
+    It doesn't stream, so a run makes one model request per call, one per follow-up its case's `follow_ups` counts,
+    and one to answer: every request past the calls gets the answer. A request whose first message isn't the run's
+    `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the run's model, such as
+    `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the model's profile, for
+    a case whose capability reads it.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -110,14 +111,16 @@ def journal_breaks(
     prefix: str,
     model_requests: tuple[str, ...],
     calls: int,
+    follow_ups: int,
     expected: tuple[str, ...],
     engine: str,
 ) -> list[str]:
     """How the durable units a run recorded differ from what its case's `durable_steps` lists for `engine`.
 
     `recorded` holds the units' names, each starting with `prefix`. The run's own model requests, under any of the
-    `model_requests` names, are left out of the comparison, but there must be one per call and one to answer: a
-    case whose capability listens for events streams them, under the streamed request's name.
+    `model_requests` names, are left out of the comparison, but there must be one per call, one per follow-up its
+    case's `follow_ups` counts, and one to answer: a case whose capability listens for events streams them, under the
+    streamed request's name.
     """
     units = [unit.removeprefix(prefix) for unit in recorded]
     requests = sum(unit in model_requests for unit in units)
@@ -125,8 +128,8 @@ def journal_breaks(
     names = '/'.join(f'`{name}`' for name in model_requests)
     counted = (
         []
-        if requests == calls + 1
-        else [f'the run recorded {requests} {names} units, not one per call and one to answer']
+        if requests == calls + follow_ups + 1
+        else [f'the run recorded {requests} {names} units, not one per call, one per follow-up and one to answer']
     )
     drifted = (
         []
