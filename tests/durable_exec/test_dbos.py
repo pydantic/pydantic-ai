@@ -1168,6 +1168,121 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert [event.event_kind for event in _rejection_events] == handled
 
 
+class _HouseStyleReminder(AbstractCapability[None]):
+    """Reminds the model of the house style before each request, as a durable operation."""
+
+    id = 'house_style_reminder'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue('Remember the house style.')
+        return request_context
+
+
+def _count_prompts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    prompts = [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+    return ModelResponse(parts=[TextPart(f'read {len(prompts)} prompts')])
+
+
+wrapped_reminder_agent = Agent(
+    FunctionModel(_count_prompts),
+    name='wrapped_reminder_agent',
+    deps_type=type(None),
+    capabilities=[WrapperCapability(_HouseStyleReminder()), DBOSDurability()],
+)
+
+_WRAPPED_REMINDER_PATCHED_STEPS = [
+    'DBOS.patch-pydantic_ai:dispatch_wrapped_capability_operations',
+    'wrapped_reminder_agent__capability__house_style_reminder.before_model_request',
+    'wrapped_reminder_agent__model.request',
+]
+_WRAPPED_REMINDER_UNPATCHED_STEPS = ['wrapped_reminder_agent__model.request']
+
+_wrapped_reminder_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def _wrapped_reminder_workflow() -> str:
+    output = (await wrapped_reminder_agent.run('Write the release notes')).output
+    if _wrapped_reminder_crash_armed.is_set():
+        _wrapped_reminder_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_wrapped_capability_operations_dispatch_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker runs a wrapped capability's durable hook in a step.
+
+    A workflow recorded before the patch ran the hook inline, starting no step for it, so recovering it under this
+    code must not start one. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called
+    it, and for a probe another step interrupted, which records nothing. The hook runs either way.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    with SetWorkflowID(workflow_id):
+        assert await _wrapped_reminder_workflow() == 'read 2 prompts'
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == (_WRAPPED_REMINDER_PATCHED_STEPS if patch == 'patched' else _WRAPPED_REMINDER_UNPATCHED_STEPS)
+
+
+async def test_dbos_workflow_that_ran_a_wrapped_hook_inline_before_the_patch_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow that ran a wrapped capability's durable hook inline before the patch recovers without its step.
+
+    Its model request is recorded where the patched code starts the hook's step, so recovery's `DBOS.patch_async`
+    finds that step there and takes the unpatched branch instead of failing with `DBOSUnexpectedStepError`. A
+    workflow started with the patch recovers through its marker, replaying the hook's step. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def start_and_crash() -> str:
+        workflow_id = f'wrapped-reminder-recovery-{uuid.uuid4()}'
+        _wrapped_reminder_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _wrapped_reminder_workflow()
+        return workflow_id
+
+    async def recorded_steps(workflow_id: str) -> list[str]:
+        return [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    unpatched_id = await start_and_crash()
+    monkeypatch.undo()
+    patched_id = await start_and_crash()
+
+    for workflow_id in (unpatched_id, patched_id):
+        handle = await DBOS.resume_workflow_async(workflow_id)
+        assert await handle.get_result() == 'read 2 prompts'
+
+    assert await recorded_steps(unpatched_id) == _WRAPPED_REMINDER_UNPATCHED_STEPS
+    assert await recorded_steps(patched_id) == _WRAPPED_REMINDER_PATCHED_STEPS
+
+
 _queued_output_agent = queued_output_agent('queued_output_agent', DBOSDurability())
 
 
@@ -6967,6 +7082,53 @@ async def test_dbos_durability_dynamic_capability_tool_runs_in_step(dbos: DBOS) 
     assert 'dbos_dynamic_capability__dynamic_toolset__dyn.call_tool' in step_names
 
 
+async def test_dbos_durability_per_step_dynamic_capability_appearing_mid_run(dbos: DBOS) -> None:
+    """An on-demand capability a per-step factory first returns mid-run loads, and its tool runs in a DBOS step."""
+    calls: list[str] = []
+
+    def refund_status() -> str:
+        calls.append('called')
+        return 'refund issued'
+
+    def factory(ctx: RunContext[object]) -> Capability[object] | None:
+        if ctx.run_step < 2:
+            return None
+        return Capability[object](id='refunds', description='Refund tools.', tools=[refund_status], defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='ping')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 2:
+            return ModelResponse(parts=[ToolCallPart('refund_status', {}, tool_call_id='status')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def ping() -> str:
+        return 'pong'
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name='dbos_per_step_capability',
+        tools=[ping],
+        capabilities=[DynamicCapability(factory, id='dyn', per_run_step=True), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('Refund my order')).output
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        output = await run_agent()
+
+    assert output == 'done'
+    assert calls == ['called']
+    step_names = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    assert 'dbos_per_step_capability__dynamic_toolset__dyn.call_tool' in step_names
+
+
 async def test_dbos_durability_routes_concurrent_calls_to_same_dynamic_operation(dbos: DBOS) -> None:
     """Concurrent invocations share one registration without sharing call-local routing state."""
 
@@ -10230,3 +10392,55 @@ async def test_dbos_failed_attempt_timing_survives_a_replay(
     handle = await DBOS.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
     assert await handle.get_result() == recorded
     assert len(calls) == (1 if capability == 'fallback' else 2)
+
+
+recovered_user_ids: list[str | None] = []
+recovered_user_agent = Agent(TestModel(call_tools=['record_user']), name='recovered_user')
+
+
+@recovered_user_agent.tool
+def record_user(ctx: RunContext[object]) -> str:
+    recovered_user_ids.append(ctx.user_id)
+    if len(recovered_user_ids) == 1:
+        raise _ProcessCrash
+    return 'ok'
+
+
+recovered_user_dbos_agent = DBOSAgent(recovered_user_agent)  # pyright: ignore[reportDeprecated]
+
+
+async def _record_compaction_user(ctx: RunContext[None]) -> None:
+    recovered_user_ids.append(ctx.user_id)
+
+
+recovered_compaction_user_dbos_agent = DBOSAgent(  # pyright: ignore[reportDeprecated]
+    _compact_history_recovery_agent('recovered_compaction_user', Hooks[None](before_run=_record_compaction_user))
+)
+
+
+@pytest.mark.parametrize('entry_point', ['run', 'compact_history'])
+async def test_dbos_agent_recovered_workflow_keeps_the_user_it_inherited(dbos: DBOS, entry_point: str) -> None:
+    """`DBOSAgent` records the inherited `user_id` as a workflow argument, which a recovered workflow runs with.
+
+    A recovered workflow starts outside the run that called it, so only what was recorded can carry the user.
+    """
+    recovered_user_ids.clear()
+    compact_history_recovery_calls.clear()
+
+    wfid = f'inherited-user-{entry_point}'
+    caller = Agent(TestModel(call_tools=['start_workflow']), name='recovered_user_caller')
+
+    @caller.tool_plain
+    async def start_workflow() -> str:
+        # No `user_id` of its own: the agent run from the caller's run inherits `alice`.
+        with SetWorkflowID(wfid), pytest.raises(_ProcessCrash):
+            if entry_point == 'run':
+                await recovered_user_dbos_agent.run('hi')
+            else:
+                await recovered_compaction_user_dbos_agent.compact_history(COMPACT_HISTORY_RECOVERY_HISTORY)
+        return 'crashed'
+
+    await caller.run('go', user_id='alice')
+    assert recovered_user_ids == ['alice']
+    await (await DBOS.resume_workflow_async(wfid)).get_result()
+    assert recovered_user_ids == ['alice', 'alice']

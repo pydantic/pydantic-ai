@@ -107,11 +107,13 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
 
-    async def _render_catalog(self, ctx: RunContext[AgentDepsT]) -> str:
-        catalog = await self.catalog(ctx)
-        return await _render_deferred_capability_catalog(
-            ctx, [entry for entry in catalog if entry.id not in self.lowered_entries]
-        )
+    async def _render_catalog(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        catalog = [entry for entry in await self.catalog(ctx) if entry.id not in self.lowered_entries]
+        # Empty while a per-step `DynamicCapability` has returned no on-demand capability yet, or no longer returns
+        # any, or while every one it returns is below `'operator'` authority (stated as data instead).
+        if not catalog:
+            return None
+        return await _render_deferred_capability_catalog(ctx, catalog)
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.

@@ -733,3 +733,43 @@ async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() 
                 compact_transport.dump(compact), runtime=None
             ).request_context.model_request_parameters
         )
+
+
+async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint() -> None:
+    """A function tool call's activity input has no `discovered_fingerprint` key, so it's what it was before.
+
+    A dynamic tool call's input recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    from pydantic_ai.durable_exec import DynamicToolsetCallToolParams, ToolsetCallToolParams
+    from pydantic_ai.toolsets import DynamicToolset
+
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    agent = Agent(TestModel(), name='fingerprint-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[object]([double], id='tools')
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+    tool = (await toolset.get_tools(ctx))['double']
+
+    function_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert isinstance(function_input, dict) and isinstance(function_input['parameters'], dict)
+    assert 'discovered_fingerprint' not in function_input['parameters']
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        dynamic_transport = transports.dynamic_call(DynamicToolset[object](lambda ctx: toolset, id='dynamic'))
+        dynamic_input = dynamic_transport.dump(
+            DynamicToolsetCallToolParams(
+                'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+            )
+        )
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint == 'fingerprint'
+
+        assert isinstance(dynamic_input, dict) and isinstance(dynamic_input['parameters'], dict)
+        del dynamic_input['parameters']['discovered_fingerprint']
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
