@@ -836,7 +836,8 @@ The contract:
   `stock-bound-delegation`. A build lists the ones it supports in
   `SUPPORTED_FEATURES` (`pydantic_ai_pax/config/features.py`). Never rename or reuse one.
 - **Keys** are the saved names, aliases included. An unknown key or a badly formed
-  name raises `ValueError` at activation.
+  name raises `ValueError` at activation, or from `host.save_settings` when a
+  function returns it for the settings being saved.
 - **Writers attach tags for you.** `host.save_settings`, `/plugins add`,
   `/plugins enable` and `disable`, and the settings menus store them beside the
   declaration, in their own table. Your settings JSON never holds them.
