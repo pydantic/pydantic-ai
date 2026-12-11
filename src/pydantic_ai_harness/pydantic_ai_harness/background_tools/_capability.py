@@ -47,7 +47,6 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
-from pydantic_ai_harness._durable import durable_engine_spec
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import WrapToolExecuteHandler
@@ -111,8 +110,8 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
 
 def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
     """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
-    spec = durable_engine_spec(ctx)
-    return spec.engine_name if spec is not None and spec.control_flow_error_types else None
+    durability = ctx.durability
+    return durability.name if durability.suspends_by_ending_run else None
 
 
 def _refuse_if_suspending_by_ending_run(ctx: RunContext[Any], background: list[str]) -> None:
@@ -287,7 +286,7 @@ def _runs_on_unthreaded_loop(ctx: RunContext[Any]) -> bool:
 
     Code there runs no worker threads: its tools run in the engine's durable units.
     """
-    return (spec := durable_engine_spec(ctx)) is not None and not spec.thread_wakeable_loop
+    return not ctx.durability.thread_wakeable_loop
 
 
 async def _run_call(ctx: RunContext[Any], call: Callable[[], Coroutine[Any, Any, None]]) -> None:

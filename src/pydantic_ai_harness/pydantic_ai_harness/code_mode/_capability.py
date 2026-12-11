@@ -30,7 +30,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._durable import in_durable_context
 
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
@@ -518,7 +517,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         execution, where overlapping non-deterministic work with the stream has no place in a
         replayed workflow.
         """
-        toolset = None if in_durable_context(ctx) else CodeModeToolset.from_run_context(ctx)
+        toolset = None if ctx.durability.active else CodeModeToolset.from_run_context(ctx)
         async for event in stream:
             yield event
             if toolset is not None:

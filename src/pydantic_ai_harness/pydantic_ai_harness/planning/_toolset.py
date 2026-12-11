@@ -15,7 +15,6 @@ from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
-from pydantic_ai_harness._durable import durable_engine_spec
 from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness.planning._events import (
     PlanCompletedEvent,
@@ -462,8 +461,7 @@ class _RecordedPlanStore(Generic[AgentDepsT]):
 
 def _runs_function_tools_in_workflow_code(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether this run is in durable workflow code under an engine that doesn't wrap function tools in units."""
-    spec = durable_engine_spec(ctx)
-    return spec is not None and 'function' not in spec.wrapped_toolset_kinds
+    return ctx.durability.runs_function_tools_inline
 
 
 class PlanningToolset(FunctionToolset[AgentDepsT]):

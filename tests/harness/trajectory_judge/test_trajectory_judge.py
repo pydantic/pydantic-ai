@@ -47,7 +47,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, RunDurability
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.trajectory_judge import (
     AllGood,
@@ -208,8 +208,8 @@ def _ctx() -> Any:
     ctx.usage_limits = None
     ctx.enqueue = MagicMock()
     ctx.capabilities = {}
-    # No durability capability: a mock's would report being in a durable container, making evaluations inline.
-    ctx.durability = None
+    # Not durable: a mock's `durability.active` would be truthy, making evaluations inline.
+    ctx.durability = RunDurability(None)
     # A real value, so the judge's run doesn't carry a mock that would copy the history the judge reads.
     ctx.conversation_id = None
     ctx.run_step = 1

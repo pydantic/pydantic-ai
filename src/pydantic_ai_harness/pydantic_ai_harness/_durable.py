@@ -11,14 +11,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TypeVar
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
-from pydantic_ai.tools import RunContext
-
-if TYPE_CHECKING:
-    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 T = TypeVar('T')
 
@@ -48,24 +44,3 @@ def raise_retry(result: T | RetryRequest) -> T:
     if isinstance(result, RetryRequest):
         raise ModelRetry(result.message)
     return result
-
-
-# `_monty_exec.in_temporal_workflow` and `in_durable_task_orchestration` ask one engine directly. `CodeMode`
-# reads its portal choice from the engine spec, and still asks Temporal for its `workflow.patched` guard and
-# its fallback for the deprecated `TemporalAgent`, and Azure Durable Task for its turns' ASCII-escaped wire
-# budget. `DynamicWorkflow` asks Temporal for its portal choice, and both ask Azure Durable Task, through
-# `unbounded_replay_engine`, whether to refuse snippets that nothing bounds. This one covers every engine.
-def in_durable_context(ctx: RunContext[Any]) -> bool:
-    """Whether this code runs inside the durable workflow or flow of the run's durability capability.
-
-    Unlike [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context], which looks only at
-    the agent's own durability capability, this uses the run's (`ctx.durability`), so an engine passed for the run
-    counts too.
-    """
-    return durable_engine_spec(ctx) is not None
-
-
-def durable_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
-    """The engine spec of the durable workflow or flow this code runs in, or `None` outside one."""
-    durability = ctx.durability
-    return durability.engine_spec if durability is not None and durability.in_durable_context else None
