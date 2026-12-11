@@ -3,9 +3,11 @@ from __future__ import annotations
 import os
 
 import httpx2
+from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles.cloudflare import cloudflare_model_profile
 from pydantic_ai.providers import Provider, missing_api_key_error
@@ -16,14 +18,17 @@ class CloudflareProvider(Provider[httpx2.AsyncClient]):
 
     @property
     def name(self) -> str:
+        """The provider name."""
         return 'cloudflare'
 
     @property
     def base_url(self) -> str:
+        """The account-scoped Cloudflare API base URL."""
         return self._base_url
 
     @property
     def client(self) -> httpx2.AsyncClient:
+        """The underlying HTTP client."""
         return self._client
 
     @property
@@ -33,12 +38,13 @@ class CloudflareProvider(Provider[httpx2.AsyncClient]):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
+        """Get the model profile for the given model name."""
         return cloudflare_model_profile(model_name)
 
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         account_id: str | None = None,
         base_url: str | None = None,
         http_client: httpx2.AsyncClient | None = None,
@@ -53,7 +59,7 @@ class CloudflareProvider(Provider[httpx2.AsyncClient]):
                 Overrides `account_id` and its environment variable.
             http_client: An existing `httpx2.AsyncClient` to use for making HTTP requests.
         """
-        api_key = api_key or os.getenv('CLOUDFLARE_API_TOKEN')
+        api_key = secret_value(api_key) or os.getenv('CLOUDFLARE_API_TOKEN')
         if not api_key:
             raise missing_api_key_error(
                 'Set the `CLOUDFLARE_API_TOKEN` environment variable or pass it via '

@@ -5,17 +5,21 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-import time
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+import re
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 
+import anyio
 import pytest
+from pydantic_monty import AsyncSnapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    ImageUrl,
     ModelMessage,
     ModelResponse,
     PartDeltaEvent,
@@ -31,8 +35,11 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
+from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
 
@@ -46,6 +53,7 @@ def build_run_context() -> RunContext[None]:
         messages=[],
         run_step=0,
         pending_messages=[],
+        _in_flight=InFlightRegistry([]),
     )
 
 
@@ -84,11 +92,13 @@ def run_code_return_content(messages: list[ModelMessage]) -> object:
 async def prepared_eager_toolset(
     tools: Sequence[Tool[None]],
     capability: CodeMode[None] | None = None,
+    *,
+    usage_limits: UsageLimits | None = None,
 ) -> AsyncGenerator[tuple[CodeMode[None], CodeModeToolset[None], RunContext[None], ToolsetTool[None]]]:
     capability = capability or CodeMode[None](eager=True)
     root = capability.get_wrapper_toolset(FunctionToolset[None](tools=tools))
     assert isinstance(root, CodeModeToolset)
-    ctx = build_run_context()
+    ctx = dataclasses.replace(build_run_context(), usage_limits=usage_limits)
     async with root:
         manager = await ToolManager(toolset=root).for_run_step(ctx)
         ctx.tool_manager = manager
@@ -96,7 +106,12 @@ async def prepared_eager_toolset(
         run_code = manager.tools['run_code']
         active = run_code.toolset
         assert isinstance(active, CodeModeToolset)
-        yield capability, active, ctx, run_code
+        try:
+            yield capability, active, ctx, run_code
+        finally:
+            # A run closes its registry before its toolsets exit, which is what cancels the eager pumps. There is no
+            # run here, so close it the way the run does; `test_run_end_cancels_a_blocked_pump` covers a real run.
+            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:
@@ -105,7 +120,9 @@ async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Seq
 
 
 class TestEagerCodeMode:
-    async def test_executes_before_model_stream_finishes(self):
+    @pytest.mark.parametrize('chunk_size', [4, 1])
+    async def test_executes_before_model_stream_finishes(self, chunk_size: int):
+        """Statements run while the call streams, including when every delta splits the `\\n` escape."""
         first_call = asyncio.Event()
         calls: list[str] = []
 
@@ -120,7 +137,7 @@ class TestEagerCodeMode:
             if prior_run_code_calls(messages):
                 yield 'done'
                 return
-            chunks = stream_json_args(code, chunk_size=4)
+            chunks = stream_json_args(code, chunk_size=chunk_size)
             yield {1: DeltaToolCall(name='run_code')}
             for chunk in chunks[:-1]:
                 yield {1: DeltaToolCall(json_args=chunk)}
@@ -271,8 +288,97 @@ class TestEagerCodeMode:
         assert result.output == 'done'
         assert calls == ['alpha']
 
+    async def test_tool_calls_limit_applies_to_streamed_fragments(self):
+        """A fragment's nested call that would exceed `tool_calls_limit` ends the run once `run_code` is dispatched."""
+        calls: list[str] = []
+
+        def search(query: str) -> str:
+            calls.append(query)
+            return query
+
+        code = (
+            'a = await search(query="alpha")\nb = await search(query="beta")\nc = await search(query="gamma")\n"unused"'
+        )
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            yield {1: DeltaToolCall(name='run_code')}
+            for chunk in stream_json_args(code):
+                yield {1: DeltaToolCall(json_args=chunk)}
+                await asyncio.sleep(0)
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code), deps_type=type(None), capabilities=[CodeMode(eager=True)]
+        )
+        agent.tool_plain(search)
+
+        with pytest.raises(UsageLimitExceeded, match=re.escape('tool_calls_limit of 3 (tool_calls=4)')):
+            await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=3))
+
+        assert calls == ['alpha', 'beta']
+
+    @pytest.mark.parametrize('restart', [False, True], ids=['prefix-mismatch', 'restart'])
+    async def test_tool_calls_limit_survives_replaced_eager_code(
+        self, monkeypatch: pytest.MonkeyPatch, restart: bool
+    ) -> None:
+        """A final dict update cannot replace a fragment's terminal refusal with a retry or success."""
+        refused_feed = asyncio.Event()
+        calls: list[str] = []
+        original_run = MontyExecutor.run
+
+        async def observe_refusal(self: MontyExecutor, feed_start: Callable[[], Awaitable[AsyncSnapshot]]) -> object:
+            try:
+                return await original_run(self, feed_start)
+            finally:
+                refused_feed.set()
+
+        monkeypatch.setattr(MontyExecutor, 'run', observe_refusal)
+
+        def search(query: str) -> str:
+            calls.append(query)
+            return query
+
+        async with prepared_eager_toolset([Tool(search)], usage_limits=UsageLimits(tool_calls_limit=3)) as (
+            capability,
+            toolset,
+            ctx,
+            run_code,
+        ):
+            # A complete following line seals the compound statement for eager feeding.
+            code = (
+                'try:\n'
+                '    await search(query="alpha")\n'
+                '    await search(query="beta")\n'
+                '    await search(query="gamma")\n'
+                'except Exception:\n'
+                '    pass\n'
+                '"unused"\n'
+            )
+            await observe(
+                capability,
+                ctx,
+                [PartStartEvent(index=0, part=ToolCallPart('run_code', {'code': code}, tool_call_id='c1'))],
+            )
+            await asyncio.wait_for(refused_feed.wait(), timeout=5)
+            assert calls == ['alpha', 'beta']
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(args_delta={'code': '42', 'restart': restart}, tool_call_id='c1'),
+                    )
+                ],
+            )
+            exec_ctx = dataclasses.replace(ctx, tool_call_id='c1', tool_name='run_code')
+
+            with pytest.raises(UsageLimitExceeded, match=r'tool_calls_limit of 3 \(tool_calls=4\)'):
+                await toolset.call_tool('run_code', {'code': '42', 'restart': restart}, exec_ctx, run_code)
+
+        assert calls == ['alpha', 'beta']
+
     async def test_monty_limits_apply_to_eager_fragments(self):
-        capability = CodeMode[None](eager=True, resource_limits={'max_duration_secs': 0.3})
+        capability = CodeMode[None](eager=True, resource_limits={'max_duration_seconds': 0.3})
         code = 'y = 0\nfor i in range(100_000_000):\n    y += i\nz = 1\nz'
 
         async with prepared_eager_toolset([], capability) as (capability, toolset, ctx, run_code):
@@ -572,7 +678,9 @@ class TestEagerCodeMode:
                 [PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta={'restart': True}, tool_call_id='c1'))],
             )
 
+            # The pump is cancelled through its registry handle, before the retry step can run.
             assert cancelled.is_set()
+            assert ctx.in_flight.live() == ()
             assert stale_calls == []
 
     async def test_incomplete_compound_statement_waits_until_it_is_closed(self):
@@ -828,7 +936,7 @@ class TestEagerCodeMode:
 
         assert calls == ['queued', 'tail']
 
-    async def test_toolset_exit_cancels_an_unfinished_fragment(self):
+    async def test_run_end_cancels_an_unfinished_fragment_through_the_registry(self):
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
@@ -853,8 +961,180 @@ class TestEagerCodeMode:
                 ],
             )
             await asyncio.wait_for(started.wait(), timeout=5)
+            [pump] = ctx.in_flight.live()
+            assert (pump.id, pump.on_end) == ('c1', 'cancel')
 
         assert cancelled.is_set()
+        assert pump.state == 'cancelled'
+
+    async def test_run_end_cancels_a_blocked_pump(self):
+        """A run that ends while a streamed statement is still running cancels its pump."""
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        pumps: list[InFlightWork[object]] = []
+
+        async def slow(ctx: RunContext[None]) -> None:
+            pumps.extend(ctx.in_flight.live())
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='run_code', json_args=json.dumps({'code': 'await slow()\nx = 1\nx'}))}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # The output tool ends the run without dispatching `run_code`, so only run end stops `slow`.
+            yield {1: DeltaToolCall(name='final_result', json_args='{"response": 1}')}
+
+        agent: Agent[None, int] = Agent(
+            FunctionModel(stream_function=stream_code),
+            deps_type=type(None),
+            output_type=int,
+            end_strategy='early',
+            capabilities=[CodeMode(eager=True)],
+        )
+        agent.tool(slow)
+
+        result = await agent.run('go')
+
+        assert result.output == 1
+        assert cancelled.is_set()
+        [pump] = pumps
+        assert (pump.name, pump.on_end, pump.state) == ('Code Mode eager execution', 'cancel', 'cancelled')
+
+    async def test_a_pump_cancelled_through_the_registry_restarts_the_session(self):
+        """Cancelling a pump through its registry handle doesn't let dispatch skip the statements it never ran."""
+        started = asyncio.Event()
+        calls: list[str] = []
+        pumps: list[InFlightWork[object]] = []
+
+        async def slow(ctx: RunContext[None]) -> None:
+            calls.append('slow')
+            pumps.extend(ctx.in_flight.live())
+            started.set()
+            await asyncio.Event().wait()
+
+        def after() -> None:
+            calls.append('after')  # pragma: no cover - reaching this line fails the assertion below
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if prior_run_code_calls(messages):
+                yield 'done'
+                return
+            code = 'saved = 7\nawait slow()\nawait after()\nsaved'
+            yield {0: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code})[:-1])}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = pumps
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield {0: DeltaToolCall(json_args='}')}
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code), deps_type=type(None), capabilities=[CodeMode(eager=True)]
+        )
+        agent.tool(slow)
+        agent.tool_plain(after)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert calls == ['slow']
+        [pump] = pumps
+        assert pump.state == 'cancelled'
+        returns = [
+            (part.outcome, part.content)
+            for message in result.all_messages()
+            for part in getattr(message, 'parts', [])
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns == [
+            (
+                'retried',
+                'Eager execution of the submitted code was cancelled before it finished, '
+                'so the session was restarted. Send the snippet again.',
+            )
+        ]
+
+    async def test_a_pump_ending_with_a_base_exception_settles_as_failed(self, monkeypatch: pytest.MonkeyPatch):
+        class PumpCrash(BaseException):
+            pass
+
+        async def crash(*args: object) -> None:
+            raise PumpCrash
+
+        monkeypatch.setattr(EagerCodeModeToolset, 'feed_fragment', crash)
+
+        async with prepared_eager_toolset([]) as (capability, toolset, ctx, _):
+            assert isinstance(toolset, EagerCodeModeToolset)
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0,
+                        part=ToolCallPart(tool_name='run_code', args={'code': 'x = 1\ny = 2\ny'}, tool_call_id='c1'),
+                    )
+                ],
+            )
+            pump = toolset.execution.calls['c1'].pump
+            assert pump is not None
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert pump.state == 'failed'
+        with pytest.raises(PumpCrash):
+            await pump.result()
+
+    async def test_a_later_pump_of_the_same_call_gets_its_own_id(self):
+        """A pump started after an earlier one of the same call settled has a suffixed ID, so it can't collide."""
+        first_started = asyncio.Event()
+        first_release = asyncio.Event()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def probe() -> str:
+            first_started.set()
+            await first_release.wait()
+            return 'one'
+
+        async def slow() -> None:
+            started.set()
+            await release.wait()
+
+        async with prepared_eager_toolset([Tool(probe), Tool(slow)]) as (capability, _, ctx, _):
+            first = 'await probe()\nx = 1\nx'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0,
+                        part=ToolCallPart(tool_name='run_code', args={'code': first}, tool_call_id='c1'),
+                    )
+                ],
+            )
+            await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [first_pump] = ctx.in_flight.live()
+            first_release.set()
+            await asyncio.wait_for(first_pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': first + '\nawait slow()\ny = 2\ny'}, tool_call_id='c1'
+                        ),
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [second_pump] = [work for work in ctx.in_flight.live() if work is not first_pump]
+            assert (first_pump.id, second_pump.id) == ('c1', 'c1#1')
+            release.set()
+            await asyncio.wait_for(second_pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
     async def test_late_restart_abandons_a_pump_held_by_a_non_cooperative_tool(self, monkeypatch: pytest.MonkeyPatch):
         """Discarding an in-flight call waits for the cancelled pump only within the budget.
@@ -862,6 +1142,7 @@ class TestEagerCodeMode:
         behind it never run, and the tool is allowed to finish in the background."""
         monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0.25)
         started = asyncio.Event()
+        release = asyncio.Event()
         done = asyncio.Event()
         calls: list[str] = []
 
@@ -871,8 +1152,8 @@ class TestEagerCodeMode:
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                # Swallow the cancellation and keep working past the cleanup budget.
-                await asyncio.sleep(1.2)
+                # Swallow the cancellation and keep working until the test releases the tool.
+                await release.wait()
             calls.append('done')
             done.set()
             return 'late'
@@ -889,17 +1170,21 @@ class TestEagerCodeMode:
                 ],
             )
             await asyncio.wait_for(started.wait(), timeout=5)
-            # Without the budget, the restart would wait out the 1.2 second non-cooperative linger.
-            discard_start = time.monotonic()
-            await observe(
-                capability,
-                ctx,
-                [PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta={'restart': True}, tool_call_id='c1'))],
+            # The tool holds the pump until it is released, so the restart can only return by
+            # abandoning the pump after the budget. Checking that, rather than a wall-clock bound on
+            # a tool that lingers for a fixed time, keeps a slow event loop from failing the test.
+            await asyncio.wait_for(
+                observe(
+                    capability,
+                    ctx,
+                    [PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta={'restart': True}, tool_call_id='c1'))],
+                ),
+                timeout=5,
             )
 
-            assert time.monotonic() - discard_start < 0.75
             assert calls == ['stubborn']
             # The abandoned tool is allowed to finish in the background.
+            release.set()
             await asyncio.wait_for(done.wait(), timeout=5)
             assert calls == ['stubborn', 'done']
 
@@ -1190,3 +1475,50 @@ class TestEagerCodeMode:
 
         assert calls == [value]
         assert result.return_value == value
+
+
+async def test_eager_result_passes_files_from_tools_and_keeps_mappings_as_data():
+    """Run eagerly, a snippet's result rebuilds only the files tools returned, as a normal run does."""
+    picture = ImageUrl('https://example.com/picture.png')
+    record = {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    }
+    first_call = anyio.Event()
+
+    async def get_record() -> dict[str, str]:
+        first_call.set()
+        return record
+
+    async def get_picture() -> ImageUrl:
+        return picture
+
+    code = 'r = await get_record()\np = await get_picture()\n[r, p]'
+
+    async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if prior_run_code_calls(messages):
+            yield 'done'
+            return
+        chunks = stream_json_args(code)
+        yield {1: DeltaToolCall(name='run_code')}
+        for chunk in chunks[:-1]:
+            yield {1: DeltaToolCall(json_args=chunk)}
+        # The first statements run while the call streams.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await first_call.wait()
+        yield {1: DeltaToolCall(json_args=chunks[-1])}
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(stream_function=stream_code), deps_type=type(None), capabilities=[CodeMode(eager=True)]
+    )
+    agent.tool_plain(get_record)
+    agent.tool_plain(get_picture)
+
+    result = await agent.run('go')
+
+    content = run_code_return_content(result.all_messages())
+    assert content == [record, picture]
+    assert isinstance(content, list)
+    assert isinstance(content[1], ImageUrl)

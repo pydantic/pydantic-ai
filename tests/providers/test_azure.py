@@ -202,7 +202,10 @@ def test_azure_provider_model_profile(mocker: MockerFixture):
     grok_profile = provider.model_profile('grok-3')
     grok_model_profile_mock.assert_called_with('grok-3')
     assert grok_profile is not None
-    assert grok_profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
+    grok_transformer = grok_profile.get('json_schema_transformer')
+    assert grok_transformer is not None
+    assert issubclass(grok_transformer, OpenAIJsonSchemaTransformer)
+    assert grok_transformer({}).prefer_inlined_defs is True
 
     openai_profile = provider.model_profile('o4-mini')
     openai_model_profile_mock.assert_called_with('o4-mini')
@@ -213,6 +216,67 @@ def test_azure_provider_model_profile(mocker: MockerFixture):
     openai_model_profile_mock.assert_called_with('unknown-model')
     assert unknown_profile is not None
     assert unknown_profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
+
+
+def _azure_profile(model_name: str):
+    provider = AzureProvider(
+        azure_endpoint='https://project-id.openai.azure.com/',
+        api_version='2023-03-15-preview',
+        api_key='1234567890',
+    )
+    profile = provider.model_profile(model_name)
+    assert profile is not None
+    return profile
+
+
+@pytest.mark.parametrize('model_name', ['kimi-k2.5', 'Kimi-K2.5', 'KIMI-K3'])
+def test_azure_foundry_kimi_uses_moonshotai_profile(model_name: str):
+    profile = _azure_profile(model_name)
+    assert profile.get('supports_thinking') is True
+    assert profile.get('ignore_streamed_leading_whitespace') is True
+    # Not OpenAI's own API.
+    assert not profile.get('supports_compaction_on_demand')
+
+
+@pytest.mark.parametrize('model_name', ['gpt-oss-120b', 'GPT-OSS-20B', 'Gpt-Oss-120b'])
+def test_azure_foundry_gpt_oss_uses_harmony_profile(model_name: str):
+    profile = _azure_profile(model_name)
+    assert profile.get('supports_forced_tool_choice') is False
+    assert profile.get('ignore_streamed_leading_whitespace') is True
+    assert not profile.get('supports_compaction_on_demand')
+
+
+@pytest.mark.parametrize('model_name', ['qwen3-32b', 'Qwen3-32B', 'QWEN3-235B-A22B'])
+def test_azure_foundry_qwen_uses_qwen_profile(model_name: str):
+    profile = _azure_profile(model_name)
+    assert profile.get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+    assert profile.get('ignore_streamed_leading_whitespace') is True
+    assert not profile.get('supports_compaction_on_demand')
+
+
+@pytest.mark.parametrize('model_name', ['glm-5.3', 'GLM-5.3'])
+def test_azure_foundry_glm_uses_zai_profile(model_name: str):
+    profile = _azure_profile(model_name)
+    assert profile.get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+    assert not profile.get('supports_compaction_on_demand')
+
+
+@pytest.mark.parametrize('model_name', ['prod-chat', 'my-deployment', 'glm-4.6', 'phi-4'])
+def test_azure_unknown_deployment_name_keeps_openai_fallback(model_name: str):
+    profile = _azure_profile(model_name)
+    assert profile.get('json_schema_transformer') == OpenAIJsonSchemaTransformer
+    assert profile.get('supports_compaction_on_demand') is True
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'supports_thinking'),
+    [('gpt-5.4', True), ('GPT-5.4', True), ('gpt-4o', False), ('o4-mini', True), ('o3', True)],
+)
+def test_azure_openai_names_keep_openai_profile(model_name: str, supports_thinking: bool):
+    profile = _azure_profile(model_name)
+    assert profile.get('json_schema_transformer') == OpenAIJsonSchemaTransformer
+    assert profile.get('supports_compaction_on_demand') is True
+    assert profile.get('supports_thinking') is supports_thinking
 
 
 async def test_azure_document_input_not_supported(allow_model_requests: None):

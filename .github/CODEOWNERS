@@ -1,0 +1,19 @@
+# GitHub requests a review from the owners of each path a PR changes.
+# The request is not a merge gate: the `main` ruleset has no `pull_request` rule, so it does not require code-owner review.
+# `.github/workflows/AGENTS.md` ("Code owners") explains the scopes.
+# `@pydantic/pydantic-ai-admin` is not an owner: it also holds repo admins outside the Pydantic AI team, so its admins are named instead.
+
+# Dependencies, at any depth
+pyproject.toml            @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
+uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
+
+# Build and lint config
+/.pre-commit-config.yaml  @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
+/Makefile                 @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
+
+# GitHub config: workflows, actions, scripts and everything else under `.github/`
+/.github/                 @dsfaccini
+
+# This file, after `/.github/` because the last matching pattern wins.
+# The lead maintainers review it too, so every ownership change is seen.
+/.github/CODEOWNERS       @DouweM @adtyavrdhn @dsfaccini

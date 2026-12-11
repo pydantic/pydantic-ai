@@ -23,22 +23,32 @@ budget before anyone noticed, documented in #6766:
   killed before it could emit anything.
 - `compiler_versions` — a partial `gh aw compile` leaves locks on mixed compiler
   versions, which is how source and lock drift apart unnoticed.
-- `compiled_runner_contract` — every generated agent job must keep the command-line
-  contract required by the Pydantic AI runner shim.
-- `awf_binary_version` — `engine.command` makes gh-aw skip its own AWF install, so
-  `shared/pre-steps.md` re-runs the installer with a hand-written version. #8041 moved
-  gh-aw to a release bundling AWF v0.27.44 without touching that pin, and the v0.27.42
+- `compiled_runner_contract` — every generated agent job must use the public
+  engine with the pinned runtime, repository policy and isolated Refuseless credentials.
+- `awf_binary_version` — the installed firewall must match the compiler bundle.
+  #8041 moved gh-aw to a release bundling AWF v0.27.44 without touching that pin, and the v0.27.42
   binary rejected the v0.27.44 config (`config.apiProxy.providers is not supported`).
   The agent job died before the model started, on every workflow using the shim.
-- `ai_credits_accounting` — `apiProxy.providers` is the API proxy's AI-credits pricing
-  table, not a reporting field, and AWF caps a run at 10,000 credits with nothing in
-  frontmatter able to lift it. Pricing `MiniMax-M3` there made one ordinary request cost
-  tens of thousands, so every agent job 403'd on its first call.
+- `ai_credits_accounting` — provider overlays use USD per token, unlike default
+  pricing's USD per million. Confusing those units exhausted the fixed firewall
+  credit cap on one request. Only the verified Refuseless overlay is allowed here.
+- `daily_aic_guardrail` — gh-aw's daily AI-credits guardrail listed the artifacts of every
+  run from the past 24h on each activation, about 700 REST calls per CI Review activation,
+  and exhausted the repo's `GITHUB_TOKEN` rate limit to total credits that were always 0.
+- `engine_sys_path_order` — #10347 imported an engine revision from before #12818, so
+  every lock's wrapper put the checkout ahead of installed packages on `sys.path` (#12815).
+- `engine_runtime_lock` — an agent job that does not install the imported engine definition's
+  hash-locked runtime first gets dependency versions that vary from run to run.
+- `agent_setup_checkout` — an agent job's setup steps run before any pull request checkout.
 - `compiler_version_compatibility` — the compiler version in every generated lock
   must not appear in gh-aw's live blocked-version policy.
 - `lock_regenerated` — `.github/workflows/AGENTS.md` requires a recompiled
   `*.lock.yml` in the same change as its `*.md` source. GitHub Actions runs the
   lock, so an un-recompiled source is a silent no-op.
+- `logfire-import` / `logfire-compiled` / `logfire-network` — three agentic
+  workflows reached `main` without the shared Logfire import or compiled OTLP
+  settings, so their runs exported no traces (#19). The compiled firewall must
+  also allow all six Logfire ingest hosts or it can silently block export.
 
 Run over the repo with `python .github/scripts/agentic_workflow_guard.py check`,
 or as policy tests via `test_agentic_workflow_guard.py`.
@@ -54,7 +64,6 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard, cast
@@ -76,15 +85,12 @@ SANDBOX_PREFIX = '/tmp/gh-aw/'
 # These stay outside `$GITHUB_WORKSPACE` while PR review context was moved into it
 # (#6766 F3), so an agent that reaches for `Read` here still hits the old failure.
 # Worth revisiting if a sweep is seen burning turns on them.
-# Every entry ends in `/`, including the one naming a single file, and the candidate
-# path gets one appended before comparison. That makes the match land on a whole path
-# component in both directions: without it `bin` also allows `bindings/`, and
-# `open-issues.tsv` also allows `open-issues.tsv.bak`.
+# Every entry ends in `/`, and the candidate path gets one appended before comparison.
+# That makes the match land on a whole path component in both directions: without it
+# `bin` also allows `bindings/`, and `github-context` also allows `github-context.bak`.
 PROMPT_PATH_ALLOWLIST_PREFIXES = (
     '/tmp/gh-aw/bin/',
     '/tmp/gh-aw/agent/github-context/',
-    '/tmp/gh-aw/agent/open-issues.tsv/',
-    '/tmp/gh-aw/agent/issues/',
 )
 
 # A fenced block opens with three or more backticks or tildes, indented at most three
@@ -110,6 +116,67 @@ SANDBOX_PATH = re.compile(rf'{re.escape(SANDBOX_PREFIX)}[^\s`\'"()\[\]<>]*')
 # the version may be quoted, and the capture must not swallow those quotes: a pin that
 # only differs from the compiled version by a pair of them is the same pin.
 AWF_INSTALL_VERSION = re.compile(r'install_awf_binary\.sh"?\s+"?([^"\s]+)')
+
+# The script gh-aw's daily AI-credits guardrail step runs. Match it rather than the step id,
+# which changes across releases: `daily-effective-workflow-guardrail` in v0.86.2,
+# `daily-ai-credits-workflow-guardrail` in v0.92.6.
+DAILY_AIC_GUARDRAIL_SCRIPT = 'check_daily_aic_workflow_guardrail.cjs'
+
+# The engine's Python wrapper is the `AGENT_MODULE` JS template literal in a step's `run`.
+# It must contain no `sys.path.insert(0, ...)` statement.
+ENGINE_WRAPPER_MODULE = re.compile(r'const AGENT_MODULE = `((?:\\.|[^`\\])*)`')
+SYS_PATH_PREPEND = re.compile(r'^\s*sys\.path\.insert\(\s*0\s*,', re.MULTILINE)
+
+# The engine's provider credential, endpoint, and model expression.
+ENGINE_CREDENTIAL = '${{ secrets.REFUSELESS_API_KEY }}'
+ENGINE_BASE_URL = 'https://api.refuseless.com/v1'
+ENGINE_MODEL_EXPRESSION = "openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}"
+
+# The agent job's first package install: the hash-locked runtime of the engine definition revision
+# `shared/engine-refuseless.md` imports. Its `Preinstall Pydantic AI coder agent` step fetches the lock that
+# its `lock_blob` and `lock_sha256` name, then installs it.
+ENGINE_RUNTIME_INSTALL = [
+    *('python3', '-P', '-m', 'pip', 'install', '--quiet', '--user', '--disable-pip-version-check'),
+    *('--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', '$lock'),
+]
+ENGINE_RUNTIME_FETCH = ['python3', '-P', '-', '$lock', '$lock_blob', '$lock_sha256', '<<PYTHON']
+# The step's shell assignments that name the lock. The check requires `GH_AW_ENGINE_VERSION` to equal
+# `lock_version`: with another version, the same step installs the runtime by name.
+ENGINE_RUNTIME_VALUES = {'lock_version': r'\d+\.\d+\.\d+', 'lock_blob': '[0-9a-f]{40}', 'lock_sha256': '[0-9a-f]{64}'}
+# The program or module of a package install: pip under any name, `-m pip`, `uv pip` or pipx. `uv tool`
+# is the other form. Flags may stand anywhere in the command.
+PACKAGE_INSTALLER = re.compile(r'(?:-m)?pip[\d.]*|pipx')
+
+DEFAULT_BRANCH_REF = '${{ github.event.repository.default_branch }}'
+# A checkout of one of these refs, or without `ref`, takes the commit the event runs on. That is the
+# merge commit under the events below, and a branch of this repository under any other event.
+EVENT_REFS = frozenset({'', '${{ github.ref }}', '${{ github.sha }}', '${{ job.workflow_sha }}'})
+PULL_REQUEST_EVENTS = ('pull_request', 'merge_group')
+# gh-aw's `Checkout PR branch` script, and the commands that can put other content in the workspace.
+PULL_REQUEST_CHECKOUT = re.compile(
+    r'checkout_pr_branch\.cjs|\bgh\s+(?:pr\s+checkout|repo\s+clone)(?![\w-])|'
+    r'\bgit(?:\s+-[cC]\s+[^\s-]\S*|\s+-[\w-]+(?:=\S+)?)*\s+'
+    r'(?:am|apply|checkout|cherry-pick|clone|merge|pull|read-tree|rebase|reset|restore|switch|worktree)(?![\w-])'
+)
+# The actions an agent job may run on a pull request checkout. None of them sets up a tool.
+ACTIONS_ON_PULL_REQUEST_CHECKOUT = frozenset(
+    {'actions/checkout', 'actions/download-artifact', 'actions/github-script', 'actions/upload-artifact'}
+)
+# A package manager, a version manager, an install script, a script from the workspace, or Python other
+# than with `-I` or `-P` followed by `-c`, `-m` or a script under `$RUNNER_TEMP` or `/tmp`.
+SETUP_COMMAND = re.compile(
+    r'(?<![\w.-])(?:'
+    r'npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx|deno|node-gyp|'
+    r'uv|uvx|pip[\d.]*|pipx|poetry|pdm|hatch|rye|pixi|conda|mamba|virtualenv|'
+    r'python[\d.]*(?!\s+-(?=\w*[IP])\w+\s+(?:-[cm]|["\']?(?:\$\{?RUNNER_TEMP\}?|/tmp)/))|'
+    r'fnm|nvm|volta|pyenv|asdf|mise|brew|cargo|gem|bundle|apt|apt-get'
+    r')(?![\w./-])|\binstall[\w-]*\.sh\b|(?<![\w/.}-])\.github/|(?:^|[;&|])\s*\./|'
+    r'(?<![\w./-])(?:bash|sh|source)\s+["\']?(?:\$\{?GITHUB_WORKSPACE\b|[\w.])',
+    re.MULTILINE,
+)
+# A heredoc written to a file, whose text the step does not run.
+HEREDOC_FILE = re.compile(r'^cat <<-?[\'"]?(\w+)[\'"]? *>.*?^\1$', re.MULTILINE | re.DOTALL)
+COMMENT_LINE = re.compile(r'^\s*#.*$', re.MULTILINE)
 
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
 EXPRESSION_BLOCK = re.compile(r'\$\{\{(.*?)\}\}', re.DOTALL)
@@ -496,68 +563,114 @@ def check_compiler_versions(locks: list[Path]) -> list[Violation]:
     ]
 
 
+def shell_commands(script: str) -> list[list[str]]:
+    """Tokenize commands without treating quoted strings or comments as executions."""
+    lexer = shlex.shlex(script.replace('\\\n', ''), posix=True, punctuation_chars=';&|\n')
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    commands: list[list[str]] = []
+    command: list[str] = []
+    try:
+        for token in lexer:
+            if all(char in ';&|\n' for char in token):
+                if command:
+                    commands.append(command)
+                    command = []
+            else:
+                command.append(token)
+    except ValueError:
+        return []
+    if command:
+        commands.append(command)
+    return commands
+
+
 def check_compiled_runner_contract(lock: Path) -> list[Violation]:
-    """The generated agent command must retain the interface our runner implements."""
+    """Require the public engine, workflow policy and isolated Refuseless credentials."""
     workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
     agent = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent'))
     steps = agent.get('steps')
-    commands: list[list[str]] = []
-    for raw_step in cast(list[Any], steps) if isinstance(steps, list) else []:
-        run = _as_mapping(raw_step).get('run')
-        if not isinstance(run, str) or 'pydantic-ai-runner-launch' not in run:
-            continue
-        with suppress(ValueError):
-            outer_arguments = shlex.split(run)
-            for index, argument in enumerate(outer_arguments[:-1]):
-                if argument != '-c' or 'pydantic-ai-runner-launch' not in outer_arguments[index + 1]:
-                    continue
-                with suppress(ValueError):
-                    inner_arguments = shlex.split(outer_arguments[index + 1])
-                    for runner_index, inner_argument in enumerate(inner_arguments):
-                        if inner_argument.endswith('/pydantic-ai-runner-launch'):
-                            commands.append(inner_arguments[runner_index:])
-    if len(commands) != 1:
-        return [
-            Violation(
-                str(lock),
-                'compiled-runner-contract',
-                'the `agent` job must contain exactly one invocation of '
-                '`pydantic-ai-runner-launch`. The custom runner is the compatibility '
-                'boundary between gh-aw and Pydantic AI.',
-            )
-        ]
-
-    command = commands[0]
+    executions: list[Mapping[str, object]] = []
+    for raw_step in steps if _is_object_sequence(steps) else ():
+        step = _as_mapping(raw_step)
+        if step.get('id') == 'agentic_execution':
+            executions.append(step)
     missing: list[str] = []
-    if '--output-format' not in command or command.index('--output-format') == len(command) - 1:
-        missing.append('`--output-format stream-json`')
-    elif command[command.index('--output-format') + 1] != 'stream-json':
-        missing.append('`--output-format stream-json`')
-    if '--mcp-config' not in command or command.index('--mcp-config') == len(command) - 1:
-        missing.append('`--mcp-config`')
-    if '--allowed-tools' not in command or command.index('--allowed-tools') == len(command) - 1:
-        missing.append('`mcp__safeoutputs` in `--allowed-tools`')
-    elif 'mcp__safeoutputs' not in command[command.index('--allowed-tools') + 1].split(','):
-        missing.append('`mcp__safeoutputs` in `--allowed-tools`')
-    if not missing:
-        return []
-    return [
-        Violation(
-            str(lock),
-            'compiled-runner-contract',
-            f'the generated Pydantic AI runner invocation is missing {", ".join(missing)}. '
-            'Recompiling changed the gh-aw interface that the custom runner implements.',
-        )
-    ]
+    runtime = str(_as_mapping(agent.get('env')).get('GH_AW_ENGINE_VERSION', ''))
+    runtime_match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', runtime)
+    if runtime_match is None or tuple(map(int, runtime_match.groups())) < (0, 73, 0):
+        missing.append('a published runtime pin of 0.73.0 or newer')
+    if len(executions) != 1:
+        missing.append('exactly one public engine execution')
+    else:
+        execution = executions[0]
+        run = execution.get('run')
+        commands = shell_commands(run) if isinstance(run, str) else []
+        awf_commands = [command for command in commands if command[0] == 'awf']
+        awf = awf_commands[0] if len(awf_commands) == 1 else []
+        harness_commands: list[list[str]] = []
+        if '--' in awf:
+            child = awf[awf.index('--') + 1 :]
+            if len(child) >= 3 and child[:2] == ['/bin/bash', '-c']:
+                harness_commands = shell_commands(child[2])
+        env = _as_mapping(execution.get('env'))
+        harness_paths = {
+            '${RUNNER_TEMP}/gh-aw/actions/pydantic-ai_harness.cjs',
+            '/tmp/gh-aw/actions/pydantic-ai_harness.cjs',
+        }
+        if not any(
+            len(command) == 4
+            and command[0] == 'exec'
+            and command[1] in {'node', '$GH_AW_NODE_EXEC'}
+            and command[2] in harness_paths
+            and command[3] == 'pax'
+            for command in harness_commands[-1:]
+        ):
+            missing.append('the public Pax harness')
+        for name, expected, description in (
+            ('XDG_CONFIG_HOME', '/tmp/gh-aw/clai2-config', 'isolated Pax settings for the workflow budgets'),
+            ('PYTHONPATH', '/tmp/gh-aw/workflow-python', 'the staged workflow-policy import path'),
+            ('PAI_AGENT', 'pydantic_ai_gh_aw_shim.agent:agent', 'the repository workflow policy'),
+            ('PAI_RESULT_METADATA', 'pydantic_ai_gh_aw_shim.agent:result_metadata', 'authenticated workflow metadata'),
+            ('PAI_OTEL_EXPORT_PATH', '/tmp/gh-aw/pydantic-ai-private-otel.jsonl', 'credential-free workflow tracing'),
+            ('GH_AW_PROTECTED_SESSION_CAPTURE', '1', 'native protected session capture'),
+            (
+                'PAI_MODEL',
+                ENGINE_MODEL_EXPRESSION,
+                "the Refuseless model from `vars.GH_AW_REFUSELESS_MODEL` (default `'deepseek-v4.1-flash-fast'`), selected through OpenAI",
+            ),
+            ('OPENAI_API_KEY', ENGINE_CREDENTIAL, 'injection of the Refuseless key at the provider proxy'),
+            ('OPENAI_BASE_URL', ENGINE_BASE_URL, 'the compile-time Refuseless `OPENAI_BASE_URL`'),
+        ):
+            if str(env.get(name)) != expected:
+                missing.append(description)
+        options = awf[: awf.index('--')] if '--' in awf else awf
+        captures = [value for flag, value in zip(options, options[1:]) if flag == '--capture-command-output']
+        if captures != ['${RUNNER_TEMP}/gh-aw-protected-capture-${GH_AW_PROTECTED_CAPTURE_ID}'] or not env.get(
+            'GH_AW_PROTECTED_CAPTURE_ID'
+        ):
+            missing.append('native protected session capture')
+        exclusions = {value for flag, value in zip(options, options[1:]) if flag == '--exclude-env'}
+        if 'OPENAI_API_KEY' not in exclusions:
+            missing.append('AWF exclusion of the provider credential')
+        if ('--openai-api-base-path', '/v1') not in zip(options, options[1:]):
+            missing.append('the `/v1` api-proxy base path')
+        if not env.get('PYDANTIC_AI_TASK_ID') or 'PYDANTIC_AI_TASK_ID' in exclusions:
+            missing.append('task identity available inside the agent sandbox')
+        if any(
+            secret in str(value)
+            for value in env.values()
+            for secret in ('secrets.CODEX_API_KEY', 'secrets.OPENAI_API_KEY')
+        ):
+            missing.append('isolation from repository `CODEX_API_KEY` and `OPENAI_API_KEY` secrets')
+    return [Violation(str(lock), 'compiled-runner-contract', 'Missing ' + ', '.join(missing) + '.')] if missing else []
 
 
 def check_awf_binary_version(lock: Path) -> list[Violation]:
-    """The hand-pinned AWF binary must be the one gh-aw compiled the lock against.
+    """The installed AWF binary must match the version of its compiled configuration.
 
-    `GH_AW_INFO_AWF_VERSION` is what gh-aw bundles and what it writes the firewall
-    config against; the install step's argument is maintained by hand because
-    `engine.command` makes gh-aw skip its own install. A gh-aw upgrade moves the
-    first and leaves the second, and the older binary then refuses the newer config.
+    Built-in engines report the bundled version in `GH_AW_INFO_AWF_VERSION`.
+    Custom engines can leave it empty, so their schema URL supplies the reference.
 
     A lock that pins a version but declares none also fails: the comparison has lost
     its reference, and passing there would disarm the check on a gh-aw rename.
@@ -576,11 +689,15 @@ def check_awf_binary_version(lock: Path) -> list[Violation]:
             if isinstance(run, str):
                 pinned.update(match.group(1) for match in AWF_INSTALL_VERSION.finditer(run))
             version = _as_mapping(step.get('env')).get('GH_AW_INFO_AWF_VERSION')
-            if isinstance(version, str):
+            if isinstance(version, str) and version:
                 bundled.add(version)
 
-    # No install step means this lock does not use the shim, so there is no hand-written
-    # pin to drift.
+    # Custom engines may leave the info field empty. The generated configuration
+    # still declares its AWF schema version, independently of the installer pin.
+    if not bundled:
+        bundled.update(re.findall(r'gh-aw-firewall/releases/download/(v[0-9.]+)/', lock.read_text(encoding='utf-8')))
+
+    # Without an install step there is no binary pin to compare.
     if not pinned:
         return []
     # A pin with nothing to compare it against is the check losing its reference, not a
@@ -592,7 +709,7 @@ def check_awf_binary_version(lock: Path) -> list[Violation]:
                 str(lock),
                 'awf-binary-version',
                 f'the AWF install step pins {", ".join(sorted(pinned))} but the lock declares no '
-                '`GH_AW_INFO_AWF_VERSION` to check it against. gh-aw stopped reporting the AWF '
+                '`GH_AW_INFO_AWF_VERSION` or AWF schema URL to check it against. gh-aw stopped reporting the AWF '
                 'version it bundles, so this check needs a new source before the pin can be trusted.',
             )
         ]
@@ -604,38 +721,225 @@ def check_awf_binary_version(lock: Path) -> list[Violation]:
             str(lock),
             'awf-binary-version',
             f'the AWF install step pins {", ".join(unexpected)} but gh-aw compiled this lock against '
-            f'{", ".join(sorted(bundled))}. Update the version in the `pre-steps` that re-run '
-            '`install_awf_binary.sh` and recompile; an older binary rejects the newer firewall config.',
+            f'{", ".join(sorted(bundled))}. Recompile with a gh-aw release that emits matching AWF installer '
+            'and schema versions; an older binary rejects the newer firewall config.',
         )
     ]
 
 
-def check_ai_credits_accounting(lock: Path) -> list[Violation]:
-    """No lock may price a model into the API proxy's AI-credits table.
+def compiled_awf_configs(lock: Path) -> list[Mapping[str, object]]:
+    """Read emitted AWF configurations, excluding informational environment values."""
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    configs: list[Mapping[str, object]] = []
+    for raw_job in _as_mapping(workflow.get('jobs')).values():
+        steps = _as_mapping(raw_job).get('steps')
+        for raw_step in steps if _is_object_sequence(steps) else ():
+            run = _as_mapping(raw_step).get('run')
+            for command in shell_commands(run) if isinstance(run, str) else ():
+                if command[0] != 'printf':
+                    continue
+                for argument in command[1:]:
+                    if not argument.startswith('{'):
+                        continue
+                    try:
+                        value: object = json.loads(argument)
+                    except json.JSONDecodeError:
+                        # Decode shell-escaped JSON without executing budget expansion.
+                        # Its numeric value is irrelevant to pricing and network checks.
+                        try:
+                            value = json.loads(
+                                argument.replace('\\"', '"')
+                                .replace('\\$', '$')
+                                .replace('${GH_AW_MAX_AI_CREDITS}', '-1')
+                            )
+                        except json.JSONDecodeError:
+                            continue
+                    config = _as_mapping(value)
+                    if config.get('apiProxy'):
+                        configs.append(config)
+    return configs
 
-    `models.providers` in a source compiles to `apiProxy.providers`, which AWF reads as
-    the pricing table for AI-credits accounting rather than as reporting metadata. A
-    priced model gets charged, and AWF caps a run at 10,000 credits — a limit no
-    frontmatter field lifts, since `max-ai-credits` only drops gh-aw's own budget. The
-    weekly spend report reads token counts from each run's artifact, so nothing here
-    needs the overlay.
-    """
-    # The AWF config is a single-line JSON string inside a `printf`, quoted bare in the
-    # agent job and backslash-escaped where it is nested one level deeper. Match the two
-    # keys on the same line so the informational `GH_AW_INFO_MODEL_COSTS` env var, which
-    # carries the same overlay but configures nothing, is not mistaken for the config.
-    if not any(
-        'apiProxy' in line and ('"providers":' in line or '\\"providers\\":' in line)
-        for line in lock.read_text(encoding='utf-8').splitlines()
-    ):
-        return []
+
+def check_ai_credits_accounting(lock: Path) -> list[Violation]:
+    """Allow verified Refuseless DeepSeek V4.1 Flash prices in USD per token, never per-million overlay values."""
+    expected: dict[str, object] = {
+        'openai': {
+            'models': {
+                'deepseek-v4.1-flash-fast': {
+                    'cost': {'input': 0.00000001, 'cache_read': 0.000000002, 'output': 0.00000008}
+                },
+            }
+        }
+    }
+    fallback: dict[str, float] = {'input': 0.01, 'cachedInput': 0.002, 'output': 0.08}
     return [
         Violation(
             str(lock),
             'ai-credits-accounting',
-            "the AWF config carries `apiProxy.providers`, which prices a model into the API proxy's "
-            'AI-credits accounting. AWF then rejects the run at its 10,000-credit cap, which no '
-            'frontmatter field can raise. Drop `models.providers` from the source and recompile.',
+            '`models.providers` must price `deepseek-v4.1-flash-fast` at the verified Refuseless USD-per-token rates; '
+            'per-million values incorrectly exhaust the fixed AWF credit cap. '
+            '`models.default-ai-credits-pricing` must use the same rates in USD per million tokens.',
+        )
+        for config in compiled_awf_configs(lock)
+        for proxy in [_as_mapping(config.get('apiProxy'))]
+        if (proxy.get('providers') is not None and proxy.get('providers') != expected)
+        or (proxy.get('defaultAiCreditsPricing') is not None and proxy.get('defaultAiCreditsPricing') != fallback)
+    ]
+
+
+def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
+    """No lock may compile gh-aw's daily AI-credits guardrail.
+
+    With a threshold set, the guardrail spends hundreds of REST calls per activation on
+    the repo's `GITHUB_TOKEN` to total AI credits.
+    gh-aw drops it only for `max-daily-ai-credits: -1` in the workflow's own frontmatter.
+    An imported `-1` only skips the scan at run time and still compiles the guardrail
+    with its conclusion-job cache steps, so this reads the lock.
+    """
+    if DAILY_AIC_GUARDRAIL_SCRIPT not in lock.read_text(encoding='utf-8'):
+        return []
+    return [
+        Violation(
+            str(lock),
+            'daily-aic-guardrail',
+            "the lock compiles gh-aw's daily AI-credits guardrail. With a threshold set, every activation "
+            "lists each recent run's artifacts and exhausts the `GITHUB_TOKEN` rate limit. With `-1` only "
+            'in an import, that scan is skipped but its conclusion-job cache steps still run whenever the conclusion job runs. '
+            "Set `max-daily-ai-credits: -1` in the source's own frontmatter and recompile.",
+        )
+    ]
+
+
+def check_engine_runtime_lock(lock: Path) -> list[Violation]:
+    """The agent job's first package install must install the imported engine definition's runtime lock.
+
+    A step before the first install that `shell_commands` cannot tokenize fails the check.
+    """
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    agent = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent'))
+    raw_steps = agent.get('steps')
+    for step in map(_as_mapping, raw_steps if _is_object_sequence(raw_steps) else ()):
+        run = step.get('run')
+        if not isinstance(run, str) or not run.strip():
+            continue
+        commands = shell_commands(run)
+        basenames = [[token.rpartition('/')[2] for token in command] for command in commands]
+        installs = [
+            index
+            for index, (command, names) in enumerate(zip(commands, basenames))
+            if any(
+                'install' in command[i + 1 :]
+                and (PACKAGE_INSTALLER.fullmatch(name) or (name == 'tool' and 'uv' in names[:i]))
+                for i, name in enumerate(names)
+            )
+        ]
+        if commands and not installs:
+            continue
+        values = {
+            name: [command[0].removeprefix(f'{name}=') for command in commands if command[0].startswith(f'{name}=')]
+            for name in ENGINE_RUNTIME_VALUES
+        }
+        # A step's own `env` takes precedence over the job's.
+        environment = {**_as_mapping(agent.get('env')), **_as_mapping(step.get('env'))}
+        if (
+            installs
+            and commands[installs[0]] == ENGINE_RUNTIME_INSTALL
+            and ENGINE_RUNTIME_FETCH in commands[: installs[0]]
+            and all(
+                len(found) == 1 and re.fullmatch(ENGINE_RUNTIME_VALUES[name], found[0])
+                for name, found in values.items()
+            )
+            and values['lock_version'] == [str(environment.get('GH_AW_ENGINE_VERSION'))]
+        ):
+            return []
+        break
+    return [
+        Violation(
+            str(lock),
+            'engine-runtime-lock',
+            'The agent job must first install the hash-locked runtime of the engine definition '
+            "`shared/engine-refuseless.md` imports, with `--require-hashes --no-deps`, wheels only. The definition's "
+            '`Preinstall Pydantic AI coder agent` step installs the lock its `lock_blob` and `lock_sha256` '
+            "name. The step's `GH_AW_ENGINE_VERSION`, the `engine.version` in `shared/engine-refuseless.md`, must equal its "
+            '`lock_version`. Import a revision of `src/pydantic_ai_harness/gh-aw/pydantic.md` whose `lock_version` is '
+            'that version, and recompile. '
+            'A step before that install that the guard cannot tokenize also fails this check.',
+        )
+    ]
+
+
+def check_engine_sys_path_order(lock: Path) -> list[Violation]:
+    """No compiled engine wrapper (`AGENT_MODULE`) may contain a `sys.path.insert(0, ...)` statement.
+
+    The wrapper comes from the engine revision `shared/engine-refuseless.md` imports, so a lock
+    compiled from a revision before #12818 still puts the checkout first on `sys.path`.
+    """
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    wrappers: list[str] = []
+    for raw_job in _as_mapping(workflow.get('jobs')).values():
+        steps = _as_mapping(raw_job).get('steps')
+        for raw_step in steps if _is_object_sequence(steps) else ():
+            run = _as_mapping(raw_step).get('run')
+            if isinstance(run, str):
+                wrappers.extend(match.group(1) for match in ENGINE_WRAPPER_MODULE.finditer(run))
+    if not wrappers:
+        return [Violation(str(lock), 'engine-sys-path-order', 'Compiled lock has no engine wrapper (`AGENT_MODULE`).')]
+    if not any(SYS_PATH_PREPEND.search(wrapper) for wrapper in wrappers):
+        return []
+    return [
+        Violation(
+            str(lock),
+            'engine-sys-path-order',
+            'The compiled engine wrapper (`AGENT_MODULE`) contains a `sys.path.insert(0, ...)` statement. '
+            'Import an engine revision that includes #12818 in `shared/engine-refuseless.md` and recompile.',
+        )
+    ]
+
+
+def check_agent_setup_checkout(lock: Path) -> list[Violation]:
+    """An agent job's setup steps must all run before a step that puts pull request content in the workspace.
+
+    Only the steps before the engine count; a lock without an engine step has every step checked.
+    """
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    raw_events = workflow.get('on')
+    events = set(_as_mapping(raw_events)) or _as_strings(raw_events)
+    on_pull_request = any(event.startswith(PULL_REQUEST_EVENTS) for event in events)
+    steps = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent')).get('steps')
+    checked_out_by: str | None = None
+    late: list[str] = []
+    for raw_step in steps if _is_object_sequence(steps) else ():
+        step = _as_mapping(raw_step)
+        if step.get('id') == 'agentic_execution':
+            break
+        inputs = _as_mapping(step.get('with'))
+        action = str(step.get('uses', '')).partition('@')[0]
+        label = str(step.get('name') or action or step.get('id') or 'an unnamed step')
+        script = f'{step.get("shell", "")}\n{step.get("run", "")}\n{inputs.get("script", "")}'
+        script = COMMENT_LINE.sub('', HEREDOC_FILE.sub('', script)).replace('\\\n', ' ')
+        if checked_out_by is None:
+            ref = str(inputs.get('ref') or '')
+            match = PULL_REQUEST_CHECKOUT.search(script)
+            if match is None and (
+                action != 'actions/checkout' or ref == DEFAULT_BRANCH_REF or (ref in EVENT_REFS and not on_pull_request)
+            ):
+                continue
+            checked_out_by = label
+            # The rest of the step that checks the pull request out counts too.
+            script = script[match.end() :] if match is not None else ''
+            action = ''
+        if (action and action not in ACTIONS_ON_PULL_REQUEST_CHECKOUT) or SETUP_COMMAND.search(script):
+            late.append(label)
+    if not late:
+        return []
+    return [
+        Violation(
+            str(lock),
+            'agent-setup-checkout',
+            f'The agent job runs setup steps after `{checked_out_by}` puts pull request content in the workspace: '
+            f'{", ".join(f"`{label}`" for label in late)}. Check out the default branch first, set '
+            '`checkout.pull-request: false`, check out a pull request in `pre-agent-steps:` after every setup step, '
+            'and recompile.',
         )
     ]
 
@@ -734,29 +1038,80 @@ def check_lock_regenerated(changed: list[str], workflows_dir: Path = WORKFLOWS_D
     return violations
 
 
-def _is_zai_workflow(frontmatter: Mapping[str, object]) -> bool:
+def _is_refuseless_workflow(frontmatter: Mapping[str, object]) -> bool:
     imports = _as_strings(frontmatter.get('imports'))
     engine_env = _as_mapping(_as_mapping(frontmatter.get('engine')).get('env'))
-    return 'shared/engine-zai.md' in imports or engine_env.get('ANTHROPIC_BASE_URL') == 'https://api.z.ai/api/anthropic'
+    return 'shared/engine-refuseless.md' in imports or engine_env.get('OPENAI_BASE_URL') == ENGINE_BASE_URL
+
+
+def check_logfire_wiring(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
+    """Every Refuseless workflow must compile the shared Logfire export settings."""
+    violations: list[Violation] = []
+    for source in sorted(workflows_dir.glob(AGENTIC_GLOB)):
+        frontmatter = parse_frontmatter(source)
+        if not _is_refuseless_workflow(frontmatter):
+            continue
+        if 'shared/otel-logfire.md' not in _as_strings(frontmatter.get('imports')):
+            violations.append(
+                Violation(str(source), 'logfire-import', 'Workflow does not import `shared/otel-logfire.md`.')
+            )
+
+        lock = source.with_suffix('.lock.yml')
+        if not lock.is_file():
+            violations.append(Violation(str(lock), 'logfire-compiled', 'Workflow has no compiled lock.'))
+            continue
+        compiled = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+        env = _as_mapping(compiled.get('env'))
+        required = ('OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_HEADERS', 'GH_AW_OTLP_ENDPOINTS')
+        if not all(isinstance(env.get(name), str) and env[name] for name in required):
+            violations.append(
+                Violation(str(lock), 'logfire-compiled', 'Compiled workflow lacks shared OTLP export settings.')
+            )
+
+        logfire_hosts = {
+            'logfire-api.pydantic.dev',
+            'logfire-eu.pydantic.dev',
+            'logfire-us.pydantic.dev',
+            'logfire-api.pydantic.info',
+            'logfire-eu.pydantic.info',
+            'logfire-us.pydantic.info',
+        }
+        jobs = _as_mapping(compiled.get('jobs'))
+        allowed_domain_sets: list[set[str]] = []
+        for job in jobs.values():
+            steps_value: object = _as_mapping(job).get('steps')
+            if not _is_object_sequence(steps_value):
+                continue
+            for step in steps_value:
+                domains = _as_mapping(_as_mapping(step).get('env')).get('GH_AW_ALLOWED_DOMAINS')
+                if isinstance(domains, str):
+                    allowed_domain_sets.append(set(domains.split(',')))
+        if not allowed_domain_sets or any(not logfire_hosts <= domains for domains in allowed_domain_sets):
+            violations.append(
+                Violation(str(lock), 'logfire-network', 'Compiled workflow firewall omits Logfire ingest hosts.')
+            )
+    return violations
 
 
 def check_provider_engine_config(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
     """Shared and workflow-local engines must use the shared provider configuration."""
-    engine_path = workflows_dir / 'shared' / 'engine-zai.md'
+    engine_path = workflows_dir / 'shared' / 'engine-refuseless.md'
     if not engine_path.is_file():
-        return [Violation(str(engine_path), 'provider-engine-config', 'Shared Z.AI engine configuration is missing.')]
+        return [
+            Violation(str(engine_path), 'provider-engine-config', 'Shared Refuseless engine configuration is missing.')
+        ]
 
     engine_config = parse_frontmatter(engine_path)
     shared_engine = _as_mapping(engine_config.get('engine'))
     shared_env = _as_mapping(shared_engine.get('env'))
-    endpoint = shared_env.get('ANTHROPIC_BASE_URL')
-    credential = shared_env.get('ANTHROPIC_API_KEY')
+    endpoint = shared_env.get('OPENAI_BASE_URL')
+    credential = shared_env.get('OPENAI_API_KEY')
     if not isinstance(endpoint, str) or not endpoint or not isinstance(credential, str) or not credential:
         return [
             Violation(
                 str(engine_path),
                 'provider-engine-config',
-                'The shared agent engine must define a nonempty `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`.',
+                'The shared agent engine must define a nonempty `OPENAI_BASE_URL` and `OPENAI_API_KEY`.',
             )
         ]
 
@@ -768,8 +1123,11 @@ def check_provider_engine_config(workflows_dir: Path = WORKFLOWS_DIR) -> list[Vi
     )
     violations: list[Violation] = []
     for engine_name, engine_value in shared_engines:
+        # `false` disables the gh-aw engine; its replacement uses no provider endpoint.
+        if engine_value is False:
+            continue
         engine_env = _as_mapping(_as_mapping(engine_value).get('env'))
-        if engine_env.get('ANTHROPIC_BASE_URL') != endpoint or engine_env.get('ANTHROPIC_API_KEY') != credential:
+        if engine_env.get('OPENAI_BASE_URL') != endpoint or engine_env.get('OPENAI_API_KEY') != credential:
             violations.append(
                 Violation(
                     str(engine_path),
@@ -778,20 +1136,16 @@ def check_provider_engine_config(workflows_dir: Path = WORKFLOWS_DIR) -> list[Vi
                 )
             )
 
-    source_paths = list(workflows_dir.glob(AGENTIC_GLOB))
-    for source in (workflows_dir / 'shared' / 'provider-health.md', workflows_dir / 'agent-provider-health.yml'):
-        if source.is_file():
-            source_paths.append(source)
-    for source in source_paths:
-        frontmatter = parse_frontmatter(source) if source.suffix == '.md' else {}
+    for source in workflows_dir.glob(AGENTIC_GLOB):
+        frontmatter = parse_frontmatter(source)
         local_engines: tuple[object, ...] = (
             frontmatter.get('engine'),
             _as_mapping(_as_mapping(frontmatter.get('safe-outputs')).get('threat-detection')).get('engine'),
         )
         for local_engine in local_engines:
             local_env = _as_mapping(_as_mapping(local_engine).get('env'))
-            if ('ANTHROPIC_BASE_URL' in local_env or 'ANTHROPIC_API_KEY' in local_env) and (
-                local_env.get('ANTHROPIC_BASE_URL') != endpoint or local_env.get('ANTHROPIC_API_KEY') != credential
+            if ('OPENAI_BASE_URL' in local_env or 'OPENAI_API_KEY' in local_env) and (
+                local_env.get('OPENAI_BASE_URL') != endpoint or local_env.get('OPENAI_API_KEY') != credential
             ):
                 violations.append(
                     Violation(
@@ -800,376 +1154,6 @@ def check_provider_engine_config(workflows_dir: Path = WORKFLOWS_DIR) -> list[Vi
                         'A workflow-local engine override must use the shared engine endpoint and credential.',
                     )
                 )
-    return violations
-
-
-def check_provider_health_wiring(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
-    """Every Z.AI source must gate activation on its compiled provider-health job."""
-    violations: list[Violation] = []
-    for source in sorted(workflows_dir.glob(AGENTIC_GLOB)):
-        frontmatter = parse_frontmatter(source)
-        imports = _as_strings(frontmatter.get('imports'))
-        if not _is_zai_workflow(frontmatter):
-            continue
-        if 'shared/provider-health.md' not in imports:
-            violations.append(
-                Violation(
-                    str(source),
-                    'provider-health-import',
-                    'Z.AI workflow does not import `shared/provider-health.md`.',
-                )
-            )
-        if 'needs.provider_health.outputs.ready' not in parse_prompt_body(source):
-            violations.append(
-                Violation(
-                    str(source),
-                    'provider-health-prompt',
-                    'Workflow prompt body must reference `provider_health` so gh-aw hoists the gate before activation.',
-                )
-            )
-        condition = str(frontmatter.get('if', ''))
-        health_ready_condition = "needs.provider_health.outputs.ready == 'true'"
-        if not _condition_is_required(condition, health_ready_condition):
-            violations.append(
-                Violation(
-                    str(source),
-                    'provider-health-gate',
-                    'Z.AI workflow top-level `if:` must require `provider_health` readiness.',
-                )
-            )
-        safe_outputs = _as_mapping(frontmatter.get('safe-outputs'))
-        noop = _as_mapping(safe_outputs.get('noop'))
-        if safe_outputs.get('report-failure-as-issue') is not False or noop.get('report-as-issue') is not False:
-            violations.append(
-                Violation(
-                    str(source),
-                    'provider-health-reporting',
-                    'Z.AI workflows must disable gh-aw generic failure-as-issue reporting.',
-                )
-            )
-        lock = source.with_suffix('.lock.yml')
-        if not lock.is_file():
-            violations.append(Violation(str(source), 'provider-health-lock', f'Compiled workflow `{lock}` is missing.'))
-            continue
-        workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
-        jobs = _as_mapping(workflow.get('jobs'))
-        activation = _as_mapping(jobs.get('activation'))
-        activation_needs = _as_strings(activation.get('needs'))
-        activation_condition = str(activation.get('if', ''))
-        if 'provider_health' not in activation_needs:
-            violations.append(
-                Violation(
-                    str(lock),
-                    'provider-health-activation-needs',
-                    '`activation.needs` does not include `provider_health`; the health gate can resolve empty.',
-                )
-            )
-        if not _condition_is_required(activation_condition, health_ready_condition):
-            violations.append(
-                Violation(
-                    str(lock),
-                    'provider-health-activation-if',
-                    '`activation.if` does not require `provider_health` readiness before agent execution.',
-                )
-            )
-        health_job = _as_mapping(jobs.get('provider_health'))
-        if not health_job:
-            violations.append(
-                Violation(str(lock), 'provider-health-job', 'Compiled workflow has no `provider_health` job.')
-            )
-        elif 'activation' in _as_strings(health_job.get('needs')):
-            violations.append(
-                Violation(
-                    str(lock),
-                    'provider-health-job-order',
-                    '`provider_health` depends on `activation` and therefore cannot gate inference.',
-                )
-            )
-    return violations
-
-
-def check_provider_health_identity(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
-    """The gate and shim must receive the same stable workflow task identity."""
-    engine_path = workflows_dir / 'shared' / 'engine-zai.md'
-    health_path = workflows_dir / 'shared' / 'provider-health.md'
-    if not engine_path.is_file() or not health_path.is_file():
-        return [
-            Violation(
-                str(engine_path), 'provider-health-identity', 'Shared workflow identity configuration is missing.'
-            )
-        ]
-    engine = engine_path.read_text(encoding='utf-8')
-    health = health_path.read_text(encoding='utf-8')
-    assignment = re.compile(r'^\s*PYDANTIC_AI_TASK_KEY:\s*(.+?)\s*$', re.MULTILINE)
-    engine_match = assignment.search(engine)
-    health_match = assignment.search(health)
-    attempt_assignment = re.compile(r'^\s*PYDANTIC_AI_RUN_ATTEMPT:\s*(.+?)\s*$', re.MULTILINE)
-    engine_attempt_match = attempt_assignment.search(engine)
-    health_attempt_match = attempt_assignment.search(health)
-    workflow_assignment = 'GITHUB_WORKFLOW: ${{ github.workflow }}'
-    event_assignment = 'PYDANTIC_AI_TRIGGER_EVENT: ${{ github.event_name }}'
-    expected_attempt = '${{ github.run_attempt }}'
-    if (
-        engine_match is None
-        or health_match is None
-        or engine_match.group(1) != health_match.group(1)
-        or engine_attempt_match is None
-        or health_attempt_match is None
-        or engine_attempt_match.group(1) != expected_attempt
-        or health_attempt_match.group(1) != expected_attempt
-        or workflow_assignment not in engine
-        or event_assignment not in engine
-    ):
-        return [
-            Violation(
-                str(engine_path),
-                'provider-health-identity',
-                'The agent and provider-health job must forward identical workflow, event, and task identities plus the current run attempt.',
-            )
-        ]
-    task_key = engine_match.group(1)
-    manual_run_id = "(github.event_name == 'workflow_dispatch' && github.run_id)"
-    if (
-        manual_run_id not in task_key
-        or 'github.run_id' in task_key.replace(manual_run_id, '')
-        or 'github.run_attempt' in task_key
-        or 'workflow_run.run_attempt' in task_key
-    ):
-        return [
-            Violation(
-                str(engine_path),
-                'provider-health-task-stability',
-                '`github.run_id` may distinguish manual dispatches but must not change the same workflow task across runs.',
-            )
-        ]
-    expected_task_key = task_key
-    for source in workflows_dir.glob(AGENTIC_GLOB):
-        frontmatter = parse_frontmatter(source)
-        imports = _as_strings(frontmatter.get('imports'))
-        if not _is_zai_workflow(frontmatter) or 'shared/engine-zai.md' in imports:
-            continue
-        engine_env = _as_mapping(_as_mapping(frontmatter.get('engine')).get('env'))
-        if (
-            engine_env.get('GITHUB_WORKFLOW') != '${{ github.workflow }}'
-            or engine_env.get('PYDANTIC_AI_TRIGGER_EVENT') != '${{ github.event_name }}'
-            or engine_env.get('PYDANTIC_AI_RUN_ATTEMPT') != expected_attempt
-            or engine_env.get('PYDANTIC_AI_TASK_KEY') != expected_task_key
-        ):
-            return [
-                Violation(
-                    str(source),
-                    'provider-health-identity',
-                    'A Z.AI workflow with a local engine config must forward the shared task identity exactly.',
-                )
-            ]
-    return []
-
-
-def check_provider_health_monitor(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:  # noqa: C901
-    """The serialized monitor only accepts completions from the enumerated Z.AI workflows."""
-    monitor_path = workflows_dir / 'agent-provider-health.yml'
-    if not monitor_path.is_file():
-        return [Violation(str(monitor_path), 'provider-health-monitor', 'Provider-health monitor is missing.')]
-    monitor = _as_mapping(yaml.safe_load(monitor_path.read_text(encoding='utf-8')))
-    triggers = _as_mapping(monitor.get('on'))
-    workflow_run = _as_mapping(triggers.get('workflow_run'))
-    monitor_names = _as_strings(workflow_run.get('workflows'))
-    expected_names = {
-        str(parse_frontmatter(source).get('name'))
-        for source in workflows_dir.glob(AGENTIC_GLOB)
-        if _is_zai_workflow(parse_frontmatter(source))
-    }
-    violations: list[Violation] = []
-    if monitor_names != expected_names:
-        missing = sorted(expected_names - monitor_names)
-        unexpected = sorted(monitor_names - expected_names)
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-workflows',
-                f'`workflow_run.workflows` must match all Z.AI workflows; missing={missing}, unexpected={unexpected}.',
-            )
-        )
-    if 'workflow_dispatch' not in triggers or 'schedule' not in triggers:
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-triggers',
-                'Monitor needs schedule and manual recovery triggers.',
-            )
-        )
-    if str(monitor.get('name', '')) in monitor_names:
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-recursion',
-                'Monitor must not trigger on its own completion.',
-            )
-        )
-    jobs = _as_mapping(monitor.get('jobs'))
-    monitor_job = _as_mapping(jobs.get('monitor'))
-    if ' '.join(str(monitor_job.get('if', '')).split()) != (
-        "github.repository == 'pydantic/pydantic-ai' && "
-        "(github.event_name != 'workflow_run' || "
-        "github.event.workflow_run.event != 'pull_request' || "
-        '(github.event.workflow_run.head_repository.full_name == github.repository && '
-        "github.event.workflow_run.actor.login != 'dependabot[bot]'))"
-    ):
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-credential-gate',
-                'Monitor must exclude fork and Dependabot `pull_request` completions while retaining trusted runs '
-                'and recovery triggers.',
-            )
-        )
-    concurrency = _as_mapping(monitor.get('concurrency'))
-    if not concurrency.get('group') or concurrency.get('cancel-in-progress') is not False:
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-concurrency',
-                'Monitor reconciliation must use one non-cancelling concurrency group.',
-            )
-        )
-    if concurrency.get('queue') != 'max':
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-queue',
-                'Monitor reconciliation must use FIFO `queue: max` and retain up to the platform limit of 100 pending runs.',
-            )
-        )
-    steps_value: object = monitor_job.get('steps')
-    steps: list[Mapping[str, object]] = []
-    if _is_object_sequence(steps_value):
-        for raw_step in steps_value:
-            step = _as_mapping(raw_step)
-            if step:
-                steps.append(step)
-    checkout_steps: list[Mapping[str, object]] = [
-        step for step in steps if str(step.get('uses', '')).startswith('actions/checkout@')
-    ]
-    checkout: Mapping[str, object] = _as_mapping(checkout_steps[0].get('with')) if len(checkout_steps) == 1 else {}
-    if (
-        len(checkout_steps) != 1
-        or checkout.get('repository') != '${{ github.repository }}'
-        or checkout.get('ref') != '${{ github.event.repository.default_branch }}'
-        or checkout.get('persist-credentials') is not False
-        or checkout.get('sparse-checkout') != '.github/scripts/agent_provider_health.py'
-    ):
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-trusted-checkout',
-                'Monitor must check out only the controller script from the repository default branch, without persisted credentials.',
-            )
-        )
-    artifact_steps: list[Mapping[str, object]] = [
-        step for step in steps if str(step.get('uses', '')).startswith('actions/download-artifact@')
-    ]
-    if any(str(step.get('if', '')).strip() != "github.event_name == 'workflow_run'" for step in artifact_steps):
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-artifact-trigger',
-                'Agent artifacts may only be downloaded for the allowlisted `workflow_run` event.',
-            )
-        )
-    artifact_paths = re.compile(r'(?:^|[\s"\'=])(?:\./)?(?:agent|provider-health)/\S+')
-    artifact_execution = False
-    for step in steps:
-        uses = str(step.get('uses', ''))
-        run = str(step.get('run', '')).strip()
-        if uses.startswith(('./agent/', './provider-health/')):
-            artifact_execution = True
-        if not artifact_paths.search(run):
-            continue
-        is_stub = run.splitlines() == ['mkdir -p agent', ': > agent/agent-stdio.log']
-        is_controller = (
-            run.startswith('python3 .github/scripts/agent_provider_health.py monitor')
-            and '\n' not in run
-            and not re.search(r';|&&|\|\|', run)
-        )
-        if not is_stub and not is_controller:
-            artifact_execution = True
-    if artifact_execution:
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-artifact-execution',
-                'Downloaded agent artifacts must be parsed only as input to the trusted controller, never executed as code.',
-            )
-        )
-    provider_keys: tuple[str, ...] = ('ZAI_API_KEY',)
-    workflow_env: Mapping[str, object] = _as_mapping(monitor.get('env'))
-    job_env: Mapping[str, object] = _as_mapping(monitor_job.get('env'))
-    if job_env.get('PYDANTIC_AI_RUN_ATTEMPT') != '${{ github.run_attempt }}':
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-run-attempt',
-                'Monitor job must pass its own positive run attempt to scheduled and manual reconciliation.',
-            )
-        )
-    source_reconcile_steps = [
-        step
-        for step in steps
-        if "github.event_name == 'workflow_run'" in str(step.get('if', ''))
-        and str(step.get('run', '')).strip().startswith('python3 .github/scripts/agent_provider_health.py monitor')
-    ]
-    if (
-        len(source_reconcile_steps) != 1
-        or _as_mapping(source_reconcile_steps[0].get('env')).get('RUN_ATTEMPT')
-        != '${{ github.event.workflow_run.run_attempt }}'
-        or '--run-attempt "$RUN_ATTEMPT"' not in str(source_reconcile_steps[0].get('run', ''))
-    ):
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-source-run-attempt',
-                'Completed workflow reconciliation must pass the source workflow run attempt from the workflow_run event.',
-            )
-        )
-    provider_key_events: dict[str, set[str]] = {key: set() for key in provider_keys}
-    if any(key in workflow_env or key in job_env for key in provider_keys):
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-provider-event-scope',
-                'Z.AI credentials must not be inherited by `workflow_run` steps.',
-            )
-        )
-    for step in steps:
-        step_env = _as_mapping(step.get('env'))
-        event_condition = str(step.get('if', ''))
-        for key in provider_keys:
-            if key not in step_env:
-                continue
-            if event_condition.strip() == "github.event_name == 'schedule'":
-                provider_key_events[key].add('schedule')
-            elif event_condition.strip() == "github.event_name == 'workflow_dispatch'":
-                provider_key_events[key].add('workflow_dispatch')
-            else:
-                provider_key_events[key].add('other')
-    expected_recovery_events: set[str] = {'schedule', 'workflow_dispatch'}
-    if any(provider_key_events[key] != expected_recovery_events for key in provider_keys):
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-provider-event-scope',
-                'Z.AI credentials must be scoped exactly to scheduled or explicitly requested recovery, never `workflow_run`.',
-            )
-        )
-    permissions = _as_mapping(monitor_job.get('permissions'))
-    if permissions != {'actions': 'read', 'contents': 'read', 'issues': 'write'}:
-        violations.append(
-            Violation(
-                str(monitor_path),
-                'provider-health-monitor-permissions',
-                'Monitor job permissions must be exactly `actions: read`, `contents: read`, and `issues: write`.',
-            )
-        )
     return violations
 
 
@@ -1205,6 +1189,95 @@ def check_assigned_alert_metadata_gate(workflows_dir: Path = WORKFLOWS_DIR) -> l
             )
         ]
     return []
+
+
+def check_at_claude_maintainer_threads(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
+    """Same-repo @claude must run only on maintainers' threads, with the action's context from their comments only."""
+    source = workflows_dir / 'at-claude.yml'
+    if not source.is_file():
+        return [Violation(str(source), 'at-claude-maintainer-threads', '@claude workflow is missing.')]
+    jobs = _as_mapping(_as_mapping(yaml.safe_load(source.read_text(encoding='utf-8'))).get('jobs'))
+    outputs = _as_mapping(_as_mapping(jobs.get('get-pr-info')).get('outputs'))
+    job = _as_mapping(jobs.get('at-claude'))
+    violations: list[Violation] = []
+    gate = 'contains(fromJSON(\'["write","admin"]\'), needs.get-pr-info.outputs.thread_author_permission)'
+    if not outputs.get('thread_author_permission') or not _condition_is_required(str(job.get('if', '')), gate):
+        violations.append(
+            Violation(
+                str(source),
+                'at-claude-maintainer-threads',
+                '`at-claude` must require `write` or `admin` permission from the thread author.',
+            )
+        )
+    raw_steps = job.get('steps')
+    steps = [_as_mapping(step) for step in raw_steps] if _is_object_sequence(raw_steps) else []
+    actions = [
+        _as_mapping(step.get('with'))
+        for step in steps
+        if str(step.get('uses', '')).startswith('anthropics/claude-code-action@')
+    ]
+    authors = '${{ needs.get-pr-info.outputs.included_comment_authors }}'
+    non_empty = "needs.get-pr-info.outputs.included_comment_authors != ''"
+    if (
+        not outputs.get('included_comment_authors')
+        or not _condition_is_required(str(job.get('if', '')), non_empty)
+        or not actions
+        or any(action.get('include_comments_by_actor') != authors for action in actions)
+    ):
+        violations.append(
+            Violation(
+                str(source),
+                'at-claude-maintainer-threads',
+                '`at-claude` must pass `include_comments_by_actor` from `get-pr-info` and skip when it is empty; '
+                'an empty value includes every commenter.',
+            )
+        )
+    return violations
+
+
+def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
+    """Every checkout in `at-claude.yml` must take the default branch, so the setup steps after it run its code.
+
+    `claude-code-action` checks out the pull request itself, after the setup steps.
+    """
+    source = workflows_dir / 'at-claude.yml'
+    if not source.is_file():
+        return [Violation(str(source), 'at-claude-setup-checkout', '@claude workflow is missing.')]
+    jobs = _as_mapping(_as_mapping(yaml.safe_load(source.read_text(encoding='utf-8'))).get('jobs'))
+    offending: list[str] = []
+    for name, raw_job in jobs.items():
+        steps = _as_mapping(raw_job).get('steps')
+        pending: list[object] = [*steps] if _is_object_sequence(steps) else []
+        # `pending` grows while it is read, so the steps of a `parallel:` group are checked too.
+        visited: set[int] = set()
+        for raw_step in pending:
+            # A YAML alias can put a group inside itself. `_as_mapping` copies, so track the parsed object.
+            if id(raw_step) in visited:
+                continue
+            visited.add(id(raw_step))
+            step = _as_mapping(raw_step)
+            group = step.get('parallel')
+            pending.extend(group if _is_object_sequence(group) else ())
+            inputs = _as_mapping(step.get('with'))
+            # The runner splits the action path on `/` and `\` and drops empty segments.
+            path = str(step.get('uses', '')).partition('@')[0].casefold()
+            if [part for part in re.split(r'[/\\]', path) if part][:2] == ['actions', 'checkout'] and (
+                inputs.get('ref') != DEFAULT_BRANCH_REF
+                or {str(key).lower() for key in inputs} & {'repository', 'github-server-url'}
+            ):
+                offending.append(name)
+                break
+    if not offending:
+        return []
+    return [
+        Violation(
+            str(source),
+            'at-claude-setup-checkout',
+            f'Every `actions/checkout` step must set `ref: {DEFAULT_BRANCH_REF}`, without `repository` or '
+            "`github-server-url`, so the setup steps after it run this repository's default branch; `claude-code-action` checks out the pull request itself. Jobs: "
+            f'{", ".join(f"`{name}`" for name in offending)}.',
+        )
+    ]
 
 
 def changed_files(base_ref: str) -> list[str]:
@@ -1244,6 +1317,10 @@ def run_checks(
         violations += check_compiled_runner_contract(lock)
         violations += check_awf_binary_version(lock)
         violations += check_ai_credits_accounting(lock)
+        violations += check_daily_aic_guardrail(lock)
+        violations += check_engine_sys_path_order(lock)
+        violations += check_engine_runtime_lock(lock)
+        violations += check_agent_setup_checkout(lock)
     for source in sources:
         violations += check_safe_output_job_max(source)
         violations += check_timeout_declared(source)
@@ -1251,11 +1328,11 @@ def run_checks(
     for markdown in [*sources, *shared]:
         violations += check_prompt_paths(markdown)
     violations += check_compiler_versions(locks)
+    violations += check_logfire_wiring(workflows_dir)
     violations += check_provider_engine_config(workflows_dir)
-    violations += check_provider_health_wiring(workflows_dir)
-    violations += check_provider_health_identity(workflows_dir)
-    violations += check_provider_health_monitor(workflows_dir)
     violations += check_assigned_alert_metadata_gate(workflows_dir)
+    violations += check_at_claude_maintainer_threads(workflows_dir)
+    violations += check_at_claude_setup_checkout(workflows_dir)
     if compatibility is not None:
         violations += check_compiler_version_compatibility(locks, compatibility)
     if changed:

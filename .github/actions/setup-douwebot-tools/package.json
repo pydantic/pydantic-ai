@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "dependencies": {
+    "@opencode/cli": "2.2.5"
+  }
+}

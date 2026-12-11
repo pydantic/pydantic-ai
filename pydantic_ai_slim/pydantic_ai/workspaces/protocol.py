@@ -3,7 +3,10 @@
 A backend implements [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend] plus
 [`SupportsCommands`][pydantic_ai.workspaces.SupportsCommands],
 [`SupportsFilesystem`][pydantic_ai.workspaces.SupportsFilesystem], or both, and optionally
-[`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath]. Every backend must:
+[`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath],
+[`SupportsMove`][pydantic_ai.workspaces.SupportsMove], [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy],
+[`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform] and
+[`SupportsRunInDirectory`][pydantic_ai.workspaces.SupportsRunInDirectory]. Every backend must:
 
 - run commands and file operations against one filesystem, when it supports both;
 - report the real exit code: a non-zero exit is a result, never an exception;
@@ -28,7 +31,7 @@ from __future__ import annotations as _annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypeAlias, runtime_checkable
+from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
 from pydantic_ai.messages import WorkspaceRef
 
@@ -48,8 +51,13 @@ __all__ = (
     'WorkspaceTimeoutError',
     'WorkspaceUnavailableError',
     'SupportsCommands',
+    'SupportsCopy',
     'SupportsFilesystem',
+    'SupportsMove',
+    'SupportsPlatform',
     'SupportsRealpath',
+    'SupportsRunInDirectory',
+    'WorkspacePlatform',
 )
 
 
@@ -60,6 +68,13 @@ def validate_timeout(timeout: float | None) -> None:
 
 WorkspaceCommand: TypeAlias = str | Sequence[str]
 """An argv sequence (`['python', '-c', 'print(1)']`), or a shell string with `shell=True`."""
+
+WorkspacePlatform: TypeAlias = Literal['posix', 'windows']
+"""The shell and path syntax of a workspace.
+
+`'posix'`: `shell=True` runs POSIX `sh`, and paths are POSIX paths (`/home/me/project`).
+`'windows'`: `shell=True` runs PowerShell, and paths are Windows paths (`C:\\Users\\me\\project`).
+"""
 
 
 class WorkspaceError(RuntimeError):
@@ -146,6 +161,8 @@ class SupportsCommands(Protocol):
         On timeout or cancellation, stop the foreground process tree on a best-effort basis;
         background jobs may continue if they detach. Return when the direct command exits,
         after at most a short output-drain grace even if a background child keeps stdout open.
+        Never stop a process the command detached into its own session, neither when the command returns
+        nor when a backend attaches by the same ref later; a provider's own idle pause or stop is separate.
 
         Args:
             command: An argv sequence, or a shell string with `shell=True`; a mismatch raises `TypeError`.
@@ -214,6 +231,84 @@ class SupportsRealpath(Protocol):
         Relative link targets start in the link's directory; `..` after a link climbs from its
         target. Keep missing components as written. A loop must not hang; a returned path through a loop
         must stay inside the directory holding it (or raise `OSError`). Return an absolute, normalized path.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsMove(Protocol):
+    """Optional native move, for [`Workspace.move`][pydantic_ai.workspaces.Workspace.move].
+
+    Without it, `Workspace.move` copies with the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy],
+    or else through the file methods, and then removes the source, which is not atomic. Implement it when the
+    provider's file API can rename, and make it atomic where the environment allows.
+    """
+
+    async def move(self, src: str, dst: str) -> None:
+        """Move or rename a file or directory to `dst`, replacing a file there, atomically where the environment allows.
+
+        `Workspace.move` has resolved both paths and checked them: `src` exists and is not the working
+        directory or one of its ancestors, `dst` is not `src` or inside it, and `dst` is not a directory,
+        nor a file when `src` is a directory. Create missing parents of `dst`. Move a symlink at `src` as itself,
+        where the environment allows: without this method, `Workspace.move` copies what it leads to instead.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsCopy(Protocol):
+    """Optional native copy, for [`Workspace.copy`][pydantic_ai.workspaces.Workspace.copy].
+
+    Without it, `Workspace.copy` copies through the file methods, moving each file into place with the
+    backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove] when it has one.
+    """
+
+    async def copy(self, src: str, dst: str) -> None:
+        """Copy a file, or a directory tree, to `dst`, replacing a file there.
+
+        `Workspace.copy` has resolved and checked both paths, as for
+        [`SupportsMove.move`][pydantic_ai.workspaces.SupportsMove.move]. Create missing parents of `dst`.
+        Where the environment allows, copy beside `dst` and rename the copy into place, so `dst` changes at once.
+        """
+        ...
+
+
+@runtime_checkable
+class SupportsPlatform(Protocol):
+    """Optional: a backend that says which shell and path syntax it has; without it, a backend is `'posix'`.
+
+    A `'windows'` backend's paths are absolute Windows paths wherever the rest of this module says POSIX.
+    It also implements [`SupportsRunInDirectory`][pydantic_ai.workspaces.SupportsRunInDirectory], since there
+    is no `sh` to change directory with.
+    """
+
+    @property
+    def workspace_platform(self) -> WorkspacePlatform:
+        """The workspace's shell and path syntax."""
+        ...
+
+
+@runtime_checkable
+class SupportsRunInDirectory(Protocol):
+    """Optional: a backend that starts a command in a directory itself.
+
+    Without it, [`Workspace.run`][pydantic_ai.workspaces.Workspace.run] starts a command in a directory
+    through `sh`, which a `'windows'` backend has no use for.
+    """
+
+    async def run_in_directory(
+        self,
+        command: WorkspaceCommand,
+        *,
+        cwd: str,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        """[`SupportsCommands.run`][pydantic_ai.workspaces.SupportsCommands.run], started in `cwd`.
+
+        `cwd` is an absolute directory that [`Workspace.run`][pydantic_ai.workspaces.Workspace.run] has
+        resolved and checked.
         """
         ...
 

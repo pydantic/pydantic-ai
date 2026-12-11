@@ -1,5 +1,8 @@
+import json
 import os
 import re
+from dataclasses import dataclass
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import patch
@@ -8,15 +11,31 @@ from urllib.parse import urlparse
 import httpx
 import httpx2
 import pytest
+from genai_prices import calc_price
 
-from pydantic_ai import Agent, UserError
+from pydantic_ai import (
+    Agent,
+    CompactionPart,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    RequestUsage,
+    RunContext,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, Instrumentation
+from pydantic_ai.models import ModelRequestContext, infer_model
+from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import raises, snapshot
 from ..conftest import TestEnv, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client
+    from logfire.testing import CaptureLogfire
+    from opentelemetry.sdk.trace import TracerProvider
 
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.bedrock import BedrockConverseModel
@@ -215,6 +234,290 @@ async def test_init_with_http_client_replaces_existing_gateway_hook():
         assert request.headers['Authorization'] == 'Bearer second'
 
 
+def _sse(events: list[dict[str, Any]], *, done: bool = False) -> httpx2.Response:
+    body = ''.join(f'data: {json.dumps(event)}\n\n' for event in events) + ('data: [DONE]\n\n' if done else '')
+    return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+
+
+def _chat_completion(request: httpx2.Request) -> httpx2.Response:
+    """A Chat Completions or Responses reply with usage and no Gateway-reported cost, so the cost is estimated locally."""
+    if request.url.path.endswith('/responses/input_tokens'):
+        return httpx2.Response(200, json={'object': 'response.input_tokens', 'input_tokens': 100})
+    body = json.loads(request.content)
+    if request.url.path.endswith('/responses'):
+        message: dict[str, Any] = {
+            'type': 'message',
+            'id': 'msg_1',
+            'role': 'assistant',
+            'status': 'completed',
+            'content': [{'type': 'output_text', 'text': 'Paris.', 'annotations': []}],
+        }
+        response: dict[str, Any] = {
+            'id': 'resp_1',
+            'object': 'response',
+            'created_at': 0,
+            'model': body['model'],
+            'status': 'completed',
+            'output': [message],
+            'parallel_tool_calls': True,
+            'tool_choice': 'auto',
+            'tools': [],
+            'usage': {
+                'input_tokens': 100,
+                'input_tokens_details': {'cached_tokens': 0},
+                'output_tokens': 50,
+                'output_tokens_details': {'reasoning_tokens': 0},
+                'total_tokens': 150,
+            },
+        }
+        if not body.get('stream'):
+            return httpx2.Response(200, json=response)
+        created: dict[str, Any] = {**response, 'status': 'in_progress', 'output': [], 'usage': None}
+        return _sse(
+            [
+                {'type': 'response.created', 'sequence_number': 0, 'response': created},
+                {
+                    'type': 'response.output_item.added',
+                    'sequence_number': 1,
+                    'output_index': 0,
+                    'item': {**message, 'status': 'in_progress', 'content': []},
+                },
+                {
+                    'type': 'response.output_text.delta',
+                    'sequence_number': 2,
+                    'item_id': 'msg_1',
+                    'output_index': 0,
+                    'content_index': 0,
+                    'delta': 'Paris.',
+                    'logprobs': [],
+                },
+                {'type': 'response.output_item.done', 'sequence_number': 3, 'output_index': 0, 'item': message},
+                {'type': 'response.completed', 'sequence_number': 4, 'response': response},
+            ]
+        )
+    message = {'role': 'assistant', 'content': 'Paris.'}
+    usage = {'prompt_tokens': 100, 'completion_tokens': 50, 'total_tokens': 150}
+    if not body.get('stream'):
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'chatcmpl-1',
+                'object': 'chat.completion',
+                'created': 0,
+                'model': body['model'],
+                'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
+                'usage': usage,
+            },
+        )
+    chunk = {'id': 'chatcmpl-1', 'object': 'chat.completion.chunk', 'created': 0, 'model': body['model']}
+    return _sse(
+        [
+            {**chunk, 'choices': [{'index': 0, 'delta': message, 'finish_reason': None}]},
+            {**chunk, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': usage},
+        ],
+        done=True,
+    )
+
+
+async def _last_response(
+    provider: Provider[Any],
+    model_name: str,
+    *,
+    stream: bool = False,
+    model_class: type[OpenAIChatModel] | type[OpenAIResponsesModel] = OpenAIChatModel,
+) -> tuple[ModelResponse, Decimal | None]:
+    """The run's last response, and for a streamed run the cost `result.usage()` estimated before the run ended."""
+    agent = Agent(model_class(model_name, provider=provider), capabilities=[Instrumentation()])
+    streamed_cost: Decimal | None = None
+    if stream:
+        async with agent.run_stream('What is the capital of France?') as result:
+            async for _ in result.stream_output(debounce_by=None):
+                pass
+            streamed_cost = result.usage.cost
+        messages = result.all_messages()
+    else:
+        messages = (await agent.run('What is the capital of France?')).all_messages()
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    return response, streamed_cost
+
+
+def _request_span_cost(capfire: CaptureLogfire) -> float:
+    [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'].startswith('chat ')]
+    return span['attributes']['operation.cost']
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize(
+    'model_class, stream',
+    [
+        pytest.param(OpenAIChatModel, False, id='chat'),
+        pytest.param(OpenAIChatModel, True, id='chat-stream'),
+        pytest.param(OpenAIResponsesModel, False, id='responses'),
+        pytest.param(OpenAIResponsesModel, True, id='responses-stream'),
+    ],
+)
+async def test_gateway_route_for_another_providers_models_is_priced_as_that_provider(
+    allow_model_requests: None,
+    capfire: CaptureLogfire,
+    model_class: type[OpenAIChatModel] | type[OpenAIResponsesModel],
+    stream: bool,
+):
+    """A response from the OpenAI-compatible `doubleword` route keeps `openai` as its provider, and is priced as Doubleword.
+
+    Not a cassette test: pricing is local, and what matters is what the response records, which any Chat Completions
+    or Responses reply shows. `ignore_hosts` lets the request reach the mock transport.
+    """
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_chat_completion)) as http_client:
+        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+        response, streamed_cost = await _last_response(
+            provider, 'deepseek-ai/DeepSeek-V4.1-Flash', stream=stream, model_class=model_class
+        )
+
+    assert (response.provider_name, response.pricing_provider) == ('openai', 'doubleword')
+    price = response.cost()
+    assert price.provider.id == 'doubleword'
+    assert response.usage.cost == price.total_price > 0
+    assert _request_span_cost(capfire) == float(price.total_price)
+    # A streamed run's usage is priced the same way before the response reaches history.
+    assert streamed_cost == (price.total_price if stream else None)
+    # It survives a round-trip through stored history.
+    [stored] = ModelMessagesTypeAdapter.validate_python(ModelMessagesTypeAdapter.dump_python([response]))
+    assert isinstance(stored, ModelResponse) and stored.pricing_provider == 'doubleword'
+
+
+@dataclass
+class _CompactsOnce(AbstractCapability[Any]):
+    """Compacts the history before the first request, reporting the compaction's usage without a cost."""
+
+    usage: RequestUsage
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        # The run has a single step, so the compaction runs once.
+        ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='h', usage=self.usage
+        )
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+async def test_gateway_route_prices_counted_input_tokens_as_that_provider(allow_model_requests: None):
+    """Tokens counted before a request are priced as Doubleword too, so a `cost_limit` stops the request in time.
+
+    Priced as OpenAI, the counted tokens would have no price, and the request would be sent. Not a cassette test, for
+    the same reason as the tests above.
+    """
+    paths: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        return _chat_completion(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+        agent = Agent(OpenAIResponsesModel('deepseek-ai/DeepSeek-V4.1-Flash', provider=provider))
+        with pytest.raises(UsageLimitExceeded):
+            await agent.run(
+                'Hi', usage_limits=UsageLimits(cost_limit=Decimal('0.000000001'), count_tokens_before_request=True)
+            )
+
+    assert [path.rsplit('/', 2)[-2:] for path in paths] == [['responses', 'input_tokens']]
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+async def test_gateway_route_prices_a_compaction_as_that_provider(allow_model_requests: None):
+    """A compaction's usage is priced like a request to the same model, so as Doubleword on the `doubleword` route.
+
+    Not a cassette test, for the same reason as the test above.
+    """
+    compaction_usage = RequestUsage(input_tokens=1000, output_tokens=100)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_chat_completion)) as http_client:
+        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+        model = OpenAIChatModel('deepseek-ai/DeepSeek-V4.1-Flash', provider=provider)
+        result = await Agent(model, capabilities=[_CompactsOnce(compaction_usage)]).run('Hi')
+
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    compaction_price = calc_price(compaction_usage, response.model_name or '', provider_id='doubleword').total_price
+    assert result.usage.cost == response.cost().total_price + compaction_price
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize(
+    'upstream, route, model_name, pricing_provider',
+    [
+        pytest.param('openai', None, 'gpt-5', None, id='openai'),
+        pytest.param('openai', 'my-endpoint', 'gpt-5', None, id='openai-custom-route'),
+        pytest.param(
+            'doubleword', 'my-endpoint', 'deepseek-ai/DeepSeek-V4.1-Flash', 'doubleword', id='doubleword-custom-route'
+        ),
+    ],
+)
+async def test_gateway_route_pricing_provider_follows_the_upstream(
+    allow_model_requests: None,
+    upstream: Literal['openai', 'doubleword'],
+    route: str | None,
+    model_name: str,
+    pricing_provider: str | None,
+):
+    """Only a route for another provider's models over the OpenAI API names a pricing provider, custom route or not.
+
+    Not a cassette test, for the same reason as the test above.
+    """
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_chat_completion)) as http_client:
+        provider = gateway_provider(
+            upstream, route=route, http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL
+        )
+        response, _ = await _last_response(provider, model_name)
+
+    assert (response.provider_name, response.pricing_provider) == ('openai', pricing_provider)
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize('provider_name', ['openai', 'google-cloud', 'anthropic'])
+async def test_gateway_hook_only_changes_requests_to_the_gateway(
+    provider_name: Literal['openai', 'google-cloud', 'anthropic'],
+):
+    # Not a cassette test: a caller's client can also send requests to other hosts, and follow a Gateway redirect
+    # to one, which cassette playback of Gateway traffic would never exercise. `ignore_hosts` lets the requests
+    # reach the mock transport instead of the module's cassette.
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if request.url.path == '/proxy/redirect':
+            return httpx2.Response(307, headers={'Location': 'https://elsewhere.example.com/landing'})
+        return httpx2.Response(200)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler), follow_redirects=True) as http_client:
+        gateway_provider(provider_name, http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+        with TracerProvider().get_tracer(__name__).start_as_current_span('caller'):
+            await http_client.get('https://example.com/data')
+            await http_client.get('http://gateway.pydantic.dev/proxy')
+            await http_client.get('https://gateway.pydantic.dev:8443/proxy')
+            await http_client.get('https://GATEWAY.pydantic.dev:443/proxy/openai/models')
+            await http_client.get(f'{GATEWAY_BASE_URL}/redirect')
+
+    # The redirect keeps the Gateway request's `traceparent` because HTTPX copies every header onto a
+    # redirect except `Authorization`, which it drops when the scheme, host or port changes.
+    assert [(str(r.url), r.headers.get('Authorization'), 'traceparent' in r.headers) for r in requests] == snapshot(
+        [
+            ('https://example.com/data', None, False),
+            ('http://gateway.pydantic.dev/proxy', None, False),
+            ('https://gateway.pydantic.dev:8443/proxy', None, False),
+            ('https://gateway.pydantic.dev/proxy/openai/models', 'Bearer gw-key', True),
+            ('https://gateway.pydantic.dev/proxy/redirect', 'Bearer gw-key', True),
+            ('https://elsewhere.example.com/landing', None, True),
+        ]
+    )
+
+
 @pytest.mark.parametrize('provider_name', ['openai', 'google-cloud'])
 async def test_gateway_provider_hooks_a_caller_owned_legacy_http_client(
     provider_name: Literal['openai', 'google-cloud'],
@@ -312,6 +615,7 @@ def vcr_config(vcr_config: dict[str, Any]) -> dict[str, Any]:
         ('google-cloud', GoogleCloudProvider, 'google-vertex'),
         ('anthropic', AnthropicProvider, 'anthropic'),
         ('bedrock', BedrockProvider, 'bedrock'),
+        ('doubleword', OpenAIProvider, 'doubleword'),
     ],
 )
 def test_gateway_provider(provider_name: str, provider_cls: type[Provider[Any]], route: str):
@@ -340,6 +644,7 @@ async def test_gateway_provider_with_openai(allow_model_requests: None, gateway_
 
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('Paris.')
+    assert result.usage.cost == snapshot(Decimal('0.00012625'))
 
 
 async def test_gateway_provider_with_openai_responses(allow_model_requests: None, gateway_api_key: str):
@@ -349,6 +654,7 @@ async def test_gateway_provider_with_openai_responses(allow_model_requests: None
 
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('Paris.')
+    assert result.usage.cost == snapshot(Decimal('9.625000000000001E-5'))
 
 
 async def test_gateway_provider_with_groq(allow_model_requests: None, gateway_api_key: str):
@@ -358,18 +664,24 @@ async def test_gateway_provider_with_groq(allow_model_requests: None, gateway_ap
 
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('The capital of France is Paris.')
+    assert result.usage.cost == snapshot(Decimal('0.0000311'))
 
 
 async def test_gateway_provider_with_google_cloud(allow_model_requests: None, gateway_api_key: str):
+    """The recording only has the deprecated `pydantic-ai-gateway-price-estimate` header, which isn't read, so the
+    cost is the genai-prices estimate."""
     provider = gateway_provider('google-cloud', api_key=gateway_api_key, base_url='http://localhost:8787')
     model = GoogleModel('gemini-2.5-flash', provider=provider)
     agent = Agent(model)
 
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('The capital of France is **Paris**.')
+    assert result.usage.cost == snapshot(Decimal('0.0001546'))
 
 
 async def test_gateway_provider_with_anthropic(allow_model_requests: None, gateway_api_key: str):
+    """The asserted cost carries the gateway's float artifacts (`...199999999999998`), which a clean
+    client-side genai-prices estimate can't produce, proving the reported cost took precedence."""
     provider = gateway_provider('anthropic', api_key=gateway_api_key, base_url='http://localhost:8787')
     model = AnthropicModel('claude-sonnet-4-5', provider=provider)
     # Pinned below the SDK's non-streaming limit so the request matches the local-gateway recording.
@@ -377,10 +689,14 @@ async def test_gateway_provider_with_anthropic(allow_model_requests: None, gatew
 
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('The capital of France is Paris.')
+    assert result.usage.cost == snapshot(Decimal('0.00019199999999999998'))
 
 
 async def test_gateway_provider_with_bedrock(allow_model_requests: None, gateway_api_key: str):
-    provider = gateway_provider('bedrock', api_key=gateway_api_key, base_url='http://localhost:8787')
+    """The recording only has the deprecated `pydantic-ai-gateway-price-estimate` header, which isn't read, so the
+    cost is the genai-prices estimate."""
+    # HTTPS because botocore 1.44+ refuses to send a Bearer token to a plain-HTTP endpoint.
+    provider = gateway_provider('bedrock', api_key=gateway_api_key, base_url='https://localhost:8787')
     model = BedrockConverseModel('amazon.nova-micro-v1:0', provider=provider)
     agent = Agent(model)
 
@@ -388,6 +704,21 @@ async def test_gateway_provider_with_bedrock(allow_model_requests: None, gateway
     assert result.output == snapshot(
         'The capital of France is Paris. Paris is not only the capital city but also the most populous city in France, and it is a major center for culture, commerce, fashion, and international diplomacy. The city is known for its historical landmarks, such as the Eiffel Tower, the Louvre Museum, Notre-Dame Cathedral, and the Champs-Élysées, among many other attractions.'
     )
+    assert result.usage.cost == snapshot(Decimal('0.000011165'))
+
+
+@patch.dict(
+    os.environ, {'PYDANTIC_AI_GATEWAY_API_KEY': 'test-api-key', 'PYDANTIC_AI_GATEWAY_BASE_URL': GATEWAY_BASE_URL}
+)
+def test_infer_model_gateway_route_without_own_provider():
+    """A Gateway route with no provider class of its own builds the client for the API it speaks, on its own route.
+
+    No request is sent: the claim is which model class and URL the string builds.
+    """
+    model = infer_model('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash-1017')
+    assert isinstance(model, OpenAIChatModel)
+    assert model.model_name == 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
+    assert model.base_url == f'{GATEWAY_BASE_URL}/doubleword/'
 
 
 @patch.dict(

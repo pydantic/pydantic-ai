@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -11,7 +10,6 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 
 import httpx2
 import pytest
-from cassetter import RawRequest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl, NativeOutput, PromptedOutput, ToolOutput
@@ -22,7 +20,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    RetryPromptPart,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
@@ -31,7 +30,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, infer_model
-from pydantic_ai.models.cloudflare import CloudflareClefModel
+from pydantic_ai.models.cloudflare import CloudflareChatModel
 from pydantic_ai.models.cloudflare_clairic import (
     ClairicDateEstimate,
     ClairicField,
@@ -40,46 +39,25 @@ from pydantic_ai.models.cloudflare_clairic import (
     CloudflareClairicModel,
     CloudflareClairicModelSettings,
 )
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RequestUsage
-
-from .. import cassette_hooks
 
 # MockTransport fixtures verify the wire contract; these are not HTTP recordings.
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
 ACCOUNT_URL = 'https://api.cloudflare.com/client/v4/accounts/test-account'
+DOWNLOAD = 'pydantic_ai.models.cloudflare_clairic._download_item'
 
 
-def normalize_clairic_uri(uri: str) -> str:
-    uri = cassette_hooks.normalize_uri(uri)
-    return re.sub(r'(?<=/accounts/)[^/]+', 'test-account', uri)
-
-
-def scrub_clairic_request(request: RawRequest) -> RawRequest:
-    request = cassette_hooks.before_record_request(request)
-    request.uri = normalize_clairic_uri(request.uri)
-    return request
-
-
-@pytest.fixture(scope='module')
-def vcr_config(vcr_config: dict[str, object]) -> dict[str, object]:
-    return {
-        **vcr_config,
-        'before_record_request': scrub_clairic_request,
-        'uri_normalizer': normalize_clairic_uri,
-    }
-
-
-def live_model() -> CloudflareClairicModel:
+def live_model(model_name: str = '@cf/cloudflare/clairic') -> CloudflareClairicModel:
     provider = CloudflareProvider(
         api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'mock-token'),
         account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
     )
-    return CloudflareClairicModel(provider=provider)
+    return CloudflareClairicModel(model_name, provider=provider)
 
 
 class Extraction(BaseModel):
@@ -157,9 +135,8 @@ async def test_agent_native_output_with_textless_profile():
     assert result.output == Extraction(
         target='article 7', article=7, effective_date=date(2027, 3, 1), publication_date=None
     )
-    assert result.response.usage == RequestUsage(
-        input_tokens=321, output_tokens=0, details={'state_tokens': 20, 'passes': 2}
-    )
+    usage = result.response.usage
+    assert (usage.input_tokens, usage.output_tokens, usage.details) == (321, 0, {'state_tokens': 20, 'passes': 2})
     assert result.response.provider_response_id == 'req-123'
     details = result.response.provider_details
     assert details is not None
@@ -330,26 +307,37 @@ async def test_unsupported_agent_output_and_tools():
 
 
 async def test_history_and_source_spans():
-    entries: list[dict[str, str]] = [
-        {'role': 'system', 'content': 'Read literally.'},
-        {'role': 'user', 'content': 'first café'},
-        {'role': 'assistant', 'content': '{"target":"café"}'},
-        {'role': 'user', 'content': 'Validation feedback:\nTry again\n\nFix the errors and try again.'},
-        {'role': 'user', 'content': 'second café'},
-    ]
-    expected_state = json.dumps(entries, ensure_ascii=False)
-    start = expected_state.index('café')
-    answer: dict[str, object] = {'type': 'text', 'value': 'café', 'span': [start, start + 4]}
-    captured = mock_model({'target': answer})
+    captured = mock_model({})
     request_params = params({'type': 'object', 'properties': {'target': {'type': 'string'}}})
     history = [
         ModelRequest(parts=[SystemPromptPart('Read literally.'), UserPromptPart('first café')]),
         ModelResponse(parts=[TextPart('{"target":"café"}')]),
-        ModelRequest(parts=[RetryPromptPart('Try again'), UserPromptPart('second café')]),
+        ModelRequest(
+            parts=[
+                RetryFeedbackPart('Try again', retry=RetryInfo(cause='model_retry')),
+                UserPromptPart('second café'),
+            ]
+        ),
     ]
+    head: list[dict[str, str]] = [
+        {'role': 'system', 'content': 'Read literally.'},
+        {'role': 'user', 'content': 'first café'},
+        {'role': 'assistant', 'content': '{"target":"café"}'},
+    ]
+    # The retry feedback reaches the state as a `<system>` block, announced by a system entry ahead of the history.
+    first = mock_model({'target': {'type': 'text', 'value': 'café'}})
+    await first.model.request(history, None, request_params)
+    expected_state = json.loads(first.requests[0].content)['state']
+    start = expected_state.index('café')
+    answer: dict[str, object] = {'type': 'text', 'value': 'café', 'span': [start, start + 4]}
+    captured = mock_model({'target': answer})
     response = await captured.model.request(history, None, request_params)
     sent_state = json.loads(captured.requests[0].content)['state']
     assert sent_state == expected_state
+    entries = json.loads(sent_state)
+    assert all(entry in entries for entry in head)
+    assert entries[-1] == {'role': 'user', 'content': 'second café'}
+    assert any('Try again' in entry['content'] for entry in entries[3:-1])
     assert response.provider_details is not None
     assert response.provider_details['request_state'] == response.provider_details['state_text'] == sent_state
     assert response.provider_details['answers'] == {'target': answer}
@@ -380,7 +368,7 @@ async def test_retry_keeps_null_instead_of_guess():
     assert len(captured.requests) == 2
     history = json.loads(json.loads(captured.requests[1].content)['state'])
     assert history[1] == {'role': 'assistant', 'content': '{"article": null}'}
-    assert 'Input should be a valid integer' in history[2]['content']
+    assert any('Input should be a valid integer' in entry['content'] for entry in history[2:])
 
 
 async def test_images_inline_and_url_download():
@@ -391,7 +379,7 @@ async def test_images_inline_and_url_download():
 
     image_url = ImageUrl('https://example.com/invoice.png')
     with patch(
-        'pydantic_ai.models._cloudflare_clairic.download_item',
+        'pydantic_ai.models.cloudflare_clairic._download_item',
         new_callable=AsyncMock,
         return_value={'data': b'image', 'data_type': 'image/png'},
     ) as download:
@@ -412,7 +400,7 @@ async def test_images_inline_and_url_download():
         ' \t\n',
         ['', '   '],
         [BinaryContent(data=b'image', media_type='image/gif')],
-        [BinaryContent(data=b'image', media_type='image/png')] * 5,
+        [BinaryContent(data=b'image', media_type='image/png')] * 33,
     ],
 )
 async def test_invalid_input(prompt: str | list[str | BinaryContent]):
@@ -426,16 +414,11 @@ async def test_invalid_input(prompt: str | list[str | BinaryContent]):
     assert captured.requests == []
 
 
-@pytest.mark.parametrize(
-    'content',
-    [AudioUrl('https://example.com/audio.mp3'), DocumentUrl('https://example.com/report.pdf')],
-    ids=['audio-url', 'document-url'],
-)
-async def test_unsupported_prompt_content_rejected_before_http(content: AudioUrl | DocumentUrl):
+async def test_unsupported_prompt_content_rejected_before_http():
     captured = mock_model({})
     with pytest.raises(UserError, match='does not support prompt content'):
         await captured.model.request(
-            [ModelRequest(parts=[UserPromptPart([content])])],
+            [ModelRequest(parts=[UserPromptPart([AudioUrl('https://example.com/audio.mp3')])])],
             None,
             params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
         )
@@ -463,7 +446,7 @@ async def test_native_request_requires_output_object():
 )
 async def test_blank_system_or_assistant_history_rejected(history: list[ModelMessage]):
     captured = mock_model({})
-    with pytest.raises(UserError, match='requires non-empty input text or images'):
+    with pytest.raises(UserError, match='requires non-empty input text, images or PDFs'):
         await captured.model.request(
             history,
             None,
@@ -475,44 +458,34 @@ async def test_blank_system_or_assistant_history_rejected(history: list[ModelMes
 @pytest.mark.parametrize(
     'history',
     [
-        [ModelRequest(parts=[UserPromptPart([ImageUrl(f'https://example.com/{index}.png') for index in range(5)])])],
+        [ModelRequest(parts=[UserPromptPart([ImageUrl(f'https://example.com/{index}.png') for index in range(33)])])],
         [
             ModelRequest(
                 parts=[
                     UserPromptPart(
                         [BinaryContent(data=b'image', media_type='image/png')]
-                        + [ImageUrl(f'https://example.com/{index}.png') for index in range(4)]
+                        + [ImageUrl(f'https://example.com/{index}.png') for index in range(32)]
                     )
                 ]
             )
         ],
         [
+            ModelRequest(parts=[UserPromptPart([ImageUrl(f'https://example.com/{index}.png') for index in range(20)])]),
             ModelRequest(
-                parts=[UserPromptPart([ImageUrl('https://example.com/0.png'), ImageUrl('https://example.com/1.png')])]
-            ),
-            ModelRequest(
-                parts=[
-                    UserPromptPart(
-                        [
-                            ImageUrl('https://example.com/2.png'),
-                            ImageUrl('https://example.com/3.png'),
-                            ImageUrl('https://example.com/4.png'),
-                        ]
-                    )
-                ]
+                parts=[UserPromptPart([DocumentUrl(f'https://example.com/{index}.pdf') for index in range(13)])]
             ),
         ],
     ],
-    ids=['url-only', 'mixed-content', 'split-history'],
+    ids=['url-only', 'mixed-content', 'images-and-pdfs-across-history'],
 )
-async def test_image_limit_rejected_before_download(history: list[ModelMessage]):
+async def test_media_limit_rejected_before_download(history: list[ModelMessage]):
     captured = mock_model({})
     with patch(
-        'pydantic_ai.models._cloudflare_clairic.download_item',
+        DOWNLOAD,
         new_callable=AsyncMock,
         return_value={'data': b'image', 'data_type': 'image/png'},
     ) as download:
-        with pytest.raises(UserError, match='at most four images'):
+        with pytest.raises(UserError, match='at most 32 images and PDF pages combined'):
             await captured.model.request(
                 history,
                 None,
@@ -522,49 +495,31 @@ async def test_image_limit_rejected_before_download(history: list[ModelMessage])
     assert captured.requests == []
 
 
-async def test_image_size_limits_accept_boundaries(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_IMAGE_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_TOTAL_IMAGE_BYTES', 8)
+async def test_media_at_the_count_and_size_limits_is_sent(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     captured = mock_model({'x': {'type': 'text', 'value': 'ok'}})
+    media = [BinaryContent(data=b'abcd', media_type='image/png')] * 31 + [
+        BinaryContent(data=b'abcd', media_type='application/pdf')
+    ]
     await captured.model.request(
-        [
-            ModelRequest(
-                parts=[
-                    UserPromptPart(
-                        [
-                            BinaryContent(data=b'abcd', media_type='image/png'),
-                            BinaryContent(data=b'efgh', media_type='image/jpeg'),
-                        ]
-                    )
-                ]
-            )
-        ],
+        [ModelRequest(parts=[UserPromptPart(media)])],
         None,
         params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
     )
     body = json.loads(captured.requests[0].content)
-    assert len(body['images']) == 2
+    assert len(body['images']) == 31
+    assert body['documents'] == ['data:application/pdf;base64,YWJjZA==']
+    assert body['state'] == ''
 
 
-@pytest.mark.parametrize(
-    ('image_data', 'message'),
-    [
-        ([b'12345'], '4 bytes each'),
-        ([b'abcd', b'efgh', b'i'], '8 bytes total'),
-    ],
-    ids=['single-image', 'aggregate'],
-)
-async def test_oversized_binary_images_fail_before_encoding(
-    image_data: list[bytes], message: str, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_IMAGE_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_TOTAL_IMAGE_BYTES', 8)
+@pytest.mark.parametrize('media_type', ['image/png', 'application/pdf'])
+async def test_oversized_binary_media_fails_before_encoding(media_type: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     captured = mock_model({})
-    prompt = [BinaryContent(data=data, media_type='image/png') for data in image_data]
     with patch('pydantic_ai.messages.BinaryContent.data_uri', new_callable=PropertyMock) as data_uri:
-        with pytest.raises(UserError, match=message):
+        with pytest.raises(UserError, match='must not exceed 4 bytes each'):
             await captured.model.request(
-                [ModelRequest(parts=[UserPromptPart(prompt)])],
+                [ModelRequest(parts=[UserPromptPart([BinaryContent(data=b'12345', media_type=media_type)])])],
                 None,
                 params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
             )
@@ -572,68 +527,19 @@ async def test_oversized_binary_images_fail_before_encoding(
     assert captured.requests == []
 
 
-async def test_url_image_download_uses_remaining_total_limit(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_IMAGE_BYTES', 8)
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_TOTAL_IMAGE_BYTES', 10)
-    captured = mock_model({'x': {'type': 'text', 'value': 'ok'}})
-    image_url = ImageUrl('https://example.com/image.png')
-    with patch(
-        'pydantic_ai.models._cloudflare_clairic.download_item',
-        new_callable=AsyncMock,
-        return_value={'data': b'1234', 'data_type': 'image/png'},
-    ) as download:
-        await captured.model.request(
-            [ModelRequest(parts=[UserPromptPart([BinaryContent(data=b'123456', media_type='image/png'), image_url])])],
-            None,
-            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
-        )
-    download.assert_awaited_once_with(image_url, data_format='bytes', max_bytes=4)
-    assert len(captured.requests) == 1
-
-
-async def test_url_image_budget_exhaustion_precedes_next_download(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_IMAGE_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_TOTAL_IMAGE_BYTES', 8)
-    captured = mock_model({})
-    first = ImageUrl('https://example.com/first.png')
-    second = ImageUrl('https://example.com/second.png')
-    with (
-        patch('pydantic_ai.messages.BinaryContent.data_uri', new_callable=PropertyMock) as data_uri,
-        patch(
-            'pydantic_ai.models._cloudflare_clairic.download_item',
-            new_callable=AsyncMock,
-            return_value={'data': b'1234', 'data_type': 'image/png'},
-        ) as download,
-    ):
-        with pytest.raises(UserError, match='8 bytes total'):
-            await captured.model.request(
-                [
-                    ModelRequest(
-                        parts=[UserPromptPart([BinaryContent(data=b'abcd', media_type='image/png'), first, second])]
-                    )
-                ],
-                None,
-                params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
-            )
-    download.assert_awaited_once_with(first, data_format='bytes', max_bytes=4)
-    data_uri.assert_not_called()
-    assert captured.requests == []
-
-
-async def test_downloaded_image_limit_checked_before_encoding(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_IMAGE_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai.models._cloudflare_clairic._MAX_TOTAL_IMAGE_BYTES', 8)
+async def test_downloaded_media_limit_checked_before_encoding(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     captured = mock_model({})
     image_url = ImageUrl('https://example.com/large.png')
     with (
         patch('pydantic_ai.messages.BinaryContent.data_uri', new_callable=PropertyMock) as data_uri,
         patch(
-            'pydantic_ai.models._cloudflare_clairic.download_item',
+            DOWNLOAD,
             new_callable=AsyncMock,
             return_value={'data': b'12345', 'data_type': 'image/png'},
         ) as download,
     ):
-        with pytest.raises(UserError, match='4 bytes each'):
+        with pytest.raises(UserError, match='must not exceed 4 bytes each'):
             await captured.model.request(
                 [ModelRequest(parts=[UserPromptPart([image_url])])],
                 None,
@@ -642,6 +548,46 @@ async def test_downloaded_image_limit_checked_before_encoding(monkeypatch: pytes
     download.assert_awaited_once_with(image_url, data_format='bytes', max_bytes=4)
     data_uri.assert_not_called()
     assert captured.requests == []
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        BinaryContent(data=b'gif', media_type='image/gif'),
+        DocumentUrl('https://example.com/notes.txt', media_type='text/plain'),
+    ],
+    ids=['binary-gif', 'text-document-url'],
+)
+async def test_unsupported_media_type_rejected_before_http(content: BinaryContent | DocumentUrl):
+    captured = mock_model({})
+    with patch(DOWNLOAD, new_callable=AsyncMock, return_value={'data': b'notes', 'data_type': 'text/plain'}):
+        with pytest.raises(UserError, match='supports only PNG, JPEG, and WebP images and PDF documents'):
+            await captured.model.request(
+                [ModelRequest(parts=[UserPromptPart([content])])],
+                None,
+                params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+            )
+    assert captured.requests == []
+
+
+async def test_pdf_url_is_downloaded_and_sent_as_a_document():
+    captured = mock_model({'x': {'type': 'text', 'value': 'ok'}})
+    document_url = DocumentUrl('https://example.com/report.pdf')
+    with patch(
+        DOWNLOAD,
+        new_callable=AsyncMock,
+        return_value={'data': b'%PDF', 'data_type': 'application/pdf'},
+    ) as download:
+        await captured.model.request(
+            [ModelRequest(parts=[UserPromptPart(['Read the report.', document_url])])],
+            None,
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
+    download.assert_awaited_once_with(document_url, data_format='bytes', max_bytes=4 * 1024 * 1024)
+    body = json.loads(captured.requests[0].content)
+    assert body['documents'] == ['data:application/pdf;base64,JVBERg==']
+    assert 'images' not in body
+    assert json.loads(body['state'])[-1] == {'role': 'user', 'content': '<document 1>'}
 
 
 async def test_request_body_limit_rejects_before_http(monkeypatch: pytest.MonkeyPatch):
@@ -753,27 +699,56 @@ async def test_transport_error():
             )
 
 
-async def test_inference_preserves_clef(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('model_name', ['@cf/cloudflare/clairic', '@cf/cloudflare/clairic-flash'])
+async def test_inference_selects_clairic_by_prefix(model_name: str, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
     monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'account')
-    model = infer_model('cloudflare:@cf/cloudflare/clairic')
+    model = infer_model(f'cloudflare-clairic:{model_name}')
     assert isinstance(model, CloudflareClairicModel)
-    assert isinstance(infer_model('cloudflare:@cf/cloudflare/clef'), CloudflareClefModel)
-    assert isinstance(infer_model('cloudflare:@cf/cloudflare/clef-flash'), CloudflareClefModel)
+    assert model.model_name == model_name
+    assert model.system == 'cloudflare-clairic'
+    assert not isinstance(infer_model(f'cloudflare-decisions:{model_name}'), CloudflareClairicModel)
+    assert isinstance(infer_model('cloudflare-decisions:@cf/cloudflare/clef'), CloudflareDecisionsModel)
     captured = mock_model({})
     provider = captured.model.provider
     assert provider is not None
-    connected = infer_model('cloudflare:@cf/cloudflare/clairic', provider_factory=lambda _: provider)
+    connected = infer_model(f'cloudflare-clairic:{model_name}', provider_factory=lambda _: provider)
     assert isinstance(connected, CloudflareClairicModel)
     assert connected.client is captured.model.client
     with pytest.raises(UserError, match='Clairic models require a `CloudflareProvider`'):
         infer_model(
-            'cloudflare:@cf/cloudflare/clairic',
+            f'cloudflare-clairic:{model_name}',
             provider_factory=lambda _: SystemOneProvider(base_url='https://example.com'),
         )
     with pytest.raises(NotImplementedError, match='Streamed requests not supported'):
         async with model.request_stream([], None, ModelRequestParameters()):
             pass
+
+
+async def test_chat_prefix_never_selects_clairic(monkeypatch: pytest.MonkeyPatch):
+    """`cloudflare:` is the chat adapter for every ID, so a Clairic ID there is not routed to the Clairic adapter."""
+    monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
+    monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'account')
+    assert isinstance(infer_model('cloudflare:@cf/cloudflare/clairic'), CloudflareChatModel)
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'selector'),
+    [('@cf/cloudflare/clairic', 'clairic'), ('@cf/cloudflare/clairic-flash', 'clairic-flash')],
+)
+async def test_request_names_the_model(model_name: str, selector: str):
+    captured = mock_model({'x': {'type': 'text', 'value': 'ok'}})
+    provider = captured.model.provider
+    assert isinstance(provider, CloudflareProvider)
+    model = CloudflareClairicModel(model_name, provider=provider)
+    await model.request(
+        [ModelRequest.user_text_prompt('state')],
+        None,
+        params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+    )
+    request = captured.requests[0]
+    assert request.url.path.endswith(f'/ai/run/{model_name}')
+    assert json.loads(request.content)['model'] == selector
 
 
 def test_default_model_uses_cloudflare_environment(monkeypatch: pytest.MonkeyPatch):
@@ -897,8 +872,8 @@ async def test_complete_native_prediction_output(clairic_evidence: dict[str, dic
 async def test_executed_scalar_uncertainty_is_preserved(clairic_evidence: dict[str, dict[str, JsonValue]]):
     class Scalars(BaseModel):
         customer: str
-        amount: Annotated[float, ClairicField(unit='USD', decimals=2, null_threshold=0.5)]
-        day: date
+        amount: Annotated[float, ClairicField(unit='USD', decimals=2)]
+        day: Annotated[date, ClairicField(null_threshold=0.5)]
         clock: time
         instant: datetime
         reviewers: list[str]
@@ -920,7 +895,8 @@ async def test_executed_scalar_uncertainty_is_preserved(clairic_evidence: dict[s
     assert result.output.amounts == [10.25, 20.5]
     body = json.loads(captured.requests[0].content)
     assert body['fields']['amount']['decimals'] == body['fields']['amounts']['decimals'] == 2
-    assert body['fields']['amount']['null_threshold'] == 0.5
+    assert body['fields']['day']['null_threshold'] == 0.5
+    assert 'null_threshold' not in body['fields']['amount']
 
 
 async def test_image_only_native_output(clairic_evidence: dict[str, dict[str, JsonValue]]):
@@ -1003,18 +979,19 @@ async def test_numeric_duration_preserves_units(unit: str):
 @pytest.mark.parametrize(
     ('kind', 'controls'),
     [
-        ('text', {'null_threshold': 1}),
+        ('date', {'null_threshold': 1}),
         ('number', {'unit': 'USD', 'integer': True, 'decimals': 0}),
         ('list', {'unit': 'USD', 'decimals': 6}),
     ],
 )
 async def test_native_field_controls(kind: str, controls: dict[str, JsonValue]):
     schemas: dict[str, dict[str, JsonValue]] = {
-        'text': {'type': 'string'},
+        'date': {'type': 'string', 'format': 'date'},
         'number': {'type': 'number'},
         'list': {'type': 'array', 'items': {'type': 'number'}},
     }
-    captured = mock_model({'x': {'type': kind, 'value': [] if kind == 'list' else 1 if kind == 'number' else 'text'}})
+    values: dict[str, JsonValue] = {'date': '2026-01-01', 'number': 1, 'list': []}
+    captured = mock_model({'x': {'type': kind, 'value': values[kind]}})
     await captured.model.request(
         [ModelRequest.user_text_prompt('state')],
         None,
@@ -1038,20 +1015,23 @@ async def test_native_field_controls(kind: str, controls: dict[str, JsonValue]):
         ({'type': 'number'}, {'decimals': True}, '`ClairicField.decimals` must be an integer from zero to six'),
         ({'type': 'number'}, {'decimals': 1.5}, '`ClairicField.decimals` must be an integer from zero to six'),
         (
-            {'type': 'number'},
+            {'type': 'string', 'format': 'date'},
             {'null_threshold': 0},
             '`ClairicField.null_threshold` must be greater than zero and at most one',
         ),
         (
-            {'type': 'number'},
+            {'type': 'string', 'format': 'date'},
             {'null_threshold': 1.1},
             '`ClairicField.null_threshold` must be greater than zero and at most one',
         ),
         (
-            {'type': 'number'},
+            {'type': 'string', 'format': 'date'},
             {'null_threshold': True},
             '`ClairicField.null_threshold` must be greater than zero and at most one',
         ),
+        # Cloudflare rejects `null_threshold` on these fields, checked live on 2026-12-11.
+        ({'type': 'string'}, {'null_threshold': 0.5}, 'Incompatible `ClairicField` controls'),
+        ({'type': 'number'}, {'null_threshold': 0.5}, 'Incompatible `ClairicField` controls'),
         ({'type': 'number'}, {'unit': 1}, '`ClairicField.unit` must be a string'),
         ({'type': 'number'}, {'kind': 'duration', 'unit': 'fortnights'}, 'Invalid duration unit'),
         ({'type': 'string', 'format': 'duration'}, {'unit': 'months'}, 'Use seconds for `timedelta` field'),
@@ -1211,12 +1191,13 @@ async def test_nullable_list_items_are_rejected():
 
 
 @pytest.mark.vcr()
-async def test_live_scalar_extraction():
+@pytest.mark.parametrize('model_name', ['@cf/cloudflare/clairic', '@cf/cloudflare/clairic-flash'])
+async def test_live_scalar_extraction(model_name: str):
     class Invoice(BaseModel):
         vendor: str
         total: float
 
-    result = await Agent(live_model(), output_type=Invoice).run(
+    result = await Agent(live_model(model_name), output_type=Invoice).run(
         'Extract the vendor and total from this invoice: Acme Supplies, total $42.75.'
     )
     assert result.output.vendor
@@ -1234,3 +1215,16 @@ async def test_live_native_distribution_output():
     assert isinstance(result.output.amount, ClairicNumberEstimate)
     assert 0 <= result.output.amount.value <= 100
     assert 0 <= result.output.amount.p10 <= result.output.amount.p90 <= 100
+
+
+@pytest.mark.vcr()
+async def test_live_pdf_extraction(document_content: BinaryContent):
+    """Clairic Flash reads a PDF sent inline as a `documents` entry."""
+
+    class Document(BaseModel):
+        text: str | None
+
+    result = await Agent(live_model('@cf/cloudflare/clairic-flash'), output_type=Document).run(
+        ['Extract the document text.', document_content]
+    )
+    assert result.output.text

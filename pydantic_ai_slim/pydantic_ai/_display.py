@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
-import importlib.util
+import inspect
 import os
 import platform
 import re
+import shutil
 import sys
+import sysconfig
 from collections.abc import Sequence
-from importlib import metadata
+from functools import cache
 from itertools import zip_longest
+from pathlib import PurePath
 from textwrap import wrap
 from threading import Lock
+from types import FrameType
 from typing import IO, Protocol, cast, get_args
+
+from . import _version_check
 
 _banner_displayed = False
 _banner_lock = Lock()
@@ -62,30 +68,44 @@ _MAX_OUTPUT_TYPE_LENGTH = 40
 
 _INFO_SEPARATOR = ' • '
 _INFO_INDENT = '  '
+_LINK_CONTINUATION_INDENT = _INFO_INDENT + '  '
 
 # Everything the banner says, in the order it says it, so that the wording lives in one place rather
 # than spread through the functions that lay it out. Each is a sentence `textwrap` re-flows at render
-# time, so rewriting one doesn't mean re-flowing anything by hand.
+# time, with link-line continuations set apart as the value of the preceding text, so rewriting one
+# doesn't mean re-flowing anything by hand.
 _OBSERVABILITY_HEADING = 'observability: off — see every model and tool call live, with cost'
-_LOGFIRE_LINE = 'set it up free with Logfire and a GitHub login: https://pydantic.dev/ai-setup.md'
+_LOGFIRE_PREFIX = 'set it up free with Pydantic Logfire:'
+_LOGFIRE_COMMAND = 'uvx logfire-cli wizard --task pydantic-ai'
+_LOGFIRE_URL = 'https://pydantic.dev/ai-setup.md'
+_LOGFIRE_LINES = tuple(f'{_LOGFIRE_PREFIX} {destination}' for destination in (_LOGFIRE_COMMAND, _LOGFIRE_URL))
 _OTEL_LINE = 'or use any OpenTelemetry backend: https://pydantic.dev/docs/ai/logfire/#otel'
-"""The two paths, one link each.
+"""The two paths, one copyable command or link each, including the Logfire fallback.
 
-Neither is ever broken across lines: a URL `textwrap` splits stops being clickable in most
-terminals, which is the only reason either is in the banner. `_MIN_TEXT_WIDTH` is measured off
-these so that no width can wrap them, and `test_display` holds that at every width the banner is
-laid out for, so a reworded line or a wider logo can't quietly cost a link.
+The command is offered only when `uvx` is installed, since otherwise pasting it fails. The setup URL
+is kept as the fallback. Neither is ever broken across lines: a split command cannot be pasted and a
+split URL stops being clickable in most terminals. When one moves to a continuation line, its deeper
+indent keeps it attached to the sentence that introduces it. `_MIN_TEXT_WIDTH` is measured off every
+variant and that indent so that no width can wrap them, and `test_display` holds that at every width
+the banner is laid out for, so a reworded line or a wider logo can't quietly cost either one.
 """
 _HIDE_LINE = 'goes away once observability is on — or PYDANTIC_AI_NO_BANNER=1'
+_UPDATE_PREFIX = 'update available: '
+_VERSION_CHECK_LINE = _version_check.ANNOUNCEMENT
+"""Announces the check on the one banner before it starts, worded like `_HIDE_LINE` that it follows."""
 
-_MIN_TEXT_WIDTH = len(_INFO_INDENT) + max(
-    len(word) for line in (_OBSERVABILITY_HEADING, _LOGFIRE_LINE, _OTEL_LINE, _HIDE_LINE) for word in line.split()
+_MIN_TEXT_WIDTH = len(_LINK_CONTINUATION_INDENT) + max(
+    len(_LOGFIRE_COMMAND),
+    *(
+        len(word)
+        for line in (_OBSERVABILITY_HEADING, *_LOGFIRE_LINES, _OTEL_LINE, _HIDE_LINE, _VERSION_CHECK_LINE)
+        for word in line.split()
+    ),
 )
 """Narrowest the text column can be and still hold the banner's own words whole.
 
-Measured off the copy rather than written down, so a longer URL raises the floor with it instead of
-quietly starting to wrap — a URL `textwrap` splits stops being clickable, which is the only reason
-either link is in the banner.
+Measured off the copy rather than written down, so a longer command or URL raises the floor with it
+instead of quietly starting to wrap.
 """
 
 _MIN_WIDTH_FOR_LOGO = _LOGO_WIDTH + _GUTTER + _MIN_TEXT_WIDTH
@@ -179,7 +199,8 @@ def detect_coding_agent() -> str | None:
 
     The table is best-effort and will always be behind, which is why it errs towards missing rather
     than guessing: an agent it doesn't know is left where every agent was before, with no banner,
-    and `AI_AGENT` is there for anything that wants to say so itself. The name isn't used yet.
+    and `AI_AGENT` is there for anything that wants to say so itself. Unknown names are used only
+    in the local banner; the version check reports them as the generic `agent`.
     """
     for name, signals in _CODING_AGENTS:
         if any(_agent_signal_matches(signal) for signal in signals):
@@ -192,6 +213,19 @@ def detect_coding_agent() -> str | None:
     return None
 
 
+def known_coding_agent() -> str | None:
+    """The detected coding agent under a name from this module's own table, or the generic `agent`.
+
+    What `detect_coding_agent` returns for an agent it doesn't know is whatever `AI_AGENT` was set
+    to, which is free text from the user's environment. That's fine in a banner they are the only
+    reader of, and not something to put in a request.
+    """
+    agent = detect_coding_agent()
+    if agent is None or any(agent == name for name, _ in _CODING_AGENTS):
+        return agent
+    return 'agent'
+
+
 def _agent_signal_matches(signal: str) -> bool:
     """Whether the environment carries `signal`: a variable name, a `NAME*` prefix, or `NAME=value`."""
     if signal.endswith('*'):
@@ -199,6 +233,73 @@ def _agent_signal_matches(signal: str) -> bool:
         return any(name.startswith(prefix) for name in os.environ)
     name, _, value = signal.partition('=')
     return os.environ.get(name) == value if value else name in os.environ
+
+
+_OWN_PACKAGES = frozenset({'pydantic_ai', 'pydantic_graph'})
+"""Packages whose frames sit between whoever started a run and the code deciding about a banner."""
+
+_INSTALLED_PACKAGE_DIRS = frozenset({'site-packages', 'dist-packages'})
+
+_UI_ADAPTER_PACKAGE = 'pydantic_ai.ui.'
+
+_TASK_RUNNER_PACKAGES = frozenset({'anyio', 'trio'})
+"""Installed packages that start a task through a coroutine of their own, wrapping the one it runs."""
+
+_COROUTINE_FLAGS = inspect.CO_COROUTINE | inspect.CO_ITERABLE_COROUTINE | inspect.CO_ASYNC_GENERATOR
+
+
+def started_by_installed_package(frame: FrameType | None) -> bool:
+    """Whether the code that started an agent run is an installed package, rather than the user's own.
+
+    A library or platform built on Pydantic AI (an Airflow provider, a CLI installed with `uv tool`)
+    runs agents on its users' behalf, and its users didn't ask for our banner: it would land in their
+    logs or inside the tool's own UI. The user's own script, notebook or app runs from a source tree,
+    while an installed package runs from `site-packages`, so the first frame outside Pydantic AI and
+    the standard library says which of the two started the run.
+
+    Where a chain of coroutines ends in a frame that isn't one, an event loop is stepping a task, and
+    the frames below belong to whatever drives the loop (`uvicorn`, `ipykernel`), not to whoever
+    started the run, unless Pydantic AI's own sync methods drive it. `anyio` and `trio` start a task
+    through a coroutine of their own, so their frames mark the same boundary. A run whose starter
+    lies past such a boundary is not attributed to a package: it keeps the banner, as before. So does
+    a run a UI adapter streams: the web framework pulling the stream is installed, but the app that
+    handed it the adapter's response is the user's.
+
+    Args:
+        frame: The frame to start looking outwards from, inside Pydantic AI.
+    """
+    stdlib_dirs = _stdlib_dirs()
+    below_event_loop = False
+    in_coroutine = False
+    while frame is not None:
+        is_coroutine = bool(frame.f_code.co_flags & _COROUTINE_FLAGS)
+        if in_coroutine and not is_coroutine:
+            below_event_loop = True
+        in_coroutine = is_coroutine
+        filename = frame.f_code.co_filename
+        module = frame.f_globals.get('__name__')
+        package = module.partition('.')[0] if isinstance(module, str) else None
+        if isinstance(module, str) and module.startswith(_UI_ADAPTER_PACKAGE):
+            return False
+        if package in _OWN_PACKAGES:
+            # `run_sync()` and friends drive the loop themselves, so their caller started the run.
+            below_event_loop = False
+        elif package in _TASK_RUNNER_PACKAGES:
+            below_event_loop = True
+        # Checked before the standard library, which a system Python's `site-packages` sits inside.
+        elif not _INSTALLED_PACKAGE_DIRS.isdisjoint(PurePath(filename).parts):
+            return not below_event_loop
+        elif not filename.startswith(stdlib_dirs):
+            return False
+        frame = frame.f_back
+    return False
+
+
+@cache
+def _stdlib_dirs() -> tuple[str, ...]:
+    """Where the standard library lives, whose frames (`asyncio`, `contextlib`) are passed over like ours."""
+    paths = sysconfig.get_paths()
+    return tuple(os.path.join(paths[key], '') for key in ('stdlib', 'platstdlib'))
 
 
 def _banner_suppressed() -> bool:
@@ -239,7 +340,10 @@ def render_banner(
     output_type: object,
     tools: int | None,
     capabilities: int,
+    updates: Sequence[tuple[str, str]] = (),
+    announce_version_check: bool = False,
     observability: bool = True,
+    logfire_cli_available: bool = False,
     color: bool = True,
     width: int | None = None,
 ) -> str:
@@ -252,7 +356,10 @@ def render_banner(
         tools: Number of tools the agent can call, or `None` when the caller can't count them
             without connecting to something, which leaves the count out rather than understating it.
         capabilities: Number of capabilities registered on the agent.
+        updates: Distribution names and newer versions to show below the installed versions.
+        announce_version_check: Whether to announce, at the end of the banner, the version check the next one starts.
         observability: Whether to include the pointer to setting up observability.
+        logfire_cli_available: Whether to suggest the `uvx` setup command instead of the setup URL.
         color: Whether to emit the ANSI colour codes that highlight the logo and the agent's identity.
         width: Columns the banner has to lay itself out in, or `None` when the caller is writing
             somewhere that has no width to report, such as a pipe.
@@ -269,14 +376,21 @@ def render_banner(
         info.append(('tools', str(tools), False))
     info.append(('capabilities', str(capabilities), False))
 
-    # The versions carry no colour, so unlike the details below them they can be left to `textwrap`.
-    lines = [*_wrapped(_version_line(), text_width), '', *_info_lines(info, text_width)]
+    # Installed versions carry no colour; update values are coloured only after wrapping so the
+    # escape codes never count towards the available width.
+    lines = [*_wrapped(_version_line(), text_width)]
+    if updates:
+        lines += _update_lines(updates, text_width)
+    lines += ['', *_info_lines(info, text_width)]
     if observability:
         # Both halves of this are advice for someone who hasn't set observability up, so a session
         # that has stays out of it entirely rather than being told to do what it has already done.
-        lines += ['', *_observability_lines(text_width)]
+        lines += ['', *_observability_lines(text_width, logfire_cli_available=logfire_cli_available)]
         # Only what the block above doesn't already say: it opens by telling them to set it up.
         lines += ['', *_wrapped(_HIDE_LINE, text_width)]
+    if announce_version_check:
+        # Directly under the line it's worded after, as the second of two ways to quiet the banner.
+        lines += [*([] if observability else ['']), *_wrapped(_VERSION_CHECK_LINE, text_width)]
 
     banner = _beside_logo(lines) if beside_logo else '\n'.join(line.rstrip() for line in lines)
     return banner if color else _COLOR_PATTERN.sub('', banner)
@@ -324,12 +438,16 @@ def display_agent_banner(
         return
 
     try:
+        cache = _version_check.read_cache()
         banner = render_banner(
             name=name,
             model=model,
             output_type=output_type,
             tools=tools,
             capabilities=capabilities,
+            updates=_version_check.cached_updates(cache),
+            announce_version_check=_version_check.announcing(cache),
+            logfire_cli_available=shutil.which('uvx') is not None,
             # Nothing renders this one for us, so the conventions have to be honored here: colour
             # belongs to a terminal, and an agent reading `stderr` back would get the codes raw.
             color=is_terminal and 'NO_COLOR' not in os.environ,
@@ -337,6 +455,8 @@ def display_agent_banner(
         )
         # Written to the stream that was checked, rather than to whatever `sys.stderr` is by now.
         print(banner, file=stderr)
+        # Guards itself: does nothing when the check is turned off or not yet due.
+        _version_check.start_version_check(cache)
     except Exception:
         # A banner is a courtesy, and a courtesy that fails is not worth an agent run. A terminal
         # whose encoding can't take the logo (`LC_ALL=C`) raises here, as does a `stderr` that has
@@ -448,42 +568,62 @@ def _version_line() -> str:
     # for mid-run, stays importable from anywhere in the package without an import cycle.
     from . import __version__
 
-    harness_version = None
-    try:
-        if importlib.util.find_spec('pydantic_ai_harness') is not None:
-            harness_version = metadata.version('pydantic-ai-harness')
-    except Exception:
-        # Best-effort enrichment: the harness is named only when it can be found and named without
-        # trouble. `find_spec` raises for a module whose `__spec__` is None and for anything a
-        # custom importer objects to, and the distribution can be missing or unreadable.
-        pass
-
     version = f'pydantic-ai v{__version__}'
-    if harness_version is not None:
+    if (harness_version := _version_check.harness_version()) is not None:
         version += f' • pydantic-ai-harness v{harness_version}'
     return version + f' • Python {platform.python_version()}'
 
 
-def _wrapped(text: str, text_width: int, *, indented: bool = False) -> list[str]:
+def _wrapped(
+    text: str,
+    text_width: int,
+    *,
+    indented: bool = False,
+    unbreakable: str | None = None,
+    continuation_indent: str = _INFO_INDENT,
+) -> list[str]:
     """`text` re-flowed to the text column, continuing under its own indent rather than the label."""
-    return wrap(
+    if unbreakable is not None:
+        # NUL is not whitespace, so `textwrap` keeps the span together. Restore its spaces before
+        # returning text that could reach a terminal.
+        text = text.replace(unbreakable, unbreakable.replace(' ', '\0'))
+    lines = wrap(
         text,
         width=text_width,
         initial_indent=_INFO_INDENT if indented else '',
-        subsequent_indent=_INFO_INDENT,
+        subsequent_indent=continuation_indent,
         # Hyphens here are in URLs and flag names, which don't survive being broken across lines.
         break_on_hyphens=False,
     )
+    return [line.replace('\0', ' ') for line in lines]
 
 
-def _observability_lines(text_width: int) -> list[str]:
-    """How to see what the agent actually did, for someone who hasn't set that up yet."""
+def _observability_lines(text_width: int, *, logfire_cli_available: bool = False) -> list[str]:
+    """How to see what the agent did, falling back to a link when the `uvx` command would fail."""
+    logfire_destination = _LOGFIRE_COMMAND if logfire_cli_available else _LOGFIRE_URL
+    logfire_line = f'{_LOGFIRE_PREFIX} {logfire_destination}'
     return [
         *_wrapped(_OBSERVABILITY_HEADING, text_width),
-        # One link each, so that whichever of the two the reader wants is a single thing to follow.
-        *_wrapped(_LOGFIRE_LINE, text_width, indented=True),
-        *_wrapped(_OTEL_LINE, text_width, indented=True),
+        # One copyable command or link each, so either path is a single thing to follow.
+        *_wrapped(
+            logfire_line,
+            text_width,
+            indented=True,
+            unbreakable=logfire_destination,
+            continuation_indent=_LINK_CONTINUATION_INDENT,
+        ),
+        *_wrapped(_OTEL_LINE, text_width, indented=True, continuation_indent=_LINK_CONTINUATION_INDENT),
     ]
+
+
+def _update_lines(updates: Sequence[tuple[str, str]], text_width: int) -> list[str]:
+    """Lay out an update notice, highlighting versions without counting ANSI codes as width."""
+    items = [f'{distribution} v{version}' for distribution, version in updates]
+    # Indented under the versions line, as the part of it that's out of date.
+    lines = _wrapped(_UPDATE_PREFIX + _INFO_SEPARATOR.join(items), text_width, indented=True)
+    for item in items:
+        lines = [line.replace(item, _colored(item, _HIGHLIGHT_COLOR)) for line in lines]
+    return lines
 
 
 def _beside_logo(lines: Sequence[str]) -> str:

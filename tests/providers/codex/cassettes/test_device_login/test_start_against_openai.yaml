@@ -1,0 +1,53 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://auth.openai.com/api/accounts/deviceauth/usercode
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "44"
+      content-type:
+      - application/json
+      host:
+      - auth.openai.com
+    body:
+      type: json
+      content:
+        client_id: app_EMoamEEZ73f0CkXaXp7hrann
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      nel:
+      - "{\"report_to\":\"cf-nel\",\"success_fraction\":0.1,\"max_age\":604800}"
+      openai-processing-ms:
+      - "38"
+      openai-version:
+      - 2020-10-01
+      report-to:
+      - "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=cZZe%2BQsFJJdRyDu2lnvs%2Ba6vK8umRUr1ss8G2%2FR7ewlLlXyKY%2Bd2eAjpHDVJqE7xB7BGxl8IRUoTvF1n9f%2F4oLcDiDpGRJRXrmzTqavtg3IGlMLtZsVu58bXCxa5x2c4pQ%3D%3D\"}]}"
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      timing-allow-origin:
+      - "*"
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        device_auth_id: scrubbed
+        user_code: scrubbed
+        interval: "5"
+        expires_at: "2099-01-01T00:00:00+00:00"
+  recorded_at: 2026-12-01T00:45:18.866519+00:00

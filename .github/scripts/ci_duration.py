@@ -21,16 +21,16 @@ SCHEMA_VERSION = 2
 CI_WORKFLOW_FILE = 'ci.yml'
 REPORT_MARKER = '<!-- ci-duration-report -->'
 REPORT_LABEL = 'trigger:ci-duration-report'
-BASELINE_MAIN_RUN_LIMIT = 30
+BASELINE_MERGE_GROUP_RUN_LIMIT = 30
 BASELINE_PR_RUN_LIMIT = 60
 BASELINE_COLLECTION_MAX_SECONDS = 90
 MIN_BASELINE_SAMPLES = 10
 # Must stay above the number of tracked jobs so a full run renders every row: `no_baseline` sorts
 # into the truncated tail with `normal`, and every newly-minted signature starts there. Today's
 # `ci.yml` matrices give 4 pythons x (5 installs + 2 all-extras shards + 2 lowest-versions
-# shards) + 4 x 2 durable-exec + 3.11's third all-extras shard + 3.15's 5 installs, 2 all-extras
-# shards, and locked durable-exec leg = 53.
-REPORT_ROW_LIMIT = 60
+# shards) + 4 x 2 durable-exec + 4 x 2 harness-temporal + 3.11's third and fourth all-extras shards +
+# 3.15's 5 installs, 2 all-extras shards, and locked durable-exec and harness-temporal legs = 63.
+REPORT_ROW_LIMIT = 70
 WARNING_MIN_SECONDS = 60
 SLOW_THRESHOLD_MULTIPLIER = 1.25
 FAST_THRESHOLD_MULTIPLIER = 0.75
@@ -270,9 +270,9 @@ def find_latest_ci_run(client: GitHubClient, head_sha: str) -> JsonObject | None
 
 def collect_baselines(client: GitHubClient, current_head_sha: str) -> dict[str, Baseline]:
     try:
-        main_runs = client.request_paginated(
-            f'actions/workflows/{CI_WORKFLOW_FILE}/runs?branch=main&event=push&status=success',
-            max_items=BASELINE_MAIN_RUN_LIMIT,
+        merge_group_runs = client.request_paginated(
+            f'actions/workflows/{CI_WORKFLOW_FILE}/runs?event=merge_group&status=success',
+            max_items=BASELINE_MERGE_GROUP_RUN_LIMIT,
         )
         pr_runs = client.request_paginated(
             f'actions/workflows/{CI_WORKFLOW_FILE}/runs?event=pull_request&status=success',
@@ -285,7 +285,7 @@ def collect_baselines(client: GitHubClient, current_head_sha: str) -> dict[str, 
     durations: dict[str, list[float]] = {}
     seen_run_ids: set[int] = set()
     baseline_deadline = time.monotonic() + BASELINE_COLLECTION_MAX_SECONDS
-    for run in [*main_runs, *pr_runs]:
+    for run in [*merge_group_runs, *pr_runs]:
         if time.monotonic() >= baseline_deadline:
             print('Baseline collection time budget exhausted; using partial baseline samples', file=sys.stderr)
             break
@@ -441,7 +441,9 @@ def step_to_json(step: StepRecord) -> JsonObject:
 
 
 def parse_job_matrix(job_name: str) -> tuple[str | None, str | None]:
-    match = re.fullmatch(r'test(?: durable-exec)? on (?P<python>[^ ]+) \((?P<extra>[^)]+)\)', job_name)
+    match = re.fullmatch(
+        r'test(?: durable-exec| harness-temporal)? on (?P<python>[^ ]+) \((?P<extra>[^)]+)\)', job_name
+    )
     if match:
         return match.group('python'), match.group('extra')
     match = re.fullmatch(r'test examples on (?P<python>[^ ]+)', job_name)
@@ -458,13 +460,15 @@ def parse_job_family(job_name: str) -> str:
     # folding a different suite under the `test` label mislabels it in all three.
     if job_name.startswith('test durable-exec on '):
         return 'test-durable-exec'
+    if job_name.startswith('test harness-temporal on '):
+        return 'test-harness-temporal'
     if job_name.startswith('test examples on '):
         return 'test-examples'
     return job_name
 
 
 def is_tracked_test_job(job: JobRecord) -> bool:
-    return job.job_family in {'test', 'test-durable-exec'}
+    return job.job_family in {'test', 'test-durable-exec', 'test-harness-temporal'}
 
 
 def parse_runner_class(runner_group_name: str | None, runner_name: str | None, labels: list[JsonValue] | None) -> str:
@@ -575,7 +579,7 @@ def render_report(pr_number: int, head_sha: str, workflow: JsonObject, rows: lis
         f'- Slow jobs: {len(slow_rows)}',
         f'- Fast jobs: {len(fast_rows)}',
         f'- Failed/cancelled jobs: {len(failed_rows)}',
-        f'- Baseline: up to {BASELINE_MAIN_RUN_LIMIT} successful `main` CI runs and {BASELINE_PR_RUN_LIMIT} successful PR CI runs, matched by job signature and runner class',
+        f'- Baseline: up to {BASELINE_MERGE_GROUP_RUN_LIMIT} successful merge-group CI runs and {BASELINE_PR_RUN_LIMIT} successful PR CI runs, matched by job signature and runner class',
         f'- Minimum baseline sample: {MIN_BASELINE_SAMPLES} successful matching jobs',
         f'- Slow threshold: duration > max(p75 * {SLOW_THRESHOLD_MULTIPLIER}, median + 2 * MAD), with at least {WARNING_MIN_SECONDS}s increase',
         '',
@@ -602,7 +606,7 @@ def render_report(pr_number: int, head_sha: str, workflow: JsonObject, rows: lis
     lines.extend(
         [
             '',
-            '<sub>Re-add the `trigger:ci-duration-report` label to refresh this report.</sub>',
+            f'<sub>Re-add the `{REPORT_LABEL}` label to refresh this report.</sub>',
         ]
     )
     return '\n'.join(lines)
@@ -616,7 +620,7 @@ def render_waiting_report(head_sha: str) -> str:
             '',
             f'No completed `CI` run was found for commit `{head_sha[:7]}` yet.',
             '',
-            '<sub>Re-add the `trigger:ci-duration-report` label after CI completes, or rerun with a longer poll window.</sub>',
+            f'<sub>Re-add the `{REPORT_LABEL}` label after CI completes, or rerun with a longer poll window.</sub>',
         ]
     )
 

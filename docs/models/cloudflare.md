@@ -1,21 +1,31 @@
 ---
-description: "Use Cloudflare Clef decisions and Clairic extraction, computation, estimates and forecasts in Pydantic AI."
+description: 'Use native Cloudflare Workers AI chat, decision, Clairic extraction, embedding and image models with shared account configuration.'
 ---
 
 # Cloudflare Workers AI
 
-[`CloudflareClefModel`][pydantic_ai.models.cloudflare.CloudflareClefModel] runs agents on
-[Clef](https://developers.cloudflare.com/workers-ai/models/clef/) and
-[Clef Flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/). These are
-[decision models](decision.md): they answer yes/no, pick-one, and rubric questions with probabilities.
-Use an agent's `output_type` to define those questions.
+Use the prefix and interface for your task:
 
-For typed values and distributions, use [Clairic](#clairic-extraction-and-computation).
+| Interface | Prefix | Native Workers AI task | Adapter |
+| --- | --- | --- | --- |
+| `Agent` | `cloudflare:` | Chat, including supported vision inputs | [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] |
+| `Agent` | `cloudflare-decisions:` | Clef decisions | [`CloudflareDecisionsModel`][pydantic_ai.models.cloudflare_decisions.CloudflareDecisionsModel] |
+| `Agent` | `cloudflare-clairic:` | Clairic typed extraction, computation, estimates and forecasts | [`CloudflareClairicModel`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModel] |
+| `Embedder` | `cloudflare:` | Text embeddings | [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel] |
+| `ImageGenerator` | `cloudflare:` | Image generation and editing | [`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel] |
+
+Any full Workers AI model ID is accepted; the autocomplete list is representative, and constructing a
+model makes no catalog request.
+
+These models run on Cloudflare. Third-party model routing through AI Gateway, speech/realtime, and
+standalone reranking, classification, translation and image-to-text APIs are outside these adapters.
 
 ## Install and authenticate
 
-The adapter needs nothing beyond `pydantic-ai-slim`. Create a
-[Cloudflare API token with Workers AI access](https://developers.cloudflare.com/workers-ai/get-started/rest-api/)
+For chat and embeddings, install `pydantic-ai-slim[openai]`. Clef, Clairic and native image generation need
+only `pydantic-ai-slim`; importing their adapters does not import the OpenAI SDK.
+
+Create a [Cloudflare API token with Workers AI access](https://developers.cloudflare.com/workers-ai/get-started/rest-api/)
 and set the token and account ID:
 
 ```bash
@@ -23,13 +33,85 @@ export CLOUDFLARE_API_TOKEN='your-api-token'
 export CLOUDFLARE_ACCOUNT_ID='your-account-id'
 ```
 
-Then select either model with the `cloudflare:` prefix:
+## Chat and vision
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
+from pydantic_ai import Agent
+
+agent = Agent('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
+result = agent.run_sync('Explain how a shipping delay affects an order.')
+print(result.output)
+```
+
+Cloudflare's [Chat Completions endpoint](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/)
+supports most Workers AI text-generation models. Tool calling, vision and structured-output behavior
+depend on the selected model. Profiles are conservative for unlisted models; pass an explicit
+`profile` when enabling additional capabilities you have verified.
+
+With `Agent`, `cloudflare:` always selects the chat adapter, `cloudflare-decisions:` the
+[decision adapter](#decisions), and `cloudflare-clairic:` the [Clairic adapter](#clairic-extraction-and-computation). `Agent` does not validate catalog tasks; embedding and image IDs
+require `Embedder` and `ImageGenerator` respectively.
+
+## Embeddings
+
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
+from pydantic_ai import Embedder
+
+embedder = Embedder('cloudflare:@cf/baai/bge-small-en-v1.5')
+result = embedder.embed_query_sync('How can I track my order?')
+print(len(result.embeddings[0]))
+```
+
+`Embedder` uses the OpenAI-compatible embeddings endpoint with the same account credentials.
+Model-specific dimension limits are enforced by Workers AI.
+
+## Image generation
+
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
+from pydantic_ai import ImageGenerator
+
+generator = ImageGenerator('cloudflare:@cf/black-forest-labs/flux-2-klein-4b')
+result = generator.generate_sync(
+    'A watercolor illustration of a delivery bicycle.',
+    settings={'dimensions': (1024, 1024)},
+)
+```
+
+FLUX.2 uses multipart requests, including for text-only generation, and accepts up to four reference
+images named by their position. Pass binary images or image URLs through `images`; URLs are downloaded
+and sent inline. Cloudflare's reference-image size limits apply; the adapter does not resize inputs.
+Other JSON image models, including Stable Diffusion XL, accept text prompts through this adapter.
+Provider-side uploaded file IDs are unsupported.
+
+[`CloudflareImageGenerationSettings`][pydantic_ai.images.cloudflare.CloudflareImageGenerationSettings]
+exposes native steps, seed, guidance and negative-prompt controls. Their
+availability and ranges depend on the selected model. `dimensions` maps to width/height except on
+FLUX.1 Schnell, which has no size control and rejects geometry settings before making a request.
+`aspect_ratio` maps to integer dimensions preserving the requested ratio with the longest edge at most
+1024 pixels; model-specific size limits are enforced by Workers AI. Explicit `dimensions` are forwarded unchanged.
+
+The image models accept the following Cloudflare-specific settings:
+
+- `cloudflare_steps` — the number of sampling steps.
+- `cloudflare_seed` — a seed for reproducible generation.
+- `cloudflare_guidance` — the guidance scale.
+- `cloudflare_negative_prompt` — text describing what to avoid.
+
+## Decisions
+
+[`CloudflareDecisionsModel`][pydantic_ai.models.cloudflare_decisions.CloudflareDecisionsModel] runs agents on
+[Clef](https://developers.cloudflare.com/workers-ai/models/clef/) and
+[Clef Flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/). These are
+[decision models](decision.md): they answer yes/no, pick-one, and rubric questions with probabilities.
+Use an agent's `output_type` to define those questions.
+
+Select either model with the `cloudflare-decisions:` prefix:
+
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pydantic_ai import Agent
 
 agent = Agent(
-    'cloudflare:@cf/cloudflare/clef-flash',
+    'cloudflare-decisions:@cf/cloudflare/clef-flash',
     output_type=bool,
     instructions='Does this report describe an urgent production incident?',
 )
@@ -46,10 +128,10 @@ Pass a [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvide
 account ID, or HTTP client explicitly:
 
 ```python {gateway_toggle="skip"}
-from pydantic_ai.models.cloudflare import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
-model = CloudflareClefModel(
+model = CloudflareDecisionsModel(
     '@cf/cloudflare/clef',
     provider=CloudflareProvider(api_key='your-api-token', account_id='your-account-id'),
 )
@@ -59,10 +141,10 @@ For connection-based configuration, put the account in `base_url` and pass the t
 An explicit `base_url` takes precedence over `account_id` and its environment variable:
 
 ```python {gateway_toggle="skip"}
-from pydantic_ai.models.cloudflare import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
-model = CloudflareClefModel(
+model = CloudflareDecisionsModel(
     '@cf/cloudflare/clef-flash',
     provider=CloudflareProvider(
         api_key='your-api-token',
@@ -73,21 +155,21 @@ model = CloudflareClefModel(
 
 The provider also accepts a custom `httpx2.AsyncClient` through `http_client`.
 
-## Images
+## Decision image inputs
 
 Both models accept up to four PNG, JPEG, or WebP images. Pass
 [`BinaryContent`][pydantic_ai.messages.BinaryContent] or [`ImageUrl`][pydantic_ai.messages.ImageUrl]
 in the prompt; image URLs are downloaded and sent inline. Cloudflare's
 [image limits](https://developers.cloudflare.com/workers-ai/models/clef/) apply to the decoded images.
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pathlib import Path
 from typing import Literal
 
 from pydantic_ai import Agent, BinaryContent
 
 agent = Agent(
-    'cloudflare:@cf/cloudflare/clef-flash',
+    'cloudflare-decisions:@cf/cloudflare/clef-flash',
     output_type=Literal['kiwi', 'apple'],
     instructions='Which fruit is shown?',
 )
@@ -97,7 +179,7 @@ result = agent.run_sync(
 print(result.output)
 ```
 
-## Settings and limits
+## Decision settings and limits
 
 [`DecisionModelSettings`][pydantic_ai.models.decision.DecisionModelSettings] provides the shared decision
 thresholds. `timeout`, `extra_headers`, and `extra_body` are forwarded to Workers AI. Generic sampling
@@ -122,9 +204,13 @@ at most 64 questions and four images per request. Requests over those transport 
 
 [`CloudflareClairicModel`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModel] runs
 [Clairic](https://developers.cloudflare.com/workers-ai/models/clairic/), Cloudflare's preview model
-for typed extraction, computation, estimation and forecasting. It uses the same authentication and
-[`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] configuration as Clef.
-Clairic and Clef require structured output, so CLAI2 does not automatically suggest them in its chat picker.
+for typed extraction, computation, estimation and forecasting, and
+[Clairic Flash](https://developers.cloudflare.com/workers-ai/models/clairic-flash/), its faster variant.
+Cloudflare describes Clairic as in preview and Clairic Flash as in early research preview, so expect their
+behavior and limits to change. Select either with the `cloudflare-clairic:` prefix. The adapter uses the same
+authentication and [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] configuration as the
+other Cloudflare adapters, and needs nothing beyond `pydantic-ai-slim`.
+Clairic requires structured output, so Pax does not suggest it in its chat model picker.
 
 ```python {test="skip" gateway_toggle="skip"}
 from datetime import date
@@ -147,7 +233,7 @@ class Invoice(BaseModel):
     purchase_order: str | None
 
 
-agent = Agent('cloudflare:@cf/cloudflare/clairic', output_type=Invoice)
+agent = Agent('cloudflare-clairic:@cf/cloudflare/clairic', output_type=Invoice)
 result = agent.run_sync(
     'Invoice INV-2291, issued 2026-09-02, net 30. Four pallets at $250 each; shipping $80.'
 )
@@ -197,7 +283,7 @@ as ordinary values; use the distribution result types for estimates and forecast
 | `min`, `max` | Estimates, forecasts | Required bounds, with `min < max`. Date estimates take Python `date` bounds. |
 | `step` | Estimates, forecasts | Positive grid spacing; dates also accept `'month'` or `'year'`. Numeric date spacing is in days. |
 | `scale` | Estimates, forecasts | `'linear'` or `'log'`; log grids require positive numeric bounds. |
-| `null_threshold` | Scalar extraction and computation | Probability threshold above which `value` becomes null; greater than zero and at most one. Native default: 0.5. |
+| `null_threshold` | Dates, times, datetimes and durations | Probability threshold above which `value` becomes null; greater than zero and at most one. Native default: 0.5. |
 | `horizon` | Forecasts | Required number of steps, from one to 64. |
 | `interval` | Forecasts | Required: `'step'`, `'minute'`, `'hour'`, `'day'`, `'week'`, `'month'`, `'quarter'`, `'year'`. |
 
@@ -248,7 +334,7 @@ settings = CloudflareClairicModelSettings(
     cloudflare_clairic_include_quantiles=True,
     cloudflare_clairic_return_state_text=True,
 )
-agent = Agent('cloudflare:@cf/cloudflare/clairic', output_type=Predictions, model_settings=settings)
+agent = Agent('cloudflare-clairic:@cf/cloudflare/clairic', output_type=Predictions, model_settings=settings)
 result = agent.run_sync(
     'Invoice issued 2026-10-01, net 30. Past payment times: 24, 28, 31, 29 and 27 days. '
     'Weekly collections: 100, 120 and 150 USD. Service duration: 90 minutes.'
@@ -285,14 +371,17 @@ user text, `request_state` is the original text. Multipart conversation history 
 array of role/content entries, including system prompts, assistant text and validation retries. Inspect
 `state_text` before applying offsets to documents. Truncation sets the response finish reason to `length`.
 
-### Images and request settings
+### Images, PDFs and request settings
 
-Clairic accepts up to four inline PNG, JPEG or WebP images through `BinaryContent` or `ImageUrl`.
-The client checks the documented [Clairic image limits](https://developers.cloudflare.com/workers-ai/models/clairic/):
-each decoded image can be at most 4 MiB and all decoded images together can be at most 8 MiB. Those
-checks run before image encoding. The serialized request body is limited to 16 MiB and checked before
-sending. Image URLs are downloaded with the remaining byte allowance. Image-only prompts use empty
-state; mixed text/history includes numbered image markers.
+Clairic accepts PNG, JPEG and WebP images, and PDFs, inline. Pass
+[`BinaryContent`][pydantic_ai.messages.BinaryContent], [`ImageUrl`][pydantic_ai.messages.ImageUrl] or
+[`DocumentUrl`][pydantic_ai.messages.DocumentUrl] in the prompt. Cloudflare's
+[documented limits](https://developers.cloudflare.com/workers-ai/models/clairic/) apply to both models:
+at most 32 images and rendered PDF pages combined, 4 MiB per image or PDF, and a 16 MiB request body. The
+client rejects a request with more than 32 images and PDFs before downloading anything, rejects a file over
+4 MiB (URLs are downloaded with that limit), and rejects a serialized body over 16 MiB before sending. It
+cannot count a PDF's pages, so Cloudflare enforces the page total. Image- and PDF-only prompts use an empty
+state; mixed text and history include numbered `<image N>` and `<document N>` markers.
 
 [`CloudflareClairicModelSettings`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModelSettings]
 exposes `cloudflare_clairic_reference_date` (Python date or ISO string),
@@ -301,5 +390,6 @@ exposes `cloudflare_clairic_reference_date` (Python date or ISO string),
 
 Clairic forwards standard `timeout`, `extra_headers` and `extra_body`; generic tuning settings are ignored.
 To preserve output validation and span correspondence, `extra_body` cannot replace `model`, `state`,
-`fields`, `images` or `options`. Other body overrides apply after typed settings, including `reference_date`.
-The model's context window is 65,536 tokens.
+`fields`, `images`, `documents` or `options`. Other body overrides apply after typed settings, including `reference_date`.
+Both models have a 65,536-token context window, and Cloudflare never truncates the input: a request that does
+not fit is rejected.

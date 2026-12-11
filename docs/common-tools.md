@@ -24,7 +24,7 @@ pip/uv-add "pydantic-ai-slim[duckduckgo]"
 
 Here's an example of how you can use the DuckDuckGo search tool with an agent:
 
-```py {title="duckduckgo_search.py" test="skip"}
+```py {title="duckduckgo_search.py"}
 from pydantic_ai import Agent
 from pydantic_ai.common_tools.duckduckgo import duckduckgo_search_tool
 
@@ -89,6 +89,7 @@ Would you like help finding a current source or additional details on where to l
 
 The web fetch tool allows your agent to fetch the content of web pages and convert them to markdown.
 It uses [SSRF protection](https://owasp.org/www-community/attacks/Server_Side_Request_Forgery) to prevent server-side request forgery attacks.
+The private addresses it refuses are described under [Blocked addresses](input.md#blocked-addresses); `allow_local_urls=True` allows them, except cloud metadata addresses, which stay blocked.
 
 ### Installation
 
@@ -103,7 +104,7 @@ pip/uv-add "pydantic-ai-slim[web-fetch]"
 
 Here's an example of how you can use the web fetch tool with an agent:
 
-```py {title="web_fetch.py" test="skip"}
+```py {title="web_fetch.py"}
 from pydantic_ai import Agent
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 
@@ -115,6 +116,7 @@ agent = Agent(
 
 result = agent.run_sync('What is on https://ai.pydantic.dev?')
 print(result.output)
+#> Pydantic AI is a Python agent framework for building AI applications.
 ```
 
 !!! tip "Automatic fallback via WebFetch capability"
@@ -124,6 +126,9 @@ print(result.output)
 
 By default the tool caps returned text at 50,000 characters (`max_content_length`) and caps the
 downloaded response body at 50 MiB (`max_download_bytes`). Pass `None` for either to disable that limit.
+Unusually complex HTML may still exceed the tool's separate conversion limit; the tool then asks the model to try something else.
+HTML is converted to markdown in a worker thread, at most four pages at a time per event loop; further HTML responses wait for a free slot.
+JSON is indented in a worker thread, only as far as the returned text needs. With `max_content_length=None`, a JSON response whose indented form would pass 20 million characters is returned as fetched.
 
 !!! warning "Credentials in `headers`"
     Headers configured via `web_fetch_tool(headers=...)` are sent to whatever URL the model requests,
@@ -157,7 +162,7 @@ pip/uv-add "pydantic-ai-slim[tavily]"
 
 Here's an example of how you can use the Tavily search tool with an agent:
 
-```py {title="tavily_search.py" test="skip"}
+```py {title="tavily_search.py"}
 import os
 
 from pydantic_ai import Agent
@@ -237,7 +242,7 @@ Here are some recent papers about transformer architectures from arxiv.org:
     pip/uv-add "pydantic-ai-harness[exa]"
     ```
 
-    ```py {title="exa_search.py" test="skip"}
+    ```py {title="exa_search.py"}
     from pydantic_ai_harness.exa import ExaSearch
 
     from pydantic_ai import Agent
@@ -246,4 +251,5 @@ Here are some recent papers about transformer architectures from arxiv.org:
 
     result = agent.run_sync('What are the latest developments in quantum computing?')
     print(result.output)
+    #> Recent work focuses on error-corrected logical qubits.
     ```
