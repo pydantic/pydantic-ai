@@ -562,6 +562,8 @@ themselves always fails. The cases that need one are:
 | `MCP` | the `fastmcp` package, whose server `pydantic-ai-slim[mcp]` doesn't include |
 | `CodeMode` | `pydantic-ai-harness[code-mode]` |
 | `Coder` | `pydantic-ai-harness[coder]` |
+| `ConvertFiles` | `pydantic-ai-harness[convert-files]` |
+| `DynamicOutput` | `pydantic-ai-harness[dynamic-output]` |
 | `IPythonCodeMode` | `pydantic-ai-harness[ipython]`; it starts a real IPython kernel, on the profile `IPYTHONDIR` names |
 | `PromptInjectionDefender` | `pydantic-ai-harness[prompt-injection-defender]` |
 | `RepairToolArguments` | `pydantic-ai-harness[repair-tool-arguments]`, or `[coder]` |

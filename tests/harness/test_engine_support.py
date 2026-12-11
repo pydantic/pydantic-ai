@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -422,3 +423,19 @@ def test_the_harness_conformance_module_imports_without_an_extra(extra: str, mon
     # `None` in `sys.modules` makes importing the module raise `ModuleNotFoundError`, as when it isn't installed.
     monkeypatch.setitem(sys.modules, extra, None)
     importlib.import_module('pydantic_ai_harness.conformance')
+
+
+def test_the_docs_name_every_extra_a_public_harness_case_needs() -> None:
+    """The extras table in "Checking an engine" names each extra a public Harness case's builder imports from.
+
+    Each such import names its extra in a trailing comment, as `[coder]`. A third-party engine's CI job that sets
+    `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` installs what the table lists, so a case the table misses fails there.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    builders = (REPO_ROOT / 'src/pydantic_ai_harness/pydantic_ai_harness/conformance.py').read_text()
+    docs = (REPO_ROOT / 'docs/durable_execution/backends.md').read_text()
+    table = docs[docs.index('The cases that need one are:') :].split('\n\n')[1]
+    assert set(re.findall(r'`pydantic-ai-harness\[([a-z-]+)\]`', table)) == set(
+        re.findall(r'# `\[([a-z-]+)\]`', builders)
+    )
