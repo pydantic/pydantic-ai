@@ -380,7 +380,7 @@ class XaiModelSettings(ModelSettings, total=False):
     [`XaiProvider`][pydantic_ai.providers.xai.XaiProvider] was given an `x-grok-conv-id` in its `metadata` or was built
     from a pre-configured `xai_client`, whose metadata it can't see.
 
-    `False` stops the derived key, but can't remove an `x-grok-conv-id` your application set in
+    A string can't be empty: an empty string raises a `UserError`. `False` stops the derived key, but can't remove an `x-grok-conv-id` your application set in
     `XaiProvider(metadata=...)` or on its own `xai_client`: that header is configuration you own, and is still sent.
 
     Every conversation of an agent shares the derived key, so cache hits across them are predictable. The key is a
@@ -1076,6 +1076,10 @@ class XaiModel(Model[AsyncClient]):
         """
         provider = self._provider
         key = model_settings.get('xai_prompt_cache_key')
+        if key == '':
+            raise UserError(
+                "`xai_prompt_cache_key` can't be empty: pass `False` to send no key, or leave it unset to derive one."
+            )
         explicit = key is not None
         if key is None:
             key = _prefix_cache_key(self._model_name, messages, model_request_parameters)

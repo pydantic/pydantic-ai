@@ -21,6 +21,7 @@ from typing_extensions import TypedDict, Unpack
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import WebSearchTool
@@ -249,6 +250,15 @@ async def test_key_disabled(allow_model_requests: None, clients: Clients):
     await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key=False))
 
     assert clients.sent == [()]
+
+
+async def test_empty_key_raises(allow_model_requests: None, clients: Clients):
+    agent = Agent(model(), instructions='You are a travel agent.')
+
+    with pytest.raises(UserError, match="`xai_prompt_cache_key` can't be empty"):
+        await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key=''))
+
+    assert clients.sent == []
 
 
 async def test_provider_conversation_metadata_wins_over_a_derived_key(allow_model_requests: None, clients: Clients):
