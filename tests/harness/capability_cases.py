@@ -658,11 +658,11 @@ def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
 
 
 async def _no_annotations(ctx: RunContext[None]) -> list[Annotation]:
-    return []
+    return []  # pragma: no cover
 
 
 async def _later_annotations(ctx: RunContext[None]) -> list[Annotation]:
-    return []
+    return []  # pragma: no cover
 
 
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
