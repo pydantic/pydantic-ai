@@ -208,6 +208,37 @@ def incomplete_tool_call_message(max_tokens: int | None) -> str:
     )
 
 
+def text_tool_calls_hint(text: str, *, forced_tool_choice: bool) -> str | None:
+    """A hint for the output retries error when the model wrote its tool calls as text, or `None` if it didn't.
+
+    A host whose tool-call parser doesn't recognize a model's format can return the calls as a JSON list of
+    `{"name": ..., "parameters": ...}` (or `"arguments"`) objects in the message content.
+    """
+    text = text.strip()
+    if text.startswith('```') and text.endswith('```'):
+        text = text[3:-3].removeprefix('json').strip()
+    try:
+        calls = json.loads(text)
+    except (ValueError, RecursionError):  # `RecursionError`: JSON nested deeper than the parser's limit
+        return None
+    if not (
+        isinstance(calls, list)
+        and calls
+        and all(
+            isinstance(call, dict) and 'name' in call and ('parameters' in call or 'arguments' in call)
+            for call in cast(list[Any], calls)
+        )
+    ):
+        return None
+    hint = "The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    if forced_tool_choice:
+        hint += (
+            " Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls "
+            'when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it.'
+        )
+    return hint
+
+
 def build_retried_tool_return(
     error: ValidationError | ModelRetry,
     *,

@@ -1421,7 +1421,12 @@ class GraphAgentState:
     last_model_request_parameters: models.ModelRequestParameters | None = None
     """The model request parameters of the latest request attempt, before the model's own `prepare_request`.
 
-    Nothing in Pydantic AI reads them.
+    Only the output retries error message reads them, to tell whether text output was allowed.
+    """
+    last_model_can_force_tool_choice: bool = True
+    """Whether the latest request attempt's model profile lets a resolved forced tool choice be sent.
+
+    Only the output retries error message reads it, to tell whether a request without text output was forced.
     """
     default_output_modes: dict[str, StructuredOutputMode] = dataclasses.field(
         default_factory=dict[str, StructuredOutputMode]
@@ -1504,6 +1509,19 @@ class GraphAgentState:
         if self.output_retries_used > max_output_retries:
             self.check_incomplete_tool_call()
             message = f'Exceeded maximum output retries ({max_output_retries})'
+            if (
+                self.message_history
+                and isinstance(response := self.message_history[-1], _messages.ModelResponse)
+                and (text := response.text) is not None
+            ):
+                params = self.last_model_request_parameters
+                forced = (
+                    params is not None
+                    and not (params.allow_text_output or params.allow_image_output)
+                    and self.last_model_can_force_tool_choice
+                )
+                if hint := _output.text_tool_calls_hint(text, forced_tool_choice=forced):
+                    message = f'{message}. {hint}'
             raise exceptions.UnexpectedModelBehavior(message) from error
         if isinstance(feedback, _messages.RetryFeedbackPart):  # pragma: no branch
             self.stamp_output_retry(max_output_retries, feedback, attempt=self.output_retries_used)
@@ -2590,6 +2608,26 @@ def _request_instruction_parts(
 ) -> list[_messages.InstructionPart] | None:
     """The instruction parts a request is built with: the resolved ones, then the loaded capabilities'."""
     return [*(instruction_parts or []), *loaded_instruction_parts] if loaded_instruction_parts else instruction_parts
+
+
+def _can_force_tool_choice(model: models.Model) -> bool:
+    """Whether `model`'s profile lets a forced tool choice that Pydantic AI resolved itself, like an output tool's, be sent.
+
+    Read from the profile alone, so a model that only refuses forcing while it thinks, or whose thinking forcing
+    would turn off, counts as unable to force even on a request that doesn't think. The output retries error then
+    leaves out its forced tool choice advice rather than give it for a request that wasn't forced.
+
+    A `FallbackModel` has no single profile, so it counts as able to force, as every model did before this check.
+    """
+    try:
+        profile = model.profile
+    except NotImplementedError:
+        return True
+    return (
+        profile.get('supports_forced_tool_choice', True)
+        and profile.get('supports_forced_tool_choice_with_thinking', True)
+        and not profile.get('forced_tool_choice_disables_thinking', False)
+    )
 
 
 def _keep_default_output_mode(
@@ -5134,6 +5172,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         ctx.state.last_max_tokens = model_settings.get('max_tokens') if model_settings else None
         ctx.state.last_model_request_parameters = model_request_parameters
+        ctx.state.last_model_can_force_tool_choice = _can_force_tool_choice(model)
 
         self.last_request_context = request_context
 
