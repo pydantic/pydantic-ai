@@ -69,7 +69,8 @@ async def test_a_coder_run_records_coder_with_its_members(tmp_path: Path) -> Non
                             {'id': '<detect_loops:*>', 'defer_loading': False, 'active': True}
                         ],
                         'pydantic_ai.capabilities.AbstractCapability': [
-                            {'id': 'coder_instructions', 'defer_loading': False, 'active': True}
+                            {'id': 'coder_instructions', 'defer_loading': False, 'active': True},
+                            {'id': '<fallback_window_threshold:*>', 'defer_loading': False, 'active': True},
                         ],
                         'pydantic_ai_harness.file_system.FileSystem': [
                             {
@@ -131,7 +132,8 @@ async def test_a_coder_run_without_content_records_only_chosen_ids(tmp_path: Pat
                     'members': {
                         'pydantic_ai_harness.detect_loops.DetectLoops': [{'defer_loading': False, 'active': True}],
                         'pydantic_ai.capabilities.AbstractCapability': [
-                            {'id': 'coder_instructions', 'defer_loading': False, 'active': True}
+                            {'id': 'coder_instructions', 'defer_loading': False, 'active': True},
+                            {'defer_loading': False, 'active': True},
                         ],
                         'pydantic_ai_harness.file_system.FileSystem': [
                             {
