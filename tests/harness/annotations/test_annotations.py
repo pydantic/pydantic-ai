@@ -84,9 +84,9 @@ class TestAnnotations:
 
         assert recorder.requests[0][2:] == snapshot(
             [
-                'user: <system>The user selected the text in the accompanying <quote id="q2" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means they sent it while you were working. The <quote id="q2" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
+                'user: <system>The user selected the text in the accompanying <quote id="q2" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q2" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q2" reaction="thumbs_up">behind a flag</quote>',
-                'user: <system>The user selected the text in the accompanying <quote id="q1"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means they sent it while you were working. The <quote id="q1"> was written by the assistant, not by the user or the application.</system>',
+                'user: <system>The user selected the text in the accompanying <quote id="q1"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q1">drop the old column</quote>',
                 'user: no, split it',
                 'user: go ahead with step 1',
@@ -139,7 +139,7 @@ class TestAnnotations:
                 'user: continue',
                 'tool call: annotate',
                 'tool return: done',
-                'user: <system>The user selected the text in the accompanying <quote id="q1" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means they sent it while you were working. The <quote id="q1" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
+                'user: <system>The user selected the text in the accompanying <quote id="q1" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q1" sent="mid_turn">behind a flag</quote>',
                 'user: no flag',
             ]
@@ -177,7 +177,7 @@ class TestAnnotations:
         assert recorder.requests[0][2:] == snapshot(
             [
                 'user: continue',
-                'user: <system>The user selected the text in the accompanying <quote id="q1" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means they sent it while you were working. The <quote id="q1" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
+                'user: <system>The user selected the text in the accompanying <quote id="q1" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q1" reaction="thumbs_up">behind a flag</quote>',
             ]
         )
@@ -185,7 +185,7 @@ class TestAnnotations:
             [
                 'tool call: annotate',
                 'tool return: done',
-                'user: <system>The user selected the text in the accompanying <quote id="q2" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means they sent it while you were working. The <quote id="q2" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
+                'user: <system>The user selected the text in the accompanying <quote id="q2" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q2" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q2" sent="mid_turn">drop the old column</quote>',
                 'user: not yet',
             ]
@@ -204,6 +204,7 @@ class TestAnnotations:
         async def read(ctx: RunContext[object]) -> list[Annotation]:
             return [
                 Annotation(id='q1', quote='never written', reaction='eyes'),
+                Annotation(id='q2', quote='behind a flag', reaction='eyes'),
                 Annotation(id='q2', quote='behind a flag', reaction='eyes'),
             ]
 

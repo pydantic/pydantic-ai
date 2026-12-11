@@ -5,11 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import DataCapabilityPart
-
-# Registered so a frame that escapes its body, such as `wrap`'s, neutralizes a copy of the quote tag.
-register_tag('quote')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,7 +37,7 @@ class QuotePart(
     note=(
         'The user selected the text in the accompanying {frame} from one of your earlier messages. '
         'A `reaction` attribute is how they reacted to it; without one, their reply follows it. '
-        'A `sent="mid_turn"` attribute means they sent it while you were working.'
+        'A `sent="mid_turn"` attribute means it reached you while you were working.'
     ),
 ):
     """A span of an earlier assistant message that the user reacted or replied to.
@@ -59,7 +55,7 @@ class QuotePart(
     """The name of the user's reaction, such as `thumbs_up`, or `None` for a reply."""
 
     sent: Literal['mid_turn'] | None = None
-    """`'mid_turn'` when the user sent it while the agent was working."""
+    """`'mid_turn'` when it was delivered while the agent was working."""
 
     target: QuoteTarget | None = None
     """Where the span was selected. Never sent to the model."""

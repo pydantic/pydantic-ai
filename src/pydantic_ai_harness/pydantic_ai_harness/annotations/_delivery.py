@@ -46,13 +46,13 @@ def build_annotation_parts(
 ) -> list[ModelRequestPart]:
     """Build the request parts that tell the model about `annotations`: reactions first, then replies.
 
-    While a run is working, pass them to [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue] with
-    `mid_turn=True`. Otherwise put them in the next turn's first `ModelRequest`, before the user's prompt.
+    While a run is working, build them with `mid_turn=True` and pass them to
+    [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]. Otherwise put them in the next turn's first `ModelRequest`, before the user's prompt.
 
     Args:
         annotations: The annotations to deliver.
         history: The conversation, which must still hold each quoted span in an assistant `TextPart`.
-        mid_turn: Whether the user sent these while the agent was working, which the model is told.
+        mid_turn: Whether these are delivered while the agent is working, which the model is told.
 
     Raises:
         UserError: If a quote isn't verbatim assistant text from `history`, or an annotation doesn't hold

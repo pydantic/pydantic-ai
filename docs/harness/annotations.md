@@ -60,15 +60,15 @@ Your application keeps the pending store, so an annotation survives the process.
 
 `pending` isn't supported with durable execution, which wouldn't record the read.
 
-To deliver some other way, `build_annotation_parts` returns the same parts: pass them to `ctx.enqueue` (with `mid_turn=True` while a run is working) or put them in a `ModelRequest`.
+To deliver some other way, `build_annotation_parts` returns the same parts: pass them to `ctx.enqueue` or put them in a `ModelRequest`. Build them with `mid_turn=True` while a run is working.
 
 ## What the model sees
 
-Each quote is framed as data in a `<quote>` tag. A note in the application's voice says that the user selected it, that it came from one of the model's own messages, and, with `mid_turn=True`, that they sent it while the model was working. `Annotations` adds instructions saying that a reaction is light feedback and is never approval for a gated action.
+Each quote is framed as data in a `<quote>` tag. A note in the application's voice says that the user selected it, that it came from one of the model's own messages, and, with `mid_turn=True`, that it reached the model while it was working. `Annotations` adds instructions saying that a reaction is light feedback and is never approval for a gated action.
 
 ## Verification
 
-A quote has to occur verbatim in a `TextPart` of a `ModelResponse` in the `history` you pass, or `build_annotation_parts` raises `UserError`. So a client can't present its own text as something the model wrote. After compaction, pass a history that still holds the original text. `Annotation.target` is stored for your UI and is never sent or trusted.
+A quote has to occur verbatim in a `TextPart` of a `ModelResponse` in the `history` you pass, or `build_annotation_parts` raises `UserError`. So an annotation can't quote text that isn't in that history as the model's. After compaction, pass a history that still holds the original text. `Annotation.target` is stored for your UI and is never sent or trusted.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/annotations/).
 

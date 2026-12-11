@@ -11,6 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.annotations._delivery import Annotation, build_annotation_parts
 from pydantic_ai_harness.annotations._part import QuotePart
 
@@ -41,6 +42,11 @@ class Annotations(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = 'annotations'
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Two stores under one id must agree: keeping one would leave the other's annotations undelivered."""
+        return one_per_id(capabilities, remedy='Read both stores in one `pending`')
 
     def get_instructions(self) -> str:
         return _INSTRUCTIONS
@@ -75,4 +81,5 @@ class Annotations(AbstractCapability[AgentDepsT]):
                 warnings.warn(f'Annotation not delivered. {e}', UserWarning, stacklevel=2)
             else:
                 ctx.enqueue(*parts)
+                delivered.add(annotation.id)
         return request_context

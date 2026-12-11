@@ -665,10 +665,6 @@ async def _later_annotations(ctx: RunContext[None]) -> list[Annotation]:
     return []
 
 
-def _check_annotations(merged: Annotations[None]) -> None:
-    assert (merged.id, merged.pending) == ('annotations', _later_annotations)
-
-
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
     assert (merged.timezone, merged.precision) == ('Asia/Tokyo', 'hour')
 
@@ -1585,10 +1581,9 @@ CASES: dict[str, CapabilityCase] = {
         ),
     ),
     'Annotations': CapabilityCase(
-        Combines(
-            'one pending store per conversation; two readers would deliver each annotation twice',
-            lambda: (Annotations[None](pending=_no_annotations), Annotations[None](pending=_later_annotations)),
-            _check_annotations,
+        Narrows(
+            'one pending store per id; keeping one of two would leave the other undelivered',
+            lambda cls: (cls(pending=_no_annotations), cls(pending=_later_annotations)),
         ),
         build=lambda _: Annotations(),
     ),
