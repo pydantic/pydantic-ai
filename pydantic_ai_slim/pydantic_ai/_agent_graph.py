@@ -65,7 +65,12 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, pending_output, process_tool_calls
+from pydantic_ai._tool_execution import (
+    last_response_index,
+    output_tool_retries_exceeded,
+    pending_output,
+    process_tool_calls,
+)
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -1516,7 +1521,7 @@ class GraphAgentState:
     ) -> None:
         """Record one unit of output-retry budget consumption.
 
-        Raises `UnexpectedModelBehavior` when `output_retries_used` would exceed
+        Raises `OutputRetriesExceeded` when `output_retries_used` would exceed
         `max_output_retries`. Called for `ModelRetry`s from output validators (text path)
         and for `ToolRetryError`s from output-tool dispatch / empty-or-non-actionable
         responses; per-tool retry limits are still enforced separately by
@@ -1529,7 +1534,10 @@ class GraphAgentState:
         if self.output_retries_used > max_output_retries:
             self.check_incomplete_tool_call()
             message = f'Exceeded maximum output retries ({max_output_retries})'
-            raise exceptions.UnexpectedModelBehavior(message) from error
+            assert isinstance(feedback, _messages.RetryFeedbackPart)
+            raise exceptions.OutputRetriesExceeded(
+                message, tool_name=None, max_retries=max_output_retries, last_cause=feedback.retry.cause
+            ) from error
         if isinstance(feedback, _messages.RetryFeedbackPart):  # pragma: no branch
             self.stamp_output_retry(max_output_retries, feedback, attempt=self.output_retries_used)
 
@@ -7503,8 +7511,7 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             self.ctx.state.output_retries_used += 1
             raise
         except exceptions.UnexpectedModelBehavior as e:
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({tool.max_retries})')
-            raise wrapped from e.__cause__ or e
+            raise output_tool_retries_exceeded(e, tool_name, tool.max_retries)
 
     async def _output_tool_manager(self) -> ToolManager[DepsT]:
         """The run's tool manager, or before the run's first step, one for the output tools prepared on their own.
