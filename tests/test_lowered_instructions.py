@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     AgentInstructionSource,
     Authority,
     CapabilityInstructionSource,
+    CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
     InstructionDeltaPart,
@@ -352,7 +353,9 @@ async def test_a_statement_with_no_known_source_is_framed_as_an_unnamed_capabili
         ModelRequest(
             parts=[
                 InstructionDeltaPart(
-                    id=InstructionId(AgentInstructionSource(), name='note'), content='Foreign note.', authority='none'
+                    id=InstructionId(AgentInstructionSource(), name='note'),
+                    content='Foreign note.',
+                    source=CapabilitySource(capability_id='', authority='none'),
                 )
             ]
         ),
@@ -1006,13 +1009,15 @@ async def test_an_unnamed_lowered_block_never_takes_over_a_loaded_capabilitys_bl
     assert not any('Always search the docs first.' in text for text in texts)
 
 
-def history_with_a_statement(statement_id: InstructionId, content: str, authority: Authority) -> list[ModelMessage]:
+def history_with_a_statement(
+    statement_id: InstructionId, content: str, source: CapabilityPartSource
+) -> list[ModelMessage]:
     """A stored first turn whose request carries one block statement, as an earlier version wrote it."""
     return [
         ModelRequest(
             parts=[
                 UserPromptPart('Earlier'),
-                InstructionDeltaPart(id=statement_id, content=content, authority=authority),
+                InstructionDeltaPart(id=statement_id, content=content, source=source),
             ]
         ),
         ModelResponse(parts=[TextPart('Noted.')]),
@@ -1024,7 +1029,7 @@ async def test_a_stale_load_under_the_capabilitys_id_never_takes_its_instruction
     received = Received()
     agent = scripted_agent(received=received, authority='none')
     stale_load = history_with_a_statement(
-        InstructionId(CapabilityInstructionSource('notes')), 'Old loaded note.', 'operator'
+        InstructionId(CapabilityInstructionSource('notes')), 'Old loaded note.', OperatorSource()
     )
 
     result = await agent.run('Hi', deps=Notes(), message_history=stale_load)
@@ -1040,7 +1045,9 @@ async def test_history_stored_with_the_older_block_id_is_restated_at_its_own_aut
     received = Received()
     agent = scripted_agent(received=received, authority='none')
     stored = history_with_a_statement(
-        InstructionId(CapabilityInstructionSource('notes')), 'Static note.\n\nThe count is 1.', 'none'
+        InstructionId(CapabilityInstructionSource('notes')),
+        'Static note.\n\nThe count is 1.',
+        CapabilitySource(capability_id='notes', authority='none'),
     )
 
     result = await agent.run('Hi', deps=Notes(), message_history=stored)

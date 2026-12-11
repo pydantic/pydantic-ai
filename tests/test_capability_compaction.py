@@ -2276,6 +2276,9 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
 OLDER_WEATHER_BLOCK_ID = InstructionId(CapabilityInstructionSource('weather'))
 """The key a lowered `weather` block was stated under before the `id:` namespace, which stored histories still carry."""
 
+OLDER_WEATHER_SOURCE = CapabilitySource(capability_id='weather', authority='user')
+"""The source a stored statement of the lowered `weather` block at `'user'` authority carries."""
+
 
 def history_stating_then_withdrawing_the_older_weather_block() -> list[ModelMessage]:
     """A stored history that stated a lowered `weather` block under its older key, then withdrew it."""
@@ -2283,14 +2286,16 @@ def history_stating_then_withdrawing_the_older_weather_block() -> list[ModelMess
         ModelRequest(
             parts=[
                 UserPromptPart('Earlier'),
-                InstructionDeltaPart(id=OLDER_WEATHER_BLOCK_ID, content='Weather runbook.', authority='user'),
+                InstructionDeltaPart(
+                    id=OLDER_WEATHER_BLOCK_ID, content='Weather runbook.', source=OLDER_WEATHER_SOURCE
+                ),
             ]
         ),
         ModelResponse(parts=[TextPart('Noted.')]),
         ModelRequest(
             parts=[
                 UserPromptPart('Later'),
-                InstructionDeltaPart(id=OLDER_WEATHER_BLOCK_ID, content=None, authority='user'),
+                InstructionDeltaPart(id=OLDER_WEATHER_BLOCK_ID, content=None, source=OLDER_WEATHER_SOURCE),
             ]
         ),
         ModelResponse(parts=[TextPart('Dropped.')]),

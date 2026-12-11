@@ -3829,13 +3829,17 @@ def _delta_source_for_authority(
 
 
 def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] | None) -> str:
-    """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none.
+    """The id of the capability whose lowered block `instruction_id` keys, or `''` if it keys none.
 
-    A capability with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
+    A capability with an `id` is keyed `capability::id:<id>` (`capability:<id>` before the `id:` namespace), which gives
+    its `id`. One with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
     across runs, and never a real capability id, since those can't contain a colon.
     """
     id_text = str(instruction_id) if instruction_id is not None else ''
-    return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
+    if not id_text.startswith('capability:'):
+        return ''
+    capability_id = id_text.removeprefix('capability:')
+    return capability_id.removeprefix(':id:') if capability_id.startswith(':id:') else capability_id
 
 
 _instruction_delta_init = InstructionDeltaPart.__init__
