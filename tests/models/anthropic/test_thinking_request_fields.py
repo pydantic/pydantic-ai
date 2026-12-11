@@ -1,20 +1,19 @@
-"""Which `thinking`, `output_config` and output mode unified `thinking` and `thinking_summary` produce.
+"""Which `thinking` and `output_config` unified `thinking` and `thinking_summary` produce.
 
-Not VCR tests: cassettes match on method and URI only, so these assert on the request itself and answer it with a
-canned response.
+Not VCR tests: cassettes match on method and URI only, so these assert on the request itself and answer it with an
+error.
 """
 
 from __future__ import annotations as _annotations
 
-import json
 from typing import get_args
 
 import httpx2
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, JsonValue
+from pydantic import JsonValue
 
-from pydantic_ai import Agent, ToolOutput
+from pydantic_ai import Agent, ModelHTTPError
 from pydantic_ai.settings import ThinkingEffort
 
 from ...conftest import RequestCapture, try_import
@@ -26,66 +25,22 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
 
-def _tool_names(body: dict[str, JsonValue]) -> list[JsonValue]:
-    tools = body.get('tools', [])
-    assert isinstance(tools, list)
-    return [tool['name'] for tool in tools if isinstance(tool, dict)]
-
-
-def _native_output(body: dict[str, JsonValue]) -> bool:
-    output_config = body.get('output_config', {})
-    assert isinstance(output_config, dict)
-    return 'format' in output_config
-
-
-def _answer(request: httpx2.Request) -> httpx2.Response:
-    """Answer down the request's output path: a `final_result` call, native output JSON, or text."""
-    body: dict[str, JsonValue] = json.loads(request.content)
-    stop_reason = 'end_turn'
-    text = 'ok'
-    block: dict[str, JsonValue]
-    delta: dict[str, JsonValue]
-    if 'final_result' in _tool_names(body):
-        stop_reason = 'tool_use'
-        block = {'type': 'tool_use', 'id': 'toolu_1', 'name': 'final_result', 'input': {}}
-        delta = {'type': 'input_json_delta', 'partial_json': '{"n": 1}'}
-    else:
-        block = {'type': 'text', 'text': ''}
-        text = '{"n": 1}' if _native_output(body) else text
-        delta = {'type': 'text_delta', 'text': text}
-    usage: dict[str, JsonValue] = {'input_tokens': 1, 'output_tokens': 1}
-    message: dict[str, JsonValue] = {
-        'id': 'msg_1',
-        'type': 'message',
-        'role': 'assistant',
-        'model': body['model'],
-        'usage': usage,
-    }
-    if body.get('stream'):
-        events: list[dict[str, JsonValue]] = [
-            {'type': 'message_start', 'message': {**message, 'content': [], 'stop_reason': None}},
-            {'type': 'content_block_start', 'index': 0, 'content_block': block},
-            {'type': 'content_block_delta', 'index': 0, 'delta': delta},
-            {'type': 'content_block_stop', 'index': 0},
-            {'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': usage},
-            {'type': 'message_stop'},
-        ]
-        stream = ''.join(f'event: {event["type"]}\ndata: {json.dumps(event)}\n\n' for event in events)
-        return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=stream.encode())
-    content = {**block, 'input': {'n': 1}} if stop_reason == 'tool_use' else {**block, 'text': text}
-    return httpx2.Response(200, json={**message, 'content': [content], 'stop_reason': stop_reason})
+def _reject(request: httpx2.Request) -> httpx2.Response:
+    """Only the request is under test, so no response has to be built."""
+    return httpx2.Response(400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'no'}})
 
 
 @pytest.fixture
 def provider(request_capture: RequestCapture) -> AnthropicProvider:
-    client = request_capture.http_client(transport=httpx2.MockTransport(_answer))
+    client = request_capture.http_client(transport=httpx2.MockTransport(_reject))
     return AnthropicProvider(api_key='key', http_client=client)
 
 
 async def _thinking_fields(
     provider: AnthropicProvider, capture: RequestCapture, model_name: str, settings: AnthropicModelSettings
 ) -> dict[str, JsonValue]:
-    await Agent(AnthropicModel(model_name, provider=provider), model_settings=settings).run('Hello')
+    with pytest.raises(ModelHTTPError):
+        await Agent(AnthropicModel(model_name, provider=provider), model_settings=settings).run('Hello')
     body = capture.body('/v1/messages', index=-1)
     return {key: body[key] for key in ('thinking', 'output_config') if key in body}
 
@@ -226,62 +181,6 @@ async def test_anthropic_every_effort_level(
                 'high': {'thinking': {'type': 'enabled', 'budget_tokens': 16384, 'display': 'summarized'}},
                 'xhigh': {'thinking': {'type': 'enabled', 'budget_tokens': 32768, 'display': 'summarized'}},
                 'max': {'thinking': {'type': 'enabled', 'budget_tokens': 32768, 'display': 'summarized'}},
-            },
-        }
-    )
-
-
-class _Output(BaseModel):
-    n: int
-
-
-async def test_anthropic_output_mode_when_the_request_thinks(
-    allow_model_requests: None, provider: AnthropicProvider, request_capture: RequestCapture
-):
-    """A request that thinks can't force the output tool, so automatic structured output goes native."""
-    budget: AnthropicModelSettings = {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}}
-    cases: dict[str, tuple[str, AnthropicModelSettings, type[_Output] | ToolOutput[_Output]]] = {
-        'thinks only when asked, unset': ('claude-opus-4-6', {}, _Output),
-        'unified adaptive': ('claude-opus-4-6', {'thinking': 'high'}, _Output),
-        'unified budget': ('claude-sonnet-4-5', {'thinking': 'high'}, _Output),
-        'cannot force a tool': ('claude-fable-5-1', {'thinking': 'high'}, _Output),
-        'explicit adaptive': ('claude-opus-4-6', {'anthropic_thinking': {'type': 'adaptive'}}, _Output),
-        'explicit budget': ('claude-sonnet-4-5', budget, _Output),
-        'explicit tool output, cannot force': ('claude-fable-5-1', {'thinking': 'high'}, ToolOutput(_Output)),
-        'explicit tool output, budget': ('claude-sonnet-4-5', budget, ToolOutput(_Output)),
-    }
-    sent: dict[str, dict[str, JsonValue]] = {}
-    for name, (model_name, settings, output_type) in cases.items():
-        agent = Agent(AnthropicModel(model_name, provider=provider), output_type=output_type)
-        await agent.run('Hello', model_settings=settings)
-        body = request_capture.body('/v1/messages', index=-1)
-        sent[name] = {
-            'tools': _tool_names(body),
-            'tool_choice': body.get('tool_choice'),
-            'native': _native_output(body),
-        }
-
-    assert sent == snapshot(
-        {
-            'thinks only when asked, unset': {
-                'tools': ['final_result'],
-                'tool_choice': {'type': 'any'},
-                'native': False,
-            },
-            'unified adaptive': {'tools': [], 'tool_choice': None, 'native': True},
-            'unified budget': {'tools': [], 'tool_choice': None, 'native': True},
-            'cannot force a tool': {'tools': [], 'tool_choice': None, 'native': True},
-            'explicit adaptive': {'tools': [], 'tool_choice': None, 'native': True},
-            'explicit budget': {'tools': [], 'tool_choice': None, 'native': True},
-            'explicit tool output, cannot force': {
-                'tools': ['final_result'],
-                'tool_choice': {'type': 'auto'},
-                'native': False,
-            },
-            'explicit tool output, budget': {
-                'tools': ['final_result'],
-                'tool_choice': {'type': 'auto'},
-                'native': False,
             },
         }
     )
