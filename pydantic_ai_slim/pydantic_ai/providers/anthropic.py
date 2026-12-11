@@ -342,12 +342,11 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
     return set() if before == after else {keyword}
 
 
-_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'examples', 'discriminator', 'additionalProperties'})
+_NON_CONSTRAINT_KEYWORDS = frozenset({'default', 'deprecated', 'examples', 'discriminator'})
 """Keywords whose loss isn't a lost constraint.
 
 `default`, `deprecated`, `examples` and `discriminator` annotate a schema without restricting what validates against
-it. `AnthropicJsonSchemaTransformer` reports `additionalProperties`, which the SDK replaces for a `dict` field, with
-its own warning.
+it.
 """
 
 
@@ -357,11 +356,17 @@ def _removed_dict_keywords(
     removed: set[str] = set()
     for key, value in before.items():
         # In a map of names to schemas, these are a property or definition name, and its schema still counts.
-        if key in _NON_CONSTRAINT_KEYWORDS and not name_map:
+        if not name_map and (
+            key in _NON_CONSTRAINT_KEYWORDS
+            # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
+            # about a `dict` field's own.
+            or (key == 'additionalProperties' and before.get('type') == 'object')
+        ):
             continue
         child_keyword = keyword if name_map else key
-        # The SDK rewrites `oneOf` as `anyOf` with the same members.
-        after_key = 'anyOf' if key == 'oneOf' and key not in after and 'anyOf' in after and not name_map else key
+        # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.
+        remapped = key == 'oneOf' and 'anyOf' not in before and 'anyOf' in after and not name_map
+        after_key = 'anyOf' if remapped else key
         if after_key in after:
             child_name_map = not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
             removed |= _removed_keywords(value, after[after_key], child_keyword, name_map=child_name_map)

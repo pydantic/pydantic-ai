@@ -318,6 +318,19 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
             {'type': 'object', 'properties': {'old': {'type': 'string', 'deprecated': True}}}, None, id='deprecated'
         ),
         pytest.param(_DISCRIMINATED_UNION_SCHEMA, None, id='discriminated-union'),
+        pytest.param(
+            {'anyOf': [{'type': 'string'}, {'type': 'integer'}], 'additionalProperties': {'type': 'string'}},
+            "Tool 'lookup': .*`additionalProperties`",
+            id='additional-properties-beside-any-of',
+        ),
+        pytest.param(
+            {
+                'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'boolean'}],
+                'oneOf': [{'type': 'string'}, {'type': 'integer'}],
+            },
+            "Tool 'lookup': .*`oneOf`",
+            id='one-of-beside-any-of',
+        ),
     ],
 )
 def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warning: str | None):
