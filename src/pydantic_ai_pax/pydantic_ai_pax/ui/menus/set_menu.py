@@ -4,7 +4,14 @@ from collections.abc import Callable, Collection
 
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import SETTING_FIELDS, TOOL_CALL_DISPLAYS, TRANSCRIPT_DISPLAYS, UPDATE_CHANNELS, Settings
+from pydantic_ai_pax.config import (
+    CODE_MODE_BACKENDS,
+    SETTING_FIELDS,
+    TOOL_CALL_DISPLAYS,
+    TRANSCRIPT_DISPLAYS,
+    UPDATE_CHANNELS,
+    Settings,
+)
 from pydantic_ai_pax.config.api_keys import set_api_key
 from pydantic_ai_pax.config.input_bindings import (
     BUSY_DELIVERIES,
@@ -12,9 +19,9 @@ from pydantic_ai_pax.config.input_bindings import (
     QUESTION_PLACEMENTS,
     QUESTION_SUBMITS,
 )
-from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.menus import ChoicePreview, FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
-from pydantic_ai_pax.ui.menus.field_menu import ChoicePreview, FieldMenu, FieldRow, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, first_error, shown
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, footer_settings_menu
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.tool_calls_preview import tool_calls_preview
@@ -59,6 +66,8 @@ class SettingsSource:
                 case 'display.tool_calls':
                     choices = TOOL_CALL_DISPLAYS
                     preview = tool_calls_preview
+                case 'run.code_mode_backend':
+                    choices = CODE_MODE_BACKENDS
                 case 'updates.channel':
                     choices = UPDATE_CHANNELS
                 case 'input.keyboard_labels':

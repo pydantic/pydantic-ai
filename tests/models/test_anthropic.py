@@ -14772,7 +14772,7 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     requests = get_mock_chat_completion_kwargs(mock_client)
     for request in requests:
         assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
+            ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
         )
     # The gated tool is declared from the first turn with its schema withheld, so `tools` is
     # byte-identical across the reveal and the cached prefix survives it.
@@ -15389,6 +15389,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
             ('lookup_refund_policy', True, ''),
         ]
     )
@@ -15470,6 +15475,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 'load_capability',
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+            ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
             ),
             ('lookup_refund_policy', True, ''),
         ]

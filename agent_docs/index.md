@@ -137,6 +137,7 @@ Check these when working in specific areas:
 - **[Conversation Storage](conversation-storage.md)**: When changing `Conversation`, `ConversationStore` or a backend, editing a run's history from framework code, or changing how a harness capability stores or searches conversations
 - **[Message History & Prompt Caching](message-history-and-caching.md)**: When enqueuing, editing, or rendering messages, contributing instructions or tools, wrapping content in tags, or converting history to or from a UI protocol
 - **[Agent Loop, Run and Output](agent-loop.md)**: When changing how a run starts, steps, retries, streams, pauses or ends, how tool calls and output are processed under `end_strategy`, or the run methods and their results
+- **[Tools, Toolsets and MCP](tools-and-mcp.md)**: When changing how a tool is defined, listed, validated, called or deferred, a toolset or wrapper, the MCP client, a native tool or a common tool
 - **[Pydantic AI Slim Architecture](pydantic-ai-slim.md)**: When changing agents, tools, output, message history, providers, profiles, capabilities, toolsets, UI adapters, or durable execution
 - **[Provider Adapters](provider-adapters.md)**: When mapping messages to or from a provider's wire format in a model adapter, adding a capability check, or adding a profile flag an adapter reads
 - **[Cognitive Complexity](complexity.md)**: When pre-commit or CI reports a function's cognitive complexity, or before you add a branch to a function that is already over the limit

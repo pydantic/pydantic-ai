@@ -519,7 +519,11 @@ class XaiRealtimeConnection(OpenAIRealtimeConnection):
             self._audio_is_latest_input = True
         elif event_type == INPUT_AUDIO_BUFFER_COMMIT_EVENT:
             if self._commit_held or self._audio_uncommitted or self._held_audio:
-                # A commit while one is held extends the same user turn.
+                # A commit while one is held extends the same user turn. Held back, it hasn't reached xAI, but
+                # the next response request takes it along, so it's new to the conversation all the same: a
+                # tool batch's follow-up held behind a response mustn't be skipped as stale (see
+                # `_skip_stale_followup`), or the user's turn would wait for a later request.
+                self._conversation_changed = True
                 self._commit_held = True
                 self._held_audio_committed = len(self._held_audio)
                 self._audio_uncommitted = False

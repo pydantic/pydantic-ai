@@ -37,6 +37,7 @@ from pydantic_ai_harness import SubAgent, SubAgents, WrapUpAtLimits
 from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, wrapped_up_by
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import CompactPastMessages
 
 from ._messages import wrap_ups
 
@@ -576,15 +577,17 @@ class TestWrapUpAtLimits:
                 return ModelResponse(parts=[TextPart('wrapped up')])
             return ModelResponse(parts=[ToolCallPart('compact_context' if on_request else 'step', {})])
 
-        summarizer = SummarizingCompaction(model=FunctionModel(summarize), max_messages=2, keep_tokens=0)
-        compaction = CompactOnRequest(summarizer) if on_request else summarizer
-        agent = Agent(FunctionModel(respond), capabilities=[WrapUpAtLimits(), compaction])
+        summarizer = SummarizingCompaction(model=FunctionModel(summarize), keep_tokens=0)
+        trigger = CompactOnRequest() if on_request else CompactPastMessages(2)
+        agent = Agent(FunctionModel(respond), capabilities=[WrapUpAtLimits(), trigger, summarizer])
 
         @agent.tool_plain
         def step() -> str:
             return 'ok'
 
-        result = await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+        # Room for the summary and a turn after it: with one request fewer, the summary declines to spend the
+        # run's last turn and the run wraps up without it.
+        result = await agent.run('go', usage_limits=UsageLimits(request_limit=4))
 
         assert summaries == 1
         assert result.output == 'wrapped up'

@@ -89,7 +89,7 @@ AREAS: tuple[Area, ...] = (
             'Tools, toolsets and MCP: tool definitions and schemas, JSON schema handling, the tool manager, '
             'toolset wrappers, MCP clients and servers, native (builtin) tools and the common tools.'
         ),
-        doc='pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
+        doc='agent_docs/tools-and-mcp.md, pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
             rf'|_ssrf|_tool_search|_json_schema[^/]*)\.py'
@@ -117,7 +117,8 @@ AREAS: tuple[Area, ...] = (
         doc='pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)|docs/durable_execution/.*|tests/durable_exec/.*'
-            rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*)'
+            rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*'
+            r'|aws_lambda/.*|pgtask/.*|render/.*|sub_agents/_capability\.py|sub_agents/_toolset\.py)'
             r'|scripts/durable_exec_contract\.(json|py)|tests/temporal_utils\.py'
         ),
     ),

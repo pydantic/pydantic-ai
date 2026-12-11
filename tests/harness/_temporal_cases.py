@@ -28,7 +28,7 @@ from pydantic_ai.durable_exec.temporal import TemporalDurability
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._contracts import CASES
-from ._durable_cases import PROMPT, build_case, one_call_per_response
+from ._durable_cases import PROMPT, build_case, observe_run, streaming_one_call_per_response
 
 TASK_QUEUE = 'capability-cases'
 
@@ -68,6 +68,25 @@ class ReplayedCaseWorkflow:
         return (await AGENTS[name].run(PROMPT)).output
 
 
+@workflow.defn(failure_exception_types=[Exception])
+class ScenarioWorkflow:
+    """Runs the agent of the scenario it's given, and returns what the run observed."""
+
+    @workflow.run
+    async def run(self, scenario: str) -> list[str]:
+        return await observe_run(AGENTS[scenario])
+
+
+@workflow.defn(name='ScenarioWorkflow')
+class ReplayedScenarioWorkflow:
+    """`ScenarioWorkflow` for a `Replayer`, without its `failure_exception_types`, for the reason `ReplayedCaseWorkflow`
+    gives."""
+
+    @workflow.run
+    async def run(self, scenario: str) -> list[str]:
+        return await observe_run(AGENTS[scenario])
+
+
 def history_case_directory(name: str) -> Path:
     """An empty `HISTORY_CASES_DIRECTORY` directory to build the case of `name` in."""
     directory = HISTORY_CASES_DIRECTORY / name
@@ -93,7 +112,7 @@ def build_case_agent(
     calls = CASES[name].calls
     assert calls is not None
     return Agent(
-        one_call_per_response(calls.made, calls.model_profile),
+        streaming_one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*capabilities, durability],

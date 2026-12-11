@@ -3056,6 +3056,7 @@ def test_groq_moonshotai_kimi():
             'supports_json_object_output': True,
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3076,6 +3077,7 @@ def test_groq_meta_llama4_maverick():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3094,6 +3096,7 @@ def test_groq_meta_llama3_no_overlay():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3111,6 +3114,7 @@ def test_groq_deepseek():
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3134,6 +3138,7 @@ def test_groq_gpt_oss():
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3154,6 +3159,7 @@ def test_groq_qwen3_8():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3173,6 +3179,7 @@ def test_groq_qwen3_6():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3191,6 +3198,7 @@ def test_groq_muse_spark_open():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3208,6 +3216,7 @@ def test_groq_minimax_m2_7():
             'groq_supports_graded_reasoning_effort': False,
             'supports_json_object_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -4375,6 +4384,7 @@ def test_groq_qwen3_next():
             'groq_supports_graded_reasoning_effort': False,
             'supports_inline_system_prompts': True,
             'supports_json_object_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -4477,6 +4487,37 @@ def test_meta_muse():
             'openai_chat_supports_web_search': True,
             'supported_native_tools': frozenset({WebSearchTool}),
             'context_window': 1048576,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_provider_muse_route():
+    """A Muse id on an OpenAI-compatible route turns forced tool choice off."""
+    assert _normalize(OpenAIProvider.model_profile('meta/muse-spark-open')) == snapshot(
+        {
+            'json_schema_transformer': _OpenAIJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supports_inline_system_prompts': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'tool_addition_mode': 'with_definitions',
+            'tool_deferral_mode': 'with_tool_search',
+            'supports_cache': False,
+            'supported_cache_retentions': (),
+            'supports_audio_file_input': False,
+            'openai_responses_supports_max_reasoning_effort': False,
+            'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_supports_batch_api': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'rejects_unpaired_tool_calls': True,
+            'may_tokenize_special_tokens_in_content': False,
+            'supports_forced_tool_choice': False,
         }
     )
 
