@@ -88,6 +88,7 @@ from pydantic_ai.images import ImageGenerator, TestImageGenerationModel
 from pydantic_ai.messages import CustomEvent, InstructionBaselinePart, InstructionDeltaPart, ModelMessagesTypeAdapter
 from pydantic_ai.models import (
     Model,
+    ModelRequestContext,
     ModelRequestParameters,
 )
 from pydantic_ai.models.fallback import FallbackModel
@@ -2573,20 +2574,55 @@ async def test_temporal_agent_with_sync_history_processor(allow_model_requests: 
         assert output == snapshot('The capital of Mexico is Mexico City.')
 
 
-def test_temporal_agent_overrides_run_in_a_replay_scope():
-    """The deprecated `TemporalAgent` installs `replay_scope()` like `TemporalDurability`.
+_replay_scope_seen: list[bool] = []
 
-    Core uses it to skip `RequestLimitApproachingWarning` on a replayed request and to drop an error filter
-    on it, which would otherwise fail the workflow task on every retry.
 
-    `_temporal_overrides(force=True)` is what a workflow run enters around the agent's run, and replay
-    only happens inside a real Temporal workflow, which no public call can reach without a Temporal test
-    server and a replayer. This drives it directly (no model request, so no VCR run) to pin the scope itself.
+@dataclass
+class _RecordsReplayScope(AbstractCapability[Any]):
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _replay_scope_seen.append(in_replay_scope())
+        return request_context
+
+
+temporal_agent_in_replay_scope = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(TestModel(), name='agent_in_replay_scope', capabilities=[_RecordsReplayScope()]),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class AgentInReplayScopeWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await temporal_agent_in_replay_scope.run(prompt)
+        return result.output
+
+
+async def test_temporal_agent_runs_in_a_replay_scope(client: Client):
+    """The deprecated `TemporalAgent` runs its agent in `replay_scope()`, like `TemporalDurability`.
+
+    Core uses it to skip `RequestLimitApproachingWarning` on a replayed request and to drop an error filter on it,
+    which would otherwise fail the workflow task on every retry. A capability records the scope from inside the
+    workflow's run; the worker is unsandboxed so the test sees what it recorded. `TestModel` needs no recording.
     """
-    agent = TemporalAgent(Agent(model, name='agent_in_replay_scope'), activity_config=BASE_ACTIVITY_CONFIG)  # pyright: ignore[reportDeprecated]
-    assert not in_replay_scope()
-    with agent._temporal_overrides(force=True):  # pyright: ignore[reportPrivateUsage]
-        assert in_replay_scope()
+    _replay_scope_seen.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AgentInReplayScopeWorkflow],
+        plugins=[AgentPlugin(temporal_agent_in_replay_scope)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            AgentInReplayScopeWorkflow.run,
+            args=['Hello'],
+            id=AgentInReplayScopeWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'success (no tool calls)'
+    assert _replay_scope_seen and all(_replay_scope_seen)
     assert not in_replay_scope()
 
 
