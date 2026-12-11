@@ -379,9 +379,10 @@ async def test_anthropic_loading_a_deferred_capability_keeps_the_cached_prefix(
     """The request after a capability load reads the whole prefix the first request wrote.
 
     Cache-behavior check across a capability load, kept for the load path itself (`load_capability` results and the
-    `tool_addition` reveal). The capability's tool is already declared deferred from request 1 here, so this passes
-    with or without the placeholder; the placeholder's cache benefit is recorded in
-    `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder`, where no tool is deferred on the first request.
+    `tool_addition` reveal). The capability's toolset is entered at the load, so its tool is absent from request 1,
+    which declares only `load_capability` and the placeholder, and joins as a deferred entry in the requests after the
+    load. `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder` covers the placeholder on its
+    own.
     """
     model = anthropic_model('claude-sonnet-5-5', capture=True)
     refunds = Capability[None](
