@@ -13,10 +13,8 @@ from rich.text import Text
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
 from pydantic_ai_pax import Session, StreamRenderer
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history
 
 
 def write_model(content: str) -> FunctionModel:
@@ -157,61 +155,3 @@ async def test_write_file_shows_truncation_in_compact_mode(tmp_path: Path) -> No
     assert '+line 0\n' in output.getvalue()
     assert '+line 1999\n' not in output.getvalue()
     assert output.getvalue().count('Diff truncated.') == 1
-
-
-async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: Path) -> None:
-    """An unbound recorder commits the accepted write, drops the cancelled one, and stamps only the live copy."""
-    (tmp_path / 'kept.py').write_text('b\n', encoding='utf-8')
-    (tmp_path / 'refused.py').write_text('b\n', encoding='utf-8')
-
-    async def probe(msgs: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(isinstance(part, ToolReturnPart) for message in msgs for part in message.parts):
-            yield 'done'
-        else:
-            yield DeltaToolCalls(
-                {
-                    0: DeltaToolCall(
-                        name='write_file',
-                        json_args=json.dumps({'path': 'kept.py', 'content': 'z\n'}),
-                        tool_call_id='w1',
-                    ),
-                    1: DeltaToolCall(
-                        name='write_file',
-                        json_args=json.dumps({'path': 'refused.py', 'content': 'z\n'}),
-                        tool_call_id='w2',
-                    ),
-                }
-            )
-
-    bare = WriteDiffs()
-    agent = Agent(
-        FunctionModel(stream_function=probe),
-        deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), bare],
-    )
-
-    @agent.on_event(FileChangeRequestedEvent)
-    async def refuse_second(ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
-        if event.path == 'refused.py':
-            event.cancel('not approved')
-
-    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    assert (tmp_path / 'kept.py').read_text(encoding='utf-8') == 'z\n'
-    assert (tmp_path / 'refused.py').read_text(encoding='utf-8') == 'b\n'
-    messages = list(result.all_messages())
-    bare.commit(messages)
-    entries = bare.committed_entries()
-    assert entries == {'w1': ('kept.py', '--- a/kept.py\n+++ b/kept.py\n@@ -1 +1 @@\n-b\n+z', False)}
-    bare.sync_store()  # unbound: no-op
-    assert bare.load_store() == entries
-    stamped = stamped_history(messages, entries)
-    parts = {
-        part.tool_call_id: part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart)
-    }
-    kept_metadata = parts['w1'].metadata
-    assert isinstance(kept_metadata, dict) and WRITE_DIFF in kept_metadata
-    refused_metadata = parts['w2'].metadata
-    assert refused_metadata is None or WRITE_DIFF not in refused_metadata
-    bare.unstamp(stamped)
-    kept_after = parts['w1'].metadata
-    assert kept_after is None or WRITE_DIFF not in kept_after

@@ -307,10 +307,9 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
             for diff in shown.diffs:
                 if diff.diff:
                     edited.setdefault(diff.path, []).extend(diff.diff.splitlines())
-    missing = EDITS.keys() - edited.keys()
-    assert not missing, f'live `edit_file` cards show no changed lines for {sorted(missing)}'
-    assert all(edited[path] for path in (*EDITS, 'new.py')), (
-        'each edited/written file shows at least one changed line live'
+    assert edited.keys() == EDITS.keys() | {'new.py'}, (
+        f'live edit_file/write_file cards show changed lines for {sorted(edited)}; want exactly the edited '
+        'files plus new.py'
     )
 
     # Each known difference still is one: a fix that lets the reload show it must drop its entry.
