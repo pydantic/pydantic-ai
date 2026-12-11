@@ -605,7 +605,7 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
             QUOTA_LOG,
             id='quota-after-a-step',
         ),
-        # Only `PR Review Checks` restarts a run on a transport failure.
+        # douwebot passes no `restart_errors`, so a transport failure after a step fails the job.
         pytest.param(
             [*FINISHED, {'type': 'error', 'error': {'type': 'provider.transport', 'status': 200}}],
             subprocess.CalledProcessError(1, 'opencode'),

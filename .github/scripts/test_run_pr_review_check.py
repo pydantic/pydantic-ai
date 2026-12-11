@@ -392,7 +392,7 @@ def _fake_opencode(
 
 
 def _review(tmp_path: Path) -> tuple[Usage, Provider]:
-    """Review the way `main` does: on the default chain: Refuseless, then Go."""
+    """Review as `main` does without `PR_REVIEW_MODEL_CHAIN`: on the default chain, Refuseless then Go."""
     return run_with_fallback(
         lambda command, env, log, _provider: run_opencode(command, '', cwd=tmp_path, env=env, log=log, seconds=300),
         agent='reviewer',

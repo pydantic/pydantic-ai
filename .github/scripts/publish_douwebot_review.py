@@ -17,7 +17,7 @@ DOUWEBOT_MARKER = re.compile(
 )
 # `opencode-refuseless` is OpenCode on Refuseless; `opencode` is its fallback on the OpenCode Go subscription.
 # Nothing publishes `opencode-zai` or `opencode-deepinfra` any more; they mark reviews the GLM Coding Plan and DeepInfra
-# served as that fallback.
+# served as OpenCode Go's fallback.
 ReviewEngine = Literal['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra', 'opencode-refuseless']
 REVIEW_ENGINES: dict[ReviewEngine, str] = {
     'claude': 'Reviewer: Claude Code (claude-opus-5-5)',

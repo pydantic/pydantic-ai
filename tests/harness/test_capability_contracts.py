@@ -72,7 +72,7 @@ from ..capability_cases import (
     shipped_capability_types,
 )
 from ..function_model_prefix import RequestRecorder, patch_models
-from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, contract_cases as _cases
+from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, case_marks, contract_cases as _cases
 from ._counting_clients import REQUESTS
 from ._durable_cases import PROMPT, UNPROMPTED_REQUEST, journal_breaks, one_call_per_response
 from .capability_cases import (
@@ -174,7 +174,7 @@ async def _tool_results(case: CapabilityCase, directory: Path, *, prefixed: bool
     ]
 
 
-@pytest.mark.parametrize('name', _cases(RENAMED))
+@pytest.mark.parametrize('name', _cases(RENAMED, runs_calls=True))
 async def test_tools_behave_the_same_under_a_prefix(name: str, tmp_path: Path) -> None:
     """Each call returns what it returns unprefixed: a tool, hook or event a capability finds by name breaks this."""
     plain = await _tool_results(CASES[name], tmp_path / 'plain', prefixed=False)
@@ -212,7 +212,7 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize('name', _cases(SINK))
+@pytest.mark.parametrize('name', _cases(SINK, runs_calls=True))
 async def test_content_below_operator_never_speaks_for_the_application(name: str, tmp_path: Path) -> None:
     _assert_holds(SINK, name, await _sink_breaks(CASES[name], tmp_path / 'run'))
 
@@ -326,7 +326,7 @@ async def _usage_breaks(case: CapabilityCase, tmp_path: Path, monkeypatch: pytes
     return breaks
 
 
-@pytest.mark.parametrize('name', _cases(FORWARDS_USAGE))
+@pytest.mark.parametrize('name', _cases(FORWARDS_USAGE, runs_calls=True))
 async def test_every_request_counts_toward_the_run_usage(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -610,9 +610,7 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
 @pytest.mark.parametrize(
     'name',
     [
-        pytest.param(name, marks=pytest.mark.moves_cache_prefix(reason=reason))
-        if (reason := case.calls.moves_cache_prefix)
-        else pytest.param(name)
+        pytest.param(name, marks=case_marks(case, runs_calls=True))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and case.calls is not None
     ],
@@ -659,7 +657,13 @@ def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
 
     def read(units: list[str]) -> list[str]:
         return journal_breaks(
-            units, prefix='a__', model_request='model.request', calls=1, follow_ups=0, expected=expected, engine='dbos'
+            units,
+            prefix='a__',
+            model_requests=('model.request',),
+            calls=1,
+            follow_ups=0,
+            expected=expected,
+            engine='dbos',
         )
 
     assert read(recorded) == []
@@ -667,7 +671,7 @@ def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
     follow_up = journal_breaks(
         [*recorded, 'a__model.request'],
         prefix='a__',
-        model_request='model.request',
+        model_requests=('model.request',),
         calls=1,
         follow_ups=1,
         expected=expected,
@@ -675,7 +679,13 @@ def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
     )
     assert follow_up == []
     assert journal_breaks(
-        recorded, prefix='a__', model_request='model.request', calls=1, follow_ups=1, expected=expected, engine='dbos'
+        recorded,
+        prefix='a__',
+        model_requests=('model.request',),
+        calls=1,
+        follow_ups=1,
+        expected=expected,
+        engine='dbos',
     ) == ['the run recorded 2 `model.request` units, not one per call, one per follow-up and one to answer']
     renamed = ['a__model.request', 'a__capability__memory.write', 'a__model.request']
     assert len(read(renamed)) == 1
@@ -756,7 +766,7 @@ def test_pending_calls_backfill() -> None:
     no PR raises it.
     """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
-    assert len(pending) == 9, pending
+    assert len(pending) == 7, pending
 
 
 KEYWORD_ONLY_AFTER_THE_SUBJECT = (
