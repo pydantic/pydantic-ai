@@ -35,6 +35,9 @@ flowchart TB
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
+!!! warning "Best effort, not a security boundary"
+    `Permissions` checks a call's tool name, arguments and command text against your rules and mode. It keeps an agent from writing files or running commands without a person noticing, but it doesn't stop an agent that works around it: a command can have the same effect through a spelling, flag or program that no rule names, and an allowed command can start others. For work you don't trust, run the agent in a [sandboxed workspace](../workspace.md), and authorize sensitive actions inside the tool itself.
+
 ## The problem
 
 A coding agent's [`FileSystem`](filesystem.md) and [`Shell`](shell.md) tools run with your permissions as soon as the model calls them. Sometimes that is what you want; sometimes you want to watch what the agent does and stop a `rm -rf` or a `git push` before it happens. Marking each tool `requires_approval=True` asks about every call, including the harmless `ls`, so the person stops reading the requests.
