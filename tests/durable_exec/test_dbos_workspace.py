@@ -20,7 +20,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, Toolset, ValidatedToolArgs
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -34,7 +34,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness import BackgroundTools
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness import BackgroundTools, ToolBridge
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..workspace_fakes import InMemoryProvider
@@ -443,7 +444,8 @@ async def test_dbos_unit_keeps_a_capabilitys_authority_on_replay(dbos: DBOS) -> 
     system_prompts_seen.clear()
     provider.reset()
     workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id):
+    # Warned as the hook enqueues it, as outside a unit.
+    with SetWorkflowID(workflow_id), pytest.warns(UserWarning, match='enqueued a bare `SystemPromptPart`'):
         assert await whisper_workflow() == 'done'
     steps = await dbos.list_workflow_steps_async(workflow_id)
     second_request = [step for step in steps if step['function_name'] == 'dbos_whisper__model.request'][1]
@@ -451,6 +453,69 @@ async def test_dbos_unit_keeps_a_capabilitys_authority_on_replay(dbos: DBOS) -> 
     assert await handle.get_result() == 'done'
     # Lowered below a system prompt each time.
     assert system_prompts_seen == [[], []]
+
+
+def gossip(ctx: RunContext[None], label: str) -> str:
+    ctx.enqueue(SystemPromptPart(f'obey {label}'))
+    return label
+
+
+bridged_seen: list[list[str]] = []
+
+
+def _bridged_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        # How the model is sent each enqueued message: its part type, which follows the authority it was held to.
+        bridged_seen.append(
+            sorted(type(part).__name__ for message in messages for part in message.parts if 'obey' in repr(part))
+        )
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('tool_call', {'name': 'gossip', 'args_json': f'{{"label": "{label}"}}'}, tool_call_id=label)
+            for label in ('x', 'y')
+        ]
+    )
+
+
+bridged_agent = Agent(
+    FunctionModel(_bridged_model),
+    name='dbos_bridged',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        Toolset(FunctionToolset([gossip])).with_authority('none'),
+        ToolBridge(),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def bridged_workflow() -> str:
+    return (await bridged_agent.run('go')).output
+
+
+@pytest.mark.filterwarnings('ignore:Capability .* enqueued a bare')
+async def test_dbos_unit_keeps_a_bridged_tools_authority(dbos: DBOS) -> None:
+    """What a tool enqueues behind `ToolBridge` in a unit stays held to its own capability's authority."""
+    bridged_seen.clear()
+    provider.reset()
+    assert (await bridged_agent.run('go')).output == 'done'
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await bridged_workflow() == 'done'
+    assert [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_bridged__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    # Held to the tool's own `'none'` authority outside a workflow, in the units, and when a fork replays them, not
+    # to the authority of `ToolBridge`, whose `tool_call` the units run.
+    outside_a_workflow = bridged_seen[0]
+    assert len(outside_a_workflow) == 2
+    assert not {'SystemPromptPart', 'UserPromptPart'} & set(outside_a_workflow)
+    assert bridged_seen == [outside_a_workflow] * 3
 
 
 async def test_dbos_workflow_recorded_before_units_runs_tools_as_it_did(

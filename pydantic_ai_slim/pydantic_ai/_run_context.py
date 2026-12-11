@@ -1362,10 +1362,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if isinstance(guard := unit.pending_messages, EnqueueGuard):
             # Inside a durable unit, where the run's state isn't all available: the guard records the message in
             # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't. In a
-            # tool call's unit of its own, the container queues it as the tool, so a capability's message is held to
-            # its authority now. This context is then the live one, unlike one a unit rebuilt from its fields.
-            if unit is not self and self._capability is not None:
-                self._stamp_as_caller(pending)
+            # tool call's unit of its own, the container queues it as that call, which isn't always this context's
+            # caller (a capability hook, or a tool `ToolBridge` runs under the call's ID), so the message is held to
+            # its caller's authority now. This context is then the live one, unlike one a unit rebuilt from its fields.
+            if unit is not self:
+                self._warn_if_hand_built(*self._stamp_as_caller(pending), stacklevel=2)
             guard.append(pending)
             return pending.enqueue_id
         # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
@@ -1412,13 +1413,18 @@ class RunContext(Generic[RunContextAgentDepsT]):
             queue.append_in_call_order(pending, call_order)
         else:
             queue.append(pending)
+        self._warn_if_hand_built(capability_id, hand_built, stacklevel=stacklevel)
+
+    @staticmethod
+    def _warn_if_hand_built(capability_id: str | None, hand_built: str | None, *, stacklevel: int) -> None:
+        """Warn that a capability built `hand_built` by hand, if it did, pointing `stacklevel` frames above the caller."""
         if hand_built is not None:
             warnings.warn(
                 f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
                 'says, so the framework renders it in the right voice and your code can find it again by type: '
                 'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
                 UserWarning,
-                stacklevel=stacklevel,
+                stacklevel=stacklevel + 1,
             )
 
     def _stamp_as_caller(self, pending: PendingMessage) -> tuple[str | None, str | None]:
