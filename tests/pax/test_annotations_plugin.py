@@ -267,6 +267,33 @@ async def test_a_note_made_while_the_agent_works_joins_its_next_request(
     assert await store.pending('c1') == []
 
 
+async def test_a_second_note_in_the_same_turn_gets_a_fresh_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first note reaches the running turn before the history saves it, so its id must not be handed out again."""
+    plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
+    answering(monkeypatch, '+', '-')
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return ModelResponse(parts=[ToolCallPart('step', {})] if len(seen) < 3 else [TextPart('done')])
+
+    agent = agent_with(plugin, FunctionModel(respond))
+
+    @agent.tool_plain
+    async def step() -> str:
+        await plugin.dispatch(selection(conversation))
+        return 'stepped'
+
+    result = await agent.run('next', message_history=conversation.messages, conversation_id='c1')
+    assert shown_quotes(seen[2]) == [
+        '<quote id="q1" reaction="thumbs_up" sent="mid_turn">',
+        '<quote id="q2" reaction="thumbs_down" sent="mid_turn">',
+    ]
+    await conversation.commit_messages(result.all_messages())
+    await plugin.dispatch(TurnEnd(text='next', outcome='completed'))
+    assert await store.pending('c1') == []
+
+
 async def test_a_fork_does_not_copy_pending_notes(tmp_path: Path) -> None:
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
     await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))

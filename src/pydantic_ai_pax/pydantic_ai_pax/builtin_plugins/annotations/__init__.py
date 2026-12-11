@@ -6,9 +6,10 @@ a turn runs, a note reaches the turn's next model request; when idle, it waits f
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Sequence
+
+import anyio
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
@@ -65,7 +66,8 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         self._store = None if database is None else PendingAnnotationStore(database.with_name('sessions.db'))
         self._counts: dict[str, int] = {}
         """How many notes each conversation holds, so the status row reads it without the database."""
-        self._asking = asyncio.Lock()
+        self._asking = anyio.Lock()
+        self._last_id: dict[str, int] = {}
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return () if self._store is None else (Annotations(pending=self._pending),)
@@ -181,7 +183,11 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
     async def _next_id(self, conversation_id: str, messages: Sequence[ModelMessage]) -> str:
         assert self._store is not None
         taken = [*_delivered(messages), *(annotation.id for annotation in await self._store.pending(conversation_id))]
-        return f'q{1 + max((int(m[1]) for id_ in taken if (m := _ID.fullmatch(id_))), default=0)}'
+        # A note delivered into the running turn is in neither the saved history nor the store yet, so ids already
+        # handed out are remembered: a reused id would be dropped as delivered.
+        highest = max((int(m[1]) for id_ in taken if (m := _ID.fullmatch(id_))), default=0)
+        self._last_id[conversation_id] = highest = max(highest, self._last_id.get(conversation_id, 0)) + 1
+        return f'q{highest}'
 
     async def _recount(self, conversation_id: str) -> None:
         if self._store is None:
