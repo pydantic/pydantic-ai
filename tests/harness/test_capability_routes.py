@@ -162,8 +162,7 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
     ('ModelFallback', 'code_mode'): _FALLBACK_IN_SANDBOX,
     ('ModelFallback', 'ipython_code_mode'): _FALLBACK_IN_SANDBOX,
     ('SummarizingCompaction', 'background_tools'): (
-        "the background result's request, past the calls, has enough history for the case's small `max_messages` to "
-        f'compact, which no native request has, and {_RESCRIPTS_AFTER_COMPACTION}'
+        f"the background result's extra request, past the calls, is compacted too, and {_RESCRIPTS_AFTER_COMPACTION}"
     ),
     ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
     ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
