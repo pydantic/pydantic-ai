@@ -258,18 +258,9 @@ class CommandContext:
         `live_model_overrides(model)`, they make `model_settings(model)`. The saved overrides are
         read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai.settings import merge_model_settings
-        from pydantic_ai_pax.models.model_settings import default_model_settings, model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import family_model_defaults
 
-        def defaults(name: str) -> ModelSettings | None:
-            saved = self.store.model_settings(model)
-            own = saved if name == model else {}
-            account = self.account_settings(name)
-            family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
-            below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
-            return merge_model_settings(family, below.to_model_settings())
-
-        return defaults
+        return family_model_defaults(self.store, model, account_settings=self.account_settings)
 
     def reset_setting(self, key: str) -> str:
         """Forget the saved override and apply the default now."""
