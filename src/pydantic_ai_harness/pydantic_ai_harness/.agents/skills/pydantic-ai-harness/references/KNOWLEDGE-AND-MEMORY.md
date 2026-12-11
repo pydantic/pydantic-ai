@@ -244,6 +244,12 @@ Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySou
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
 
+For history saved in a `ConversationStore`, pass
+`ConversationStoreHistorySource(store, conversation_scope=user_id)`. `conversation_scope` is required: it limits
+every search to conversations saved with that `scope`, and `None` means every owner. Build it per run for a
+multi-tenant app. It searches each conversation's current history (not left branches), returns a forked history
+once, and takes its own `max_scanned_messages`.
+
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
 own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
@@ -254,8 +260,8 @@ scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
-  `HarnessDeprecationWarning` once per instance. There is no per-run store resolver or tenant
-  filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
+  `HarnessDeprecationWarning` once per instance. A step store has no per-run store resolver or
+  tenant filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
 - `'conversation'` matches runs by `conversation_id`. Pass an authenticated, tenant-scoped

@@ -27,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, takewhile
 from typing import Protocol, runtime_checkable
@@ -89,6 +89,21 @@ class HistoryMatch:
 
     first_index: int | None = None
     """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
+
+
+class HistoryMatches(list[HistoryMatch]):
+    """The matches of a search that may have left messages out, such as one bounded to the newest messages.
+
+    `SearchableHistorySource.search` can return one in place of a plain list. When `searched_messages` is below
+    `total_messages`, the tool result says that older messages were not searched.
+    """
+
+    def __init__(self, matches: Iterable[HistoryMatch] = (), *, searched_messages: int, total_messages: int) -> None:
+        super().__init__(matches)
+        self.searched_messages = searched_messages
+        """How many of the newest in-scope messages the search covered."""
+        self.total_messages = total_messages
+        """How many messages are in scope."""
 
 
 @runtime_checkable

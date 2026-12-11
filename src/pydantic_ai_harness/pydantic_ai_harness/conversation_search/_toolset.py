@@ -49,6 +49,7 @@ from pydantic_ai_harness._message_text import capability_part_text, tool_return_
 from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
+    HistoryMatches,
     HistorySource,
     SearchableHistorySource,
     delta_keys,
@@ -289,8 +290,8 @@ def _display_line(message: ModelMessage, position: int | None, terms: frozenset[
 
 
 @dataclass
-class _RunSection:
-    """One run's slice of the corpus.
+class Section:
+    """One run's slice of the corpus, or one stored conversation's for a `ConversationStoreHistorySource`.
 
     `messages` and `index_lines` are index-aligned. `first_index` is the position of
     `messages[0]` in the run's full record, so excerpt numbering matches a `run_id` search
@@ -307,14 +308,14 @@ class _RunSection:
         return _display_line(self.messages[index], self.first_index + index, terms)
 
 
-def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[_RunSection], int]:
+def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[Section], int]:
     """Sections holding the newest `limit` of the `(label, messages, first_index)` runs, and the total message count.
 
     Runs arrive oldest first, so this walks them backwards and cuts the oldest run that crosses
     `limit`, keeping its numbering. Only kept messages are rendered for the index.
     """
     total = sum(len(messages) for _, messages, _ in loaded)
-    sections: list[_RunSection] = []
+    sections: list[Section] = []
     for label, messages, first_index in reversed(loaded):
         if limit == 0:
             break
@@ -322,7 +323,7 @@ def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: i
         kept = messages[skipped:]
         limit -= len(kept)
         sections.append(
-            _RunSection(
+            Section(
                 label=label,
                 messages=kept,
                 index_lines=[format_message(message, terms=None) for message in kept],
@@ -331,6 +332,44 @@ def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: i
         )
     sections.reverse()
     return sections, total
+
+
+def rank_windows(
+    query: str, sections: list[Section], params: Bm25Params, *, limit: int, context_lines: int
+) -> list[tuple[Section, range, int, float]]:
+    """The best `limit` matches over `sections`, as `(section, window, match, score)`, indices into the section.
+
+    Ranking is BM25 over every message of `sections`. A window stays within its section, and a message already
+    shown by a better match is not matched again.
+    """
+    # Documents are index-aligned across the flattened sections.
+    flat_index_lines: list[str] = []
+    locations: list[tuple[int, int]] = []
+    for section_index, section in enumerate(sections):
+        for line_index, line in enumerate(section.index_lines):
+            flat_index_lines.append(line)
+            locations.append((section_index, line_index))
+
+    windows: list[tuple[Section, range, int, float]] = []
+    shown: set[tuple[int, int]] = set()
+    for doc_index, score in bm25_rank(query, flat_index_lines, params):
+        if len(windows) == limit:
+            break
+        section_index, line_index = locations[doc_index]
+        if (section_index, line_index) in shown:
+            continue
+        section = sections[section_index]
+        window = range(max(0, line_index - context_lines), min(len(section.messages), line_index + context_lines + 1))
+        # Record the whole emitted window so a neighbouring match whose context
+        # overlaps this one is skipped instead of repeating the same lines.
+        shown.update((section_index, index) for index in window)
+        windows.append((section, window, line_index, score))
+    return windows
+
+
+def _searched_note(searched: int, total: int) -> str:
+    """Say the corpus was cut, so the model never reads "no matches" as "never said"."""
+    return f'the newest {searched} of {total} persisted messages; older messages were not searched'
 
 
 def _construction_stacklevel() -> int:
@@ -360,7 +399,10 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
     )
     ignored = ', '.join(f'`{name}`' for name, value, default in scan_options if value != default)
     if ignored:
-        raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
+        hint = ''
+        if max_scanned_messages != DEFAULT_MAX_SCANNED_MESSAGES:
+            hint = ' To bound a `ConversationStoreHistorySource`, pass `max_scanned_messages` to the source.'
+        raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.{hint}')
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
@@ -510,6 +552,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             limit=self._max_matches,
             context_lines=self._context_lines,
         )
+        searched = 'persisted history'
+        if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
+            searched = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [
             match
@@ -519,7 +564,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ][: self._max_matches]
         echoed = _echo_query(query)
         if not matches:
-            return f"No matches for '{echoed}' in persisted history."
+            return f"No matches for '{echoed}' in {searched}."
         terms = frozenset(tokenize(query))
         results: list[str] = []
         for match in matches:
@@ -530,47 +575,27 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
             label = _section_label(match.run_id, match.conversation_id)
             results.append(f'[{label}]\n{excerpt}' if label else excerpt)
-        return f"Found {len(results)} match(es) for '{echoed}':\n\n" + '\n\n---\n\n'.join(results)
+        where = '' if searched == 'persisted history' else f' in {searched}'
+        return f"Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
 
-    def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:
+    def _render_matches(self, query: str, sections: list[Section], total_messages: int) -> str:
         # Rank on the untruncated rendering so terms past the display cutoff stay
-        # findable, then show excerpts clipped around the query terms. Documents are
-        # index-aligned across the flattened sections; context windows stay within one section.
-        flat_index_lines: list[str] = []
-        locations: list[tuple[int, int]] = []
-        for section_index, section in enumerate(sections):
-            for line_index, line in enumerate(section.index_lines):
-                flat_index_lines.append(line)
-                locations.append((section_index, line_index))
-
-        ranked = bm25_rank(query, flat_index_lines, self._params)
+        # findable, then show excerpts clipped around the query terms.
+        windows = rank_windows(
+            query, sections, self._params, limit=self._max_matches, context_lines=self._context_lines
+        )
         echoed = _echo_query(query)
+        scored = sum(len(section.index_lines) for section in sections)
         searched = f'{total_messages} persisted messages'
-        if len(flat_index_lines) < total_messages:
-            # Say the corpus was cut, so the model never reads "no matches" as "never said".
-            searched = (
-                f'the newest {len(flat_index_lines)} of {total_messages} persisted messages; '
-                'older messages were not searched'
-            )
-        if not ranked:
+        if scored < total_messages:
+            searched = _searched_note(scored, total_messages)
+        if not windows:
             return f"No matches for '{echoed}' in {searched}."
 
         terms = frozenset(tokenize(query))
         results: list[str] = []
-        shown: set[tuple[int, int]] = set()
-        for doc_index, score in ranked:
-            if len(results) == self._max_matches:
-                break
-            section_index, line_index = locations[doc_index]
-            if (section_index, line_index) in shown:
-                continue
-            section = sections[section_index]
-            start = max(0, line_index - self._context_lines)
-            end = min(len(section.messages), line_index + self._context_lines + 1)
-            # Record the whole emitted window so a neighbouring match whose context
-            # overlaps this one is skipped instead of repeating the same lines.
-            shown.update((section_index, index) for index in range(start, end))
-            excerpt = '\n'.join(section.display_line(index, terms) for index in range(start, end))
+        for section, window, _, score in windows:
+            excerpt = '\n'.join(section.display_line(index, terms) for index in window)
             results.append(f'[score: {score:.1f} | {section.label}]\n{excerpt}')
 
         header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
@@ -578,7 +603,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
 
     async def _load_sections(
         self, source: HistorySource, run_id: str | None, conversation_id: str | None
-    ) -> tuple[list[_RunSection], int]:
+    ) -> tuple[list[Section], int]:
         """The sections to score, newest `max_scanned_messages` only, and how many messages are in scope in total."""
         runs = await source.list_runs()
         if conversation_id is not None:
@@ -597,4 +622,4 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             if not messages:
                 continue
             loaded.append((_section_label(run.run_id, run.conversation_id), messages, inherited))
-        return _newest_sections(loaded, self._max_scanned_messages)
+        return newest_sections(loaded, self._max_scanned_messages)

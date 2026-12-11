@@ -5,7 +5,7 @@ description: "Let a Pydantic AI agent search its past conversation history, incl
 
 # Conversation Search
 
-Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists: earlier turns that compaction dropped from the live context, and past runs in the same conversation by default. It can instead search [an index](#indexed-search).
+Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists: earlier turns that compaction dropped from the live context, and past runs in the same conversation by default. It can also search a [`ConversationStore`](#conversation-store), or [an index](#indexed-search).
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/)
 
@@ -89,6 +89,36 @@ These stay out of the record:
 
 `SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
 
+## Conversation store
+
+`ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](conversation-store.md): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema.
+
+```python
+from pydantic_ai import Agent, Conversation
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
+from pydantic_ai_harness.conversation_store import SqliteConversationStore
+
+store = SqliteConversationStore(database='chats.db')
+agent = Agent('{{ openai:medium }}')
+
+
+async def ask(question: str, user_id: str, chat_id: str) -> str:
+    conversation = await store.load(chat_id, scope=user_id) or Conversation(conversation_id=chat_id)
+    source = ConversationStoreHistorySource(store, conversation_scope=user_id)
+    result = await agent.run(
+        question, conversation=conversation, capabilities=[ConversationSearch(source, scope='all')]
+    )
+    await store.save(result, scope=user_id)
+    return result.output
+```
+
+- **Owner.** `conversation_scope` is required. The search reaches only conversations saved with that `scope`, under `scope='all'` and `scope='conversation'` alike, so another owner's conversation gets the same answer as one that does not exist. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
+- **Current history only.** The search covers the history `store.load` returns, not the [branches](conversation-store.md) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
+- **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
+- **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
+- **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
+
 ## Indexed search
 
 A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading and ranking all of it, pass a [`SearchableHistorySource`][pydantic_ai_harness.conversation_search.SearchableHistorySource] instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships one for a `SqliteStepStore`; for other storage, [write your own](#your-own-searchable-source).
@@ -163,7 +193,7 @@ What the source is responsible for:
 - **Failures.** An exception from `search` propagates like any other tool error.
 - **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 
-The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`.
+The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`. A source that bounds its own search can return `HistoryMatches(matches, searched_messages=..., total_messages=...)`, and the tool result then says that older messages were not searched.
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
@@ -203,7 +233,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, or a [searchable source](#indexed-search). |
+| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
 | `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
@@ -247,6 +277,10 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 ## API reference
 
 ::: pydantic_ai_harness.conversation_search.ConversationSearch
+
+::: pydantic_ai_harness.conversation_search.ConversationStoreHistorySource
+
+::: pydantic_ai_harness.conversation_search.HistoryMatches
 
 ::: pydantic_ai_harness.conversation_search.SearchableHistorySource
 
