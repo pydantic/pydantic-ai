@@ -50,9 +50,16 @@ AREAS: tuple[Area, ...] = (
             'model profiles, providers and their clients, embeddings, image generation, batch APIs, fallback and '
             'model settings, and the known model names.'
         ),
-        doc='pydantic_ai_slim/pydantic_ai/models/AGENTS.md, agent_docs/provider-adapters.md',
+        doc=(
+            'pydantic_ai_slim/pydantic_ai/models/AGENTS.md, providers/AGENTS.md, profiles/AGENTS.md, embeddings/AGENTS.md, '
+            'images/AGENTS.md, agent_docs/provider-adapters.md'
+        ),
         floor=_floor(
-            rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*|docs/models/.*|tests/(models|providers|profiles)/.*'
+            rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*|{_SLIM}(_model_errors|_fallback|direct)\.py'
+            r'|pydantic_ai_slim/pyproject\.toml|agent_docs/provider-adapters\.md'
+            r'|docs/(models|api/models)/.*|docs/(embeddings|image-generation|batch)\.md'
+            r'|tests/(models|providers|profiles|cassettes/test_embeddings|cassettes/test_images)/.*'
+            r'|tests/(test_embeddings|test_embeddings_error_categories|test_images)\.py'
         ),
     ),
     Area(
