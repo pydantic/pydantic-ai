@@ -121,4 +121,8 @@ def test_a_decoration_lands_on_the_very_part_of_two_equal_answers() -> None:
     transcript.decorate('notes', Decoration(notes=('here',)), part=second)
     assert [bool(block.decorations) for block in blocks] == [False, True]
     transcript.decorate('notes', Decoration(notes=('equal',)), part=TextPart('Done.'))
-    assert [bool(block.decorations) for block in blocks] == [True, True]
+    assert [bool(block.decorations) for block in blocks] == [False, True], 'a copy of both names neither'
+    only = transcript.markdown(render=rows, width=80)
+    only.part = TextPart('Only one.')
+    transcript.decorate('notes', Decoration(notes=('copy',)), part=TextPart('Only one.'))
+    assert only.decorations['notes'].notes == ('copy',)

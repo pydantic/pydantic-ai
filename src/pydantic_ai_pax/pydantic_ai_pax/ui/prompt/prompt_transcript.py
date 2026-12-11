@@ -745,10 +745,9 @@ class TranscriptBuffer:
         """Draw `decoration` for `owner` on the blocks showing `part`, or on every block without one."""
         blocks = [item for item in self._items if isinstance(item, MarkdownBlock)]
         if part is not None:
-            # The very part first: two answers can hold equal text.
-            blocks = [block for block in blocks if block.part is part] or [
-                block for block in blocks if block.part == part
-            ]
+            # The very part first: two answers can hold equal text, and then a copy names neither.
+            equal = [block for block in blocks if block.part == part]
+            blocks = [block for block in equal if block.part is part] or (equal if len(equal) == 1 else [])
         for block in blocks:
             block.decorate(owner, decoration)
 
