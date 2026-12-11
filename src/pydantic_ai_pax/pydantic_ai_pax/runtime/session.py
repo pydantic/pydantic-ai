@@ -1572,6 +1572,13 @@ class Session(Generic[DepsT, OutputT]):
             )
             await to_thread.run_sync(self.write_diffs.sync_store)
 
+    async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
+        if self.conversations is not None:
+            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
+            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            self._unsaved_turn = False
+        self._messages = list(messages)
+
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
         if self._running:
