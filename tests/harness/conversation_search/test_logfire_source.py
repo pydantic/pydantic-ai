@@ -125,25 +125,24 @@ def _ctx(conversation_id: str | None) -> RunContext[None]:
 
 class TestOtelToMessages:
     def test_rebuilds_every_part_kind(self) -> None:
-        messages = otel_to_messages(
-            [
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'be brief'}]},
-                {'role': 'user', 'parts': [{'type': 'text', 'content': 'ship it'}, {'type': 'image-url'}]},
-                {
-                    'role': 'assistant',
-                    'parts': [
-                        {'type': 'thinking', 'content': 'hmm'},
-                        {'type': 'text', 'content': {'not': 'a string'}},
-                        {'type': 'tool_call', 'id': 'c1', 'name': 'ship', 'arguments': {'weight': 31}},
-                        {'type': 'blob'},
-                    ],
-                },
-                {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'c1', 'name': 'ship', 'result': 'ok'}]},
-                {'role': 'assistant', 'parts': []},
-                {'role': 'user', 'parts': []},
-                'not a message',
-            ]
-        )
+        raw: list[object] = [
+            {'role': 'system', 'parts': [{'type': 'text', 'content': 'be brief'}]},
+            {'role': 'user', 'parts': [{'type': 'text', 'content': 'ship it'}, {'type': 'image-url'}]},
+            {
+                'role': 'assistant',
+                'parts': [
+                    {'type': 'thinking', 'content': 'hmm'},
+                    {'type': 'text', 'content': {'not': 'a string'}},
+                    {'type': 'tool_call', 'id': 'c1', 'name': 'ship', 'arguments': {'weight': 31}},
+                    {'type': 'blob'},
+                ],
+            },
+            {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'c1', 'name': 'ship', 'result': 'ok'}]},
+            {'role': 'assistant', 'parts': []},
+            {'role': 'user', 'parts': []},
+            'not a message',
+        ]
+        messages = otel_to_messages(raw)
         assert messages == [
             ModelRequest(parts=[SystemPromptPart(content='be brief', timestamp=IsDatetime())]),
             ModelRequest(
@@ -167,17 +166,16 @@ class TestOtelToMessages:
         ]
 
     def test_tool_call_arguments_as_text_or_missing(self) -> None:
-        (response,) = otel_to_messages(
-            [
-                {
-                    'role': 'assistant',
-                    'parts': [
-                        {'type': 'tool_call', 'id': 'c1', 'name': 'a', 'arguments': '{"x": 1}'},
-                        {'type': 'tool_call', 'id': 'c2', 'name': 'b', 'arguments': 3},
-                    ],
-                }
-            ]
-        )
+        raw: list[object] = [
+            {
+                'role': 'assistant',
+                'parts': [
+                    {'type': 'tool_call', 'id': 'c1', 'name': 'a', 'arguments': '{"x": 1}'},
+                    {'type': 'tool_call', 'id': 'c2', 'name': 'b', 'arguments': 3},
+                ],
+            }
+        ]
+        (response,) = otel_to_messages(raw)
         assert [(p.args, p.tool_call_id) for p in response.parts if isinstance(p, ToolCallPart)] == [
             ('{"x": 1}', 'c1'),
             (None, 'c2'),
