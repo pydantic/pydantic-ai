@@ -156,12 +156,6 @@ async def test_file_shaped_output_stays_the_same_data(kind: str, position: str):
 @pytest.mark.parametrize(
     'kind',
     [
-        pytest.param(
-            'binary',
-            marks=pytest.mark.xfail(
-                reason='an earlier version recorded no `binary` items, so its record leaves them out', strict=True
-            ),
-        ),
         'image-url',
         'document-url',
         'uploaded-file',
@@ -188,6 +182,31 @@ def test_file_shaped_output_with_an_empty_earlier_record_stays_data(kind: str, p
     loaded = message_part(ModelMessagesTypeAdapter.validate_python(stored), ToolReturnPart)
 
     assert loaded.content == output
+
+
+@pytest.mark.parametrize('position', _POSITIONS)
+def test_binary_item_in_an_earlier_record_still_loads_as_a_file(position: str):
+    """An earlier version recorded no `binary` items, so its empty record can't tell a returned file from data shaped
+    like one: a binary-shaped item in such a dump keeps loading as a file, as it did when it was written."""
+    output = _place(_FILE_SHAPES['binary'], position)
+    stored = [
+        {
+            'kind': 'request',
+            'parts': [
+                {
+                    'part_kind': 'tool-return',
+                    'tool_name': 't',
+                    'tool_call_id': 'c',
+                    'content': output,
+                    'content_file_digests': [],
+                }
+            ],
+        }
+    ]
+
+    loaded = message_part(ModelMessagesTypeAdapter.validate_python(stored), ToolReturnPart)
+
+    assert loaded.content != output
 
 
 def test_typed_files_round_trip_beside_data():
