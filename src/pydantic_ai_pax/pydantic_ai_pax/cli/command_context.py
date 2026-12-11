@@ -2,21 +2,19 @@
 
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import JsonValue
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
 from pydantic_ai_pax.config import (
-    NULLABLE_STRING_SETTINGS,
     SETTING_FIELDS,
     SETTING_KEYS,
-    STRING_SETTINGS,
     Settings,
+    parse_setting_text,
     resolve_settings,
 )
 from pydantic_ai_pax.config.model_references import (
@@ -195,12 +193,7 @@ class CommandContext:
 
         A model whose provider SDK is not installed raises `ValueError` here, not on the next turn.
         """
-        adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-        value: JsonValue = (
-            raw
-            if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and raw != 'null')
-            else adapter.validate_json(raw)
-        )
+        value = parse_setting_text(key, raw)
         # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
@@ -290,9 +283,9 @@ class CommandContext:
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
-        from pydantic_ai_pax.models.model_settings import model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import saved_model_overrides
 
-        return model_settings_from_json(self.store.model_settings(model)).to_model_settings()
+        return saved_model_overrides(self.store, model)
 
     def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
@@ -301,15 +294,9 @@ class CommandContext:
         request. Invalid saved settings raise `ValidationError` now, before the run starts; an
         invalid read later keeps the last valid settings instead of failing the running turn.
         """
-        current = self.model_overrides(model) or ModelSettings()
+        from pydantic_ai_pax.models.model_settings import live_model_overrides
 
-        def resolve(_: object) -> ModelSettings:
-            nonlocal current
-            with suppress(ValidationError):
-                current = self.model_overrides(model) or ModelSettings()
-            return current
-
-        return resolve
+        return live_model_overrides(self.store, model)
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
         """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.
@@ -318,18 +305,9 @@ class CommandContext:
         `live_model_overrides(model)`, they make `model_settings(model)`. The saved overrides are
         read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai.settings import merge_model_settings
-        from pydantic_ai_pax.models.model_settings import default_model_settings, model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import family_model_defaults
 
-        def defaults(name: str) -> ModelSettings | None:
-            saved = self.store.model_settings(model)
-            own = saved if name == model else {}
-            account = self.account_settings(name)
-            family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
-            below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
-            return merge_model_settings(family, below.to_model_settings())
-
-        return defaults
+        return family_model_defaults(self.store, model, account_settings=self.account_settings)
 
     def reset_setting(self, key: str) -> str:
         """Forget the saved override and apply the default now."""

@@ -979,7 +979,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1058,7 +1058,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1078,7 +1078,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1238,7 +1238,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -2742,6 +2742,23 @@ def test_cache_policy_keeps_user_dataclass_fields():
     }
 
 
+def test_cache_policy_keys_answered_by_only_when_set():
+    """`answered_by` stays out of a tool return's key while unset, so keys of runs that don't use it are unchanged, and
+    is part of the key when set, so a result cached for one answerer isn't replayed for another.
+
+    A unit test, because the claim is what the cache key is made of: no model request carries the field, so a
+    recorded run can't show the key forking on it.
+    """
+
+    def projected_part(answered_by: str | None) -> dict[str, Any]:
+        part = ToolReturnPart('approve', 'approved', tool_call_id='call-1', answered_by=answered_by)
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    assert 'answered_by' not in projected_part(None)
+    assert projected_part('alice')['answered_by'] == 'alice'
+
+
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
     """Framework parts outside `pydantic_ai.messages` still exclude per-run fields.
 
@@ -2923,6 +2940,28 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
+    """`may_add_deferred_tools` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest is the one `test_cache_policy_keys_for_unset_ui_visibility_are_pinned` pins, computed before the field
+    existed. The flag is derived from `deferred_capability_ids`, which stays in the key, so a set one doesn't fork it.
+
+    A unit test of `compute_key`, not a VCR test: a recorded run can't show that a key matches one computed before the
+    field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+
+    def key_for(value: ModelRequestParameters) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    parameters = ModelRequestParameters(function_tools=[tool_def])
+    assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(replace(parameters, may_add_deferred_tools=True)) == key_for(parameters)
+    assert key_for(replace(parameters, deferred_capability_ids={'files'})) != key_for(parameters)
 
 
 def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
@@ -5399,6 +5438,27 @@ async def test_prefect_durability_tool_config_is_ignored_outside_flow() -> None:
     with pytest.raises(RuntimeError, match='failed'):
         await agent.run('Call the tool')
     assert calls == 1
+
+
+async def test_prefect_durability_is_active_inside_a_tool_task() -> None:
+    """A Prefect task inherits its flow's context, so `ctx.durability` is active in a tool's task, as in flow code.
+
+    Not a VCR test: `TestModel` calls the tool, with no provider exchange.
+    """
+    seen: list[tuple[bool, bool, str | None]] = []
+    agent = Agent(TestModel(), name='durability_in_tool_task', deps_type=type(None), capabilities=[PrefectDurability()])
+
+    @agent.tool
+    async def read_durability(ctx: RunContext[None]) -> str:
+        seen.append((TaskRunContext.get() is not None, ctx.durability.active, ctx.durability.name))
+        return 'read'
+
+    @flow(name='test_prefect_durability_is_active_inside_a_tool_task')
+    async def run_durable_agent() -> str:
+        return (await agent.run('Call the tool')).output
+
+    await run_durable_agent()
+    assert seen == [(True, True, 'Prefect')]
 
 
 def test_prefect_durability_requires_agent_name() -> None:

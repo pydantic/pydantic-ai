@@ -4,7 +4,14 @@ from collections.abc import Callable, Collection
 
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import SETTING_FIELDS, TOOL_CALL_DISPLAYS, TRANSCRIPT_DISPLAYS, UPDATE_CHANNELS, Settings
+from pydantic_ai_pax.config import (
+    CODE_MODE_BACKENDS,
+    SETTING_FIELDS,
+    TOOL_CALL_DISPLAYS,
+    TRANSCRIPT_DISPLAYS,
+    UPDATE_CHANNELS,
+    Settings,
+)
 from pydantic_ai_pax.config.api_keys import set_api_key
 from pydantic_ai_pax.config.input_bindings import (
     BUSY_DELIVERIES,
@@ -59,6 +66,8 @@ class SettingsSource:
                 case 'display.tool_calls':
                     choices = TOOL_CALL_DISPLAYS
                     preview = tool_calls_preview
+                case 'run.code_mode_backend':
+                    choices = CODE_MODE_BACKENDS
                 case 'updates.channel':
                     choices = UPDATE_CHANNELS
                 case 'input.keyboard_labels':

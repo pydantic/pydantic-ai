@@ -62,7 +62,7 @@ async def run_web(
 
     `project` is the launch directory's project file and `settings_for` the settings Pax starts with
     beside a project file. Each session runs in its own directory: `resume` starts there, `/resume ID`
-    moves there, and `/workspace DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
+    moves there, and `/cd DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
 
     `port` replaces the saved port for this launch. `token` replaces the token `web` makes, for a launcher
     that keeps it, such as the `workspaces` plugin: Pax then listens on 127.0.0.1 whatever the saved

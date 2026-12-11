@@ -218,7 +218,12 @@ async def chat(
         agent_folder=agent_folder,
     )
     with (
-        theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
+        theme.use(
+            lambda: shell.context.settings.theme,
+            background=background.colour,
+            reported=background.reported,
+            diff_blocks=lambda: shell.context.settings.diff_blocks,
+        ),
         transcript.capture(console),
     ):
         await _decide_trust(shell, console=console)
@@ -260,6 +265,7 @@ async def chat(
                     output=console.file if console.is_terminal else None,
                     background=background.colour,
                     reported=background.reported,
+                    diff_blocks=lambda terminal=terminal: (terminal.shown or shell).context.settings.diff_blocks,
                 ):
                     try:
                         # Sessions the web UI opens run beside this one, from the start: plugins may open some.

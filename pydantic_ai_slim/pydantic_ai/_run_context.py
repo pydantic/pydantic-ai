@@ -40,6 +40,7 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
+from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
@@ -700,8 +701,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
+    def durability(self) -> RunDurability:
+        """How the durable engine running this code runs it, for a capability that adapts to durable execution.
+
+        Always set: outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False`.
+        Its properties say what the engine does, such as whether it replays this code or runs function tools in it, so a
+        capability can adapt without checking which engine it is. See
+        [`RunDurability`][pydantic_ai.tools.RunDurability].
+        """
+        return RunDurability(self._run_durability)
+
+    @property
     def _run_durability(self) -> BaseDurabilityCapability[object] | None:
-        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too. A run has
+        # at most one: the agent refuses a second before the run starts.
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
@@ -1406,7 +1419,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 stacklevel=stacklevel,
             )
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the next attempt at a model request.
 
         The next attempt runs the capabilities' [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
@@ -1428,13 +1448,29 @@ class RunContext(Generic[RunContextAgentDepsT]):
         the earlier one on a tie. It keeps every focus: when both have a different one, the earlier first, separated
         by a blank line.
 
+        With `capability`, only that capability compacts, like a trigger that comes with its own way of compacting
+        and shouldn't make a summarizer next to it compact sooner than it was configured to. A capability that
+        wraps it, like a plugin's guard, compacts for it; a capability that only a compaction capability like
+        `FallbackCompaction` holds isn't one of the run's, so scope the request to the one the agent was given.
+        With `fallback=True` as well, the other capabilities may compact once it declined. A request for one
+        capability merged into one for any capability can be served by any; two requests for different
+        capabilities merge into one for both, with a fallback when either had one.
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, the same object the agent was given, or `None` for any
+                of them, in capability order. See
+                [`CompactionRequest.capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
 
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent, or it's inside a durable unit
-                such as a Temporal activity, whose result is replayed without running it again.
+                such as a Temporal activity, whose result is replayed without running it again, or if `fallback`
+                is set without `capability`.
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.
@@ -1444,7 +1480,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 '`request_compaction` is only available during an agent run (from tools or capability hooks) '
                 'in the same process as the run itself. This `RunContext` has no run to compact.'
             )
-        requests.request(RequestedCompaction(reason=reason, focus=focus))
+        requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.tools.RunContext.enqueue] before it's delivered.
@@ -1745,10 +1783,18 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 
 
 def get_current_run_context() -> RunContext[Any] | None:
-    """Get the current run context, if one is set.
+    """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
+
+    It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
+    validators, history processors and event stream handlers see it, and so does any task they start, which
+    inherits it. `wrap_run` gets `ctx` as an argument, and before it calls its handler there is no current run
+    context, so a durable operation it calls there without a `RunContext` runs inline. Where a step has a context of its
+    own (a model request, a tool call), that step's context is current for its duration. A run started inside
+    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
+    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
-        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` if not in an agent run.
+        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
 
@@ -1768,6 +1814,18 @@ def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[No
         yield
     finally:
         _CURRENT_RUN_CONTEXT.reset(token)
+
+
+def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:
+    """Make `run_context` the current run context and return the one it replaced.
+
+    For a scope that can be closed in a different `Context` than it was entered in, where
+    `set_current_run_context`'s `reset` raises:
+    restore by swapping the returned context back in.
+    """
+    previous = _CURRENT_RUN_CONTEXT.get()
+    _CURRENT_RUN_CONTEXT.set(run_context)
+    return previous
 
 
 _CURRENT_REQUEST_ATTEMPT: ContextVar[int] = ContextVar('pydantic_ai.current_request_attempt', default=1)

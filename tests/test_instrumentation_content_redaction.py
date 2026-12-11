@@ -205,6 +205,31 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
 
 
+async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=False, tracer_provider=provider, span_metadata_keys=('tenant',))
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'ok'
+
+    await agent.run('go', metadata={'tenant': 'acme', 'other': 'SENTINEL-unnamed-metadata'})
+
+    spans = [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()]
+    assert sorted((name, attributes.get('pydantic_ai.run.metadata.tenant')) for name, attributes in spans) == snapshot(
+        [('chat test', 'acme'), ('chat test', 'acme'), ('execute_tool lookup', 'acme'), ('invoke_agent agent', 'acme')]
+    )
+    # An unnamed key gets no attribute of its own anywhere: it's only in the run span's `metadata`,
+    # which records the whole run metadata by design.
+    assert [name for name, attributes in spans if 'pydantic_ai.run.metadata.other' in attributes] == []
+    assert [name for name, attributes in spans if 'SENTINEL-unnamed-metadata' in str(attributes)] == snapshot(
+        ['invoke_agent agent']
+    )
+
+
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:
     """Assert the run exported something, and that it leaked exactly what it should.
 
@@ -1714,7 +1739,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'end_strategy'): NotContent('A `Literal` saying when the run stops.'),
     ('run', 'metadata'): ExportedByDesign(
         "The module docstring says why; the run span's `metadata`, per "
-        '`tests/test_logfire.py::test_logfire_metadata_values`.'
+        '`tests/test_logfire.py::test_logfire_metadata_values`. Keys named in `span_metadata_keys` are also '
+        "copied onto the run's `invoke_agent`, `chat` and `execute_tool` spans, and no other key is, per "
+        '`test_span_metadata_keys_copy_only_the_named_keys_without_content`.'
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),

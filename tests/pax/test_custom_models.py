@@ -14,7 +14,7 @@ from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import PluginSettings, Settings, api_keys
 from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.config.model_references import model_references, plugin_model_pins, renamed_references
@@ -24,6 +24,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, provider_problem
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from pydantic_ai_pax.ui.menus.key_menu import ADD
 from pydantic_ai_pax.ui.menus.model_identity import (
     display_label_problem,
     model_label,
@@ -227,14 +228,32 @@ async def test_terminal_custom_model_opens_settings_then_selects_edited_id(
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(pressed))
     custom = model_menu.ModelMenu(context).build_providers().run()
     script = Script(
-        lists=[custom, pick('model_id'), CLOSE],
-        choices=[],
-        texts=[typed('openai'), typed('old'), typed('Work'), typed('new')],
+        lists=[custom, pick('model_id'), pick('base_url'), pick('api_key'), pick('max_tokens'), CLOSE],
+        choices=[pick(ADD)],
+        texts=[
+            typed('openai'),
+            typed('old'),
+            typed('Work'),
+            typed('new'),
+            typed('https://gateway.example/v1'),
+            typed('work'),
+            typed('sk-custom-test'),
+            typed('42'),
+        ],
     )
     result = await model_command(context, ['add'], console=QUIET, runners=script.runners)
     assert 'Saved provider model ID' in result
     assert context.settings.model == 'openai:new'
     assert 'openai:old' not in context.store.models()
+    assert context.store.model_settings('openai:old') == {}
+    assert SettingsStore(context.store.path).model_settings('openai:new') == {
+        'display_name': 'Work',
+        'base_url': 'https://gateway.example/v1',
+        'api_key': 'WORK',
+        'max_tokens': 42,
+    }
+    assert api_keys.load_keys()['WORK'].get_secret_value() == 'sk-custom-test'
+    assert 'sk-custom-test' not in result
     assert model_label(context.store, 'openai:new') == 'Work (openai:new)'
 
 
