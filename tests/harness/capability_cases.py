@@ -98,6 +98,7 @@ from pydantic_ai_harness import (
     Pylon,
     RelevanceCompaction,
     RepoContext,
+    ReportRemainingBudget,
     ReportToolErrors,
     RequireVerification,
     Researcher,
@@ -149,7 +150,7 @@ from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
-from pydantic_ai_harness.system_reminders import Reminder
+from pydantic_ai_harness.system_reminders import LLMReminder, Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
 from ..append_only import CLOCK, Fixture, ToolCall, discover_capabilities
@@ -165,6 +166,7 @@ from ..capability_cases import (
     DurableSteps,
     Narrows,
     Rejected,
+    Stream,
     Unbuildable,
     with_echo,
 )
@@ -520,6 +522,12 @@ def _check_reset(merged: ResetCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
+def _report_remaining_budget(_: Path) -> list[AbstractCapability[None]]:
+    # A daily budget gives it a figure to report, as it reports nothing while there is no limit to count down.
+    spend = SpendLimits[None](budgets=[Budget(tokens=100_000, window='day')])
+    return [spend, ReportRemainingBudget[None](spend_limits=spend)]
+
+
 def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
     # The reset requires the `WorkLog` it points the model at to be registered on the agent.
     work_log = WorkLog[None](InMemoryWorkLogStore())
@@ -761,7 +769,8 @@ CASES: dict[str, CapabilityCase] = {
                 ('search_memory', {'query': 'tabs'}),
                 ('delete_memory', {'file': 'missing.md'}),
             ),
-            lambda _: Memory(store=InMemoryMemoryStore()),
+            # Seeded under the agent's scope, as an empty store's snapshot is skipped and the stream would never be sent.
+            lambda _: Memory(store=InMemoryMemoryStore({'main/MEMORY.md': 'The user prefers tabs.'})),
             durable_steps=DurableSteps(
                 dbos=(
                     'capability__memory.load_snapshot',
@@ -773,6 +782,13 @@ CASES: dict[str, CapabilityCase] = {
                 temporal=('capability__memory__load_snapshot', *('toolset__memory__call_tool',) * 4),
                 requests=('memory.write',),
             ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # The snapshot of what an earlier run wrote, enqueued at the start of a run.
+            Stream('capability_parts', 'model', 'none', None),
         ),
     ),
     'ModelRouter': CapabilityCase(
@@ -829,6 +845,19 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning__read_plan',
                 ),
                 requests=('plan.set_items', 'plan.add_item'),
+            ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # The plan the model wrote, put back in front of it.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the plan tools return the plan, so the reminder is only sent once compaction or an outside write hides it',
             ),
         ),
     ),
@@ -978,7 +1007,18 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_system_reminders,
         ),
-        build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        # An `LLMReminder` fires every `interval` requests, and its nested run goes to a model of its own.
+        build=lambda _: SystemReminders(
+            dynamic_reminders=[
+                _time_reminder,
+                LLMReminder(model=TestModel(custom_output_text='Stay on task.'), interval=1),
+            ]
+        ),
+        streams=(
+            Stream('capability_parts', 'operator', 'operator', None),
+            # An `LLMReminder`'s text, which a model wrote.
+            Stream('capability_parts', 'model', 'none', None),
+        ),
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
@@ -1076,7 +1116,9 @@ CASES: dict[str, CapabilityCase] = {
             'one effort policy per agent; each sets the same `thinking` setting',
             lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
             _check_adaptive_reasoning,
-        )
+        ),
+        # Only a `thinking` model setting.
+        streams=(),
     ),
     'Advisor': CapabilityCase(
         Combines(
@@ -1249,7 +1291,8 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
-    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
+    # Supplies the run's workspace backend; the tools and instructions over it come from the capabilities that use it.
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3', streams=()),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -1432,7 +1475,9 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
-        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
+        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`'),
+        build=_report_remaining_budget,
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
@@ -1490,7 +1535,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(ECHO, with_echo(ToolBudgets), durable_steps=ECHO_STEPS),
     ),
     'RefineOutput': CapabilityCase(
-        Anonymous('only a hook; each counts its own rounds and adds its instructions to a round')
+        Anonymous('only a hook; each counts its own rounds and adds its instructions to a round'),
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'RequireVerification': CapabilityCase(
         Anonymous('only hooks; each keeps its own record of edits, checks, and attempts'),
@@ -2043,6 +2089,12 @@ CASES: dict[str, CapabilityCase] = {
                 temporal=('toolset__firecrawl_search__call_tool',) * 2,
                 requests=('firecrawl.search', 'firecrawl.scrape'),
             ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            # Pages and search results from the web.
+            Stream('tool_returns', 'tool-result', 'none', None),
         ),
     ),
     'KeenableSearch': CapabilityCase(

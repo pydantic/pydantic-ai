@@ -72,7 +72,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.durable_exec.conformance import Recovery, Support
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -244,6 +244,33 @@ class Calls:
         return 0 if engine in self.foreground_under else self.follow_ups
 
 
+Channel = Literal['instructions', 'tool_definitions', 'tool_returns', 'capability_parts']
+"""Where a stream reaches the model: the instruction blocks, the tools it is offered, the returns of the tools it
+called, or the capability parts enqueued into the conversation."""
+
+SourceKind = Literal['operator', 'workspace', 'tool-result', 'user', 'model', 'imported', 'capability']
+"""Who wrote a stream's text, as a `CapabilityPartSource`'s `source_kind` names them. Text a capability sends in
+a channel other than `'capability_parts'` has the author the channel gives it: the application's own code for
+instructions and tool definitions, a tool for a tool return."""
+
+
+@dataclass(frozen=True)
+class Stream:
+    """One kind of text a capability writes to the model, and the authority it carries by default.
+
+    Every field but `unsent` is required, so an incomplete declaration is a type error rather than a gap C7 finds.
+    """
+
+    channel: Channel
+    author: SourceKind
+    authority: Authority
+    """The most authority the stream reaches the model with when nothing is configured, which C7 checks."""
+    override: str | None
+    """The `__init__` argument that sets `authority`, such as `'feedback_authority'`, or `None` while it has none."""
+    unsent: str | None = None
+    """Why a plain run of the case's calls can't send the stream, which C7 then doesn't require it to."""
+
+
 @dataclass(frozen=True)
 class CapabilityCase:
     """One capability: what two of it on one agent mean, and how the suites build it."""
@@ -258,6 +285,9 @@ class CapabilityCase:
     """Credentials it checks when it's built; nothing is sent, as the scripted model never calls its tools."""
     calls: Calls | None = None
     """Calls that run its tools, for the contracts and suites that call them."""
+    streams: tuple[Stream, ...] | None = None
+    """Every kind of text it writes to the model, for C7: `()` for a capability that writes none, `None` while its
+    streams are undeclared, which `DECLARES_STREAMS` exempts until they are."""
 
     @property
     def reason(self) -> str:
@@ -580,6 +610,7 @@ CASES: dict[str, CapabilityCase] = {
             _check_instrumentation,
         ),
         calls=Calls(ECHO, with_echo(Instrumentation), durable_steps=ECHO_STEPS),
+        streams=(),
     ),
     'ReinjectSystemPrompt': CapabilityCase(
         Combines(
@@ -775,10 +806,12 @@ CASES: dict[str, CapabilityCase] = {
     'SetToolMetadata': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
         calls=Calls(ECHO, with_echo(lambda: SetToolMetadata(source='case')), durable_steps=ECHO_STEPS),
+        streams=(),
     ),
     'IncludeToolReturnSchemas': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
         calls=Calls(ECHO, with_echo(IncludeToolReturnSchemas), durable_steps=ECHO_STEPS),
+        streams=(Stream('tool_definitions', 'operator', 'operator', None),),
     ),
     'DeferredCapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
     'PendingMessageDrainCapability': CapabilityCase(Anonymous('auto-injected only when absent')),
@@ -991,6 +1024,53 @@ DECLARES_CALLS = Contract(
 Every contract that runs a capability's tools applies only to a case with `calls`, so without them it passes
 vacuously. An exemption says why the tools can't run offline; one whose reason starts with `PENDING_CALLS` is a
 case still to be backfilled, which `test_pending_calls_backfill` counts.
+"""
+
+PENDING_STREAMS = 'pending: C7 backfill'
+"""How an exemption from `declares_streams` starts: the capability's streams are still to be declared."""
+
+_PENDING_STREAMS = tuple(
+    """
+    Advisor AnnounceCurrentTime AnnounceWorkingDirectory AnthropicCompaction ApprovalReviewer AskUser
+    AzureDurableTaskDurability BackgroundTools BenchmarkInstructions BoxLiteSandbox BoxdSandbox BrowserUse
+    BubblewrappedWorkspace Caching Capability CapabilityCreation Citations ClampOversizedMessages ClearToolResults
+    CodeMode Coder CombinedCapability CompactOnRequest CompactionThreshold ComputerUse ConversationSearch
+    ConvertFiles DayAI DaytonaSandbox DeduplicateFileReads DelegationReports DenyUnanswered DetectLoops
+    DockerContainer DynamicCapability DynamicOutput E2BSandbox ExaAgent ExaSearch FallbackCompaction FileSystem
+    FileUnderstanding GitHub Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration
+    InContextCompaction InputGuardrail KeenableSearch KubernetesSandbox LabelCrossModelHistory Linear LocalStack
+    LocalWorkspace LogfireMCP MCP Macroscope ManagedPrompt ModalSandbox ModelFallback ModelInstructions
+    NativeCompaction NativeTool Notion OpenAICompaction OpenSandbox Ordinal OutputGuardrail Peers Permissions
+    Pixeltable PlanMode PlanModeGuard PlaywrightBrowser PostHog PrefixTools PrepareOutputTools PrepareTools
+    ProcessEventStream ProcessHistory PromptInjectionDefender PruneToolResults PydanticAIDocs Pylon
+    RaiseContentFilterError ReinjectSystemPrompt RelevanceCompaction RenderSandbox RepairToolArguments RepoContext
+    ReportContextUsage ReportStaleFiles ReportToolErrors RequireVerification Researcher ResetCompaction
+    ResolveModelId RetryOnModelErrors SelectModel Shell Skills Slack SlidingWindowCompaction SmartSearch SmolSandbox
+    SpendLimits SpritesSandbox StackOne StepPersistence StreamGuardrail SubAgents SummarizingCompaction Thinking
+    TieredCompaction ToolBridge Timers ToolBudgets ToolCallJudge ToolGuardrail ToolOutputLimits ToolSearch Toolset
+    TrajectoryJudge UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch WebSearch WorkLog WrapUpAtLimits
+    WrapperCapability XSearch YouResearch YouSearch
+    """.split()
+)
+"""The cases whose `streams` are still to be declared: a PR that declares one removes it from here."""
+
+DECLARES_STREAMS = Contract(
+    'declares_streams',
+    applies=_buildable,
+    exempt=dict.fromkeys(_PENDING_STREAMS, Exempt(PENDING_STREAMS)),
+)
+"""C7: every capability declares `streams`, the kinds of text it writes to the model and the authority of each.
+
+`()` says it writes none. One whose reason starts with `PENDING_STREAMS` is a case still to be declared, which
+`test_pending_streams_backfill` counts.
+"""
+
+SENDS_ONLY_ITS_STREAMS = Contract('sends_only_its_streams', applies=lambda _, case: case.streams is not None)
+"""C7: a run of the case's `calls` (one plain turn for a case without) sends the model nothing in a channel, or from
+an author, its `streams` doesn't declare, and nothing with more authority than the stream declares.
+
+A part no channel covers, such as plain user text the capability enqueues or a system prompt a hook adds only to the
+request, fails too. So does a declared stream the run never sends, unless it carries an `unsent` reason.
 """
 
 SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
@@ -1281,5 +1361,7 @@ CONTRACTS = (
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
     DEFAULT_ID_MATCHES_COMBINE,
+    DECLARES_STREAMS,
+    SENDS_ONLY_ITS_STREAMS,
 )
 """Every contract, so a meta-test can check each one's exemptions."""
