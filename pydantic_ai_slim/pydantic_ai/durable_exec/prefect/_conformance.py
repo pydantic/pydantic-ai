@@ -14,14 +14,11 @@ from .._support import Recovery, Support
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
-_NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
-_WAIT_REFUSED = 'does not support waiting for external events yet'
-
 RECOVERY = Recovery()
 
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.runs_in_background': Support('supported'),
-    'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
+    'BackgroundTools.survives_approval_wait': Support('supported'),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',

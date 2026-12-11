@@ -461,11 +461,6 @@ _TELEMETRY_PENDING = {
     'sub_agents': '#13153',
     'tool_call_judge': '#13585',
     'tool_output_limits': '#13151',
-    # #15569 (internal-agent instrumentation) rewrites these capabilities' telemetry docs.
-    'advisor': '#15569',
-    'model_router': '#15569',
-    'system_reminders': '#15569',
-    'trajectory_judge': '#15569',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}

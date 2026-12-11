@@ -55,6 +55,7 @@ from pydantic_ai._instrumentation import (
     record_exception,
     set_error_status,
     set_provider_request_id,
+    withhold_unowned_toolset_ids,
 )
 from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
 from pydantic_ai._parts_manager import (
@@ -4887,16 +4888,19 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         rewrites_outside_prefix = (
             hook_kept_parts and request_context.model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
         )
-        request_context.model_request_parameters = replace(
-            hook_parameters,
-            instruction_parts=update_instruction_history(
-                messages,
-                prefix_parts,
-                recording_targets,
-                removed=self._step_removed_instruction_ids,
-                rewrites_outside_prefix=rewrites_outside_prefix,
+        request_context.model_request_parameters = withhold_unowned_toolset_ids(
+            replace(
+                hook_parameters,
+                instruction_parts=update_instruction_history(
+                    messages,
+                    prefix_parts,
+                    recording_targets,
+                    removed=self._step_removed_instruction_ids,
+                    rewrites_outside_prefix=rewrites_outside_prefix,
+                ),
+                instruction_visibility=None,
             ),
-            instruction_visibility=None,
+            prefix_parts,
         )
         instruction_records = [target.parts[start:] for target, start in zip(recording_targets, starts)]
         update_loaded_instruction_history(
@@ -5002,8 +5006,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # Explicitly none rather than unset: unset parts make the model fall back to the instructions recorded
             # on the request it's sent, which may be the step model's. A copy, like `restore` makes, so a hook editing
             # them in place for one attempt doesn't change the next attempt's.
-            request_context.model_request_parameters = replace(
-                request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+            request_context.model_request_parameters = withhold_unowned_toolset_ids(
+                replace(
+                    request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+                ),
+                resolved,
             )
 
     async def _prepare_and_compact_attempt(
