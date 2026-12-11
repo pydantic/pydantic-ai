@@ -181,6 +181,10 @@ class DurableRunContext(RunContext[AgentDepsT]):
             },
         )
 
+    def _tool_owner_unresolved(self) -> bool:
+        # The unit has no tool manager to read its tool's capability from, so `attributed_to` fails closed.
+        return True
+
     def __getattribute__(self, name: str) -> Any:
         if name in _GUARDED_FIELDS and name not in object.__getattribute__(self, '__dataclass_fields__'):
             if name == 'validation_context' and (agent := object.__getattribute__(self, '__dict__').get('agent')):

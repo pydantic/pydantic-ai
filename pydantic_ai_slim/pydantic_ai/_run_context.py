@@ -1227,9 +1227,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         [`authority`][pydantic_ai.capabilities.AbstractCapability.authority]; a context built outside a run has no
         event stream or message queue, so those still raise.
 
-        Only application code may attribute a context: content it enqueues then gets the capability's authority, never
-        more than the application's own. A context a capability's hook or tool received already belongs to that
-        capability, and attributing it to another one would let it speak with the other's authority.
+        Attribution is provenance: the copy's spans, events and enqueued content are marked as the capability's, and
+        what it enqueues is held to the capability's authority. So only a context application code holds can be
+        attributed: a context a capability's hook or tool received already belongs to that capability. Inside a durable
+        unit, where the context can't always tell whether its tool is a capability's, attribution is refused too.
 
         Args:
             capability: The capability to attribute this context to. It doesn't have to be registered with the run.
@@ -1238,7 +1239,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             A new context; this one is unchanged.
 
         Raises:
-            UserError: If this context already belongs to a capability.
+            UserError: If this context belongs to a capability, or is a durable unit's that may.
         """
         # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
         # find, which still makes the tool the capability's, not the application's.
@@ -1249,6 +1250,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 f'This context already belongs to capability {owner!r}, and a capability cannot act as another one. '
                 'Use the context as it is: it already records and enqueues for its own capability. To call a hook '
                 'directly, as in a unit test, attribute a `RunContext` you built yourself.'
+            )
+        if self._tool_owner_unresolved():
+            raise UserError(
+                "This durable unit's context can't tell whether its tool belongs to a capability, so it can't be "
+                'attributed to one. To call a hook directly, as in a unit test, attribute a `RunContext` you built '
+                'yourself.'
             )
         return self._attributed_to(capability)
 
@@ -1272,6 +1279,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return next((run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id)
         tool_capability_id = self._dispatched_tool_capability_id()
         return tool_capability_id if tool_capability_id in self.capabilities else None
+
+    def _tool_owner_unresolved(self) -> bool:
+        """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""
+        return False
 
     def _own_capability(self) -> AbstractCapability[RunContextAgentDepsT] | None:
         """The capability this context was attributed to, or `None`.

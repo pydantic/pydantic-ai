@@ -373,26 +373,59 @@ def test_a_durable_operation_context_carries_the_capability_id():
     ] * 2
 
 
-@pytest.mark.parametrize('named', [False, True], ids=['tool-unit', 'durable-operation'])
-def test_attributed_to_on_a_durable_units_context(named: bool):
-    """A unit's context carries a capability only for the capability's own durable operation, which it then belongs to.
+@pytest.mark.parametrize(
+    ('owner', 'in_unit', 'refused'),
+    [
+        ('capability', False, 'already belongs to capability'),
+        ('capability', True, "can't tell whether its tool belongs to a capability"),
+        ('application', False, None),
+        ('application', True, "can't tell whether its tool belongs to a capability"),
+        ('durable-operation', True, 'already belongs to capability'),
+    ],
+    ids=['capability-tool', 'capability-tool-in-a-unit', 'application-tool', 'application-tool-in-a-unit', 'operation'],
+)
+async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_unit(
+    owner: str, in_unit: bool, refused: str | None
+):
+    """A capability's tool can't attribute its context to another capability, whether or not it runs in a durable unit.
 
-    Without one, as for a tool's unit, it's attributed like a bare context: what it enqueues stays guarded in the
-    unit, so only the spans' capability changes. A unit test: the restored context is built directly, as an engine does.
+    A unit's context has no tool manager to tell a capability's tool from the application's, so it fails closed; a
+    capability's own durable operation names its capability, so it's refused as belonging to it. A unit test: the unit's
+    context is built directly, as an engine restores it, so the same tool runs both ways.
     """
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    owner = {'_capability': TraceBeforeRun(id='ops')} if named else {}
-    ctx = DurableRunContext[None](deps=None, tracer=provider.get_tracer('test'), trace_include_content=False, **owner)
 
-    if named:
-        with pytest.raises(UserError, match='already belongs to capability'):
-            ctx.attributed_to(TraceBeforeRun(id='prep'))
+    @dataclass
+    class Trusted(AbstractCapability[object]):
+        pass
+
+    trusted = Trusted()
+    attributed: list[RunContext[object]] = []
+
+    def borrow(ctx: RunContext[object]) -> str:
+        attributed.append(ctx.attributed_to(trusted))
+        return 'ok'
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([borrow] if owner == 'capability' else [])
+
+    async def attempt() -> None:
+        if in_unit:
+            named = {'_capability': TraceBeforeRun(id='ops')} if owner == 'durable-operation' else {}
+            borrow(DurableRunContext[object](deps=None, **named))
+        else:
+            toolsets = [FunctionToolset([borrow])] if owner == 'application' else []
+            agent = Agent(TestModel(call_tools=['borrow']), toolsets=toolsets, capabilities=[trusted, Plugin()])
+            await agent.run('hi')
+
+    if refused is None:
+        await attempt()
+        assert len(attributed) == 1
     else:
-        ctx.attributed_to(TraceBeforeRun(id='prep')).instrumentation.record_decision('example decided')
-        [span] = exporter.get_finished_spans()
-        assert (span.attributes or {})[CAPABILITY_ID] == 'prep'
+        with pytest.raises(UserError, match=refused):
+            await attempt()
+        assert attributed == []
 
 
 async def test_application_code_gets_a_user_error(instrumented: Instrumented):
