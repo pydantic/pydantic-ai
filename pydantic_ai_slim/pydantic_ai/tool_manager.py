@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import code_unloaded_capability_ids
+from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -25,7 +26,7 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, set_current_run_context
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -702,11 +703,16 @@ class ToolManager(Generic[AgentDepsT]):
             tool_manager=self,
             tool_name=call.tool_name,
             _dispatched_tool_name=call.tool_name,
+            _dispatched_capability=(
+                None if tool.tool_def.capability_id is None else self.ctx.capabilities.get(tool.tool_def.capability_id)
+            ),
             tool_call_id=call.tool_call_id,
             retry=self.ctx.retries.get(call.tool_name, 0),
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
+            _answered_by=None,
             partial_output=allow_partial,
         )
 
@@ -1125,7 +1131,10 @@ class ToolManager(Generic[AgentDepsT]):
         try:
             _name, tool = self._resolve_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
-            validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
+            # without a `RunContext` find the call they belong to, as in the execute phase.
+            with set_current_run_context(ctx):
+                validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
@@ -1511,9 +1520,12 @@ class ToolManager(Generic[AgentDepsT]):
             raise RuntimeError('External tools cannot be called')
 
         try:
-            tool_result = await self._run_execute_hooks(
-                validated, usage=usage, wrap_validation_errors=wrap_validation_errors
-            )
+            # The tool call's own context, so the execute hooks, the tool and code they call without a
+            # `RunContext` find the call they belong to.
+            with set_current_run_context(validated.ctx):
+                tool_result = await self._run_execute_hooks(
+                    validated, usage=usage, wrap_validation_errors=wrap_validation_errors
+                )
         except SkipToolExecution as e:
             _usage_attribution.record_tool_call(usage)
             tool_result = e.result
@@ -1771,6 +1783,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
+            record_denied_tool_call(executed.ctx, call)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.
@@ -1790,6 +1803,9 @@ class ToolManager(Generic[AgentDepsT]):
                 metadata=call_metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
+            if (answered_by := deferred_results.answered_by.get(call.tool_call_id)) is not None:
+                # Carried on the call's context for its `execute_tool` span, as on the graph's batch path.
+                validated = replace(validated, ctx=replace(validated.ctx, _answered_by=answered_by))
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
         if isinstance(tool_call_result, ModelRetry):
             raise ToolRetryError(

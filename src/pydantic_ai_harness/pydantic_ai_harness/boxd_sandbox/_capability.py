@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._workspace import innermost_backend, with_authority
 from pydantic_ai_harness._workspace_provider import (
     check_env,
@@ -80,7 +81,7 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
     organization's default size when `None`. It cannot be combined with `snapshot`: a machine
     created from a snapshot keeps the size it was saved at."""
 
-    auto_suspend_timeout: int | None = None
+    idle_timeout: int | None = None
     """Idle network seconds before boxd suspends a newly created machine; `0` disables it, and
     `None` keeps the organization's default. A command wakes a suspended machine."""
 
@@ -112,12 +113,21 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
     """Give the agent the machine's desktop for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]:
     `True` for 1280x800, or a `(width, height)`."""
 
+    auto_suspend_timeout: int | None = None
+    """Deprecated: renamed to `idle_timeout`."""
+
     def __post_init__(self) -> None:
         reject_defer_loading('BoxdSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
         check_path_authority(self.path_authority)
-        check_integer('auto_suspend_timeout', self.auto_suspend_timeout, minimum=0, optional=True)
+        if self.auto_suspend_timeout is not None:
+            if self.idle_timeout is not None:
+                raise TypeError('Pass `idle_timeout` only: `auto_suspend_timeout` is its deprecated name.')
+            check_integer('auto_suspend_timeout', self.auto_suspend_timeout, minimum=0)
+            warn_argument_renamed('BoxdSandbox', 'auto_suspend_timeout', 'idle_timeout', stacklevel=4)
+            self.idle_timeout, self.auto_suspend_timeout = self.auto_suspend_timeout, None
+        check_integer('idle_timeout', self.idle_timeout, minimum=0, optional=True)
         checked_desktop_size(self.desktop)
         if self.vcpu is not None and (type(self.vcpu) is not int or self.vcpu not in _VCPUS):
             raise UserError(f'vcpu must be 1, 2, 4, 8 or None, got {self.vcpu!r}.')
@@ -137,13 +147,14 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
         org: str | None = None,
         snapshot: str | None = None,
         vcpu: Literal[1, 2, 4, 8] | None = None,
-        auto_suspend_timeout: int | None = None,
+        idle_timeout: int | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         authority: Authority = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
         secrets: Sequence[str] | None = None,
         desktop: bool | tuple[int, int] = False,
+        auto_suspend_timeout: int | None = None,
     ) -> BoxdSandbox[Any]:
         """Build from an agent spec, naming the fields a spec can express.
 
@@ -158,13 +169,14 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
             org=org,
             snapshot=snapshot,
             vcpu=vcpu,
-            auto_suspend_timeout=auto_suspend_timeout,
+            idle_timeout=idle_timeout,
             working_dir=working_dir,
             env=env,
             authority=authority,
             path_authority=path_authority,
             secrets=secrets,
             desktop=desktop,
+            auto_suspend_timeout=auto_suspend_timeout,
         )
 
     def backend(self, ref: WorkspaceRef) -> BoxdSandboxBackend:
@@ -211,7 +223,7 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
             org=self.org,
             snapshot=self.snapshot,
             vcpu=self.vcpu,
-            auto_suspend_timeout=self.auto_suspend_timeout,
+            auto_suspend_timeout=self.idle_timeout,
             working_dir=self.working_dir,
             env=self.env,
             secrets=self.secrets,

@@ -1,5 +1,0 @@
-{
-  "against": "v2.79.0",
-  "reason": "Pax 0.x: adds the built-in `cdp_browser` plugin off by default (`/plugins enable cdp_browser` opts in), the built-in `diffs` plugin (#16103, `/plugins disable diffs` opts out), and one disabled `web_search` declaration (#15041); nothing loads or runs until a user enables it. Every other declaration is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16457"
-}

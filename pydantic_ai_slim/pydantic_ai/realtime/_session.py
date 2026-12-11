@@ -62,7 +62,11 @@ from .._tool_execution import (
     tool_bound_retry_part,
 )
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
-from ..capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
+from ..capabilities._dynamic import (
+    has_per_step_capabilities,
+    pinned_per_step_capabilities,
+    refresh_per_step_capabilities,
+)
 from ..conversation import Conversation
 from ..exceptions import (
     ApprovalRequired,
@@ -83,6 +87,8 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CustomEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -222,6 +228,8 @@ RealtimeEvent = TypeAliasType(
     | FunctionToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | EnqueuedMessagesEvent
     | CustomEvent
     | CapabilityEvent
@@ -248,7 +256,9 @@ other shared message parts, including [`TextPart`][pydantic_ai.messages.TextPart
 [`FunctionToolCallEvent`][pydantic_ai.messages.FunctionToolCallEvent] /
 [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent], deferred calls and their resolution
 as [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] /
-[`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], enqueued-message delivery
+[`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], a wait for a token handler's answer as
+[`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] /
+[`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent], enqueued-message delivery
 as [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent], events emitted with
 [`RunContext.emit`][pydantic_ai.tools.RunContext.emit] as the
 [`CustomEvent`][pydantic_ai.messages.CustomEvent] or
@@ -806,6 +816,9 @@ class RealtimeSession:
     ) -> None:
         self._connection = connection
         self._tool_manager = tool_manager
+        # The context the run-level hooks (`on_event`, `after_run`) hold, which each step's context is copied from.
+        # What's loaded and revealed is set on it as well as on each step's, so those hooks see the current step's.
+        self._run_context = tool_manager.ctx
         self._tool_run_step = 0
         self._tool_manager_lock = Lock()
         # Held from taking up a call's reveal until its result is sent, so updates go out in the order they're taken
@@ -1057,6 +1070,7 @@ class RealtimeSession:
             run_id=run_id,
             responses_are_requests=self._responses_are_requests,
             answers_tool_calls_per_response=connection._answers_tool_calls_per_response,  # pyright: ignore[reportPrivateUsage]
+            tools_answered_alone=connection._tools_answered_alone,  # pyright: ignore[reportPrivateUsage]
             speech_spans_tool_calls=connection._speech_spans_tool_calls,  # pyright: ignore[reportPrivateUsage]
             tracks_tool_rounds=connection._prunes_tool_calls,  # pyright: ignore[reportPrivateUsage]
             input_transcription_enabled=connection.input_transcription_enabled,
@@ -1415,6 +1429,7 @@ class RealtimeSession:
         # Drop the manager's run context, whose `realtime_session` points back here. `realtime_session` itself
         # stays set, since `after_run` hooks still read it; `ctx.tool_manager.ctx` is `None` from here on.
         self._tool_manager.ctx = None
+        self._run_context = None
         # The instruction resolver closes over that run context too, and the last refresh over the session.
         self._resolve_instructions = None
         self._appending_system_prompts = {}
@@ -2895,7 +2910,10 @@ class RealtimeSession:
                 await prerequisite.wait()
             await slot.take(tool_manager)
 
+        answered_by: dict[str, str] = {}
+
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
+            answered_by.update(results.answered_by)
             self._queue_put(DeferredToolResultsEvent(results))
             await slot.take_back_if_approved(tool_manager, results)
 
@@ -2919,36 +2937,23 @@ class RealtimeSession:
                     # only a reveal does (`_reveal_tools`), so a prepare filter changing here only
                     # affects whether a call the model makes is accepted or settled as unknown-tool.
                     if ctx.run_step < run_step:
-                        step_ctx = replace(ctx, run_step=run_step)
-                        # As the graph does ahead of each step: the factories of per-step `DynamicCapability`s
-                        # are called again, so a capability one stops returning leaves the registry, and with it
-                        # the loaded capabilities below, before the tools are prepared. In place: every copy of
-                        # the context shares the registry.
-                        await refresh_per_step_capabilities(step_ctx)
-                        self._hold_unloads_of_departed_capabilities(ctx)
-                        # What the model has loaded and had revealed is read off history, as the graph reads
-                        # it before each request, so the tools a reveal gave the model can be called.
-                        # In place: every copy of the context shares these sets.
-                        ctx.loaded_capability_ids.clear()
-                        ctx.loaded_capability_ids.update(
-                            registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys())
-                            - self._unrecorded_unloads
-                        )
-                        ctx.discovered_tool_names.clear()
-                        ctx.discovered_tool_names.update(parse_discovered_tools(ctx.messages))
-                        self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
+                        await self._advance_tool_manager(ctx, run_step)
                 # Pin the step-synchronized manager for this call: a concurrent tool task can swap
                 # `self._tool_manager` (its own `for_run_step` advance) between here and the calls below,
                 # so re-reading the attribute there could run against a different run-step's manager.
                 tool_manager = self._tool_manager
+                # And the capabilities per-step `DynamicCapability`s returned for its step, which a later step's
+                # refresh swaps in place while the call may still be running.
+                pinned = pinned_per_step_capabilities(ctx.capabilities.values() if ctx is not None else ())
 
             async with slot:
-                tool_result = await tool_manager.handle_call(
-                    call_part,
-                    on_validate=on_validate,
-                    on_deferred_requests=partial(self._give_back_slot_and_announce, slot),
-                    on_inline_deferred=on_inline_deferred,
-                )
+                with pinned:
+                    tool_result = await tool_manager.handle_call(
+                        call_part,
+                        on_validate=on_validate,
+                        on_deferred_requests=partial(self._give_back_slot_and_announce, slot),
+                        on_inline_deferred=on_inline_deferred,
+                    )
         except ToolRetryError as e:
             result_part = tool_bound_retry_part(e)
             user_content = None
@@ -2976,6 +2981,7 @@ class RealtimeSession:
             # every concurrent call.
             self._tool_calls_in_flight -= int(reserved_budget)
 
+        result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
         if isinstance(user_content, str):
             wire_content.append(user_content)
@@ -3002,6 +3008,31 @@ class RealtimeSession:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
             await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
         return result_part, user_content, recorded
+
+    async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
+        """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""
+        step_ctx = replace(ctx, run_step=run_step)
+        # As the graph does ahead of each step: the factories of per-step `DynamicCapability`s
+        # are called again, so a capability one stops returning leaves the registry, and with it
+        # the loaded capabilities below, before the tools are prepared. In place: every copy of
+        # the context shares the registry.
+        await refresh_per_step_capabilities(step_ctx)
+        self._hold_unloads_of_departed_capabilities(ctx)
+        # What the model has loaded and had revealed is read off history, as the graph reads
+        # it before each request, so the tools a reveal gave the model can be called.
+        # In new sets, not in place: a call still running on an earlier step keeps that step's, as
+        # it keeps that step's capabilities (see `_execute_tool`), so a
+        # capability this step drops still has its hooks run on the call it started.
+        step_ctx = replace(
+            step_ctx,
+            loaded_capability_ids=registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys())
+            - self._unrecorded_unloads,
+            discovered_tool_names=parse_discovered_tools(ctx.messages),
+        )
+        if self._run_context is not None:  # pragma: no branch
+            self._run_context.loaded_capability_ids = step_ctx.loaded_capability_ids
+            self._run_context.discovered_tool_names = step_ctx.discovered_tool_names
+        self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
 
     async def _reveal_tools(
         self,

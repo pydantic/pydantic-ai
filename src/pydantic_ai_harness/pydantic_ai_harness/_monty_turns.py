@@ -294,6 +294,8 @@ class TurnRequest:
     """Type-check `code` against these stubs; only a fresh session's first snippet is type-checked."""
     read_only_mounts: bool = False
     """Downgrade `'read-write'` mounts to `'read-only'` for this turn (e.g. while `PlanMode` is active)."""
+    escaped: bool = False
+    """The engine sends JSON with non-ASCII text escaped, as Azure Durable Task does; see `wire_bytes`."""
 
 
 @dataclass
@@ -459,7 +461,7 @@ async def run_monty_turn(
     ) as session:
         turn = await _run_turn(session, request, mount=mount, capture=capture)
     printed = capture.output
-    return _fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())))
+    return fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())), escaped=request.escaped)
 
 
 async def _run_turn(
@@ -551,21 +553,45 @@ async def _state_after(session: AsyncMontySession, request: TurnRequest, failure
 
 def oversized(request: TurnRequest) -> str | None:
     """Why `request` is more than a turn may take, or `None` when it fits."""
-    size = len(to_json(request))
+    size = wire_bytes(request, escaped=request.escaped)
     if size <= TURN_PAYLOAD_BYTES:
         return None
     return f'the sandbox would receive {size} bytes in one step, more than the {TURN_PAYLOAD_BYTES} it can take'
 
 
-def _fit_turn(turn: MontyTurn) -> MontyTurn:
+_NON_ASCII = bytes(range(0x80, 0x100))
+_UTF8_LEADS = bytes(range(0xC0, 0x100))
+_UTF8_FOUR_BYTE_LEADS = bytes(range(0xF0, 0x100))
+_WIRE_CHUNK = 64 * 1024
+
+
+def wire_bytes(value: object, *, escaped: bool) -> int:
+    """`value`'s JSON size on the wire: UTF-8, or with non-ASCII text `escaped` at six bytes a UTF-16 unit.
+
+    Temporal's Pydantic converter sends UTF-8; Azure Durable Task escapes. Escapes are counted from the
+    UTF-8 lead bytes in bounded chunks, so a large payload is never decoded.
+    """
+    data = to_json(value)
+    if not escaped:
+        return len(data)
+    size = 0
+    for start in range(0, len(data), _WIRE_CHUNK):
+        chunk = data[start : start + _WIRE_CHUNK]
+        leads = len(chunk) - len(chunk.translate(None, _UTF8_LEADS))
+        astral = len(chunk) - len(chunk.translate(None, _UTF8_FOUR_BYTE_LEADS))
+        size += len(chunk.translate(None, _NON_ASCII)) + 6 * (leads + astral)
+    return size
+
+
+def fit_turn(turn: MontyTurn, *, escaped: bool) -> MontyTurn:
     """`turn`, its longest text halved, pass after pass, until the encoded turn fits `TURN_PAYLOAD_BYTES`.
 
-    Measured on the encoded turn, so JSON escaping and error text count. A result picked to cut first
+    Measured as `wire_bytes`, so JSON escaping and error text count. A result picked to cut first
     becomes the text the model would read; a result that fits keeps its types. A nested call's arguments are never cut:
     `_answer_in_turn` keeps them to half the budget, so the texts always hold the excess.
     """
     shown: str | None = None
-    while len(to_json(turn)) > TURN_PAYLOAD_BYTES:
+    while wire_bytes(turn, escaped=escaped) > TURN_PAYLOAD_BYTES:
         failure = turn.failure or MontyFailure('other')
         output = shown if shown is not None else turn.output or ''  # an unrendered result counts at its wire size
         texts: dict[str, str] = {

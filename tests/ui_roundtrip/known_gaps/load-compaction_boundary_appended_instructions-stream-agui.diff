@@ -19,7 +19,8 @@
 -    {
 -     "kind": "compaction",
 -     "content": "Summary so far: the secret tool is unlocked.",
--     "provider_name": "anthropic"
+-     "provider_name": "anthropic",
+-     "compaction_kind": "summary"
 -    },
 +    }
 +   ]

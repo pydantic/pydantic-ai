@@ -1,0 +1,727 @@
+"""Find the protected paths a file write or shell command names, best effort."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from collections.abc import Sequence
+from fnmatch import fnmatchcase
+from functools import cache
+from typing import NamedTuple
+
+from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
+from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments
+
+_OPERATORS = ';&|()<>'
+"""Characters the shell reads as operators outside quotes, which split words like whitespace does."""
+
+_GROUPING_OPERATORS = ';&|<>'
+"""`_OPERATORS` without parentheses, to read a pattern's group, as in `*(D)` or `@(.pax)`, as part of its word too."""
+
+_WORD_PARTS = re.compile(r'[`=]+')
+"""Where a word splits further into words that may be paths: a backtick substitution and `--option=value`."""
+
+_FALLBACK_SPLIT = re.compile(r'[\s;&|()<>`=]+')
+"""How a command whose quotes don't balance is split, both as written and with its quotes removed."""
+
+_GROUPING_FALLBACK_SPLIT = re.compile(r'[\s;&|<>`=]+')
+"""`_FALLBACK_SPLIT` without splitting at parentheses, as `_GROUPING_OPERATORS` is to `_OPERATORS`."""
+
+_QUOTES = re.compile(r'[\'"]')
+
+_SHORT_OPTIONS = re.compile(r'-[A-Za-z]+')
+"""A word's leading short options, as `-vt` in `-vt.git/hooks`, after any of whose letters a value may follow."""
+
+_SHORT_OPTION_LIMIT = 16
+"""More short options in one word than any program takes: such a word counts as protected."""
+
+_CODE_PARTS = re.compile(r'[\'"(),;]+')
+"""Where a word that may be code, such as an interpreter's one-liner, splits further into words that may be paths."""
+
+_QUOTED = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+"""A quoted literal in such code, which may be a path with parentheses or commas in it."""
+
+_DEVICE_PREFIX = re.compile(r'^//[.?]/')
+"""A Windows device path's `//./` or `//?/` prefix, once its backslashes are `/`s."""
+
+_DOT_OPTIONS = ('dotglob', 'globignore', 'globdots')
+"""Shell options and variables that let a pattern match a name's leading `.`, without case or `_`, as zsh ignores."""
+
+_GROUP_OPENERS = '*?+@!'
+"""What opens a bash extglob group, such as `@(...)`, before its `(`; zsh's `*(D)` reads as one too."""
+
+_GROUP = '\0'
+"""Stands in for a pattern's group or zsh glob qualifier in `_shell_pattern`, as a character no shell word holds."""
+
+_FOLDERS = '\1'
+"""Stands in for a recursive `**/` in `_shell_pattern`, which zsh, or bash with `globstar`, expands to any folders."""
+
+_READING_PROGRAMS = frozenset(
+    {
+        'cat',
+        'cmp',
+        'diff',
+        'grep',
+        'head',
+        'ls',
+        'md5sum',
+        'readlink',
+        'realpath',
+        'sha256sum',
+        'stat',
+        'tail',
+        'wc',
+    }
+)
+"""Programs that only read the files they name, so a command made only of them, without redirection, changes none."""
+
+_SHELLS = frozenset({'bash', 'dash', 'fish', 'ksh', 'sh', 'zsh'})
+"""Shells whose `-c` runs the script that follows it."""
+
+_SCRIPT_FLAG = re.compile(r'-[a-zA-Z]*c[a-zA-Z]*')
+"""A shell option word that includes `-c`, as `-c`, `-lc` and `-ec` do."""
+
+_SCRIPT_DEPTH_LIMIT = 3
+"""How deep scripts run by a shell's `-c` or `eval` are looked into; a command nesting them deeper counts as
+protected."""
+
+_LENGTH_LIMIT = 4096
+"""Longer words aren't globbed, which could take quadratic time: they count as protected."""
+
+_WILDCARD_LIMIT = 64
+"""A word with more wildcards, or `[`s, each read to the word's end, isn't globbed: it counts as protected."""
+
+_PATTERN_LIMIT = 64
+"""How many words of a command may hold a wildcard to be globbed, each a walk per glob: more count as protected."""
+
+_PATTERN_SIZE_LIMIT = 2 * _LENGTH_LIMIT
+"""How many characters a command's words with a wildcard may hold in all to be globbed: more count as protected."""
+
+_EXPANSION_LIMIT = 4 * COMMAND_LIMIT
+"""How many characters a command's words may expand to, braces and short options multiplied: more count as protected."""
+
+_BRACE_LIMIT = 64
+"""How many words a word's brace expansion is followed to; a word expanding to more counts as protected."""
+
+
+class _Char(NamedTuple):
+    """One part of a pattern: a character, or a wildcard for any one or, with `star`, any number of them."""
+
+    char: str | None
+    """The character this part matches, or `None` for a wildcard."""
+    slash: bool = True
+    """Whether a wildcard matches `/`, as an `fnmatch` one does and a shell's, which matches within a name, doesn't."""
+    star: bool = False
+    dot: bool = True
+    """Whether this part may stand for a `.` that starts a name, which a shell's pattern matches only explicitly."""
+
+
+def matches_any(
+    locations: Sequence[str],
+    globs: Sequence[str],
+    *,
+    posix: bool,
+    pattern: bool = False,
+    home: bool = True,
+    cwd: str | None = None,
+) -> bool:
+    """Whether `matches` holds for one of `locations`; with `pattern`, also past the limits on words with a wildcard.
+
+    Those words cost a walk per glob, so their number and size are bounded: past `_PATTERN_LIMIT` or
+    `_PATTERN_SIZE_LIMIT` the command isn't checked, and counts as protected.
+    """
+    if pattern:
+        wildcards = [location for location in locations if any(char in location for char in '*?[(')]
+        if len(wildcards) > _PATTERN_LIMIT or sum(map(len, wildcards)) > _PATTERN_SIZE_LIMIT:
+            return True
+    return any(matches(location, globs, posix=posix, pattern=pattern, home=home, cwd=cwd) for location in locations)
+
+
+def matches(
+    location: str,
+    globs: Sequence[str],
+    *,
+    posix: bool,
+    pattern: bool = False,
+    home: bool = True,
+    cwd: str | None = None,
+) -> bool:
+    """Whether `location`, or a folder it is in, matches one of `globs`, or a relative glob matches its end.
+
+    Paths are compared case-insensitively, as macOS and Windows file systems do by default, and on Windows with
+    `/` for separators. This only adds asks: on a case-sensitive file system, `.PAX/x` asks like `.pax/x`.
+
+    With `pattern`, as for a command's word, `location` is a pattern the shell expands, read by `_shell_pattern`: it
+    matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`, and the folder holding a
+    protected path matches too, as a copy into it may land on that path, except the working directory `cwd` and the
+    home folder unless `home` is off, as inside a durable run, where this process's home may differ on replay.
+    """
+    if _too_long(location, pattern=pattern):
+        return True
+    location = (location if posix else _windows_path(location)).lower()
+    shell = _shell_pattern(location, posix=posix) if pattern else []
+    if shell is None or sum(part.char is None for part in shell) > _WILDCARD_LIMIT:
+        return True
+    wildcards = shell if any(part.char is None for part in shell) else []
+    # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
+    folded = [(glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/' for glob in globs]
+    # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
+    # Only a relative glob also matches the end of a path.
+    forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*', posix=posix) for glob in folded]
+    if pattern:
+        forms += _parent_forms(folded, posix=posix, home=home, cwd=cwd)
+    return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
+
+
+def _parent_forms(folded: list[str], *, posix: bool, home: bool, cwd: str | None) -> list[tuple[str, ...]]:
+    """The folders holding `folded`, as a command naming one, as `cp x .git/` does, may put a file there.
+
+    Not `cwd`, nor with `home` the home folder, which so many commands name that asking about each would make `auto`
+    unusable; `_into` checks what lands there instead.
+    """
+    skipped = [_folded(folder, posix=posix) for folder in (_home(posix=posix) if home else None, cwd) if folder]
+    return [
+        _forms(parent, parent, posix=posix)
+        for glob in folded
+        if (parent := glob.rpartition('/')[0].rstrip('/')) and not any(fnmatchcase(s, parent) for s in skipped)
+    ]
+
+
+def _too_long(location: str, *, pattern: bool) -> bool:
+    """Whether `location` is too long, or as a pattern holds too many `[`s, to match in reasonable time."""
+    return len(location) > _LENGTH_LIMIT or (pattern and location.count('[') > _WILDCARD_LIMIT)
+
+
+def _forms(glob: str, *forms: str, posix: bool) -> tuple[str, ...]:
+    """`forms`, and for a relative `glob` each also after any folders."""
+    return forms if _absolute(glob, posix=posix) else (*forms, *(f'*/{form}' for form in forms))
+
+
+def _absolute(glob: str, *, posix: bool) -> bool:
+    return glob.startswith('/') or (not posix and glob[1:2] == ':')
+
+
+def _home(*, posix: bool) -> str:
+    """The user's home folder, as `~` expands, compared as `matches` compares locations."""
+    return _folded(os.path.expanduser('~'), posix=posix)
+
+
+def _folded(location: str, *, posix: bool) -> str:
+    """`location` as `matches` compares locations."""
+    return (location if posix else _windows_path(location)).lower()
+
+
+def _windows_path(location: str) -> str:
+    """`location` with `/` separators, no device prefix, and names without an NTFS stream or trailing dots or spaces."""
+    names = _DEVICE_PREFIX.sub('', location.replace('\\', '/')).split('/')
+    return '/'.join(
+        name if name in ('.', '..') else _without_stream(name, drive=i == 0).rstrip('. ')
+        for i, name in enumerate(names)
+    )
+
+
+def _without_stream(name: str, *, drive: bool) -> str:
+    """`name` up to an NTFS stream's `:`, after a leading drive's `C:`."""
+    start = 2 if drive and name[1:2] == ':' else 0
+    return name[:start] + name[start:].partition(':')[0]
+
+
+def _matches_glob(location: str, wildcards: list[_Char], glob: str) -> bool:
+    """Whether `location`, or with `wildcards` a path that pattern could expand to, matches `glob`."""
+    # A quoted `[` is literal to the shell, so the word counts as written too.
+    return fnmatchcase(location, glob) or (bool(wildcards) and _overlaps(wildcards, _glob_pattern(glob)))
+
+
+@cache
+def _glob_pattern(glob: str) -> tuple[_Char, ...]:
+    """`glob`'s parts as `fnmatch` reads it, its bracket expressions as wildcards for any one character."""
+    parts: list[_Char] = []
+    i = 0
+    while i < len(glob):
+        char = glob[i]
+        end = _bracket_end(glob, i, classes=False) if char == '[' else None
+        if char in '*?':
+            parts.append(_Char(None, star=char == '*'))
+        elif end is not None:
+            parts.append(_Char(None))
+            i = end
+        else:
+            parts.append(_Char(char))
+        i += 1
+    return tuple(parts)
+
+
+def _shell_pattern(text: str, *, posix: bool) -> list[_Char] | None:
+    """`text`'s parts as a shell's pattern, which only asks more where the shells differ; `None` if it can't be read.
+
+    Wildcards match within a name, and a bracket expression stands for any one character. On POSIX, a name's
+    leading `.` is matched only by a pattern for the name that starts with one, as without bash's `dotglob` or zsh's
+    `globdots`; `command_locations` counts a command that may turn those on as protected. A group, as bash's
+    `@(...)`, or a zsh glob qualifier, as the `(.)` that ends `*.py(.)`, stands for any text, a leading `.` included.
+    PowerShell's wildcards match a leading `.` too, so on Windows every wildcard may.
+    """
+    parts: list[_Char] = []
+    for n, name in enumerate(_without_groups(text).replace('**/', _FOLDERS).split('/')):
+        if n:
+            parts.append(_Char('/'))
+        name_parts = _name_pattern(name, posix=posix)
+        if name_parts is None:
+            return None
+        parts += name_parts
+    return parts
+
+
+def _without_groups(text: str) -> str:
+    """`text` with each group, and a zsh glob qualifier that ends it, as `_GROUP`; a `(` that doesn't close is kept.
+
+    A group may hold a `/`, as zsh's `*(/D)` does. A qualifier follows a pattern, so `(wip)` alone is kept.
+    """
+    closes = _paren_closes(text)
+    qualifier = next((start for start, end in closes.items() if end == len(text) - 1), None)
+    if qualifier is not None and text[qualifier - 1 : qualifier] in ('', '/'):
+        qualifier = None
+    kept: list[str] = []
+    i = 0
+    while i < len(text):
+        opens = i + 1 if text[i] in _GROUP_OPENERS and text[i + 1 : i + 2] == '(' else i
+        if opens in closes and (opens > i or i == qualifier):
+            kept.append(_GROUP)
+            i = closes[opens] + 1
+        else:
+            kept.append(text[i])
+            i += 1
+    return ''.join(kept)
+
+
+def _paren_closes(text: str) -> dict[int, int]:
+    """Where each `(` in `text` that closes is closed, found in one pass."""
+    opened: list[int] = []
+    closes: dict[int, int] = {}
+    for i, char in enumerate(text):
+        if char == '(':
+            opened.append(i)
+        elif char == ')' and opened:
+            closes[opened.pop()] = i
+    return closes
+
+
+def _name_pattern(name: str, *, posix: bool) -> list[_Char] | None:
+    """One name's parts for `_shell_pattern`."""
+    dot = name.startswith('.') or not posix
+    parts: list[_Char] = []
+    i = 0
+    while i < len(name):
+        char = name[i]
+        end = _bracket_end(name, i, classes=True) if char == '[' else None
+        if char == _GROUP:
+            parts.append(_Char(None, slash=False, star=True))
+        elif char == _FOLDERS:
+            parts.append(_Char(None, star=True))
+        elif char in '*?':
+            parts.append(_Char(None, slash=False, star=char == '*', dot=dot))
+        elif end == -1:
+            return None
+        elif end is not None:
+            parts.append(_Char(None, slash=False, dot=dot))
+            i = end
+        else:
+            parts.append(_Char(char, dot=dot))
+        i += 1
+    return parts
+
+
+def _bracket_end(text: str, start: int, *, classes: bool) -> int | None:
+    """Where the bracket expression opening at `start` closes, as in `[!]a]`, if it does.
+
+    With `classes`, as in a shell, a `[:lower:]`, `[=a=]` or `[.a.]` inside it is skipped, and `-1` says one doesn't
+    close, which shells read differently.
+    """
+    i = start + 1
+    if text[i : i + 1] in ('!', '^'):
+        i += 1
+    if text[i : i + 1] == ']':
+        i += 1
+    while i < len(text):
+        if text[i] == ']':
+            return i
+        if classes and text[i] == '[' and text[i + 1 : i + 2] in (':', '=', '.'):
+            close = text.find(text[i + 1] + ']', i + 2)
+            if close == -1:
+                return -1
+            i = close + 2
+        else:
+            i += 1
+    return None
+
+
+def _same_char(a: _Char, b: _Char, *, leading: bool) -> bool:
+    """Whether one character matches both `a` and `b`, one other than `.` where `leading` says it starts `a`'s name."""
+    no_dot = leading and not a.dot
+    if a.char is not None and b.char is not None:
+        return a.char == b.char and not (no_dot and a.char == '.')
+    if a.char is not None:
+        return (a.char != '/' or b.slash) and not (no_dot and a.char == '.')
+    if b.char is not None:
+        return (b.char != '/' or a.slash) and not (no_dot and b.char == '.')
+    return True
+
+
+def _overlaps(a: Sequence[_Char], b: Sequence[_Char]) -> bool:
+    """Whether some text matches both patterns, found by walking them side by side; `a` starts a name."""
+    seen: set[tuple[int, int, bool]] = set()
+    todo = [(0, 0, True)]
+    while todo:
+        state = todo.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        if state[:2] == (len(a), len(b)):
+            return True
+        todo += _steps(a, b, *state)
+    return False
+
+
+def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool) -> list[tuple[int, int, bool]]:
+    """Where walking `a` from `i` and `b` from `j` side by side goes next: past a star, or past a character both match.
+
+    `leading` says the next character starts a name in `a`, as at its start or after a `/`.
+    """
+    steps: list[tuple[int, int, bool]] = []
+    if i < len(a) and a[i].star:
+        steps.append((i + 1, j, leading))
+    if j < len(b) and b[j].star:
+        steps.append((i, j + 1, leading))
+    if i < len(a) and j < len(b) and _same_char(a[i], b[j], leading=leading):
+        steps.append((i if a[i].star else i + 1, j if b[j].star else j + 1, a[i].char == '/'))
+    return steps
+
+
+async def write_locations(workspace: Workspace, path: str) -> list[str]:
+    """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads."""
+    try:
+        written = await workspace.resolve(path)
+    except WorkspaceError:
+        return [workspace.paths.normpath(path)]
+    try:
+        return [written, await workspace.realpath(written)]
+    except (WorkspaceError, OSError):
+        return [written]
+
+
+async def working_dir(workspace: Workspace) -> str | None:
+    """`workspace`'s working directory, `None` when it has none."""
+    try:
+        return await workspace.working_dir()
+    except WorkspaceError:
+        return None
+
+
+async def command_locations(
+    workspace: Workspace, command: str, *, cwd: str | None, posix: bool, expand: bool = True
+) -> list[str] | None:
+    """The paths `command`'s words could name, resolved against the working directory; none for a read-only command.
+
+    Words are split as the shell would: quotes and, on POSIX, backslash escapes keep spaces in a word, and on
+    Windows backslashes are separators. `~` and environment variables are expanded as in this process, and on POSIX
+    brace expansions, as `a{b,c}`, too. Every word counts, redirection targets, `--option=value` values and what
+    follows each letter of a short option such as `-o.pax/x` included. The paths may be patterns the shell expands,
+    to match with `matches(..., pattern=True)`. A command made only of programs that read the files they name, such
+    as `cat` or `grep`, run by name rather than path and without redirection, names none.
+
+    `None` when the paths can't be known, which counts as protected: with a word whose braces expand to more than
+    `_BRACE_LIMIT` words, words that expand to more than `_EXPANSION_LIMIT` characters in all, a pattern that could
+    name `.` or `..`, as `.*` can, which moves where the rest of it leads, or a mention of an option that lets
+    patterns match a leading `.`, such as `dotglob`. With
+    `expand=False`, as inside a durable run, where this process's environment may differ on replay and is not the
+    workspace's, nothing is expanded, and `None` too when a word would need it.
+    """
+    if posix and _only_reads(command):
+        return []
+    words = _words(command, posix=posix)
+    if words is None or _matches_dots(command, words):
+        return None
+    paths = workspace.paths
+    expanded = _expanded(words, cwd, posix=posix, expand=expand)
+    locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
+    if locations is None:
+        return None
+    folders = [_home(posix=posix) if expand else None, cwd and _folded(cwd, posix=posix)]
+    return locations + [
+        joined for folder in folders if folder for joined in _into(locations, folder, paths, posix=posix)
+    ]
+
+
+def _into(locations: list[str], folder: str, paths: WorkspacePaths, *, posix: bool) -> list[str]:
+    """Where each of `locations` would land when one of them is `folder`, as `cp x/.gitconfig ~` puts it.
+
+    The home folder and working directory aren't protected as the folders holding a protected path, but what a copy
+    or move into them would name is.
+    """
+    into = [location for location in locations if _folded(location, posix=posix) == folder]
+    return [paths.join(into[0], paths.basename(location)) for location in locations] if into else []
+
+
+def _locations(words: list[str], paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
+    """Where `words` lead from `cwd`, their braces expanded on POSIX; `None` when that can't be known or too long."""
+    locations: list[str] = []
+    size = 0
+    for word in words:
+        found = _word_locations(word, paths, cwd, posix=posix)
+        size += sum(map(len, found or ()))
+        if found is None or size > _EXPANSION_LIMIT:
+            return None
+        locations += found
+    return locations
+
+
+def _word_locations(word: str, paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
+    """Where `word` leads from `cwd`, its braces expanded on POSIX; `None` when that can't be known."""
+    # A longer word is too long to glob in reasonable time.
+    braced = None if len(word) > _LENGTH_LIMIT else _braces(word) if posix else [_PROVIDER.sub('', word)]
+    if braced is None:
+        return None
+    locations = [location if cwd is None else paths.join(cwd, location) for location in braced]
+    if any(_names_a_dot(location if posix else location.replace('\\', '/'), posix=posix) for location in locations):
+        return None
+    normalized = [paths.normpath(location) for location in locations]
+    # POSIX keeps a leading `//`, which Linux reads as `/`.
+    return normalized + [location[1:] for location in normalized if posix and location.startswith('//')]
+
+
+def _braces(word: str) -> list[str] | None:
+    """`word` and the words bash's brace expansion makes of it, as `a{b,c}` makes `ab` and `ac`; `None` past the limit.
+
+    A sequence such as `{1..3}` becomes `*`, a pattern that matches its values. `word` itself counts too, as quoted
+    or escaped braces are kept as written.
+    """
+    pending = [word]
+    done: list[str] = []
+    while pending:
+        current = pending.pop()
+        group = _brace_group(current)
+        if group is None:
+            done.append(current)
+        else:
+            start, end, alternatives = group
+            pending += [current[:start] + alternative + current[end + 1 :] for alternative in alternatives]
+        if len(pending) + len(done) > _BRACE_LIMIT:
+            return None
+    return done if done == [word] else [word, *done]
+
+
+def _brace_group(word: str) -> tuple[int, int, list[str]] | None:
+    """The first brace group `word` expands: where it opens and closes, and the words it stands for.
+
+    A group expands when it has a comma outside the groups nested in it, or holds a sequence; others, like `{}`, are
+    kept as they are, as is a `{` that doesn't close.
+    """
+    opened: list[int] = []
+    closes: dict[int, int] = {}
+    commas: dict[int, list[int]] = {}
+    for i, char in enumerate(word):
+        if char == '{':
+            opened.append(i)
+        elif char == '}' and opened:
+            closes[opened.pop()] = i
+        elif char == ',' and opened:
+            commas.setdefault(opened[-1], []).append(i)
+    for start in sorted(closes):
+        end = closes[start]
+        if start in commas:
+            bounds = [start, *commas[start], end]
+            return start, end, [word[a + 1 : b] for a, b in zip(bounds, bounds[1:])]
+        if _is_sequence(word[start + 1 : end]):
+            return start, end, ['*']
+    return None
+
+
+def _is_sequence(inner: str) -> bool:
+    """Whether `inner` is the inside of a brace sequence, such as `{1..3}` or `{a..e..2}`, whose values hold no `/`.
+
+    Read without a regular expression, which would backtrack over a long run of digits.
+    """
+    parts = inner.split('..')
+    if len(parts) not in (2, 3) or (len(parts) == 3 and not _is_integer(parts[2])):
+        return False
+    first, last = parts[0], parts[1]
+    letters = all(len(end) == 1 and end.isascii() and end.isalpha() for end in (first, last))
+    return letters or (_is_integer(first) and _is_integer(last))
+
+
+def _is_integer(text: str) -> bool:
+    """Whether `text` is an optionally negative run of ASCII digits."""
+    digits = text.removeprefix('-')
+    return digits.isascii() and digits.isdecimal()
+
+
+def _names_a_dot(location: str, *, posix: bool) -> bool:
+    """Whether a name in `location` is a pattern that could expand to `.` or `..`, as `.*` can in some shells.
+
+    It moves where the rest of `location` leads, so where it leads isn't known, nor is it for one too long to read.
+    """
+    if _too_long(location, pattern=True):
+        return True
+    parts = _shell_pattern(location, posix=posix)
+    if parts is None:
+        # A pattern that can't be read: `matches` counts it as protected.
+        return False
+    names: list[list[_Char]] = [[]]
+    for part in parts:
+        if part.char == '/':
+            names.append([])
+        else:
+            names[-1].append(part)
+    return any(
+        any(part.char is None for part in name)
+        and (_overlaps(name, _glob_pattern('.')) or _overlaps(name, _glob_pattern('..')))
+        for name in names
+    )
+
+
+_PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IGNORECASE)
+"""PowerShell's provider prefix, as in `FileSystem::C:\\x`, which names the same file as the bare path."""
+
+
+def _matches_dots(command: str, words: list[str]) -> bool:
+    """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
+
+    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
+    """
+    folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
+    if any(option in folded for option in _DOT_OPTIONS):
+        return True
+    return any(_has_dot_qualifier(word) for word in words)
+
+
+def _has_dot_qualifier(word: str) -> bool:
+    """Whether `word` is a pattern that ends in a zsh glob qualifier with `D`, as `*(D)` does."""
+    start = next((start for start, end in _paren_closes(word).items() if end == len(word) - 1), None)
+    return start is not None and 'D' in word[start:] and any(char in word[:start] for char in '*?[')
+
+
+_PWD = re.compile(r'\$(?:PWD\b|\{PWD\})')
+"""`$PWD`, which the shell sets to its working directory, not this process's."""
+
+
+def _expanded(words: list[str], cwd: str | None, *, posix: bool, expand: bool) -> list[str] | None:
+    """`words` with `~` and variables expanded as in this process, and `$PWD` as the working directory `cwd`.
+
+    A word that expands is also kept as written, since quotes keep the shell from expanding it. Without `expand`,
+    they are kept as they are, or `None` if one needs expanding.
+    """
+    if expand:
+        if cwd is None and any(_PWD.search(word) for word in words):
+            return None
+        expanded = [os.path.expanduser(os.path.expandvars(_PWD.sub(lambda _: cwd or '', word))) for word in words]
+        return expanded + [word for word, done in zip(words, expanded) if done != word]
+    if any(word.startswith('~') or '$' in word or (not posix and '%' in word) for word in words):
+        return None
+    return words
+
+
+def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
+    """`command`'s words, their parts around a backtick or `=`, and what follows a short option's letters.
+
+    The words of a script a shell runs with `-c`, or `eval` runs, count too, as the command runs them; `None` when
+    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, or a word holds more short options than
+    `_SHORT_OPTION_LIMIT`, as the paths they name aren't looked for.
+    """
+    tokens = _operands(_tokens(command, posix=posix))
+    # The shell reads parentheses as operators outside a pattern, so a word with a group counts both ways.
+    grouped = [token for token in _operands(_tokens(command, posix=posix, grouping=True)) if '(' in token]
+    words: list[str] = []
+    for token in [*tokens, *grouped]:
+        parts = _word_parts(token, posix=posix)
+        if parts is None:
+            return None
+        words += parts
+    for script in _scripts(tokens):
+        inner = None if depth >= _SCRIPT_DEPTH_LIMIT else _words(script, posix=posix, depth=depth + 1)
+        if inner is None:
+            return None
+        words += inner
+    return list(dict.fromkeys(word for word in words if word))
+
+
+def _operands(tokens: list[str]) -> list[str]:
+    """`tokens` without the operators."""
+    return [token for token in tokens if token and not set(token) <= set(_OPERATORS)]
+
+
+def _word_parts(token: str, *, posix: bool) -> list[str] | None:
+    """`token`, its parts around a backtick or `=`, and, for a short option, what follows each of its letters.
+
+    A word with quotes, parentheses, commas or `;`, as an interpreter's one-liner such as
+    `python -c "open('.pax/x', 'w')"` has, splits at them and at whitespace too. On Windows, what follows the `:` of
+    a PowerShell parameter written as `-Path:value` counts too. `None` for more short options than
+    `_SHORT_OPTION_LIMIT`; a word longer than `_LENGTH_LIMIT` is kept whole, as it counts as protected.
+    """
+    if len(token) > _LENGTH_LIMIT:
+        return [token]
+    parts = [token, *_WORD_PARTS.split(token)] if _WORD_PARTS.search(token) else [token]
+    if _CODE_PARTS.search(token):
+        parts += _code_parts(token)
+    if options := _SHORT_OPTIONS.match(token):
+        if options.end() - 1 > _SHORT_OPTION_LIMIT:
+            return None
+        # A short option's value may follow it in the same word, as in `-o.pax/x`, after any of its letters.
+        parts += [token[i:] for i in range(2, options.end() + 1)]
+        if not posix and token[options.end() : options.end() + 1] == ':':
+            parts.append(token[options.end() + 1 :])
+    return parts
+
+
+def _code_parts(token: str) -> list[str]:
+    """The pieces of `token` read as code, split at punctuation and whitespace, and its quoted literals whole."""
+    pieces = [piece for part in _CODE_PARTS.split(token) for piece in (part, *part.split())]
+    return pieces + [single or double for single, double in _QUOTED.findall(token)]
+
+
+def _tokens(command: str, *, posix: bool, grouping: bool = False) -> list[str]:
+    """`command` split as the shell would, operators included; with `grouping`, parentheses kept in words."""
+    try:
+        lexer = shlex.shlex(command, posix=posix, punctuation_chars=_GROUPING_OPERATORS if grouping else _OPERATORS)
+        lexer.whitespace_split = True
+        # A `#` starts a comment only at the start of a word, and an unquoted one inside a word, as in `x#y`, is
+        # part of it: with no comments, the words after a real one count too, which only asks more.
+        lexer.commenters = ''
+        return [token if posix else _QUOTES.sub('', token) for token in lexer]
+    except ValueError:
+        # Quotes that don't balance: every way of reading the words counts, with POSIX escapes, as `.pa\x`, too.
+        split = _GROUPING_FALLBACK_SPLIT if grouping else _FALLBACK_SPLIT
+        readings = [command, _QUOTES.sub('', command)]
+        if posix:
+            readings += [reading.replace('\\', '') for reading in readings]
+        return [word for reading in readings for word in split.split(reading)]
+
+
+def _scripts(words: list[str]) -> list[str]:
+    """The scripts `words` may hand a shell's `-c`, such as `sh -c '...'` or `bash -lc -- '...'`, or `eval`.
+
+    A shell or `eval` counts wherever it is among the words, so behind a prefix such as `env` or `sudo` too. Rather
+    than parse a shell's options, every word after its `-c` counts as a script, which only checks more words. Only the
+    first `eval`, or shell with a `-c`, is looked at: the words after it hold any later one, whose script is checked
+    inside them. A shell without a `-c`, as in `sh build.sh`, runs no script of its words, but a later `eval` still
+    counts.
+    """
+    shells = True
+    for i, word in enumerate(words):
+        program = word.replace('\\', '/').rsplit('/', 1)[-1]
+        if program == 'eval':
+            return [' '.join(words[i + 1 :])]
+        if shells and program in _SHELLS:
+            flag = next((j for j in range(i + 1, len(words)) if _SCRIPT_FLAG.fullmatch(words[j])), None)
+            if flag is not None:
+                return list(dict.fromkeys(words[flag + 1 :]))
+            # No `-c` follows, so no later shell has one either.
+            shells = False
+    return []
+
+
+def _only_reads(command: str) -> bool:
+    """Whether `command` only runs reading programs by bare name, as a path such as `./cat` may be another program."""
+    segments = command_segments(command)
+    return bool(segments) and all(
+        not redirected and words and words[0] in _READING_PROGRAMS for words, redirected in segments or ()
+    )

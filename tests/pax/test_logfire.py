@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import os
 import warnings
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ import anyio
 import httpx
 import logfire
 import pytest
+from logfire._internal.exporters.dynamic_batch import DynamicBatchSpanProcessor
 from opentelemetry import metrics, propagate, trace
 from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor, HTTPXClientInstrumentor
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
@@ -25,11 +27,18 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import logfire as logfire_plugin
-from pydantic_ai_pax.builtin_plugins.logfire import CREDENTIALS_FILE, PROJECT, LogfirePlugin, LogfireSource
+from pydantic_ai_pax.builtin_plugins.logfire import (
+    CREDENTIALS_FILE,
+    PROJECT,
+    SPAN_QUEUE_SIZE,
+    LogfirePlugin,
+    LogfireSource,
+)
 from pydantic_ai_pax.builtin_plugins.logfire_destination import logfire_dir
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
@@ -288,6 +297,62 @@ def test_global_tracer_follows_instrument_all() -> None:
         assert agent_instrumentation.tracer() is not None
     finally:
         Agent.instrument_all(False)
+
+
+async def test_model_spans_leave_out_earlier_history(recorder: Recorder) -> None:
+    """Each model span records only its own request, so long sessions don't repeat their history on every span."""
+    plugin = load_logfire(make_host(include_content=True, send_to_logfire=False))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('earlier prompt')]),
+        ModelResponse(parts=[TextPart('earlier answer')]),
+    ]
+    try:
+        await Agent(TestModel(), deps_type=type(None)).run(
+            'new prompt', message_history=history, capabilities=plugin.capabilities
+        )
+    finally:
+        await close(plugin)
+    attributes = [dict(span.attributes or {}) for span in recorder.spans()]
+    (model_input,) = [str(a['gen_ai.input.messages']) for a in attributes if a.get('gen_ai.operation.name') == 'chat']
+    assert 'new prompt' in model_input
+    assert 'earlier' not in model_input
+    assert any('earlier prompt' in str(a.get('pydantic_ai.all_messages')) for a in attributes)
+
+
+@pytest.mark.parametrize(
+    ('environ', 'queue_size'),
+    [
+        ({}, SPAN_QUEUE_SIZE),
+        ({'OTEL_BSP_MAX_QUEUE_SIZE': '4096'}, 4096),
+        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '64'}, SPAN_QUEUE_SIZE),
+        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '1024'}, 1024),
+        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '+1024'}, 1024),
+    ],
+)
+async def test_span_queue_is_bounded_unless_configured(
+    recorder: Recorder, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], queue_size: int
+) -> None:
+    """The export queue size: `SPAN_QUEUE_SIZE`, raised to a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or `OTEL_BSP_MAX_QUEUE_SIZE`.
+
+    Reads the size of the queue Logfire's `DynamicBatchSpanProcessor` keeps past its warm-up spans, not span drops.
+    """
+    for name in ('OTEL_BSP_MAX_QUEUE_SIZE', 'OTEL_BSP_MAX_EXPORT_BATCH_SIZE'):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    processors: list[DynamicBatchSpanProcessor] = []
+
+    def batch(exporter: Exporter) -> DynamicBatchSpanProcessor:
+        processors.append(DynamicBatchSpanProcessor(exporter))
+        return processors[-1]
+
+    recorder.span_processor = batch
+    plugin = load_logfire(make_host())
+    for _ in range(20):
+        recorder.instances[0].info('span')
+    await close(plugin)
+    assert processors[0].batch_processor._max_queue_size == queue_size  # pyright: ignore[reportPrivateUsage]
+    assert {name: value for name, value in os.environ.items() if name.startswith('OTEL_BSP_')} == environ
 
 
 @pytest.mark.parametrize('content', [False, True])

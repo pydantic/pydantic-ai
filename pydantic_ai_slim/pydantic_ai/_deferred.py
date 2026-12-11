@@ -14,7 +14,7 @@ module only depends on `messages`, `exceptions`, and `_utils`, so
 from __future__ import annotations as _annotations
 
 from collections.abc import Mapping
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import Discriminator, Field, StrictBool, Tag
@@ -255,9 +255,11 @@ class DeferredToolResults:
     """Who answered each call, keyed by `tool_call_id`: a person's ID, a bot or a policy name.
 
     Reported as given in the [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]
-    of calls a handler resolves during the run; not yet recorded in the message history, so results
-    passed to a new run with `deferred_tool_results` don't report it. Pydantic AI doesn't check it, so
-    authorize whoever answers before you record who they are.
+    and recorded on the [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] of each
+    answered call's return in the message history, whether a handler answered it during the run or the results
+    were passed to a new run with `deferred_tool_results`. An approved call's `execute_tool` span also records it
+    as the `pydantic_ai.approval.answered_by` attribute. Pydantic AI doesn't check it, so authorize whoever
+    answers before you record who they are.
     """
 
     __setstate__ = _utils.dataclass_setstate
@@ -312,3 +314,40 @@ def filter_deferred_results(requests: DeferredToolRequests, results: DeferredToo
             if tool_call_id in approval_ids | call_ids
         },
     )
+
+
+_CALL_RESULT_TAGS = frozenset({'tool-return', 'tool-failed', 'model-retry', 'retry-prompt'})
+"""The tags by which `DeferredToolCallResult` reads a value as one of its members."""
+
+
+def wrap_plain_call_values(results: DeferredToolResults, *, by_alias: bool) -> DeferredToolResults:
+    """`results`, with each plain `calls` value replaced by its JSON form, wrapped in a `ToolReturn` if it needs one.
+
+    A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a value whose
+    dump is a mapping with a `kind` of, say, `'tool-return'` is indistinguishable from the result it spells, and
+    would read back as that result. Serialize this instead of `results` wherever the serialized form is read back,
+    passing the `by_alias` the serialization uses, so each value reads back as what it was. Each value is dumped
+    once, and the dump that was checked is the one serialized; any other plain value reads back as that data.
+    """
+    call_result_types = _utils.get_union_args(DeferredToolCallResult)
+    calls: dict[str, Any] = {}
+    for tool_call_id, value in results.calls.items():
+        if isinstance(value, call_result_types):
+            calls[tool_call_id] = value
+        else:
+            dumped = to_jsonable_python(value, by_alias=by_alias)
+            calls[tool_call_id] = ToolReturn(dumped) if _is_call_result_dump(dumped) else dumped
+    return replace(results, calls=calls)
+
+
+def _is_call_result_dump(dumped: Any) -> bool:
+    """Whether a JSON dump is a mapping `DeferredToolCallResult` would read back as one of its members.
+
+    A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
+    """
+    if not _utils.is_str_dict(dumped):
+        return False
+    if 'kind' not in dumped and 'part_kind' not in dumped:
+        return False
+    kind = dumped['kind'] if 'kind' in dumped else dumped['part_kind']
+    return not isinstance(kind, str) or kind in _CALL_RESULT_TAGS

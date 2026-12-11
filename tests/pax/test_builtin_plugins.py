@@ -43,9 +43,11 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'label_cross_model_history',
     'refinement',
     'system_one',
     'detect_loops',
+    'plugin_loading',
     'planning',
     'persistence',
     'timers',
@@ -68,6 +70,8 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'browser',
+    'macroscope',
     'web',
     'web_search',
     'sandbox',
@@ -75,6 +79,7 @@ CURATED = {
 }
 OPT_IN = {
     'aoe',
+    'browser',
     'cdp_browser',
     'day_ai',
     'github',
@@ -82,6 +87,7 @@ OPT_IN = {
     'grain',
     'linear',
     'logfire_mcp',
+    'macroscope',
     'notion',
     'ordinal',
     'planning',
@@ -209,7 +215,7 @@ async def test_coder_binding_history_compaction_keeps_compaction_off(
     get_capabilities = CoderPlugin.get_capabilities
 
     def compacting(self: CoderPlugin[None]) -> Sequence[AgentCapability[None]]:
-        return (*get_capabilities(self), SlidingWindowCompaction[None](max_messages=40))
+        return (*get_capabilities(self), SlidingWindowCompaction[None]())
 
     monkeypatch.setattr(CoderPlugin, 'get_capabilities', compacting)
     commands = Commands()
@@ -375,9 +381,7 @@ async def test_agent_with_compaction_skips_compaction_plugin_in_headless(
         pytest.param(
             [FallbackCompaction([SlidingWindowCompaction()])], frozenset({_COMPACTION_FACTORY}), id='fallback'
         ),
-        pytest.param(
-            [RelevanceCompaction(TestModel(), max_tokens=1000)], frozenset({_COMPACTION_FACTORY}), id='relevance'
-        ),
+        pytest.param([RelevanceCompaction(TestModel())], frozenset({_COMPACTION_FACTORY}), id='relevance'),
         pytest.param(
             [CombinedCapability([SlidingWindowCompaction()])],
             frozenset({_COMPACTION_FACTORY}),

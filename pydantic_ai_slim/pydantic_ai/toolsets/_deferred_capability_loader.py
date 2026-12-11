@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
+DEFERRED_TOOLS_PLACEHOLDER_NAME = 'pydantic_ai_deferred_tools'
+"""The wire-only placeholder deferred tool some models declare in runs with a deferred capability."""
 LOAD_CAPABILITY_TOOL_DESCRIPTION = (
     'Load a listed capability whenever it is plausibly relevant to the task.'
     ' Loading makes the capability instructions and any tools it provides available.'
@@ -82,6 +84,11 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             raise UserError(
                 f"Tool name '{LOAD_CAPABILITY_TOOL_NAME}' is reserved for deferred capability loading. "
                 'Rename your tool to avoid conflicts.'
+            )
+        if DEFERRED_TOOLS_PLACEHOLDER_NAME in all_tools:
+            raise UserError(
+                f"Tool name '{DEFERRED_TOOLS_PLACEHOLDER_NAME}' is reserved for the placeholder some models declare "
+                'in runs with a deferred capability. Rename your tool to avoid conflicts.'
             )
 
         load_tool_def = ToolDefinition(

@@ -59,7 +59,10 @@ Use `Choices({key: description})` (2.46+) when the model has to pick one of a se
 way — the records a search returned, the actions available on a screen. Each option carries its meaning into the
 schema, the output is validated against the keys, and it is a type, so the same value also works as a model field
 or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`, where `Intent = Choices({...})` is the set bound to a name (`list[Annotated[str, Intent]]` for several). For a set you know when you write the code, use a `Literal` or an `Enum` (with
-`UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking.
+`UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking. Keys can be whole
+numbers (all of them) for an `int` output, with `int` in place of `str` in the `Annotated`: a pick-one, whose
+options have no order. For ordered levels on one scale (scored by a decision model rather than picked from), use
+`Rubric([...])` or `Rubric({1: ..., 2: ...})`, or mix `UseAsRubric` into an `IntEnum`.
 
 ```python
 from pydantic_ai import Agent, Choices
@@ -323,6 +326,29 @@ Through the [Pydantic AI Gateway](https://pydantic.dev/docs/ai/overview/gateway/
 Use a model instance instead of a string when the user needs provider-specific constructor arguments.
 
 A request to a model its provider has deprecated or retired emits a `DeprecatedModelWarning` naming the retirement date, the model the provider routes its requests to from then, if any, and the provider's recommended replacement. Move to that replacement rather than silencing the warning.
+
+## Use Bedrock Inference Profiles
+
+On Bedrock, pass a system-defined (cross-region) inference profile ID or ARN, or a foundation model ARN, directly as the model name (`bedrock:us.anthropic.claude-sonnet-4-6`); Pydantic AI detects the capabilities of the model it names. Don't hard-code an ARN to get cross-region routing that the profile ID already gives you.
+
+An application inference profile ARN (for cost tracking) doesn't name its model, so keep the base model name as the model and route through the ARN with `bedrock_inference_profile`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
+
+model = BedrockConverseModel(
+    'us.anthropic.claude-opus-4-5-20251101-v1:0',
+    settings=BedrockModelSettings(
+        bedrock_inference_profile='arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/my-profile',
+    ),
+)
+agent = Agent(model)
+```
+
+An application inference profile ARN passed as the model name isn't recognized as any model, so it loses capability detection (the Claude thinking variant then has to be set through `profile=`) and gets Bedrock's default `max_tokens`. Use `bedrock_inference_profile` instead.
+
+See [Application inference profiles](https://pydantic.dev/docs/ai/models/bedrock/#using-aws-application-inference-profiles).
 
 ## Keep Anthropic Inference in the US
 

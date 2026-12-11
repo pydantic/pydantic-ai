@@ -62,7 +62,9 @@ from pydantic_ai_harness._monty_exec import (
     WorkerFailure,
     check_monty_sandbox,
     in_temporal_workflow,
+    replay_safe_limits,
     resolve_limits,
+    unbounded_replay_engine,
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure
@@ -100,8 +102,10 @@ class WorkflowResourceLimits(TypedDict, total=False):
     step, so time spent awaiting sub-agents does not count against it -- neither a single `await`
     nor a concurrent `asyncio.gather` batch, because during that wait the script is suspended on
     the host, not running sandbox code. There is no default cap. Set one to bound a pure-CPU
-    `while True` loop, which would otherwise burn a core in the sandbox worker (and block the
-    workflow thread under Temporal) -- the one runaway the sub-agent budgets do not catch.
+    `while True` loop, which would otherwise burn a core in the sandbox worker -- the one runaway the
+    sub-agent budgets do not catch. It doesn't apply in Temporal workflow code, where a timer could fire
+    on the run but not on replay; a script that never yields can then hold the worker, and only
+    Temporal's deadlock detector flags it.
     Sleeping is not execution time either, so when set, the script may also sleep for up to this
     long in total."""
 
@@ -846,6 +850,17 @@ def index_workflow_agents(
     return by_name
 
 
+def _refuse_unbounded_scripts() -> None:
+    """Raise in replayed orchestrator code that nothing bounds, where a script would have no time limit."""
+    if (unbounded := unbounded_replay_engine()) is not None:
+        raise UserError(
+            f"`DynamicWorkflow` can't run scripts in this {unbounded.engine_name} "
+            f'{unbounded.durable_container_noun}: {unbounded.engine_name} replays orchestrator code, so a '
+            'script there has no time limit, and nothing stops one that computes forever. See '
+            'https://github.com/pydantic/pydantic-ai/issues/14974.'
+        )
+
+
 @dataclass(kw_only=True)
 class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     """Single-tool toolset that runs sub-agent orchestration scripts in a Monty sandbox."""
@@ -1202,6 +1217,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
+        _refuse_unbounded_scripts()
         code = tool_args['code']
         budget_exhausted = False
         schema_attempts_exhausted = False
@@ -1232,14 +1248,15 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
         sequential = any(_runs_under_dbos(w.agent) for w in self._by_name.values())
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
-        limits = _resolve_resource_limits(self.resource_limits)
+        configured = _resolve_resource_limits(self.resource_limits)
+        limits = replay_safe_limits(configured, replayed=in_temporal)
         capture = PrintCapture()
         type_check_stubs = self._build_type_check_stubs()
         in_workflow_token = _in_workflow.set(True)
         monty = MontyRunState(sandbox=self.monty_sandbox)
         try:
             session = await monty.get_session(
-                type_check=True, type_check_stubs=type_check_stubs, limits=limits, in_temporal_workflow=in_temporal
+                type_check=True, type_check_stubs=type_check_stubs, limits=limits, use_portal=in_temporal
             )
             # `_by_name` is not mutated while a script executes (reveals land in `get_tools`,
             # which does not interleave with `call_tool`), so it is a stable name registry for
@@ -1250,7 +1267,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 flush=flush,
                 global_sequential=sequential,
                 portal=monty.portal,
-                max_sleep_seconds=limits.get('max_feed_duration_secs'),
+                max_sleep_seconds=configured.get('max_feed_duration_secs'),
             )
             try:
                 completed = await executor.run(partial(session.feed_start, code, print_callback=capture.callback))

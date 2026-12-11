@@ -307,11 +307,6 @@ A model operation that does not use the agent's default model records its model 
 (for example, `{name}__model.request.{model_id}`), so the execution history shows which model each
 checkpoint came from. The default model keeps the plain, suffix-less name.
 
-A step served from its checkpoint emits no telemetry: [instrumentation](https://pydantic.dev/docs/ai/integrations/logfire/)
-records a model request's or tool call's span, and a model request's token and cost metrics, in the
-invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed
-execution's traces show only the work that invocation did, and costs are counted once.
-
 Upgrading Pydantic AI to a version in which stateless
 [`OpenAICompaction`](https://pydantic.dev/docs/ai/models/openai/#message-compaction) emits
 [compaction events](https://pydantic.dev/docs/ai/capabilities/compaction/#compaction-events) adds
@@ -412,6 +407,12 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   completes, so there is no channel to stream tokens to a caller while it runs. An
   `event_stream_handler` works: model events are handled live inside the model step and each
   agent-level event is checkpointed in its own step.
+- **A retried model step reports its attempt.** A model step the SDK retries, including after a
+  `retry_after` wait, streams its events again with a higher
+  [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on their
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses), so an `event_stream_handler` can drop the earlier
+  run's events. The attempt comes from the SDK's `StepContext.attempt`, which older versions of
+  `aws-durable-execution-sdk-python` don't have; on those, it stays `1`.
 - **A checkpointed tool's `ctx.enqueue()` is carried by its checkpoint**: the message is queued
   when the tool step returns, on the first invocation and on resume alike. Other durable steps,
   such as an `event_stream_handler` (which runs inside the model step for model events and its own
@@ -467,6 +468,10 @@ overrides it key by key, so a tool that sets only `step_semantics` keeps the bas
 
 `AWSLambdaDurability` orders itself innermost, so any other capability's contribution to a model
 request is already applied inside the durable step. Attach it alongside other capabilities as usual.
+
+## Telemetry
+
+`AWSLambdaDurability` emits no spans of its own. A step served from its checkpoint emits no telemetry: [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records a model request's or tool call's span, and a model request's token and cost metrics, in the invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed execution's traces show only the work that invocation did, and costs are counted once.
 
 ## Further reading
 

@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import json
+import os
 from collections.abc import Sequence
-from contextlib import AsyncExitStack, nullcontext
-from dataclasses import dataclass
-from typing import Annotated, Self
+from contextlib import AsyncExitStack, nullcontext, suppress
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
 
 import anyio
 from pydantic import Field
 
 from pydantic_ai import RunContext
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
@@ -25,12 +29,19 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
-from pydantic_ai_harness._typeguards import is_str_keyed_dict
-from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
+from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
+from pydantic_ai_harness.cdp_browser._client import (
+    CLOSED_ERRORS,
+    SHUTDOWN_GRACE_SECONDS,
+    CDPClient,
+    CDPError,
+    CDPSession,
+    connect_or_launch_chrome,
+)
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
-from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
     'Page.navigate',
@@ -61,9 +72,76 @@ DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
 """The CDP commands the model may send by default: reading and interacting with the page.
 
 Anything else is refused, including `Browser.*` and `Target.*` (which reach beyond the tab), `Fetch.*` and
-`Network.*` (which could lift the egress guard), and `DOM.setFileInputFiles` and `Input.dispatchDragEvent` (which
-take host file paths).
+`Network.*` (which could lift the egress guard), and `FILE_UPLOAD_CDP_METHODS`.
 """
+
+FILE_UPLOAD_CDP_METHODS: tuple[str, ...] = (
+    'DOM.setFileInputFiles',
+    'Page.setInterceptFileChooserDialog',
+    'Input.dispatchDragEvent',
+)
+"""The CDP commands for file uploads: setting a file input, intercepting the chooser so one can be set, dropping files.
+
+Left out of `DEFAULT_ALLOWED_CDP_METHODS`, since a page can send an uploaded file to any host it may reach. Add them
+to `allowed_methods` to allow uploads, and check each call with `uploads_outside` before it runs, such as in a
+`before_tool_execute` hook.
+"""
+
+
+def _upload_paths(method: str, params: object) -> list[str]:
+    """The host files a `browser_cdp` call uploads: a file input's `files`, or the `data.files` of a drag event."""
+    try:  # Check what Chrome receives: `CDPClient.send` sends `json.dumps` of the params, tuples and int keys included.
+        params = json.loads(json.dumps(params))
+    except (TypeError, ValueError):  # `send` can't send it either.
+        return []
+    if method == 'DOM.setFileInputFiles':
+        holder = params
+    elif method == 'Input.dispatchDragEvent':
+        holder = params.get('data') if is_str_keyed_dict(params) else None
+    else:
+        return []
+    files = holder.get('files') if is_str_keyed_dict(holder) else None
+    return [str(file) for file in files] if is_object_list(files) else []
+
+
+@dataclass(frozen=True)
+class OutsideUpload:
+    """A file a `browser_cdp` call uploads from outside the allowed root."""
+
+    written: str
+    """The path as the model wrote it."""
+    resolved: Path | None
+    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
+
+
+async def uploads_outside(method: str, params: object, *, root: Path) -> list[OutsideUpload]:
+    """The files a `browser_cdp` call uploads from outside `root`.
+
+    Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
+    resolving it would contact its server.
+
+    Raises:
+        ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
+            which path resolution and Chrome read differently.
+    """
+    if not (files := _upload_paths(method, params)):
+        return []
+    if any('\x00' in file for file in files):
+        raise ModelRetry('Upload paths must not contain NUL characters')
+    # Either separator, as Windows reads `/\server`, and on every OS, so no host resolves one.
+    network: list[str] = []
+    local: list[str] = []
+    for file in files:
+        (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
+    if relative := [file for file in local if not Path(file).is_absolute()]:
+        raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
+    workspace = await anyio.Path(root).resolve()
+    outside = [OutsideUpload(file, None) for file in network]
+    for file in local:
+        if not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
+            outside.append(OutsideUpload(file, resolved))
+    return outside
+
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 """How long one `browser_cdp` call waits for its command and its awaited event, unless the model passes `timeout`."""
@@ -82,6 +160,82 @@ GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}
 
 `chrome-headless-shell` does not read them.
 """
+
+
+def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
+    """The Chrome flags that send WebSockets to the proxy on `socket_port`, and `http` and `https` to `http_port`.
+
+    No rule names `ws` or `wss`, so Chrome sends them to the `socks` entry. With no `http_port`, `http` and `https` go
+    direct. `<-loopback>` removes Chrome's implicit exemption for loopback and link-local hosts, and Chrome has no
+    fallback to a direct connection, so a connection a proxy does not relay fails. `scripts/cdp_browser_smoke.py`
+    checks this on a real Chrome.
+    """
+    http = 'direct://' if http_port is None else f'socks5://127.0.0.1:{http_port}'
+    return [
+        f'--proxy-server=http={http};https={http};socks=socks5://127.0.0.1:{socket_port}',
+        '--proxy-bypass-list=<-loopback>',
+    ]
+
+
+KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic')
+"""Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`,
+and a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check."""
+
+RESERVED_FLAGS = frozenset(
+    {
+        '--user-data-dir',
+        '--disk-cache-dir',
+        '--remote-debugging-port',
+        '--remote-debugging-pipe',
+        '--remote-debugging-address',
+        '--proxy-server',
+        '--proxy-pac-url',
+        '--proxy-auto-detect',
+        '--proxy-bypass-list',
+        '--no-proxy-server',
+        '--host-resolver-rules',
+        '--disable-features',
+        '--enable-features',
+        '--headless',
+        '--no-sandbox',
+        '--single-process',
+        '--disable-seccomp-filter-sandbox',
+        '--disable-extensions',
+        '--disable-extensions-except',
+        '--load-extension',
+        '--disable-quic',
+        '--enable-quic',
+        '--origin-to-force-quic-on',
+        # These open pages before the egress guard is attached, or move the run off the profile it was given.
+        '--app',
+        '--incognito',
+        '--guest',
+        '--profile-directory',
+        '--restore-last-session',
+    }
+)
+"""Flags `extra_args` may not pass: `CDPBrowser` sets them, and a later one would replace the egress guard's set-up."""
+
+
+def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
+    """Refuse a flag in `RESERVED_FLAGS` and anything that is not a flag, and return the flags as a tuple."""
+    names = [arg.strip().split('=', 1)[0] for arg in extra_args]
+    if positional := [index for index, name in enumerate(names) if not name.startswith('--') or name == '--']:
+        # Chrome opens a bare argument as a URL at startup, before the egress guard is attached, and a bare `--` ends
+        # its switches, so it opens the items after one too. The values are not repeated, since one can be a secret
+        # meant as a flag's `=value`.
+        raise UserError(
+            f'`extra_args` takes only `--flag` or `--flag=value` items; '
+            f'item {", ".join(map(str, positional))} is not one.'
+        )
+    # Chrome trims its arguments, and on Windows lowercases switch names, before reading them.
+    if reserved := sorted({name.lower() for name in names} & RESERVED_FLAGS):
+        raise UserError(
+            f'`extra_args` cannot set {", ".join(reserved)}: `CDPBrowser` sets these itself, from its own options and its '
+            'egress guard.'
+        )
+    return tuple(extra_args)
+
 
 MAX_SCREENSHOT_BYTES = 5_000_000
 """Largest screenshot returned as image content, the strictest per-image limit among mainstream model providers.
@@ -141,6 +295,27 @@ class AttachedTarget:
     type: str
 
 
+def egress_owner(policy: EgressPolicy) -> str:
+    """The egress settings a Chrome on a kept profile is launched under, recorded so only a run with the same attaches.
+
+    A Chrome's egress proxies are the launching run's, so a run with other egress settings must not share it. A
+    subclass can refuse on state these fields don't show, so its Chrome is shared only with the same policy object in
+    the same process.
+    """
+    return json.dumps(
+        {
+            'class': f'{type(policy).__module__}.{type(policy).__qualname__}',
+            'instance': None if type(policy) is EgressPolicy else f'{os.getpid()}:{id(policy)}',
+            **{
+                field.name: frozenset(value) if is_object_list(value := getattr(policy, field.name)) else value
+                for field in fields(EgressPolicy)
+            },
+        },
+        sort_keys=True,
+        default=sorted,
+    )
+
+
 def screenshot_return(result: dict[str, object], params: dict[str, object]) -> ToolReturn[str] | str:
     """Return a `Page.captureScreenshot` result as an image, so a vision model sees the page instead of base64."""
     data = str(result.get('data', ''))
@@ -162,9 +337,11 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
-    Each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred `CDPBrowser`, on the
-    first tool call) and closed when it ends. Every request
-    any of its targets makes is paused until `policy` allows or refuses it.
+    In `'run'` scope each run gets its own Chrome, launched when the run starts (or, for a deferred `CDPBrowser`, on
+    the first tool call) and closed when it ends. In `'agent'` scope every run shares one Chrome, one command at a
+    time, until `aclose()`, which closes the toolset for good once its runs end. The profile is a throwaway one unless
+    `user_data_dir` names one, and a toolset whose `user_data_dir` a running Chrome already uses opens a tab of its own
+    in that Chrome instead. Every request any of its targets makes is paused until `policy` allows or refuses it.
     """
 
     def __init__(
@@ -173,10 +350,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
+        user_data_dir: str | Path | None = None,
+        extra_args: Sequence[str] = (),
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         overlay: bool = False,
         driver: CDPDriver | None = None,
+        session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
@@ -185,10 +365,18 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.headless = headless
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
+        self.user_data_dir = user_data_dir
+        self.extra_args = check_extra_args(extra_args)
         self.allowed_methods = frozenset(allowed_methods)
+        # A kept profile's pages have `Network` enabled (see `_attached`), whose events carry request headers, cookies
+        # included, so the model then waits only for events of the domains it may send commands to.
+        self._event_domains = (
+            None if user_data_dir is None else frozenset(method.split('.', 1)[0] for method in self.allowed_methods)
+        )
         self._lazy = False
         self.overlay = overlay
         self.driver = driver
+        self.session_scope: Literal['run', 'agent'] = session_scope
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
         if driver is not None:
             self.add_function(self.browser_drive, takes_ctx=True, name='browser_drive')
@@ -197,10 +385,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._client: CDPClient | None = None
         self._tab: CDPSession | None = None
         self._first_page: asyncio.Future[CDPSession] | None = None
+        self._own_target_id: str | None = None
+        """The tab this run opened, closed when the run ends; `None` on Chrome's first tab, closed with Chrome."""
+        self._popups: set[str] = set()
+        """Pages this run's tab, or a popup of it, opened."""
         self._targets: dict[str, AttachedTarget] = {}
         self._start_lock = anyio.Lock()
         self._tab_lock = anyio.Lock()
         self._active_driver: PageDriver | None = None
+        self._closed = False
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
@@ -210,11 +403,17 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
-        """Give each run a fresh toolset, so concurrent runs never share a browser."""
+        """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        if self._closed:
+            raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
+        if self.session_scope == 'agent':
+            return self
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=self.user_data_dir,
+            extra_args=self.extra_args,
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
             overlay=self.overlay,
@@ -227,63 +426,150 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _start(self) -> None:
         stack = AsyncExitStack()
         try:
-            proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
-            self._client = await stack.enter_async_context(
-                launch_chrome(
-                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+            socket_port = await stack.enter_async_context(socks_proxy(self.policy))
+            http_port = (
+                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+                if self.policy.block_private_addresses
+                else None
+            )
+            self._client, attached = await stack.enter_async_context(
+                connect_or_launch_chrome(
+                    extra_args=[
+                        *proxy_args(socket_port, http_port),
+                        *GUARD_ARGS,
+                        *(KEPT_PROFILE_ARGS if self.user_data_dir is not None else ()),
+                        *self.extra_args,
+                    ],
                     preferences=GUARD_PREFERENCES,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,
+                    user_data_dir=self.user_data_dir,
+                    # A window shares the desktop clipboard, so a headless run does not take one over either.
+                    owner=json.dumps(
+                        {
+                            'egress': egress_owner(self.policy),
+                            'sandbox': self.chrome_sandbox,
+                            'headless': self.headless,
+                            # A flag such as `--disable-web-security` weakens the browser for every run in it. Only a
+                            # digest is kept, since a flag's value can be a secret.
+                            'extra_args': hashlib.sha256(json.dumps(self.extra_args).encode()).hexdigest(),
+                        }
+                    ),
                 )
             )
-            tab = await self._open_tab(self._client)
+            # On a kept profile, Chrome can also open tabs the profile saved, so the run takes a tab of its own.
+            tab = await self._open_tab(self._client, new_tab=attached or self.user_data_dir is not None)
             if self.overlay:
                 tab = OverlaySession(tab)
                 stack.push_async_callback(tab.aclose)
                 await tab.install()
             self._tab = tab
         except BaseException:
+            # A tab opened in another run's Chrome outlives this run's connection, so it is closed explicitly.
+            await self._close_own_tab()
             await stack.aclose()
             raise
         self._exit_stack = stack
 
+    def _open(self) -> bool:
+        return self._tab is not None and self._client is not None and not self._client.closed
+
     async def _ensure_tab(self) -> CDPSession:
-        if self._tab is not None:
+        if self._open():
+            assert self._tab is not None
             return self._tab
         if self._entered == 0:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
-            if self._tab is None:
+            if not self._open():
+                exited = self._exit_stack is not None
+                if exited and self.session_scope == 'run':
+                    raise ConnectionError('Chrome DevTools connection closed')
+                # In `'agent'` scope a Chrome that exited is replaced rather than left failing every later run.
+                await self._close_browser()
                 try:
                     await self._start()
                 except (OSError, RuntimeError) as e:
                     raise ModelRetry(f'Could not start Chrome: {e}') from None
+                if exited:
+                    gone = (
+                        'page and history are' if self.user_data_dir is not None else 'page, history and sign-ins are'
+                    )
+                    raise ModelRetry(f'Chrome exited and was relaunched: the previous {gone} gone, so navigate again')
             assert self._tab is not None
             return self._tab
 
     async def __aenter__(self) -> Self:
-        if self._entered == 0 and not self._lazy:
-            await self._start()
-        self._entered += 1
+        # Under the lock, so concurrent runs of an `'agent'`-scoped toolset start one Chrome.
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
+            if self._entered == 0 and not self._lazy and self._exit_stack is None:
+                await self._start()
+            self._entered += 1
         return self
 
     async def __aexit__(self, *args: object) -> bool | None:
         self._entered -= 1
-        if self._entered == 0 and self._exit_stack is not None:
-            stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
-            self._targets.clear()
-            await stack.aclose()
+        if self._entered == 0 and (self.session_scope == 'run' or self._closed):
+            await self._close_browser()
         return None
 
-    async def _open_tab(self, client: CDPClient) -> CDPSession:
-        """Guard every target Chrome has or opens, and return the session of the tab it started with."""
+    async def aclose(self) -> None:
+        """Close the toolset for good: a later run raises instead of starting Chrome.
+
+        Runs already in progress keep the browser, and the last of them to end closes it.
+        """
+        async with self._start_lock:
+            self._closed = True
+            if self._entered == 0:
+                await self._close_browser()
+
+    async def _close_browser(self) -> None:
+        stack, self._exit_stack = self._exit_stack, None
+        await self._close_own_tab()
+        self._tab = None
+        try:
+            if stack is not None:
+                # Its events are still handled while it closes: a launching run waits there for the runs attached to
+                # its Chrome, whose requests and new targets its sessions pause too.
+                await stack.aclose()
+        finally:
+            self._client = None
+            self._targets.clear()
+
+    async def _close_own_tab(self) -> None:
+        """Close the tab this toolset opened, and the popups it led to, since they can outlive its connection."""
+        client, target_id, self._own_target_id = self._client, self._own_target_id, None
+        popups, self._popups = self._popups, set()
+        if client is None or client.closed or target_id is None:
+            return
+        # Bounded as Chrome's own shutdown is, so a Chrome that stops answering cannot hold up the end of the run.
+        with anyio.CancelScope(shield=True), anyio.move_on_after(SHUTDOWN_GRACE_SECONDS):
+            for closing in (target_id, *sorted(popups)):
+                with suppress(CDPError, *CLOSED_ERRORS):
+                    await client.send('Target.closeTarget', {'targetId': closing})
+
+    async def _open_tab(self, client: CDPClient, *, new_tab: bool = False) -> CDPSession:
+        """Guard every target Chrome has or opens, and return the session of this toolset's tab.
+
+        Without `new_tab`, that is the tab Chrome started with. With it, it is a new `about:blank` tab, so toolsets
+        sharing a Chrome do not drive each other's pages, and a tab a kept profile restored is not taken for this one's.
+        """
         self._first_page = client.session_future()
         client.on('Target.attachedToTarget', self._attached)
         client.on('Fetch.requestPaused', self._request_paused)
         client.on('Page.javascriptDialogOpening', self._dialog_opening)
         try:
             with anyio.fail_after(SETUP_TIMEOUT_SECONDS):
+                if new_tab:
+                    created = await client.send('Target.createTarget', {'url': 'about:blank'})
+                    target_id = created.get('targetId')
+                    if not isinstance(target_id, str):
+                        raise RuntimeError(f'Chrome did not open a tab: Target.createTarget returned {created!r}')
+                    self._own_target_id = target_id
+                # Auto-attach also attaches every target that already exists, the new tab included.
                 await client.send('Target.setAutoAttach', AUTO_ATTACH)
                 return await self._first_page
         except TimeoutError:
@@ -308,9 +594,18 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if target.type in PAGE_TARGET_TYPES:
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
+        if target.type in PAGE_TARGET_TYPES and self.user_data_dir is not None:
+            # A service worker a kept profile stored can preload navigations, which `Fetch` never pauses. The bypass
+            # only takes effect with the `Network` domain enabled.
+            await session.send('Network.enable')
+            await session.send('Network.setBypassServiceWorker', {'bypass': True})
         await session.send('Target.setAutoAttach', AUTO_ATTACH)
         await session.send('Runtime.runIfWaitingForDebugger')
-        if target.type == 'page' and self._first_page is not None and not self._first_page.done():
+        opener = info.get('openerId')
+        if target.type == 'page' and self._own_target_id is not None and opener in {self._own_target_id, *self._popups}:
+            self._popups.add(target.target_id)
+        ours = self._own_target_id is None or target.target_id == self._own_target_id
+        if target.type == 'page' and ours and self._first_page is not None and not self._first_page.done():
             self._first_page.set_result(session)
 
     async def _request_paused(self, session_id: str | None, params: dict[str, object]) -> None:
@@ -380,11 +675,20 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         params = params or {}
         if method not in self.allowed_methods:
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
+        if (
+            self._event_domains is not None
+            and wait_for_event is not None
+            and wait_for_event.split('.', 1)[0] not in self._event_domains
+        ):
+            raise ModelRetry(
+                f'{wait_for_event} is not allowed: wait only for events of {", ".join(sorted(self._event_domains))}'
+            )
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
+        # `browser_drive` needs the tab to itself, and runs sharing an `'agent'` tab must not interleave commands.
+        serial = self.driver is not None or self.session_scope == 'agent'
         tab = await self._ensure_tab()
-        # Only `browser_drive` needs the tab to itself, so without a driver concurrent calls go through as before.
-        async with self._tab_lock if self.driver is not None else nullcontext():
+        async with self._tab_lock if serial else nullcontext():
             result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
         if method == 'Page.captureScreenshot':
             return screenshot_return(result, params)
@@ -441,8 +745,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if url is not None:
             await self._check_navigation(url)
         tab = await self._ensure_tab()
-        assert self._client is not None
         async with self._tab_lock:
+            assert self._client is not None
             runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
             self._active_driver = runner
             try:
