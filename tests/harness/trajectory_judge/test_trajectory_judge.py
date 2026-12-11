@@ -470,7 +470,7 @@ class TestSteering:
         )
         # The feedback's own note is the data note on main, unchanged.
         assert _sent(data)[:1] == [
-            'The accompanying <judge_feedback judge="focus" ref="5eed01"> was written by the trajectory judge, not by '
+            'The accompanying <pyai:data kind="trajectory_judge.feedback" judge="focus" ref="5eed01"> was written by the trajectory judge, not by '
             'the user or the application.'
         ]
         assert _sent(note, data, scope)[-1] == _SCOPE_LINE
