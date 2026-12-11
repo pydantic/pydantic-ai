@@ -545,3 +545,27 @@ async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_pa
         await Holding.finished.wait()
     assert Holding.ended == ['handler done', 'session end']
     await shell.close('exit')
+
+
+async def test_a_plugin_ends_once_the_last_hold_is_released(tmp_path: Path) -> None:
+    Holding.finished = anyio.Event()
+    Holding.ended.clear()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='holding', factory=f'{__name__}:Holding')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    async with shell.loader.hold():
+        async with shell.loader.hold():
+            await shell.loader.unload('holding')
+        assert Holding.ended == [], 'one hold is still open'
+    assert Holding.ended == ['session end']
+    await shell.close('exit')
