@@ -915,6 +915,7 @@ class GroqStreamedResponse(StreamedResponse):
                 # The Groq SDK tries to be helpful by raising an exception when generated tool arguments don't match the schema,
                 # but we'd rather handle it ourselves so we can tell the model to retry the tool call
                 if (failed_generation := _parse_tool_use_failed_error(e.body)) is not None:
+                    self.finish_reason = 'error'
                     for event in self._map_tool_use_failed(failed_generation):
                         yield event
                     return

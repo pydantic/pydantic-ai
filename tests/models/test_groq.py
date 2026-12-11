@@ -593,6 +593,7 @@ async def test_stream_releases_held_text_before_a_failed_tool_call(allow_model_r
         TextPart(content='<thi'),
         ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id=IsStr()),
     ]
+    assert response.get().finish_reason == 'error'
 
 
 async def test_extra_headers(allow_model_requests: None, groq_api_key: str):
@@ -5844,6 +5845,7 @@ async def test_tool_use_failed_error_streaming(allow_model_requests: None, groq_
                 provider_url='https://api.groq.com',
                 provider_details={'timestamp': IsDatetime()},
                 provider_response_id='chatcmpl-4f39f3af-3267-4ac1-a0cf-6aa7451877dc',
+                finish_reason='error',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -6111,6 +6113,7 @@ We need to respond with just the string maybe, not JSON, and no tool call. So ju
                 provider_url='https://api.groq.com',
                 provider_details={'timestamp': IsDatetime()},
                 provider_response_id='chatcmpl-fd87720a-9b48-4161-bcd7-6127bd0d3696',
+                finish_reason='error',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
