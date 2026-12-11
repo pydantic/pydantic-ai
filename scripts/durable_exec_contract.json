@@ -6191,6 +6191,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
       ]
     },
+    "ToolResultAttachment": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "annotation_only"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    },
     "ToolReturn": {
       "engines": [
         "durable_exec"
@@ -6203,6 +6214,18 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_result_discriminator",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::wrap_tool_call_result"
+      ]
+    },
+    "ToolReturn.attachments": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_record_tool_return",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_tool_return_with_raw_content"
       ]
     },
     "ToolReturn.content": {
@@ -6275,6 +6298,17 @@
       ]
     },
     "ToolReturnPart.answered_by": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
+    "ToolReturnPart.attachments": {
       "engines": [
         "prefect"
       ],

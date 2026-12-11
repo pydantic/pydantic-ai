@@ -152,13 +152,13 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
   message conversions omit capability parts, so follow-ups stay in server-side history.
-- **Framing and return values:** Each follow-up wraps returned text, files, and
-  [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
+- **Framing and return values:** Each follow-up wraps returned text and files (adjacent text joined on separate
   lines) in `<tool_result tool_name="..." tool_call_id="...">` (adding `outcome="failed"` on handled
   failures), with a note that the tool wrote it, so the model can tell it apart from user or
   application text. Text imitating `<tool_result>` or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
-  application.
+  application. Any [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] follows the frame as data of its own, as after a direct call's
+  result, with a note naming the tool, or the capability that contributed it.
   [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is kept in the follow-up part's `metadata`, which isn't sent to the model.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from

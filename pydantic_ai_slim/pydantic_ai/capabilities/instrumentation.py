@@ -37,6 +37,7 @@ from pydantic_ai._instrumentation import (
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
+    redact_mcp_attachment_ids,
     root_conversation_attributes,
     run_metadata_span_attributes,
     safe_to_json,
@@ -893,7 +894,7 @@ class Instrumentation(AbstractCapability[Any]):
             attributes=attributes,
             action=call_with_bound_span,
             serialize_result=lambda value: tool_return_ta.dump_json(
-                tool_result_otel_value(value, self.settings)
+                tool_result_otel_value(redact_mcp_attachment_ids(value, ctx.capabilities.values()), self.settings)
             ).decode(),
             run_context=ctx,
             handle_tool_control_flow=True,

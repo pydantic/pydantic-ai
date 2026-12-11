@@ -13,6 +13,7 @@ from typing import Annotated, Any, cast
 
 import pytest
 from pydantic import Discriminator, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import (
     Agent,
@@ -69,6 +70,7 @@ from pydantic_ai.durable_exec._toolset import (
     _ToolContentResult,  # pyright: ignore[reportPrivateUsage]
     _ToolFailed,  # pyright: ignore[reportPrivateUsage]
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContentResult,  # pyright: ignore[reportPrivateUsage]
     _ValidationError,  # pyright: ignore[reportPrivateUsage]
     _ValidationErrorDetail,  # pyright: ignore[reportPrivateUsage]
     run_args_validator,
@@ -146,6 +148,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolResultAttachment,
     ToolReturn,
     ToolReturnPart,
     ToolSearchCallPart,
@@ -1613,7 +1616,7 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
 
     assert type(durable.value) is type(plain.value) is ValueError
     assert str(durable.value) == str(plain.value)
-    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert str(plain.value).startswith('`ToolResultAttachment.content` must be a `UserContent` item, got `dict`.')
     assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
 
 
@@ -1766,14 +1769,64 @@ async def test_after_tool_execute_sees_tool_return_content_as_returned_in_durabl
     durable_seen, durable_messages = await run(JournalDurability())
 
     assert plain_seen == durable_seen == ['ImageUrl', 'dict']
-    user_parts = [
-        [part.content for part in message.parts if isinstance(part, UserPromptPart)]
+    attachments = [
+        [
+            attachment.content
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+            for attachment in part.attachments
+        ]
         for messages in (plain_messages, durable_messages)
         for message in messages
-        if isinstance(message, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in message.parts)
+        if isinstance(message, ModelRequest)
+        and any(isinstance(part, ToolReturnPart) and part.attachments for part in message.parts)
     ]
-    expected = [[ImageUrl('https://example.com/kept.png'), ImageUrl('https://example.com/a.png')]]
-    assert user_parts == [expected, expected]
+    expected = [ImageUrl('https://example.com/kept.png'), ImageUrl('https://example.com/a.png')]
+    assert attachments == [expected, expected]
+
+
+def _mixed_content_with_attachments_tool() -> ToolReturn:
+    return ToolReturn(
+        'ok',
+        content=[
+            ImageUrl('https://example.com/kept.png'),
+            cast(Any, {'kind': 'image-url', 'url': 'https://example.com/a.png'}),
+        ],
+        attachments=[ToolResultAttachment(content='nested call output', tool_call_id='inner-1', tool_name='inner')],
+    )
+
+
+async def test_tool_return_attachments_survive_raw_content_in_durable_run() -> None:
+    """A durable run keeps `ToolReturn.attachments` when `content` holds a raw item, as a plain run does.
+
+    Not a VCR test: `TestModel` and an in-process journal pin journaling behavior no provider request carries.
+    """
+
+    async def run(*capabilities: AbstractCapability[Any]) -> list[list[ToolResultAttachment]]:
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([_mixed_content_with_attachments_tool], id='functions')],
+            capabilities=[_RepairToolReturnContent(), *capabilities],
+        )
+        result = await agent.run('go')
+        return [
+            list(part.attachments)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.attachments
+        ]
+
+    plain = await run()
+    durable = await run(JournalDurability())
+
+    assert plain
+    assert durable == plain
+    assert 'inner' in [attachment.tool_name for attachment in plain[0]]
+
+    empty = _ToolReturnWithRawContentResult('ok', content=[])
+    assert 'attachments' not in to_jsonable_python(empty)
 
 
 async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_durable_run() -> None:
@@ -1799,7 +1852,7 @@ async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_du
 
     assert plain_errors == durable_errors == []
     assert durable_message == plain_message
-    assert plain_message.startswith('`UserPromptPart.content[1]` must be a `UserContent` item, got `dict`.')
+    assert plain_message.startswith('`ToolResultAttachment.content` must be a `UserContent` item, got `dict`.')
 
 
 async def test_tool_return_with_non_user_content_payload_golden() -> None:

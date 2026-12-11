@@ -180,8 +180,12 @@ def _request_part_text(part: ModelRequestPart) -> list[str]:
         case ToolReturnPart():
             # Sent in full, a retried call's feedback included: a retry that answers a call travels as
             # that call's return. The tool-search and capability-load returns subclass `ToolReturnPart`,
-            # so they arrive here too.
-            return [tool_return_text(part)]
+            # so they arrive here too. A tool's `ToolReturn.content` rides along as attachments, which
+            # reach the model after the results; their text fills the window like the return value's.
+            return [
+                tool_return_text(part),
+                *(''.join(user_prompt_texts(UserPromptPart([attachment.content]))) for attachment in part.attachments),
+            ]
         case RetryFeedbackPart():
             # Retry feedback that answers no tool call. It is stored model-neutral and translated at
             # request time into a system prompt or a `<pyai:validation_errors>`-fenced user prompt, so it

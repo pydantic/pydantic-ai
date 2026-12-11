@@ -185,16 +185,44 @@ def cancelled_sub_agent_return(
     )
 
 
+def tool_result_attachments(
+    tool_result: Any, *, call: _messages.ToolCallPart, capability_id: str | None
+) -> list[_messages.ToolResultAttachment]:
+    """The content a settled tool result carries beside its return value, each item attributed to the call that produced it.
+
+    That's the [`attachments`][pydantic_ai.messages.ToolReturn.attachments] of the tools it called, then its own
+    [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content], attributed to `call` and `capability_id`, the
+    capability that contributed the tool to the `ToolManager` that ran it. Content a hook replaced is attributed to
+    `call` too, as the tool's own.
+    """
+    if not isinstance(tool_result, _messages.ToolReturn):
+        return []
+    tool_return = cast(_messages.ToolReturn[Any], tool_result)
+    content = tool_return.content
+    items: Sequence[_messages.UserContent] = [] if not content else [content] if isinstance(content, str) else content
+    return [
+        *tool_return.attachments,
+        *(
+            _messages.ToolResultAttachment(
+                content=item, tool_call_id=call.tool_call_id, tool_name=call.tool_name, capability_id=capability_id
+            )
+            for item in items
+        ),
+    ]
+
+
 def build_tool_return_part(
     tool_result: Any,
     *,
     call: _messages.ToolCallPart,
     tool_kind: _messages.ToolPartKind | None,
-) -> tuple[_messages.ToolReturnPart, str | Sequence[_messages.UserContent] | None, Sequence[str] | None]:
-    """Translate a settled function-tool result into normalized history, optional user content, and tool reveals.
+    capability_id: str | None = None,
+) -> tuple[_messages.ToolReturnPart, list[_messages.ToolResultAttachment], Sequence[str] | None]:
+    """Translate a settled function-tool result into normalized history, its attachments, and tool reveals.
 
-    The third element is the validated [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn.tools] request;
-    the caller decides how (or whether) those tools can be revealed on its surface.
+    The return part leaves the attachments (see `tool_result_attachments`) out, for the caller to keep with it or send
+    its own way. The third element is the validated [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn.tools]
+    request; the caller decides how (or whether) those tools can be revealed on its surface.
     """
     if isinstance(tool_result, ToolDenied):
         return (
@@ -206,7 +234,7 @@ def build_tool_return_part(
                 ui_visibility=call.ui_visibility,
                 outcome='denied',
             ),
-            None,
+            [],
             None,
         )
 
@@ -239,7 +267,8 @@ def build_tool_return_part(
         tool_kind=tool_kind,
         ui_visibility=call.ui_visibility,
     )
-    return _messages.ToolReturnPart.narrow_type(return_part), tool_return.content or None, tools
+    attachments = tool_result_attachments(tool_return, call=call, capability_id=capability_id)
+    return _messages.ToolReturnPart.narrow_type(return_part), attachments, tools
 
 
 _DeferredBucket = Literal['external', 'question', 'unapproved']
@@ -380,10 +409,10 @@ class _OutputCallResult(Generic[NodeRunEndT]):
 _FunctionCallParts = list[_messages.ToolReturnPart | _messages.ToolAvailabilityDeltaPart]
 
 _FunctionCallResult = tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]
-"""A settled function call: its history parts, the return part first, and its optional user content."""
+"""A settled function call: its history parts, the return part first, and its result event's optional content."""
 
 # The payload `_ExhaustiveProcessor._run_call` returns for each tool index: an output result, a settled
-# function-tool return (parts + optional user content), or a deferral signal.
+# function-tool return (parts + optional event content), or a deferral signal.
 _ToolCallPayload = (
     _OutputCallResult[NodeRunEndT] | _FunctionCallResult | exceptions.CallDeferred | exceptions.ApprovalRequired
 )
@@ -397,9 +426,6 @@ class _CallResults:
     """
 
     function_parts: dict[int, _FunctionCallParts] = dataclasses.field(default_factory=dict[int, _FunctionCallParts])
-    user_parts: dict[int, _messages.ModelRequestPart] = dataclasses.field(
-        default_factory=dict[int, _messages.ModelRequestPart]
-    )
     deferrals: dict[int, tuple[_DeferredBucket, dict[str, object] | None]] = dataclasses.field(
         default_factory=dict[int, tuple[_DeferredBucket, dict[str, object] | None]]
     )
@@ -612,6 +638,18 @@ async def process_tool_calls(
         output_final_result.append(processor.final_result)
 
 
+def _is_supplied(tool_call_result: DeferredToolResult | None) -> bool:
+    """Whether a call's result was supplied from outside the run, rather than produced by running its tool now."""
+    return tool_call_result is not None and not isinstance(tool_call_result, ToolApproved)
+
+
+def _event_content(tool_result: Any) -> str | Sequence[_messages.UserContent] | None:
+    """The tool's own `ToolReturn.content` for its result event; the history keeps it on the return part."""
+    if isinstance(tool_result, _messages.ToolReturn):
+        return tool_result.content or None
+    return None
+
+
 def _record_supplied_denials(
     tool_manager: ToolManager[DepsT],
     tool_calls: list[_messages.ToolCallPart],
@@ -662,6 +700,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         init=False
     )
     calls_to_run_results: dict[str, DeferredToolResult] = dataclasses.field(init=False)
+    supplied_user_parts: dict[str, _messages.ModelRequestPart] = dataclasses.field(
+        default_factory=dict[str, _messages.ModelRequestPart], init=False
+    )
+    """The user-channel part for the `ToolReturn.content` supplied with each call's deferred result, by call ID.
+
+    Appended after the request's tool results, once, by `_append_supplied_user_parts`.
+    """
     executable_function_kinds: tuple[ToolDefinitionKind | Literal['unknown'], ...] = dataclasses.field(init=False)
     function_indices: list[int] = dataclasses.field(init=False)
     output_indices: list[int] = dataclasses.field(init=False)
@@ -1221,16 +1266,40 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         except exceptions.RunCancelled as e:
             return [cancelled_sub_agent_return(call, e)], None
 
+        return self._result_parts(call, tool_result, supplied=_is_supplied(tool_call_result)), _event_content(
+            tool_result
+        )
+
+    def _result_parts(self, call: _messages.ToolCallPart, tool_result: Any, *, supplied: bool) -> _FunctionCallParts:
+        """Build the history parts for a tool's result: its return part, then any tools it revealed.
+
+        Content in a `ToolReturn` a tool in this run produced is part of its result, sent as data. Content `supplied`
+        with a deferred result came from outside the run (the application, or the user answering), so it keeps the
+        user's voice, as it always has: it goes in a `UserPromptPart` after the request's tool results. So do the items
+        of its `attachments`, after the content, so nothing supplied reaches the return part's attachments.
+        """
+        if supplied and isinstance(tool_result, _messages.ToolReturn):
+            answer = cast(_messages.ToolReturn[Any], tool_result)
+            content = answer.content
+            if answer.attachments:
+                items = [] if not content else [content] if isinstance(content, str) else list(content)
+                content = [*items, *(attachment.content for attachment in answer.attachments)]
+            if content:
+                self.supplied_user_parts[call.tool_call_id] = self._supplied_user_part(call, content)
+                tool_result = dataclasses.replace(answer, content=None, attachments=())
         # If the called tool's `ToolDefinition.tool_kind` declares a registered typed subclass
         # (e.g. `'tool-search'`), promote the return part to that subclass. This keeps the
         # typed identity intact across multi-turn history: the next turn's discovery parser /
         # cross-provider replay sees a typed `ToolSearchReturnPart` instead of a base part.
         tool_def = self.tool_manager.get_tool_def(call.tool_name)
-        return_part, tool_user_content, tools = build_tool_return_part(
+        return_part, attachments, tools = build_tool_return_part(
             tool_result,
             call=call,
             tool_kind=tool_def.tool_kind if tool_def else None,
+            capability_id=tool_def.capability_id if tool_def else None,
         )
+        if attachments:
+            return_part = dataclasses.replace(return_part, attachments=attachments)
 
         parts: _FunctionCallParts = [return_part]
         if tools:
@@ -1251,12 +1320,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                     tools_added=list(dict.fromkeys(tools)), tool_call_id=call.tool_call_id
                 )
             )
-        return parts, tool_user_content
+        return parts
 
-    def _tool_user_part(
+    def _supplied_user_part(
         self, call: _messages.ToolCallPart, content: str | Sequence[_messages.UserContent]
     ) -> _messages.ModelRequestPart:
-        """The user-channel part for a tool's `ToolReturn.content`, held to its owning capability's authority.
+        """The user-channel part for content supplied with a call's deferred result, held to its owner's authority.
 
         A tool a capability contributes speaks with no more authority than the capability, as what it enqueues does: at
         `'none'`, its content is data naming the capability.
@@ -1270,6 +1339,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return part
         return within_ceiling(part, capability_id, owner._effective_authority)  # pyright: ignore[reportPrivateUsage]
 
+    def _append_supplied_user_parts(self, calls: Sequence[_messages.ToolCallPart], indices: Iterable[int]) -> None:
+        """Append the user parts of content supplied with the deferred results of `calls` at `indices`, each once."""
+        for index in indices:
+            if (part := self.supplied_user_parts.pop(calls[index].tool_call_id, None)) is not None:
+                self.output_parts.append(part)
+
     def _segment_calls(
         self, indices: list[int], tool_calls: list[_messages.ToolCallPart], *, mode: ParallelExecutionMode
     ) -> list[list[int]]:
@@ -1282,21 +1357,21 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             indices, is_barrier=lambda i: mode == 'sequential' or self.tool_manager.is_sequential(tool_calls[i])
         )
 
-    def _record_function_result(
-        self, result: _FunctionCallResult, index: int, *, call: _messages.ToolCallPart, results: _CallResults
-    ) -> None:
+    def _record_function_result(self, result: _FunctionCallResult, index: int, *, results: _CallResults) -> None:
         """Record a settled function call's parts in `results`."""
-        tool_parts, tool_user_content = result
-        results.function_parts[index] = tool_parts
-        if tool_user_content:
-            results.user_parts[index] = self._tool_user_part(call, tool_user_content)
+        results.function_parts[index] = result[0]
 
-    def _append_remaining_parts(self, results: _CallResults) -> None:
-        """Append every call's parts still in `results` to `output_parts` in emission order, then their user content."""
+    def _append_remaining_parts(
+        self, results: _CallResults, calls: Sequence[_messages.ToolCallPart], indices: Iterable[int]
+    ) -> None:
+        """Append every call's parts still in `results` to `output_parts` in emission order.
+
+        Then the user parts of content supplied with the deferred results of `calls` at `indices`.
+        """
         self._prune_reveals(results)
         for index in sorted(results.function_parts):
             self.output_parts.extend(results.function_parts[index])
-        self.output_parts.extend([results.user_parts[index] for index in sorted(results.user_parts)])
+        self._append_supplied_user_parts(calls, indices)
 
     def _prune_reveals(self, results: _CallResults) -> None:
         """Drop the duplicate reveals in `results`, unless that was already done."""
@@ -1367,7 +1442,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # to the outer capture in `CallToolsNode._handle_tool_calls`. We append the
             # results at the end, rather than as they are received, to retain a
             # consistent ordering.
-            self._append_remaining_parts(results)
+            self._append_remaining_parts(results, tool_calls, sorted(results.function_parts))
 
         # Lazy, so each call's submission is taken once the consumer is done with the earlier calls' events.
         settled = map(partial(self._take_settled_submission, tool_calls, results), sorted(results.function_parts))
@@ -1433,7 +1508,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 case exceptions.ApprovalRequired() as deferral:
                     results.deferrals[index] = 'unapproved', deferral.metadata
                 case _:
-                    self._record_function_result(task.result(), index, call=tool_calls[index], results=results)
+                    self._record_function_result(task.result(), index, results=results)
                     return _function_result_event(task.result())
         finally:
             # A failed task's traceback includes this frame, so retaining the task would form a cycle.
@@ -1457,7 +1532,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # its return in the interrupted request, so resuming from that history doesn't
                 # re-run it. Under `parallel_ordered_events` such results haven't been settled
                 # yet; no result event is emitted for them, so event order is unchanged.
-                self._record_function_result(task.result(), index, call=tool_calls[index], results=results)
+                self._record_function_result(task.result(), index, results=results)
 
     def _take_settled_submission(
         self, tool_calls: list[_messages.ToolCallPart], results: _CallResults, index: int
@@ -1706,7 +1781,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if validated is None or not isinstance(result, _messages.ToolReturn):
             return result
         answer = cast(_messages.ToolReturn[Any], result)
-        bare = answer.content is None and answer.metadata is None and answer.tools is None
+        bare = answer.content is None and not answer.attachments and answer.metadata is None and answer.tools is None
         return await self.tool_manager.after_tool_execute(validated, answer.return_value if bare else answer)
 
     def _answered_question_calls(
@@ -2030,12 +2105,13 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             for event in chain.from_iterable(map(partial(self._append_call, results), executable_indices)):
                 yield event
         finally:
-            # Append the user content, which follows every call's parts. On exception or mid-stream close,
-            # also surface completed function-tool returns so `CallToolsNode._handle_tool_calls` can
-            # record them in the interrupted request — but only those `_append_call` didn't already
-            # append, since the yields of its events are suspension points and an interruption delivered
-            # there would otherwise make this cleanup duplicate everything it got through.
-            self._append_remaining_parts(results)
+            # Append the user content supplied with deferred results, which follows every call's parts.
+            # On exception or mid-stream close, also surface completed function-tool returns so
+            # `CallToolsNode._handle_tool_calls` can record them in the interrupted request — but only
+            # those `_append_call` didn't already append, since the yields of its events are suspension
+            # points and an interruption delivered there would otherwise make this cleanup duplicate
+            # everything it got through.
+            self._append_remaining_parts(results, self.tool_calls, executable_indices)
 
         self._populate_deferred_calls(
             self.tool_calls,
@@ -2103,7 +2179,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         ordered_events: bool,
     ) -> _messages.FunctionToolResultEvent | None:
         """Record a settled function call, and return its result event unless `ordered_events` holds it back."""
-        self._record_function_result(result, index, call=self.tool_calls[index], results=results)
+        self._record_function_result(result, index, results=results)
         event = _function_result_event(result)
         if self._is_retry_wins_trigger(event.part, kind=self.call_kinds[index]):
             self.retry_wins_triggered = True
@@ -2157,4 +2233,4 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             if task.done() and not task.cancelled() and task.exception() is None:
                 index, payload = task.result()
                 if index not in results.function_parts and isinstance(payload, tuple):
-                    self._record_function_result(payload, index, call=self.tool_calls[index], results=results)
+                    self._record_function_result(payload, index, results=results)

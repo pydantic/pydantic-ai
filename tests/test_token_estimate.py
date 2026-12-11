@@ -12,13 +12,16 @@ estimate it was recorded with, then update the values here. See the replay contr
 from __future__ import annotations
 
 from pydantic_ai import (
+    BinaryContent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextContent,
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    ToolResultAttachment,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -130,3 +133,21 @@ def test_compaction_anchoring_is_pinned():
             [*compacted[:2], ModelRequest(parts=[CompactionPart(content=TEXTS['prose'])]), *compacted[3:]]
         ),
     } == snapshot({'compacted': 247, 'without_kept_mark': 1625})
+
+
+def test_tool_return_attachment_text_counts_toward_the_estimate():
+    """A tool's `ToolReturn.content` reaches the model next to its result, so a short return value with a large attachment is large."""
+
+    def estimate(*attachments: ToolResultAttachment) -> int:
+        part = ToolReturnPart('fetch', 'ok', tool_call_id='c', attachments=attachments)
+        return estimate_token_count([ModelRequest(parts=[part])])
+
+    page = 'x' * 4000
+    attached = estimate(
+        ToolResultAttachment(content=page, tool_call_id='c', tool_name='fetch'),
+        ToolResultAttachment(content=TextContent(page), tool_call_id='c', tool_name='fetch'),
+        ToolResultAttachment(
+            content=BinaryContent(b'\x00' * 4000, media_type='image/png'), tool_call_id='c', tool_name='fetch'
+        ),
+    )
+    assert attached - estimate() == 2000

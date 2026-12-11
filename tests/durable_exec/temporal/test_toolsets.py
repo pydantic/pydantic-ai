@@ -41,6 +41,7 @@ from pydantic_ai import (
     TextPart,
     Tool,
     ToolCallPart,
+    ToolResultAttachment,
     ToolReturn,
     ToolReturnPart,
     ToolsetTool,
@@ -1909,8 +1910,12 @@ async def test_tool_return_metadata_survives_temporal(allow_model_requests: None
                         tool_call_id=IsStr(),
                         metadata={'key': 'value', 'count': 42},
                         timestamp=IsDatetime(),
+                        attachments=[
+                            ToolResultAttachment(
+                                content='extra content for model', tool_call_id=IsStr(), tool_name='analyze_data'
+                            )
+                        ],
                     ),
-                    UserPromptPart(content='extra content for model', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
@@ -1918,7 +1923,7 @@ async def test_tool_return_metadata_survives_temporal(allow_model_requests: None
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
-                usage=RequestUsage(input_tokens=57, output_tokens=3),
+                usage=RequestUsage(input_tokens=93, output_tokens=3),
                 model_name='function:_tool_return_metadata_model:',
                 model_id='function:function:_tool_return_metadata_model:',
                 timestamp=IsDatetime(),
@@ -2350,7 +2355,7 @@ async def test_tool_return_content_in_workflow_matches_plain_run(client: Client)
         repaired_history = await repaired_handle.fetch_history()
 
     assert rejected == f'ValueError: {plain.value}'
-    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert str(plain.value).startswith('`ToolResultAttachment.content` must be a `UserContent` item, got `dict`.')
     assert repaired == plain_repaired
     for name, history in (('non_user_content_agent', rejected_history), ('repaired_content_agent', repaired_history)):
         scheduled = [

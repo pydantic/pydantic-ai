@@ -46,6 +46,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
     InstructionPart,
+    ToolResultAttachment,
     ToolReturn,
     ToolReturnContent,
     UserContent,
@@ -607,6 +608,9 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
     content: list[_ContentItem]
     metadata: Any = None
     tools: list[str] | None = None
+    # Left out of a dump when empty, as on `ToolReturn`, so payloads of this variant journaled before the
+    # field existed stay what they were.
+    attachments: Annotated[Sequence[ToolResultAttachment], Field(exclude_if=lambda attachments: not attachments)] = ()
 
 
 @dataclass
@@ -638,6 +642,7 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
             content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
             metadata=result.metadata,
             tools=result.tools,
+            attachments=result.attachments,
         )
     )
 
@@ -648,6 +653,7 @@ def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> To
         content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
         metadata=result.metadata,
         tools=result.tools,
+        attachments=result.attachments,
     )
 
 

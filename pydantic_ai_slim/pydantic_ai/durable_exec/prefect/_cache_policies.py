@@ -274,6 +274,32 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
+def _unset_newer_fields(obj: object) -> frozenset[str]:
+    """The fields of `obj` added after keys were first computed, while unset.
+
+    They're left out while unset, so a flow retried across the upgrade hits; set, they stay in the key, since the
+    model task's cached response carries them. Each field is checked on its own, as one object can have several unset
+    (a tool return's `ui_visibility` and `attachments`). Any other object has none.
+    """
+    unset: set[str] = set()
+    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
+        unset.add('ui_visibility')
+    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
+        unset.add('unloaded')
+    if isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
+        unset.add('destination')
+    if isinstance(obj, ToolReturnPart) and not obj.attachments:
+        unset.add('attachments')
+    if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
+        unset.add('pricing_provider')
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        unset.add('annotations')
+    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
+        unset.add('answered_by')
+    return frozenset(unset)
+
+
 def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
     excluded_fields = _CACHE_EXCLUDED_FIELDS & framework_fields
@@ -293,29 +319,6 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
         # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
         excluded_fields |= {'may_add_deferred_tools'}
     return excluded_fields | _unset_newer_fields(obj)
-
-
-def _unset_newer_fields(obj: object) -> frozenset[str]:
-    """Fields added after keys were first computed, left out while unset so keys stay what they were before them.
-
-    One independent check per field: an object can have several of them unset at once.
-    """
-    unset: set[str] = set()
-    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
-        # A set stamp stays in the key, since the model task's cached response carries it.
-        unset.add('ui_visibility')
-    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
-        unset.add('unloaded')
-    if isinstance(obj, WorkspaceCall) and not obj.destination:
-        # Only `move` and `copy` set it.
-        unset.add('destination')
-    if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        unset.add('pricing_provider')
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        unset.add('annotations')
-    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
-        unset.add('answered_by')
-    return frozenset(unset)
 
 
 def _strip_cache_excluded_fields(

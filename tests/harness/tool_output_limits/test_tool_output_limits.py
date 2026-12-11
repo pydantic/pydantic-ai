@@ -29,12 +29,15 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelResponse,
+    TextContent,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolResultAttachment,
     ToolReturn,
     ToolReturnPart,
     ToolSearchReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel
@@ -43,6 +46,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.tool_output_limits import (
     READ_TOOL_RESULT_KIND,
@@ -725,9 +729,8 @@ class TestTruncate:
         assert returns[0].metadata == {'k': 1}
         value = returns[0].content
         assert isinstance(value, str) and len(value) <= 200 and 'truncated' in value
-        prompts = [p for m in result.all_messages() for p in m.parts if isinstance(p, UserPromptPart)]
-        assert len(prompts) == 2
-        content = prompts[-1].content
+        [attachment] = returns[0].attachments
+        content = attachment.content
         assert isinstance(content, str) and len(content) <= 200 and 'truncated' in content
 
     async def test_strip_ansi_applied(self):
@@ -744,9 +747,13 @@ class TestTruncate:
 
     async def test_tool_return_envelope_preserved(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=20))])
-        out = await _run(cap, ToolReturn(return_value='a' * 100, content='note', metadata={'k': 1}))
+        nested = ToolResultAttachment(content='nested note', tool_call_id='nested', tool_name='inner')
+        out = await _run(
+            cap, ToolReturn(return_value='a' * 100, content='note', attachments=[nested], metadata={'k': 1})
+        )
         assert isinstance(out, ToolReturn)
         assert out.content == 'note'
+        assert out.attachments == [nested]
         assert out.metadata == {'k': 1}
 
     async def test_dense_output_obeys_token_budget(self):
@@ -1059,6 +1066,239 @@ class TestContentReduction:
         original = ToolReturn(return_value='small', content=content)
         out = await _run(cap, original)
         assert out is original
+
+
+# ---------------------------------------------------------------------------
+# Attachments: nested-tool content (and any ToolReturn.attachments) is reduced per item
+# ---------------------------------------------------------------------------
+
+
+def _attachment(
+    content: UserContent,
+    *,
+    tool_call_id: str = 'nested-1',
+    tool_name: str = 'inner',
+    capability_id: str | None = None,
+) -> ToolResultAttachment:
+    return ToolResultAttachment(
+        content=content,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        capability_id=capability_id,
+    )
+
+
+class TestAttachmentReduction:
+    async def test_large_text_attachment_is_truncated(self):
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
+        out = await _run(
+            cap,
+            ToolReturn(return_value='small', attachments=[_attachment('A' * 400, capability_id='cap-1')]),
+        )
+        assert isinstance(out, ToolReturn)
+        assert out.return_value == 'small'
+        [attachment] = out.attachments
+        assert attachment.tool_call_id == 'nested-1'
+        assert attachment.tool_name == 'inner'
+        assert attachment.capability_id == 'cap-1'
+        assert isinstance(attachment.content, str) and 'truncated' in attachment.content
+        assert len(attachment.content) <= 150
+
+    async def test_large_text_attachment_is_spilled(self, tmp_path: Path):
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        cap: ToolOutputLimits[object] = ToolOutputLimits(
+            bands=[Band(over=100, action=Spill(preview_chars=20))], store=store
+        )
+        out = await _run(
+            cap,
+            ToolReturn(return_value='small', attachments=[_attachment('C' * 5000)]),
+        )
+        assert isinstance(out, ToolReturn)
+        assert out.return_value == 'small'
+        [attachment] = out.attachments
+        assert attachment.tool_call_id == 'nested-1' and attachment.tool_name == 'inner'
+        assert isinstance(attachment.content, str) and 'too large' in attachment.content
+        handle = out.metadata['overflow_attachment_handles'][0]['handle']
+        assert out.metadata['overflow_attachment_handles'][0]['tool_call_id'] == 'nested-1'
+        assert await store.read(handle) == ('C' * 5000).encode('utf-8')
+
+    async def test_only_attachments_reduced_when_value_is_small(self):
+        """A large attachment must be reduced even when return_value and content stay under every band."""
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
+        out = await _run(cap, ToolReturn(return_value='ok', attachments=[_attachment('X' * 500)]))
+        assert isinstance(out, ToolReturn)
+        assert out.return_value == 'ok'
+        [attachment] = out.attachments
+        assert isinstance(attachment.content, str) and 'truncated' in attachment.content
+
+    async def test_each_attachment_is_reduced_independently(self, tmp_path: Path):
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=50, action=Spill())], store=store)
+        out = await _run(
+            cap,
+            ToolReturn(
+                return_value='ok',
+                attachments=[
+                    _attachment('a' * 200, tool_call_id='n1', tool_name='t1'),
+                    _attachment('short', tool_call_id='n2', tool_name='t2'),
+                    _attachment('b' * 200, tool_call_id='n3', tool_name='t3'),
+                ],
+            ),
+        )
+        assert isinstance(out, ToolReturn)
+        assert [a.tool_call_id for a in out.attachments] == ['n1', 'n2', 'n3']
+        assert [a.tool_name for a in out.attachments] == ['t1', 't2', 't3']
+        assert isinstance(out.attachments[0].content, str) and 'too large' in out.attachments[0].content
+        assert out.attachments[1].content == 'short'
+        assert isinstance(out.attachments[2].content, str) and 'too large' in out.attachments[2].content
+        handles = out.metadata['overflow_attachment_handles']
+        assert [item['tool_call_id'] for item in handles] == ['n1', 'n3']
+        assert handles[0]['handle'] != handles[1]['handle']
+
+    async def test_text_content_attachment_is_reduced(self):
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
+        out = await _run(
+            cap,
+            ToolReturn(
+                return_value='ok',
+                attachments=[_attachment(TextContent(content='T' * 400, metadata={'src': 1}))],
+            ),
+        )
+        assert isinstance(out, ToolReturn)
+        [attachment] = out.attachments
+        assert attachment.tool_call_id == 'nested-1'
+        assert isinstance(attachment.content, TextContent)
+        assert attachment.content.metadata == {'src': 1}
+        assert 'truncated' in attachment.content.content
+        assert len(attachment.content.content) <= 150
+
+    async def test_file_attachment_passes_through(self):
+        image = BinaryContent(data=b'\x89PNG\r\n\x1a\n' + b'x' * 100_000, media_type='image/png')
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
+        original = ToolReturn(return_value='ok', attachments=[_attachment(image)])
+        assert await _run(cap, original) is original
+
+    async def test_value_content_and_attachments_all_reduced(self, tmp_path: Path):
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=50, action=Spill())], store=store)
+        out = await _run(
+            cap,
+            ToolReturn(
+                return_value='v' * 200,
+                content='c' * 200,
+                attachments=[_attachment('a' * 200)],
+                metadata={'k': 1},
+            ),
+        )
+        assert isinstance(out, ToolReturn)
+        assert out.metadata['overflow_handle'] != out.metadata['overflow_content_handle']
+        assert out.metadata['overflow_attachment_handles'][0]['handle'] not in {
+            out.metadata['overflow_handle'],
+            out.metadata['overflow_content_handle'],
+        }
+        [attachment] = out.attachments
+        assert attachment.tool_call_id == 'nested-1'
+        assert isinstance(attachment.content, str) and 'too large' in attachment.content
+
+
+def _code_mode_fetch_agent(cap: ToolOutputLimits[None], page: str) -> tuple[Agent[None, str], list[object]]:
+    """An agent whose `run_code` calls a nested `fetch` tool returning `page` as its `content`.
+
+    Returns the agent and the list the model's view of the nested content is collected into.
+    """
+    seen: list[object] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='run_code', args={'code': 'await fetch()'}, tool_call_id='c1')]
+            )
+        seen.extend(part.content for part in messages[-1].parts if isinstance(part, UserPromptPart))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[CodeMode[None](), cap])
+
+    @agent.tool_plain
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content=page)
+
+    return agent, seen
+
+
+def _run_code_return(messages: list[ModelMessage]) -> ToolReturnPart:
+    [part] = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code']
+    return part
+
+
+class TestNestedAttachmentsThroughAnAgent:
+    async def test_outer_scope_reduces_the_nested_content_the_model_receives(self):
+        """Scoped to `run_code` only, the nested call's content reaches the model reduced, with its attribution."""
+        cap: ToolOutputLimits[None] = ToolOutputLimits(
+            bands=[Band(over=100, action=Truncate(max_chars=150))], tool_filter=['run_code']
+        )
+        agent, seen = _code_mode_fetch_agent(cap, 'P' * 2000)
+
+        result = await agent.run('go')
+
+        assert _run_code_return(result.all_messages()).attachments == snapshot(
+            [
+                ToolResultAttachment(
+                    content="""\
+PPPP
+
+[truncated: 1,988 chars omitted from the middle; showing first 4 + last 8 of 2,000 chars; rerun the original tool for the full output]
+
+PPPPPPPP\
+""",
+                    tool_call_id='c1__1',
+                    tool_name='fetch',
+                )
+            ]
+        )
+        assert seen == snapshot(
+            [
+                '<system>The accompanying <tool_content tool_name="fetch"> is part of what the `fetch` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+                [
+                    TextContent(content='<tool_content tool_name="fetch">\n'),
+                    TextContent(
+                        content="""\
+PPPP
+
+[truncated: 1,988 chars omitted from the middle; showing first 4 + last 8 of 2,000 chars; rerun the original tool for the full output]
+
+PPPPPPPP\
+"""
+                    ),
+                    TextContent(content='\n</tool_content>'),
+                ],
+            ]
+        )
+
+    async def test_covering_both_levels_reduces_the_nested_content_once(self, tmp_path: Path):
+        """With the default bands at the nested and the outer level, the nested content is spilled once, by the nested call.
+
+        The outer level measures the spill note on the attachment, which is under the band, and leaves it as it is.
+        """
+        page = 'line\n' * 4_000
+        cap: ToolOutputLimits[None] = ToolOutputLimits(store=LocalFileOverflowStore(base_dir=tmp_path))
+        agent, seen = _code_mode_fetch_agent(cap, page)
+
+        result = await agent.run('go')
+
+        run_code_return = _run_code_return(result.all_messages())
+        nested_handle = run_code_return.metadata['tool_returns']['c1__1'].metadata['overflow_content_handle']
+        assert 'overflow_attachment_handles' not in run_code_return.metadata
+        [attachment] = run_code_return.attachments
+        assert (attachment.tool_call_id, attachment.tool_name) == ('c1__1', 'fetch')
+        assert isinstance(attachment.content, str)
+        assert attachment.content.count('[Tool output too large') == 1
+        assert attachment.content.startswith(
+            f"[Tool output too large (20,000 chars); stored to handle '{nested_handle}'."
+        )
+        assert await LocalFileOverflowStore(base_dir=tmp_path).read(nested_handle) == page.encode()
+        [_, framed] = seen
+        assert isinstance(framed, list)
+        assert TextContent(content=attachment.content) in framed
 
 
 # ---------------------------------------------------------------------------

@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 from _pytest.mark import ParameterSet
 
-from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai._capability_parts import effective_authority, with_tool_result_attachments
 from pydantic_ai.messages import (
     Authority,
     CapabilityPart,
@@ -90,9 +90,12 @@ def markers(part: CapabilityPart) -> list[str]:
 
 
 def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]) -> list[str]:
-    """Every capability part in `messages` that reaches the model above its authority, or in no voice at all."""
+    """Every capability part in `messages` that reaches the model above its authority, or in no voice at all.
+
+    A tool result's attachments are checked as the data parts each request renders them as.
+    """
     violations: list[str] = []
-    for message in messages:
+    for message in with_tool_result_attachments(list(messages)):
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
@@ -158,7 +161,7 @@ async def test_the_probes_give_the_check_a_part(tmp_path: Path) -> None:
         native = await run_native(calls, tmp_path / name)
         parts = [
             part
-            for message in native.messages
+            for message in with_tool_result_attachments(native.messages)
             if isinstance(message, ModelRequest)
             for part in message.parts
             if isinstance(part, CapabilityPart) and markers(part)

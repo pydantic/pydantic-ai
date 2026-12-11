@@ -71,6 +71,7 @@ from pydantic_ai.messages import (
     TextPart,
     TextPartDelta,
     ToolCallPart,
+    ToolResultAttachment,
     ToolResultSource,
     ToolReturn,
     ToolReturnPart,
@@ -9340,11 +9341,12 @@ async def test_tool_completion_drains_messages_deferred_until_usage_arrives(monk
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[str]]:
+    ) -> tuple[ToolReturnPart, None, None, list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
+            None,
             None,
             [],
         )
@@ -9402,11 +9404,12 @@ async def test_deferred_asap_drain_failure_after_tool_is_forwarded(
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[str]]:
+    ) -> tuple[ToolReturnPart, None, None, list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
+            None,
             None,
             [],
         )
@@ -9642,6 +9645,8 @@ async def test_agent_realtime_session_runs_args_validator() -> None:
     ('follow_up_content', 'expected_wire_content'),
     [
         ('extra context', ['extra context']),
+        # A one-item list is stored as the list it was returned as, not the bare string.
+        (['extra context'], ['extra context']),
         (
             ['extra context', BinaryContent(data=b'image', media_type='image/png')],
             ['extra context', BinaryContent(data=b'image', media_type='image/png')],
@@ -9683,6 +9688,32 @@ async def test_agent_realtime_session_tool_return_is_unwrapped(
         result.part,
         UserPromptPart(content=follow_up_content, timestamp=IsDatetime()),
     ]
+
+
+async def test_agent_realtime_session_tool_return_attachments_follow_as_user_content() -> None:
+    """The content of the tools a tool called goes ahead of its own, as one list of user content.
+
+    Its result event carries only its own content, as a run's does.
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def info() -> ToolReturn:
+        return ToolReturn(
+            return_value='done',
+            content='own note',
+            attachments=[ToolResultAttachment(content='nested note', tool_call_id='nested', tool_name='lookup')],
+        )
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='info', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = [e async for e in session]
+
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert result.content == 'own note'
+    assert conn.sent == [ToolResult(tool_call_id='tc', output='done', content=['nested note', 'own note'])]
+    request = next(message for message in session.new_messages() if isinstance(message, ModelRequest))
+    assert request.parts == [result.part, UserPromptPart(content=['nested note', 'own note'], timestamp=IsDatetime())]
 
 
 async def test_agent_realtime_session_denied_tool_returns_denial_message() -> None:

@@ -3,9 +3,10 @@
 Each case's `calls` run with every capability it builds lowered to `with_authority('none')`, once as plain tool calls
 (the native route) and once through each other route in `ROUTES`. What a call returns travels in a carrier of the
 route's own, such as the `run_code` result or a background result, so the check compares everything else the calls
-put in the history: each part's type, source, capability id, authority, frame and scope must be the native route's,
-and for `PROBES`, whose calls put fixed content there, its content too. The same tools must run, so a call a route
-never makes can't pass.
+put in the history, including the content a carrier keeps with what a call returned (`ToolReturnPart.attachments`),
+as the parts it reaches the model as: each part's type, source, capability id, authority, frame and scope must be the
+native route's, and for `PROBES`, whose calls put fixed content there, its content too. The same tools must run, so a
+call a route never makes can't pass.
 
 A route that breaks this for a case is a known finding, marked `xfail(strict=True)` in `KNOWN` with what fixes it, so
 the fix fails the suite until its entry is removed. A route that doesn't apply to a case is skipped with its reason.
@@ -100,14 +101,6 @@ _WRAPS: dict[Route, Callable[[str, ToolArgs, AgentInfo], ToolCall]] = {
 """How a route that dispatches calls itself makes one, given what the model is offered."""
 
 
-_PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
-_CONTENT = f"{_PULL}14327: a nested call's `ToolReturn.content` is attributed to the route's own tool"
-_ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
-_BACKGROUND_NAME = (
-    f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
-    'capability that wrote it (`background_tools/_capability.py`, `_format_background_result`)'
-)
-
 _CODE_MODE_TWICE = (
     'a code mode capability inside another code mode: both register `run_code`, which a second one may not, so the '
     'pair is refused as a configuration error rather than routed'
@@ -133,10 +126,6 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
     ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
-    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
 check fails with, or that refuses the case, with why."""

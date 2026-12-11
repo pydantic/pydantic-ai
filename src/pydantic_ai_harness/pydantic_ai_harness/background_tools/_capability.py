@@ -15,8 +15,10 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
+from pydantic_ai._capability_parts import tool_result_attachment_parts
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
-from pydantic_ai._utils import cancel_and_drain
+from pydantic_ai._tool_execution import tool_result_attachments
+from pydantic_ai._utils import cancel_and_drain, now_utc
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
@@ -36,7 +38,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.messages import DataCapabilityPart, ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -192,6 +194,9 @@ class _Completion:
     """The failure that counts toward the tool's `max_retries`, when the call is to be retried."""
     succeeded: bool = False
     """Whether the call returned a result, which resets the tool's retry count as for a sequential call."""
+    attachments: list[DataCapabilityPart] = field(default_factory=list[DataCapabilityPart])
+    """The call's `ToolReturn.content`, as the data parts it reaches the model as after the result, as it does after a
+    direct call's result."""
 
 
 def _raise_if_retries_exhausted(tool_manager: ToolManager[Any], completion: _Completion) -> None:
@@ -287,33 +292,20 @@ def _format_background_failure(tool_name: str, task_id: str, error: _SignalledEr
 
 
 def _format_background_result(tool_name: str, task_id: str, result: Any) -> BackgroundToolResultPart:
-    """The call's result as model-visible content: the return value, its files, then any `ToolReturn.content`."""
+    """The call's result as model-visible content: the return value, then its files, with any metadata kept apart."""
     if isinstance(result, ToolReturn):
         return_value: object = result.return_value
-        extra_content = result.content
         metadata = result.metadata
     else:
         return_value = result
-        extra_content = None
         metadata = None
 
     return_part = ToolReturnPart(tool_name=tool_name, tool_call_id=task_id, content=return_value)
     # The frame's attributes name the call the "running in background" reply announced, so the result needs no
-    # preamble. `ToolReturn.content` is the tool's too, so it goes in the same frame, after what the tool returned.
-    content: list[UserContent] = [return_part.model_response_str(), *return_part.files]
-    if isinstance(extra_content, str):
-        content.append(extra_content)
-    elif extra_content is not None:
-        content.extend(extra_content)
-    # Adjacent text goes on separate lines, as one item.
-    merged: list[UserContent] = []
-    for item in content:
-        if isinstance(item, str) and merged and isinstance(merged[-1], str):
-            merged[-1] = f'{merged[-1]}\n{item}'
-        else:
-            merged.append(item)
-    body = merged[0] if len(merged) == 1 and isinstance(merged[0], str) else merged
-    return make_background_result(tool_name, task_id, body, metadata=metadata)
+    # preamble.
+    text = return_part.model_response_str()
+    files = return_part.files
+    return make_background_result(tool_name, task_id, [text, *files] if files else text, metadata=metadata)
 
 
 async def _propagate_requested_cancellation() -> None:
@@ -622,7 +614,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         while work_id in self._works:
             repeats += 1
             work_id = f'{task_id}#{repeats}'
-        run = self._background_run(ctx, call, args, handler, dispatched, work_id)
+        run = self._background_run(ctx, call, tool_def, args, handler, dispatched, work_id)
         work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         ctx.usage.tool_calls += 1
         self._works[work_id] = work
@@ -650,6 +642,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self,
         ctx: RunContext[AgentDepsT],
         call: ToolCallPart,
+        tool_def: ToolDefinition,
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
         dispatched: tuple[int, int],
@@ -687,12 +680,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 ctx.cancel()
                 return
             else:
+                attachments = tool_result_attachments(result, call=call, capability_id=tool_def.capability_id)
                 completion = _Completion(
                     tool_name,
                     ctx.max_retries,
                     _format_background_result(tool_name, task_id, result),
                     dispatched,
                     succeeded=True,
+                    attachments=tool_result_attachment_parts(attachments, timestamp=now_utc()),
                 )
             self._completed.append(completion)
 
@@ -813,7 +808,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._unsettled.extend(completed)
 
     def _enqueue(self, ctx: RunContext[AgentDepsT], completion: _Completion) -> None:
-        enqueue_id = ctx.enqueue(completion.result)
+        enqueue_id = ctx.enqueue(completion.result, *completion.attachments)
         assert enqueue_id is not None  # Only an empty call queues nothing.
         self._queued[enqueue_id] = completion
 

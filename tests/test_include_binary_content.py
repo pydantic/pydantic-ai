@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import pytest
@@ -38,9 +38,10 @@ from pydantic_ai import (
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, TextContent, ToolResultAttachment
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, ToolDefinition
 
@@ -109,7 +110,7 @@ def image_returning_tool_agent(settings: InstrumentationSettings) -> Agent[None,
 
 
 def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
-    """An agent whose tool wraps the image in a `ToolReturn`, in each of its value fields."""
+    """An agent whose tool wraps the image in a `ToolReturn`, in each of its value fields, a nested call's content included."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -123,7 +124,17 @@ def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
 
     @agent.tool_plain
     def gen_image() -> ToolReturn:
-        return ToolReturn(return_value=thumbnailed, content=['here it is', IMAGE], metadata={'img': IMAGE})
+        nested = ToolResultAttachment(content=IMAGE, tool_call_id='nested', tool_name='render')
+        # A text attachment's `metadata` is typed `Any`, so it can hold binary content too.
+        captioned = ToolResultAttachment(
+            content=TextContent('a caption', metadata={'image': IMAGE}), tool_call_id='captioned', tool_name='caption'
+        )
+        return ToolReturn(
+            return_value=thumbnailed,
+            content=['here it is', IMAGE],
+            attachments=[nested, captioned],
+            metadata={'img': IMAGE},
+        )
 
     return agent
 
@@ -141,6 +152,25 @@ def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str
     @agent.tool_plain
     def gen_image() -> ToolReturn:
         part = ToolReturnPart('draw', IMAGE, tool_call_id='nested', metadata={'thumbnail': IMAGE})
+        return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
+
+    return agent
+
+
+def tool_return_part_attachment_agent(settings: InstrumentationSettings) -> Agent[None, str]:
+    """An agent whose tool keeps a nested tool's return part, with an image attached to its result, in its metadata."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gen_image', {})])
+        return ModelResponse(parts=[TextPart('a kiwi')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)], name='agent')
+
+    @agent.tool_plain
+    def gen_image() -> ToolReturn:
+        attachment = ToolResultAttachment(content=IMAGE, tool_call_id='nested', tool_name='draw')
+        part = ToolReturnPart('draw', 'drawn', tool_call_id='nested', attachments=[attachment])
         return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
 
     return agent
@@ -310,6 +340,24 @@ CASES = [
             {
                 'return_value': REDACTED_IMAGE_PART,
                 'content': ['here it is', REDACTED_IMAGE_PART],
+                'attachments': [
+                    {
+                        'content': REDACTED_IMAGE_PART,
+                        'tool_call_id': 'nested',
+                        'tool_name': 'render',
+                        'capability_id': None,
+                    },
+                    {
+                        'content': {
+                            'content': 'a caption',
+                            'metadata': {'image': {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'}},
+                            'kind': 'text-content',
+                        },
+                        'tool_call_id': 'captioned',
+                        'tool_name': 'caption',
+                        'capability_id': None,
+                    },
+                ],
                 'metadata': {'img': REDACTED_IMAGE_PART},
                 'tools': None,
                 'kind': 'tool-return',
@@ -340,6 +388,45 @@ CASES = [
                             'answered_by': None,
                             'part_kind': 'tool-return',
                             'content_file_digests': [],
+                        }
+                    }
+                },
+                'tools': None,
+                'kind': 'tool-return',
+            }
+        ),
+    ),
+    Case(
+        id='tool_return_part_attachment_in_tool_return_metadata',
+        build=tool_return_part_attachment_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=snapshot(
+            {
+                'return_value': 'stored',
+                'content': None,
+                'metadata': {
+                    'tool_returns': {
+                        'nested': {
+                            'tool_name': 'draw',
+                            'content': 'drawn',
+                            'tool_call_id': 'nested',
+                            'tool_kind': None,
+                            'ui_visibility': None,
+                            'metadata': None,
+                            'timestamp': IsStr(),
+                            'outcome': 'success',
+                            'retry': None,
+                            'answered_by': None,
+                            'part_kind': 'tool-return',
+                            'attachments': [
+                                {
+                                    'content': REDACTED_IMAGE,
+                                    'tool_call_id': 'nested',
+                                    'tool_name': 'draw',
+                                    'capability_id': None,
+                                }
+                            ],
                         }
                     }
                 },
@@ -650,6 +737,43 @@ async def test_output_the_walk_cannot_traverse_does_not_crash_the_run(capfire: C
     )
 
 
+async def test_deeply_nested_tool_result_does_not_fail_a_run_whose_tool_succeeded(capfire: CaptureLogfire) -> None:
+    """Masking MCP capability IDs walks a tool's result recursively, so a result nested past the recursion limit is
+    recorded as a placeholder rather than raising `RecursionError` and failing a run whose tool succeeded."""
+    nested: list[Any] = []
+    for _ in range(2000):
+        nested = [nested]
+
+    class Shallow(AbstractCapability[Any]):
+        """Drops the deep metadata before each model request, so only the tool span's own walk sees it."""
+
+        async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [
+                replace(
+                    message,
+                    parts=[
+                        replace(part, metadata=None) if isinstance(part, ToolReturnPart) else part
+                        for part in message.parts
+                    ],
+                )
+                if isinstance(message, ModelRequest)
+                else message
+                for message in messages
+            ]
+
+    def deep() -> ToolReturn:
+        return ToolReturn(return_value='ok', metadata=nested)
+
+    agent = Agent(TestModel(call_tools=['deep']), capabilities=[Instrumentation(), Shallow()], tools=[deep])
+    result = await agent.run('go')
+    assert result.output == snapshot('{"deep":"ok"}')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    assert [
+        span['attributes']['gen_ai.tool.call.result'] for span in spans if span['name'] == 'execute_tool deep'
+    ] == snapshot(['"Unable to mask MCP capability IDs: RecursionError"'])
+
+
 async def test_tool_result_the_walk_cannot_traverse_is_recorded_as_before_with_binary_content(
     capfire: CaptureLogfire,
 ) -> None:
@@ -790,7 +914,15 @@ def test_redacted_shapes_keep_every_field_but_the_data() -> None:
     dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[UserPromptPart(content=[IMAGE])])], mode='json')
     assert set(dumped[0]['parts'][0]['content'][0]) == set(REDACTED_IMAGE) | {'data'}
 
-    assert {f.name for f in fields(ToolReturn)} == {'return_value', 'content', 'metadata', 'tools', 'kind'}
+    assert {f.name for f in fields(ToolReturn)} == {
+        'return_value',
+        'content',
+        'attachments',
+        'metadata',
+        'tools',
+        'kind',
+    }
+    assert {f.name for f in fields(ToolResultAttachment)} == {'content', 'tool_call_id', 'tool_name', 'capability_id'}
     # `validated_args` is dropped on purpose: the redacted shape leaves it out, as the
     # `deferred_requests_validated_args` case pins.
     assert {f.name for f in fields(DeferredToolRequests)} == {
