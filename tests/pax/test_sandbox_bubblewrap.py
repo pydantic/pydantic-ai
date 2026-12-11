@@ -542,6 +542,23 @@ async def test_a_shell_line_runs_here_when_a_harness_capability_has_a_working_di
     assert (folder / 'ran').exists()
 
 
+async def test_a_run_level_workspace_with_the_same_id_lets_a_shell_line_run_here(folder: Path, tmp_path: Path) -> None:
+    """A run-level `LocalWorkspace` replaces the agent's `SSHWorkspace` with the same `id`, so the line runs here."""
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[SSHWorkspace('build@remote.example', working_dir='/srv/app', id='ws')],
+    )
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent, extra=[LocalWorkspace(folder, id='ws')])
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
+
+
 async def test_a_shell_line_runs_here_in_the_agents_own_local_workspace(folder: Path, tmp_path: Path) -> None:
     """An `--agent` whose `LocalWorkspace` is on this machine keeps running its `!` lines here."""
     agent = Agent(TestModel(), deps_type=type(None), capabilities=[LocalWorkspace(folder)])

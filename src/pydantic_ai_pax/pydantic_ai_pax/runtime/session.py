@@ -434,6 +434,9 @@ def unreachable_workspace(
     run (`shell_line_workspace`): an agent's `SSHWorkspace` or sandbox, say. A capability function's workspace is
     known only once the run starts, so it is passed over: a supplier after it still refuses the line.
     """
+    kept = {
+        id(leaf) for leaf in registered_capabilities(plugins)
+    }  # A later capability with the same `id` replaces one.
     for plugin in plugins:
         if not isinstance(plugin, AbstractCapability):
             continue
@@ -441,7 +444,11 @@ def unreachable_workspace(
         if _group_supplies(capability):  # Counted loaded or not, as `supplies_workspace` counts it.
             return capability
         for leaf in registered_capabilities([capability]):
-            if leaf.defer_loading or not _overrides_get_workspace(leaf, include_dynamic=False, messages=messages):
+            if (
+                id(leaf) not in kept
+                or leaf.defer_loading
+                or not _overrides_get_workspace(leaf, include_dynamic=False, messages=messages)
+            ):
                 continue
             supplier = _workspace_leaf(leaf)
             return (
