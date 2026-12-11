@@ -16,21 +16,24 @@ from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_pax.builtin_plugins.web.app import create_app
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
-from pydantic_ai_pax.runtime.permissions import PROTECTED
+from pydantic_ai_pax.runtime.permissions import PROTECTED, RULE_FILE_REASON
 from tests.pax.test_web import TOKEN
 from tests.pax.test_web_sessions import Fleet
 
 COMMAND = 'mkdir -p kept && rm -rf doomed'
 PROTECTED_COMMAND = 'echo x > .pax/settings.json'
 """A command that changes Pax's own settings, which the model runs for a prompt that mentions them."""
+RULE_FILE_COMMAND = 'echo x > AGENTS.md'
+"""A command that changes a rule file, which the model runs for a prompt that mentions a rule."""
 
 
 async def remove(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-    """Run `COMMAND`, or `PROTECTED_COMMAND` for a prompt about settings, then report what the tool returned."""
+    """Run `COMMAND`, or `PROTECTED_COMMAND` or `RULE_FILE_COMMAND` for a prompt about settings or a rule."""
     last = messages[-1].parts[-1]
     if isinstance(last, UserPromptPart):
-        protected = isinstance(last.content, str) and 'settings' in last.content
-        arguments = json.dumps({'command': PROTECTED_COMMAND if protected else COMMAND})
+        prompt = last.content if isinstance(last.content, str) else ''
+        command = PROTECTED_COMMAND if 'settings' in prompt else RULE_FILE_COMMAND if 'rule' in prompt else COMMAND
+        arguments = json.dumps({'command': command})
         yield {0: DeltaToolCall(name='run_command', json_args=arguments, tool_call_id=f'call{len(messages)}')}
     else:
         assert isinstance(last, ToolReturnPart)
@@ -194,3 +197,19 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(page
     await card.get_by_role('button', name='Deny', exact=True).click()
     await expect(card).to_have_count(0)
     assert not (approvals.folder / '.pax' / 'settings.json').exists()
+
+
+async def test_a_rule_file_change_gives_the_rule_file_reason(page: Page, approvals: Approvals) -> None:
+    await page.goto(f'{approvals.url}/?token={TOKEN}')
+    await page.locator('.sidebar').get_by_text('Browser Approvals', exact=True).click()
+    mode = page.get_by_label('Permissions')
+    await mode.select_option('auto')
+    await expect(mode).to_have_value('auto')
+
+    await send(page, approvals, 'Add a rule')
+    card = page.locator('.approval-card')
+    await expect(card.locator('.approval-reason')).to_have_text(RULE_FILE_REASON)
+    await expect(card.locator('.approval-subject')).to_have_text(RULE_FILE_COMMAND)
+    await card.get_by_role('button', name='Deny', exact=True).click()
+    await expect(card).to_have_count(0)
+    assert not (approvals.folder / 'AGENTS.md').exists()

@@ -70,6 +70,16 @@ DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.codex/AGENTS.md',
 )
 """User-global instruction files loaded before repository instructions by default."""
+DEFAULT_RULE_FILES: tuple[str, ...] = (
+    'AGENTS.md',
+    'CLAUDE.md',
+    '.agents/skills',
+    '.claude/skills',
+    '.agents/agents',
+    '.claude/agents',
+    '.codex/agents',
+)
+"""Globs for the workspace files that steer later sessions: instruction files, skills and sub-agents."""
 DEFAULT_UNTRUSTED_PATHS: tuple[str, ...] = (
     'node_modules',
     'vendor',
@@ -263,8 +273,9 @@ class Settings(BaseModel):
         default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            "install, or reach the network, always asks before changes to Pax's own settings, and gives run_code "
-            'the workspace read-only; read-only asks before every file write and command. /permissions sets it.'
+            "install, or reach the network, always asks before changes to Pax's own settings and rule files, "
+            'and gives run_code the workspace read-only; read-only asks before every file write and command. '
+            '/permissions sets it.'
         ),
     )
     instructions: str = Field(
@@ -298,6 +309,14 @@ class Settings(BaseModel):
             'User-only JSON list of workspace paths, such as vendored code, whose files have no authority in a '
             'trusted folder, added to node_modules, vendor, third_party, .venv, venv, site-packages and every git '
             'submodule, which always apply.'
+        ),
+    )
+    rule_files: list[Annotated[str, Field(min_length=1)]] = Field(
+        default=list(DEFAULT_RULE_FILES),
+        description=(
+            'User-only JSON list of globs for rule files (instruction files, skills, sub-agents), matched at any '
+            'depth, a folder with everything in it. Outside full, every edit of one asks, and the approval is never '
+            'remembered. Applies at next start.'
         ),
     )
     session_namer: bool = Field(
@@ -507,6 +526,7 @@ SETTING_FIELDS = {
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
+    'run.rule_files': 'rule_files',
     'accounts.pool': 'pool_accounts',
     'accounts.list': 'accounts',
     'models.chains': 'chains',
@@ -542,6 +562,7 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_autoload_symlink_roots',
         'repo_context_global_file_paths',
         'workspace_untrusted_paths',
+        'rule_files',
         'worktree_remove_commands',
         'update_channel',
         'acp_sub_agents',

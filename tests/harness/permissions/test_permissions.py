@@ -927,6 +927,7 @@ async def _protected_run(
     rules: Sequence[PermissionRule[None]] = (),
     protected_commands: Sequence[str] = (),
     protected_paths: Sequence[str] = PROTECTED,
+    protected_write_paths: Sequence[str] = (),
     extra: Sequence[AbstractCapability[None]] = (),
 ) -> _Denier:
     person = _Denier()
@@ -938,7 +939,13 @@ async def _protected_run(
             LocalWorkspace(tmp_path),
             FileSystem(),
             Shell(denied_commands=[]),
-            Permissions(mode, rules=rules, protected_paths=protected_paths, protected_commands=protected_commands),
+            Permissions(
+                mode,
+                rules=rules,
+                protected_paths=protected_paths,
+                protected_write_paths=protected_write_paths,
+                protected_commands=protected_commands,
+            ),
             *extra,
             HandleDeferredToolCalls[None](approval_ask(person)),
         ],
@@ -1031,6 +1038,88 @@ class TestProtectedPaths:
         assert asked.person_only and asked.action == 'command' and asked.subject == command
         assert asked.reason == 'This command may change a protected path, so only a person can approve it.'
         assert not (tmp_path / '.pax').exists()
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'git add AGENTS.md',
+            'git commit -a -- AGENTS.md',
+            "rg -g '*.md' AGENTS.md",
+            'sed -n 1p AGENTS.md',
+            'cat AGENTS.md',
+            'grep x AGENTS.md',
+        ],
+    )
+    async def test_a_command_that_only_reads_a_write_protected_path_runs(self, tmp_path: Path, command: str) -> None:
+        person = await _protected_run(
+            tmp_path,
+            ('run_command', {'command': command}),
+            protected_paths=(),
+            protected_write_paths=['AGENTS.md'],
+        )
+        assert person.asked == []
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'echo x > AGENTS.md',
+            'echo x >> AGENTS.md',
+            'sed -i s/a/b/ AGENTS.md',
+            'perl -i -pe s/a/b/ AGENTS.md',
+            'tee AGENTS.md',
+            'truncate AGENTS.md',
+            'rm AGENTS.md',
+            'cp x AGENTS.md',
+            'cp x sub/AGENTS.md',
+            'mv x AGENTS.md',
+            'mv AGENTS.md backup.md',
+            'cp AGENTS.md sub/',
+            'install x AGENTS.md',
+            'ln x AGENTS.md',
+        ],
+    )
+    async def test_a_command_that_writes_a_write_protected_path_asks(self, tmp_path: Path, command: str) -> None:
+        person = await _protected_run(
+            tmp_path,
+            ('run_command', {'command': command}),
+            protected_paths=(),
+            protected_write_paths=['AGENTS.md'],
+        )
+        [asked] = person.asked
+        assert asked.person_only and asked.action == 'command' and asked.subject == command
+
+    async def test_an_unsplittable_command_writing_a_write_protected_path_asks(self, tmp_path: Path) -> None:
+        """A command too complex to split still holds on a protected word among its loose words."""
+        person = await _protected_run(
+            tmp_path,
+            ('run_command', {'command': 'echo $(cat AGENTS.md)'}),
+            protected_paths=(),
+            protected_write_paths=['AGENTS.md'],
+        )
+        [asked] = person.asked
+        assert asked.person_only and asked.action == 'command' and asked.subject == 'echo $(cat AGENTS.md)'
+
+    async def test_a_write_to_a_write_protected_path_asks(self, tmp_path: Path) -> None:
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': 'AGENTS.md', 'content': 'x'}),
+            protected_paths=(),
+            protected_write_paths=['AGENTS.md'],
+        )
+        [asked] = person.asked
+        assert asked.person_only and asked.action == 'write' and asked.subject == 'AGENTS.md'
+        assert not (tmp_path / 'AGENTS.md').exists()
+
+    async def test_a_file_write_rule_does_not_let_a_protected_write_command_run(self, tmp_path: Path) -> None:
+        person = await _protected_run(
+            tmp_path,
+            ('run_command', {'command': 'echo x > AGENTS.md'}),
+            protected_paths=(),
+            protected_write_paths=['AGENTS.md'],
+            rules=[PermissionRule('allow', tools=['run_command'])],
+        )
+        [asked] = person.asked
+        assert asked.person_only
 
     async def test_a_protected_command_asks(self, tmp_path: Path) -> None:
         commands = ['uv run settings set model x', 'echo $PATH', 'settings get model']
