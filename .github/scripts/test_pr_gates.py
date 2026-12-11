@@ -417,6 +417,11 @@ def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher()
         )
     )
     assert json.loads(args[args.index('--json-schema') + 1]) == ReviewResult.model_json_schema()
+    # The reviewer may fetch only listed hosts: a bare `WebFetch` would let a page a PR links to steer the review.
+    tools = args[args.index('--allowedTools') + 1].split(',')
+    fetches = [tool for tool in tools if tool.startswith('WebFetch')]
+    assert fetches
+    assert [tool for tool in fetches if not re.fullmatch(r'WebFetch\(domain:[a-z0-9.-]+\)', tool)] == []
 
 
 def test_review_failure_reports_distinguish_cancellation_from_failure():
