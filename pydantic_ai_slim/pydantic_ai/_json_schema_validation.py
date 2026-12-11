@@ -241,7 +241,7 @@ class _JsonSchemaArgsValidator:
             if not self._warned:
                 self._warned = True
                 _warn_unchecked(self._tool_name, e)
-            return args
+            return cast(dict[str, Any], args)
 
 
 def _schema_problems(validator: Any, value: dict[str, Any], unresolvable: type[Exception], what: str) -> list[str]:

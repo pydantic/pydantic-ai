@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -384,13 +385,18 @@ def test_mcp_validate_args_warns_once_for_an_unresolvable_reference_and_keeps_ch
     assert content[0]['msg'].startswith('Arguments do not match the tool JSON schema')
 
 
-def test_external_toolset_validate_args_keeps_one_validator_per_tool_across_schema_changes():
+async def test_external_toolset_validate_args_checks_against_the_tools_current_schema():
+    """A tool whose schema changes between `get_tools` calls is checked against its current schema, not a cached one."""
     toolset = ExternalToolset([external_tool_def()], validate_args=True)
-    for limit in range(5):
+    ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
+    for limit in range(1, 5):
         schema = {**COUNT_SCHEMA, 'properties': {'count': {'type': 'integer', 'minimum': limit}}}
-        toolset._args_validator(ToolDefinition(name='set_count', parameters_json_schema=schema))  # pyright: ignore[reportPrivateUsage]
+        toolset.tool_defs[0] = ToolDefinition(name='set_count', parameters_json_schema=schema)
+        validator = (await toolset.get_tools(ctx))['set_count'].args_validator
 
-    assert len(toolset._args_validators) == 1  # pyright: ignore[reportPrivateUsage]
+        assert validator.validate_python({'count': limit}) == {'count': limit}
+        with pytest.raises(ValidationError):
+            validator.validate_python({'count': limit - 1})
 
 
 def test_from_schema_validate_args_retry_does_not_echo_arguments_a_hook_added():
@@ -421,10 +427,10 @@ def test_from_schema_validate_args_retry_does_not_echo_arguments_a_hook_added():
 
 
 def test_validate_args_unique_items_does_not_compare_objects_pairwise(monkeypatch: pytest.MonkeyPatch):
-    from jsonschema import _utils  # pyright: ignore[reportPrivateUsage]
+    from jsonschema import _utils
 
     comparisons = 0
-    equal = _utils.equal
+    equal: Callable[[Any, Any], bool] = _utils.equal  # pyright: ignore[reportUnknownMemberType]
 
     def counting_equal(one: Any, two: Any) -> bool:  # pragma: no cover
         nonlocal comparisons
