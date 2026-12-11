@@ -35,7 +35,13 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
 
-When a deferred tool call's approval decision is applied — on resume with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], by a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler inside the run, or when a single call is handled on its own — the decision is recorded as a `pydantic_ai.approval.decision` event, with `gen_ai.tool.call.id`, `gen_ai.tool.name` and `pydantic_ai.approval.approved` attributes, so the trace shows whether the call was approved or denied. An approved call carries the event on the span of its execution. A denied call never executes, so it has no span of its own: the tool-execution path records its event, before the rest of its batch runs, on the run's own current span (the run span for a batch's results, the calling tool's span for a call resolved on its own), with the same attributes, and only when the run is instrumented. A call that [`end_strategy='early'`](output.md#parallel-output-tool-calls) skips gets no event. A [realtime session](realtime/observability.md#logfire-instrumentation) has no run span, so it records approvals but not denials.
+### Approval decisions
+
+An instrumented run records each [deferred tool call](deferred-tools.md)'s approval decision as a `pydantic_ai.approval.decision` event when the decision is applied, with `gen_ai.tool.call.id`, `gen_ai.tool.name` and `pydantic_ai.approval.approved` attributes:
+
+- An approved call has the event on its `execute_tool` span.
+- A denied call has no span of its own, so the event goes on the run span, or on the calling tool's span when the call goes through `handle_call`.
+- A call that [`end_strategy='early'`](output.md#parallel-output-tool-calls) skips gets no event, and neither does a denial in a [realtime session](realtime/observability.md#logfire-instrumentation).
 
 ## Using Logfire
 

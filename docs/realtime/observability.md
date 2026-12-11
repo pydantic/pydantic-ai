@@ -101,7 +101,7 @@ deletion of answered tool rounds from the server conversation, with the pruned c
 attribute.
 
 A session has no run span to carry a denied tool call, so it records the
-[`pydantic_ai.approval.decision` event](../logfire.md) for approvals only.
+[`pydantic_ai.approval.decision` event](../logfire.md#approval-decisions) for approvals only.
 
 You may see runs of `model turn complete (interrupted)` spans with no `chat` span between them.
 That's normal on OpenAI server VAD: the provider starts a response for each detected speech segment,
