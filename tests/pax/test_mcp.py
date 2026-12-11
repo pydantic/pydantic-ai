@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -512,6 +513,22 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
     finally:
         process.terminate()
         process.wait()
+
+
+async def test_rejected_header_value_stays_out_of_a_failed_start_and_its_log(tmp_path: Path) -> None:
+    """The transport echoes a header value it rejects; neither the start message nor the server's log keeps it."""
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+        run = make_plugin({}, store).commands.execute_async
+        store.put('web', HTTPServer(type='http', url=url, headers={'Authorization': 'Bearer malformedVALUE9f3a2b\n'}))
+        started = await run('/mcp start web')
+        logs = await run('/mcp logs web')
+    assert started.startswith('Could not start web: RuntimeError: Client failed to connect')
+    assert 'malformedVALUE9f3a2b' not in started + logs
+    assert "Illegal header value '[redacted]'" in logs
 
 
 def test_remote_options_build_the_right_transport(tmp_path: Path) -> None:

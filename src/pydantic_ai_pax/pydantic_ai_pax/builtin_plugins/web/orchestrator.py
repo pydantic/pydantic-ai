@@ -42,6 +42,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     usage_info,
 )
 from pydantic_ai_pax.builtin_plugins.workspaces import configured
+from pydantic_ai_pax.errors import scrub_header_value
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import TurnOutcome
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -248,7 +249,7 @@ class Orchestrator:
             outcome = 'cancelled'
             raise
         except Exception as exc:  # noqa: BLE001 -- the turn fails in the chat, as a session turn does.
-            error = str(exc) or type(exc).__name__
+            error = scrub_header_value(str(exc)) or type(exc).__name__
         finally:
             self._stopping = True
             self._turn.clear()

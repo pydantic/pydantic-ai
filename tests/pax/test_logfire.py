@@ -117,7 +117,9 @@ class Recorder:
             metrics=False,
             additional_span_processors=[self.span_processor(exporter)],
             advanced=logfire.AdvancedOptions(
-                emit_configuration_span=False, base_url=advanced.base_url if advanced else None
+                emit_configuration_span=False,
+                base_url=advanced.base_url if advanced else None,
+                exception_callback=advanced.exception_callback if advanced else None,
             ),
         )
         self.exporters.append(exporter)
@@ -402,6 +404,28 @@ async def test_httpx_opt_in_traces_requests_and_unloads(
     serialized = json.dumps([dict(span.attributes or {}) for span in recorder.spans()])
     assert '"http.method": "POST"' in serialized
     assert ('ordinary request body' in serialized) is content
+
+
+@pytest.mark.parametrize('content', [False, True])
+async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
+    recorder: Recorder, monkeypatch: pytest.MonkeyPatch, content: bool
+) -> None:
+    """A failed request's exception event drops the message the transport echoed, unless content is on."""
+
+    def reject(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', reject)
+    plugin = load_logfire(make_host(httpx=True, include_content=content, ui_events=False))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+    try:
+        with httpx.Client() as client, pytest.raises(httpx.LocalProtocolError):
+            client.get('https://example.com/test')
+    finally:
+        await close(plugin)
+    events = [event for span in recorder.spans() for event in span.events if event.name == 'exception']
+    assert [event.attributes['exception.type'] for event in events if event.attributes] == ['httpx.LocalProtocolError']
+    assert ('malformedVALUE9f3a2b' in json.dumps([dict(event.attributes or {}) for event in events])) is content
 
 
 async def test_httpx_moves_to_remaining_plugin_on_unload(recorder: Recorder, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -57,6 +57,8 @@ async def orchestrating(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
         await anyio.sleep_forever()
     if 'fail' in prompt:
         raise RuntimeError('the model broke')
+    if 'reject' in prompt:
+        raise RuntimeError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
     if 'hello' in prompt:
         yield 'Hello.'
         return
@@ -193,6 +195,12 @@ def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -
 
         assert web_.post('/api/orchestrator/input', {'text': 'Now fail'}).status_code == 204
         assert orchestrator_until(socket, TurnEnded)[1] == TurnEnded(outcome='failed', error='the model broke')
+
+        # A header value the transport rejected and echoed does not reach the page.
+        assert web_.post('/api/orchestrator/input', {'text': 'Now reject'}).status_code == 204
+        assert orchestrator_until(socket, TurnEnded)[1] == TurnEnded(
+            outcome='failed', error="Illegal header value '[redacted]'"
+        )
 
         assert web_.post('/api/orchestrator/clear').status_code == 204
         assert orchestrator_until(socket, OrchestratorState)[1].items == []

@@ -177,7 +177,10 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 # `OPENAI_API_KEY`, or `SessionEnd`, that look like secrets. The callback only keeps those names, and
                 # only on Pax's own records, so everything else is scrubbed as usual.
                 scrubbing=logfire.ScrubbingOptions(callback=telemetry.keep_names),
-                advanced=logfire.AdvancedOptions(base_url=settings.base_url) if settings.base_url else None,
+                advanced=logfire.AdvancedOptions(
+                    base_url=settings.base_url,
+                    exception_callback=None if settings.include_content else telemetry.drop_http_exception_text,
+                ),
             )
         finally:
             # Even local SDK configuration replaces the process-wide propagator.

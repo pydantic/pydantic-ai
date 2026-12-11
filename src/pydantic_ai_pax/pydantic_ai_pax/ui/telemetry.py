@@ -20,6 +20,7 @@ from functools import partial
 from typing import Literal
 
 import logfire
+from logfire.types import ExceptionCallbackHelper
 from opentelemetry.trace import Span, SpanKind, get_current_span, use_span
 
 from pydantic_ai._instrumentation import record_exception, set_error_status
@@ -236,6 +237,19 @@ def operation_name(operation: object) -> str:
     path = '.'.join(part for part in qualname.split('.') if part not in ('<locals>', '<lambda>'))
     prefix = module.removeprefix('pydantic_ai_pax.') if isinstance(module, str) else ''
     return f'{prefix}:{path}' if prefix else path
+
+
+def drop_http_exception_text(helper: ExceptionCallbackHelper) -> None:
+    """A Logfire exception callback that keeps an HTTP client span's exception to its type.
+
+    A transport can echo a request header value in the exception's message, and the traceback repeats it.
+    Spans from HTTPX instrumentation carry the exception that way, and only this callback sits between the
+    instrumentor and the event. Other spans are left alone.
+    """
+    attributes = helper.span.attributes or {}
+    if 'http.method' in attributes or 'http.request.method' in attributes:
+        helper.event_attributes['exception.message'] = ''
+        helper.event_attributes['exception.stacktrace'] = ''
 
 
 def keep_names(match: logfire.ScrubMatch) -> object:

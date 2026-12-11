@@ -160,6 +160,17 @@ async def test_manage_starts_stops_and_shows_a_server(tmp_path: Path, monkeypatc
     await manage(dialogs)
     assert dialogs.asked[1].description == 'Could not list its tools: OSError'
 
+    async def rejected(name: str) -> list[str]:
+        raise RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    monkeypatch.setattr(command.servers, 'list_tools', rejected)
+    dialogs = ScriptedDialogs([Pick(value='tools'), Back(), Back()])
+    await manage(dialogs)
+    assert (
+        dialogs.asked[1].description
+        == "Could not list its tools: Client failed to connect: Illegal header value '[redacted]'"
+    )
+
 
 async def test_manage_edits_and_removes_a_server(tmp_path: Path) -> None:
     _, store, menu = make(tmp_path)

@@ -18,7 +18,7 @@ def _shorten(text: str) -> str:
 _HEADER_VALUE = re.compile(r"Illegal header value (?:b)?(['\"]).*\1")
 
 
-def _scrub_header_value(text: str) -> str:
+def scrub_header_value(text: str) -> str:
     """Replace a rejected header value: the transports echo the offending value back verbatim."""
     return _HEADER_VALUE.sub("Illegal header value '[redacted]'", text)
 
@@ -33,7 +33,7 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     message = str(error)
     normalized = ' '.join(message.split())
     causes = [
-        _scrub_header_value(text)
+        scrub_header_value(text)
         for current in chain[1:]
         if (
             isinstance(current, OSError)
@@ -82,4 +82,4 @@ def error_message(error: BaseException) -> str:
             )
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
-    return _scrub_header_value(str(error))
+    return scrub_header_value(str(error))

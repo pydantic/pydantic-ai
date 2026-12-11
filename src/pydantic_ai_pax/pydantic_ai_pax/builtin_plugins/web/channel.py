@@ -45,6 +45,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.workers import Workers, task_entry
 from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as PERMISSIONS, PermissionMode
+from pydantic_ai_pax.errors import scrub_header_value
 from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcome
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
@@ -259,7 +260,7 @@ class SessionChannel:
         self.publish(
             TurnEnded(
                 outcome=outcome,
-                error=None if error is None else str(error) or type(error).__name__,
+                error=None if error is None else scrub_header_value(str(error)) or type(error).__name__,
                 usage=None if usage is None else usage_info(usage),
             )
         )

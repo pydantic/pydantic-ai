@@ -10,6 +10,7 @@ from typing import Literal
 
 from anyio import to_thread
 
+from pydantic_ai_pax.errors import scrub_header_value
 from pydantic_ai_pax.mcp.command import MCPCommand
 from pydantic_ai_pax.mcp.runtime import ServerEntry, not_owned, sign_in
 from pydantic_ai_pax.mcp.settings import target
@@ -185,7 +186,7 @@ class ServersSource:
             try:
                 text = await self._command.run(['tools', name], dialogs=dialogs, editor=None)
             except Exception as exc:  # noqa: BLE001 -- a server that cannot connect says why, as `/mcp tools` would.
-                text = f'Could not list its tools: {str(exc) or type(exc).__name__}'
+                text = f'Could not list its tools: {scrub_header_value(str(exc)) or type(exc).__name__}'
         await dialogs.choose(title=f'{name} {kind}', options=[Option(value='back', label='Back')], description=text)
 
     async def trust(self, dialogs: Dialogs) -> list[str]:
