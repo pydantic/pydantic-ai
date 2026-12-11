@@ -14,7 +14,7 @@ from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -71,6 +71,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
+    SavedConversation,
     SessionConflict,
     SqliteSessionStore,
     ensure_inactive,
@@ -1107,6 +1108,22 @@ class StockAgent(Agent[DepsT, OutputT]):
         )
 
 
+def _unstamp_history(messages: list[ModelMessage]) -> None:
+    """Remove `pax_write_diff` metadata in place from every tool return in `messages`."""
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if not isinstance(part, ToolReturnPart):
+                continue
+            md_raw = part.metadata
+            if not isinstance(md_raw, dict):
+                continue
+            md = cast(dict[str, Any], md_raw)
+            if WRITE_DIFF in md:
+                part.metadata = {str(k): v for k, v in md.items() if k != WRITE_DIFF} or None
+
+
 class Session(Generic[DepsT, OutputT]):
     """Run prompts to completion, retaining successful and interrupted turns in memory.
 
@@ -1523,15 +1540,7 @@ class Session(Generic[DepsT, OutputT]):
         Returns the adopted list; `clean` overrides it when a saved copy was unstamped separately.
         """
         adopted = list(messages) if clean is None else clean
-        for message in adopted:
-            if isinstance(message, ModelRequest):
-                for part in message.parts:
-                    if (
-                        isinstance(part, ToolReturnPart)
-                        and isinstance(part.metadata, dict)
-                        and WRITE_DIFF in part.metadata
-                    ):
-                        part.metadata = {k: v for k, v in part.metadata.items() if k != WRITE_DIFF} or None
+        _unstamp_history(adopted)
         return adopted
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -1571,13 +1580,6 @@ class Session(Generic[DepsT, OutputT]):
                 {k: v for k, v in self.write_diffs.committed_entries().items() if k in present}
             )
             await to_thread.run_sync(self.write_diffs.sync_store)
-
-    async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
-        if self.conversations is not None:
-            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
-            self._unsaved_turn = False
-        self._messages = list(messages)
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
@@ -1701,7 +1703,7 @@ class Session(Generic[DepsT, OutputT]):
         if self._record_resumed is not None:
             self._record_resumed()
 
-    async def _restorable_messages(self, saved) -> tuple[list[ModelMessage], str]:
+    async def _restorable_messages(self, saved: SavedConversation) -> tuple[list[ModelMessage], str]:
         """The messages to resume from `saved`: snapshot/interrupted handling, with write diffs unstamped."""
         messages = unstamped_history(list(saved.messages))
         interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
@@ -1814,15 +1816,11 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
         was_stamped = any(
-            (
-                _ := [
-                    p
-                    for p in getattr(m, 'parts', [])
-                    if isinstance(p, ToolReturnPart) and isinstance(p.metadata, dict) and WRITE_DIFF in p.metadata
-                ]
-            )
-            for m in self._messages
-            if isinstance(m, ModelRequest)
+            isinstance(part.metadata, dict) and WRITE_DIFF in cast(dict[str, Any], part.metadata)  # pyright: ignore[reportUnknownMemberType]
+            for message in self._messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
         )
         if self.write_diffs is not None:
             before = len(self.write_diffs.committed_entries())
@@ -2238,17 +2236,16 @@ class Session(Generic[DepsT, OutputT]):
         return run_model, capabilities, workspace
 
     def _stamp_result_for_display(self, result: AgentRunResult[OutputT]) -> None:
-        """Stamp write diffs onto a deep copy held by the live result; retained history stays unstamped."""
+        """Stamp a deep copy for display checks; the live result and retained history stay unstamped.
+
+        The stamped copy carries `pax_write_diff` metadata, so the result returned to callers and
+        serialized by telemetry must remain the unstamped history; web transcripts rebuild diffs
+        from the committed cache instead.
+        """
         if self.write_diffs is None:
             return
         display = deepcopy(self._messages)
         self.write_diffs.stamp(display)
-        try:
-            state = getattr(result, '_state', None)
-            if state is not None:
-                state.message_history = display
-        except (AttributeError, TypeError, ValueError):
-            pass
         self.write_diffs.unstamp(self._messages)
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:

@@ -37,7 +37,14 @@ from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
@@ -1273,7 +1280,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._question_status = QuestionStatus(self.live_session)
         if self.session.write_diffs is None:
             self.session.write_diffs = WriteDiffs()
-            self.session._bind_write_diff_store()
+            self.session._bind_write_diff_store()  # pyright: ignore[reportPrivateUsage]
         self._write_diffs = self.session.write_diffs
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
@@ -1407,7 +1414,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
         child.write_diffs = child_write_diffs
-        child._bind_write_diff_store()
+        child._bind_write_diff_store()  # pyright: ignore[reportPrivateUsage]
+        if True:
+            kept = {
+                part.tool_call_id
+                for message in history
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            child_write_diffs.seed_committed(
+                {k: v for k, v in self._write_diffs.committed_entries().items() if k in kept}
+            )
         child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model

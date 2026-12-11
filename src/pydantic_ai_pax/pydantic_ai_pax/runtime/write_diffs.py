@@ -5,6 +5,9 @@ database. A fetched history never carries diffs in `ToolReturnPart.metadata`; we
 that display state from the side store, while fetched histories and the model stay clean.
 """
 
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager as _contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +19,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
 WRITE_DIFF = 'pax_write_diff'
 """`ToolReturnPart.metadata` key holding a write's `{{'path', 'diff', 'truncated'}}` for transcript display."""
@@ -97,14 +101,16 @@ class SqliteWriteDiffs:
         self.database = database
         self.conversation_id = conversation_id
 
-    def _store(self):
+    def _store(self) -> SqliteSessionStore:
         """Return a `SqliteSessionStore` bound to the same database by importing its private helper."""
         from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
         return SqliteSessionStore(database=self.database)
 
-    def _open(self):
-        return self._store()._open_conversation_connection()
+    @_contextmanager
+    def _open(self) -> Generator[sqlite3.Connection, None, None]:
+        with self._store()._open_conversation_connection() as conn:  # type: ignore[attr-defined]
+            yield conn
 
     def replace(self, entries: dict[str, tuple[str, str, bool]]) -> None:
         """Store `entries` as this conversation's complete set, removing rows for other tool calls."""

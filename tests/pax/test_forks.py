@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 import anyio
 import pytest
@@ -48,7 +48,6 @@ from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
@@ -559,7 +558,7 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
                 )
             }
 
-    class ForkSave(AbstractCapability[None]):
+    class ForkSave(AbstractCapability[Any]):
         async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
             # The fork's save lands while the foreground's write is announced but uncommitted.
             if isinstance(event, FileChangeRequestedEvent):
@@ -590,7 +589,10 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_call_id == 'w1'
     ]
-    assert return_part.metadata is not None and WRITE_DIFF in return_part.metadata
+    # Live results stay unstamped (telemetry-safe); the committed cache carries the diff for transcripts.
+    assert return_part.metadata is None
+    assert shell.session.write_diffs is not None
+    assert 'w1' in shell.session.write_diffs.committed_entries()
 
 
 async def test_cancelled_turn_takes_forks_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
