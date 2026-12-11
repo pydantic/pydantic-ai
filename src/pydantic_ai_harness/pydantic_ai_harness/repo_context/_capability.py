@@ -13,6 +13,7 @@ from pydantic_ai._framing import resembles_frame
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, on_event
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
@@ -474,9 +475,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
             # Asked once, at the same point of every run, before any traversal reads a nested file.
-            self._by_authority = await ctx.durability._patched(  # pyright: ignore[reportPrivateUsage]
-                _NESTED_AUTHORITY_PATCH
-            )
+            self._by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
         workspace = ctx.workspace
         if self.nested_traversal and not self._lowered:
             # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its
