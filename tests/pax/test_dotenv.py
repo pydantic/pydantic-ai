@@ -290,6 +290,33 @@ async def test_dotenv_loads_after_yes_at_the_trust_prompt(
     assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
 
 
+@pytest.mark.parametrize('answer', [False, None])
+async def test_declining_trust_without_a_dotenv_says_only_that_the_folder_is_untrusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: bool | None
+) -> None:
+    """With nothing a Yes would load, a No or a dismissed prompt adds no `.env` notice to the untrusted line."""
+    store = SettingsStore(tmp_path / 'config.db')
+    project = tmp_path / 'project'
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    async def decline(target: str, details: str) -> bool | None:
+        return answer
+
+    output = io.StringIO()
+    shell = shell_in(project, store)
+    try:
+        with loading_after_trust():
+            await _decide_trust(shell, console=Console(file=output, force_terminal=True), ask=decline)
+    finally:
+        await shell.close('exit')
+    assert Text.from_ansi(output.getvalue()).plain.strip() in (
+        'Untrusted. /trust changes it.',
+        'Untrusted for this session. /trust changes it.',
+    )
+
+
 def test_the_pax_command_lets_the_trust_question_load_a_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The interactive `pax` command runs its session with loading after trust on, so a Yes there loads the `.env`."""
     monkeypatch.chdir(tmp_path)
