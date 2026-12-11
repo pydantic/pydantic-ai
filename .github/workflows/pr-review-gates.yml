@@ -237,6 +237,10 @@ jobs:
             }
             const gates = ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
                            'Gate: review findings dispositioned'];
+            // Set before the first POST: a POST that fails partway must still let the cleanup step run.
+            core.setOutput('head', head);
+            core.setOutput('gates', JSON.stringify(gates));
+            core.setOutput('active', 'true');
             for (const gate of gates) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: head, context: gate,
@@ -244,9 +248,6 @@ jobs:
                 target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
               });
             }
-            core.setOutput('head', head);
-            core.setOutput('gates', JSON.stringify(gates));
-            core.setOutput('active', 'true');
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

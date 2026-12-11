@@ -1791,6 +1791,10 @@ def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fai
     cleanup = steps[-1]
     assert "core.setOutput('head', head);" in pending.settings['script']
     assert "core.setOutput('gates', JSON.stringify(gates));" in pending.settings['script']
+    # A POST that fails partway through must still leave `active` set, or the cleanup never runs.
+    assert pending.settings['script'].index("core.setOutput('active'") < pending.settings['script'].index(
+        'createCommitStatus'
+    )
     assert cleanup.condition == "failure() && steps.pending.outputs.active == 'true'"
     assert cleanup.uses == pending.uses
     assert (
