@@ -41,14 +41,10 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellToolset,
 )
+from tests.pax.function_models import streamed
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
-from ._context import (
-    fake_job as _fake_job,
-    job_notices as _job_notices,
-    streamed,
-    tool_return_text as _tool_return_text,
-)
+from ._context import fake_job as _fake_job, job_notices as _job_notices, tool_return_text as _tool_return_text
 
 _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
 
@@ -408,7 +404,7 @@ class TestShellBackgroundEvents:
 
             os.killpg(job.pid, signal.SIGKILL)
             state = _pid_state(job.pid)
-            if not _is_alive_state(state):
+            if state != 'unknown' and not _is_alive_state(state):
                 pytest.skip(f'supervisor pid {job.pid} already dead before post-kill drain (state: {state})')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 # real-wait: waiting for the OS to terminate the SIGKILLed supervisor

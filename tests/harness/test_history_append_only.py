@@ -659,11 +659,16 @@ def _shell_job_reports(
     def wake() -> None:
         woken.set()
 
+    async def stepped_sleep(_delay: float) -> None:
+        # Release the watcher poll when the scenario settles the job, instead of waiting out real backoff.
+        await finished.wait()
+
     watcher = ShellJobWatcher(
         conversation_id=lambda: 'parent',
         can_wake=lambda: True,
         wake=wake,
         poll_min=0.01,
+        sleep=stepped_sleep,
     )
 
     @dataclass(frozen=True, kw_only=True)
