@@ -256,7 +256,7 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     """
 
     openai_reasoning_mode: Literal['standard', 'pro']
-    """The reasoning mode to use, for models that support it (currently the GPT-5.6 family).
+    """The reasoning mode to use, for models that support it (the GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`).
 
     `standard` is the default. `pro` performs more model work to improve reliability on difficult
     tasks, at the cost of higher latency and token usage. Reasoning mode is independent of

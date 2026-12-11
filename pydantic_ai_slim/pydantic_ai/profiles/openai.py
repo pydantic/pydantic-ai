@@ -536,7 +536,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     openai_responses_supports_reasoning_mode: bool
     """Whether the Responses API supports `reasoning.mode` (`'standard' | 'pro'`) for this model. Default: `False`.
 
-    Currently only supported by the GPT-5.6 family."""
+    Supported by the GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`."""
 
     openai_responses_supports_reasoning_context: bool
     """Whether the Responses API accepts `reasoning.context='all_turns'` for this model. Default: `False`.
