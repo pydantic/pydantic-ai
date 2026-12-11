@@ -391,7 +391,7 @@ def test_a_durable_operation_context_carries_the_capability_id():
 @pytest.mark.parametrize(
     ('owner', 'where', 'refused'),
     [
-        ('capability', 'in-process', 'already belongs to capability'),
+        ('capability', 'in-process', "already belongs to capability 'plugin'"),
         ('capability', 'unit', "already belongs to capability 'plugin'"),
         ('capability', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
         ('application', 'in-process', None),
@@ -461,7 +461,7 @@ def test_attributed_to_in_a_durable_operations_unit():
     provider response could show.
     """
     ctx = DurableRunContext[object](deps=None, _capability=TraceBeforeRun(id='ops'))
-    with pytest.raises(UserError, match='already belongs to capability'):
+    with pytest.raises(UserError, match="already belongs to capability 'ops'"):
         ctx.attributed_to(TraceBeforeRun(id='prep'))
 
 

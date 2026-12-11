@@ -1271,10 +1271,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
             UserError: If this context belongs to a capability, or is a durable unit's that doesn't say whether it does.
         """
         # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
-        # find, which still makes the tool the capability's, not the application's.
-        if (owner := self._own_capability()) is not None or (
-            owner := self._dispatched_tool_capability_id()
-        ) is not None:
+        # find, which still makes the tool the capability's, not the application's. Named by its id or class, never
+        # its repr, which could quote the capability's configuration.
+        own = self._own_capability()
+        owner = (own.id or type(own).__name__) if own is not None else self._dispatched_tool_capability_id()
+        if owner is not None:
             raise UserError(
                 f'This context already belongs to capability {owner!r}, and a capability cannot act as another one. '
                 'Use the context as it is: it already records and enqueues for its own capability. To call a hook '
