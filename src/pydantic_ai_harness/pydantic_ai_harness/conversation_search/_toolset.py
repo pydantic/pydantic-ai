@@ -50,6 +50,7 @@ from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistorySource,
+    RunScopedHistorySource,
     SearchableHistorySource,
     delta_keys,
     inherited_count,
@@ -472,6 +473,19 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             conversation_id = ctx.conversation_id
 
         source = self._source
+        if isinstance(source, RunScopedHistorySource):
+            scope = source.for_run(ctx)
+            result = await self._search_in(scope.source, query, run_id, conversation_id)
+            return f'{scope.notice}\n\n{result}' if scope.notice else result
+        return await self._search_in(source, query, run_id, conversation_id)
+
+    async def _search_in(
+        self,
+        source: HistorySource | SearchableHistorySource,
+        query: str,
+        run_id: str | None,
+        conversation_id: str | None,
+    ) -> str:
         if isinstance(source, SearchableHistorySource):
             return await self._search_source(source, query, run_id, conversation_id)
 

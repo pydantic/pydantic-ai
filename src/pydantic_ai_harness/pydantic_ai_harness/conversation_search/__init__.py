@@ -6,6 +6,8 @@ from pydantic_ai_harness.conversation_search._logfire import LogfireHistorySourc
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     HistorySource,
+    RunScope,
+    RunScopedHistorySource,
     SearchableHistorySource,
     SnapshotHistorySource,
     SnapshotStore,
@@ -18,6 +20,8 @@ __all__ = [
     'HistoryMatch',
     'HistorySource',
     'LogfireHistorySource',
+    'RunScope',
+    'RunScopedHistorySource',
     'SearchScope',
     'SearchableHistorySource',
     'SnapshotHistorySource',

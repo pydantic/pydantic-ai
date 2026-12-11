@@ -256,9 +256,13 @@ To search an instrumented agent's past runs in Logfire, with nothing stored loca
 `LogfireHistorySource()`. With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
 the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
 write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
-environment (pass `environment=[...]` to widen). Or pass `client` (an `AsyncLogfireQueryClient` with a read token) and
-`service_name`. `agent_name` and `conversation_ids` (an allowlist; empty searches nothing) narrow every query further;
-two agents in one service read each other's runs without `agent_name`; the model never chooses the scope. A Logfire
+environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;
+an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in `configure()`). Or pass `client` (an
+`AsyncLogfireQueryClient` with a read token) and `service_name`. By default only the searching agent's own runs are
+searched (by `name`, `'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
+rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
+If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
+custom source can scope itself per run the same way by implementing `RunScopedHistorySource.for_run(ctx)`. A Logfire
 key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
 traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
 span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use

@@ -17,7 +17,10 @@ from datetime import UTC, datetime
 
 import logfire
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import NoOpTracer
 
+from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -123,7 +126,9 @@ def _run(
     }
 
 
-def _ctx(conversation_id: str | None) -> RunContext[None]:
+def _ctx(
+    conversation_id: str | None, *, agent: Agent[None, str] | None = None, traced: bool = True, content: bool = True
+) -> RunContext[None]:
     return RunContext[None](
         deps=None,
         model=TestModel(),
@@ -132,7 +137,14 @@ def _ctx(conversation_id: str | None) -> RunContext[None]:
         messages=[],
         run_step=0,
         conversation_id=conversation_id,
+        agent=agent,
+        tracer=TracerProvider().get_tracer('test') if traced else NoOpTracer(),
+        trace_include_content=content,
     )
+
+
+def _toolset(source: LogfireHistorySource) -> ConversationSearchToolset[None]:
+    return ConversationSearchToolset(source, tool_id='conversation-search', max_matches=5, context_lines=1, scope='all')
 
 
 async def _history(messages: object) -> list[ModelMessage]:
@@ -251,14 +263,14 @@ class TestLogfireHistorySource:
     async def test_every_query_carries_the_scope(self) -> None:
         client = FakeClient()
         source = LogfireHistorySource(
-            client, service_name="o'svc", agent_name='support', conversation_ids=['c2', 'c1', 'c1'], max_runs=7
+            client, service_name="o'svc", agents=['support'], conversation_ids=['c2', 'c1', 'c1'], max_runs=7
         )
         await source.search('Courier weight', conversation_id='c1', run_id='00000000000000a9', limit=3, context_lines=1)
         await source.list_runs()
         await source.run_history(run_id='00000000000000a9')
         for sql, _ in client.calls:
             assert "service_name = 'o''svc'" in sql
-            assert "attributes->>'gen_ai.agent.name' = 'support'" in sql
+            assert "attributes->>'gen_ai.agent.name' IN ('support')" in sql
             assert "attributes->>'gen_ai.conversation.id' IN ('c1', 'c2')" in sql
         search_sql, search_limit = client.calls[0]
         assert search_limit == 7
@@ -388,6 +400,42 @@ class TestLogfireHistorySource:
         assert rendered.startswith('Found')
         assert 'which courier for 31 kg?' in rendered
         assert "attributes->>'gen_ai.conversation.id' = 'c1'" in client.calls[0][0]
+        # An agent without a name is recorded, and searched, as 'agent'.
+        assert "attributes->>'gen_ai.agent.name' IN ('agent')" in client.calls[0][0]
+
+    async def test_searches_the_running_agents_own_runs_by_default(self) -> None:
+        client = FakeClient()
+        toolset = _toolset(LogfireHistorySource(client, service_name='svc'))
+        await toolset.search_conversation_history(_ctx(None, agent=Agent(TestModel(), name='triage')), 'courier')
+        assert "attributes->>'gen_ai.agent.name' IN ('triage')" in client.calls[0][0]
+        await LogfireHistorySource(client, service_name='svc').list_runs()
+        assert 'AND FALSE' in client.calls[1][0]
+
+    async def test_agents_all_or_named(self) -> None:
+        client = FakeClient()
+        ctx = _ctx(None, agent=Agent(TestModel(), name='triage'))
+        for agents in ('all', ['triage', 'triage-v1', 'triage']):
+            source = LogfireHistorySource(client, service_name='svc', agents=agents)
+            await _toolset(source).search_conversation_history(ctx, 'courier')
+        assert 'gen_ai.agent.name' not in client.calls[0][0]
+        assert "attributes->>'gen_ai.agent.name' IN ('triage', 'triage-v1')" in client.calls[1][0]
+
+    @pytest.mark.parametrize(
+        ('traced', 'content', 'notice'),
+        [(False, True, 'This run is not traced'), (True, False, 'leave out message content'), (True, True, None)],
+    )
+    async def test_says_when_this_run_is_not_being_recorded(
+        self, traced: bool, content: bool, notice: str | None
+    ) -> None:
+        client = FakeClient([_run(SPAN, 'c1', [_user('which courier?')])])
+        toolset = _toolset(LogfireHistorySource(client, service_name='svc'))
+        rendered = await toolset.search_conversation_history(_ctx(None, traced=traced, content=content), 'courier')
+        if notice is None:
+            assert rendered.startswith('Found')
+        else:
+            first, rest = rendered.split('\n\n', 1)
+            assert notice in first
+            assert rest.startswith('Found')
 
     async def test_overlapping_windows_never_repeat_a_message(self) -> None:
         texts = ['x', 'alpha', 'y', 'alpha', 'z']
@@ -467,10 +515,17 @@ class TestFromLogfireConfiguration:
         await source.list_runs()
         assert OwnedClient.made[0].environments == [['prod', 'staging']]
 
-    async def test_no_environment_searches_every_environment(self) -> None:
+    async def test_no_environment_searches_runs_without_one(self) -> None:
         source = LogfireHistorySource(logfire_instance=self._instance(service_name='s', api_key='pylf_v1_us_key'))
         await source.list_runs()
-        assert OwnedClient.made[0].environments == [None]
+        assert OwnedClient.made[0].environments == [['']]
+
+    async def test_an_empty_environment_list_searches_nothing(self) -> None:
+        client = FakeClient([_run(SPAN, 'c1', [_user('alpha')])])
+        source = LogfireHistorySource(client, service_name='svc', environment=[], agents='all')
+        assert await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0) == []
+        assert await source.list_runs() == []
+        assert client.calls == []
 
     async def test_without_an_api_key_says_what_to_set(self) -> None:
         source = LogfireHistorySource(logfire_instance=self._instance(service_name='support'))

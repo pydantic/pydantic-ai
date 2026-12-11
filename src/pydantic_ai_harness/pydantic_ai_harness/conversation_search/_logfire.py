@@ -8,16 +8,19 @@ indexed locally: Logfire narrows the runs, and the matching messages are ranked 
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import anyio.to_thread
+from opentelemetry.trace import NoOpTracer
 
+from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -35,7 +38,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
-from pydantic_ai_harness.conversation_search._source import HistoryMatch
+from pydantic_ai_harness.conversation_search._source import HistoryMatch, RunScope
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord
 
@@ -223,9 +226,9 @@ class LogfireHistorySource:
     name and deployment environment. The key needs the `project:read_otlp` scope and must belong to the project the
     agent sends to.
 
-    Scope is fixed by the application, never by the model: every query is restricted to the service and, by default,
-    the instance's environment, and to `agent_name` and `conversation_ids` when given. To recall earlier conversations ("what did we decide last week"),
-    use `ConversationSearch(..., scope='all')`, with `conversation_ids` as the allowlist when users must not see each
+    Scope is fixed by the application, never by the model: every query is restricted to the service, by default to the
+    instance's environment and to the searching agent's own runs, and to `conversation_ids` when given. To recall
+    earlier conversations ("what did we decide last week"), use `ConversationSearch(..., scope='all')`, with `conversation_ids` as the allowlist when users must not see each
     other's conversations; `scope='conversation'` only searches the calling run's own conversation.
 
     A Logfire API key or read token can read the whole project, so the key, not this source, is the security boundary: use it
@@ -248,7 +251,7 @@ class LogfireHistorySource:
         logfire_instance: logfire.Logfire | None = None,
         service_name: str | None = None,
         environment: str | Sequence[str] | None = None,
-        agent_name: str | None = None,
+        agents: Literal['self', 'all'] | Sequence[str] = 'self',
         conversation_ids: Collection[str] | None = None,
         lookback: timedelta = DEFAULT_LOOKBACK,
         max_runs: int = DEFAULT_MAX_RUNS,
@@ -266,7 +269,10 @@ class LogfireHistorySource:
                 Logfire instance's service name.
             environment: Only runs from this deployment environment, or these environments, are searched. Defaults to
                 the Logfire instance's environment; when it has none, every environment is searched.
-            agent_name: Only runs of this agent (`gen_ai.agent.name`) are searched, when given.
+            agents: Whose runs are searched, by `gen_ai.agent.name`. `'self'` (the default) searches the searching
+                agent's own runs, under its `name` (`'agent'` when it has none, as its traces record it), so two agents
+                in one service don't read each other's runs. `'all'` searches every agent in the service; a list of
+                names searches those agents, such as an agent's current and former name after a rename.
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
             lookback: How far back to search.
             max_runs: The most runs read per search, one per conversation, those holding the most query words first.
@@ -285,8 +291,11 @@ class LogfireHistorySource:
         self._lookback = lookback
         self._max_runs = max_runs
         conditions: list[str] = []
-        if agent_name is not None:
-            conditions.append(f"attributes->>'gen_ai.agent.name' = {_literal(agent_name)}")
+        self._agents = agents
+        # Until `for_run` names the searching agent, a 'self' source searches no agent's runs.
+        self._agent_names: list[str] | None = (
+            None if agents == 'all' else [] if agents == 'self' else list(dict.fromkeys(agents))
+        )
         if conversation_ids is not None:
             ids = sorted(set(conversation_ids))
             conditions.append(
@@ -314,13 +323,47 @@ class LogfireHistorySource:
             "span_name LIKE 'invoke_agent%'",
             f'service_name = {_literal(service_name)}',
             "attributes->>'pydantic_ai.all_messages' IS NOT NULL",
+            *self._agent_condition(),
             *self._narrowing,
         ]
         return ' AND '.join(conditions)
 
+    def _agent_condition(self) -> list[str]:
+        names = self._agent_names
+        if names is None:
+            return []
+        if not names:
+            return ['FALSE']
+        return [f"attributes->>'gen_ai.agent.name' IN ({', '.join(map(_literal, names))})"]
+
+    def for_run(self, ctx: RunContext[Any]) -> RunScope:
+        """Narrow the source to the searching run: its agent's own runs, unless `agents` says otherwise.
+
+        When the run isn't traced, or its traces leave out message content, the tool result says so: what this run
+        says won't be found by later searches.
+        """
+        bound = copy.copy(self)
+        if self._agents == 'self':
+            bound._agent_names = [(ctx.agent.name if ctx.agent else None) or 'agent']
+        notice = None
+        if isinstance(ctx.tracer, NoOpTracer):
+            notice = (
+                'This run is not traced, so this conversation is not being recorded in Logfire and later searches '
+                'will not find it. Earlier traced runs are still searched.'
+            )
+        elif not ctx.trace_include_content:
+            notice = (
+                "This run's traces leave out message content (`include_content=False`), so this conversation is not "
+                'being recorded in a searchable form and later searches will not find it.'
+            )
+        return RunScope(bound, notice=notice)
+
     async def _query(self, sql: str, limit: int) -> list[dict[str, object]]:
         min_timestamp = datetime.now(UTC) - self._lookback
         environment = self._environments()
+        if environment == []:
+            # Logfire reads an empty environment list as no filter; here it means no environment, so nothing.
+            return []
         if self._client is not None:
             result = await self._client.query_json_rows(
                 sql, min_timestamp=min_timestamp, limit=limit, environment=environment
@@ -336,8 +379,8 @@ class LogfireHistorySource:
         if self._environment is None:
             if self._client is not None and self._logfire_instance is None:
                 return None
-            configured = _configured_environment(self._logfire_instance)
-            return [configured] if configured else None
+            # '' matches runs recorded with no environment, like this agent's own.
+            return [_configured_environment(self._logfire_instance) or '']
         return [self._environment] if isinstance(self._environment, str) else list(self._environment)
 
     def _where(self, conversation_id: str | None, run_id: str | None) -> str:
