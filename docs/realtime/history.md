@@ -43,8 +43,9 @@ tool rounds, and supported images are projected into provider conversation items
 it's seeded; see [Capabilities and hooks](capabilities.md#processing-seeded-history).
 
 Seeded history is trusted server-side state, as in a standard run: sanitize history a client supplied before
-seeding with it. A browser on a [WebRTC call](deployment.md#browser-webrtc-server-sideband) can read the whole conversation, seeded tool results included, so
-seed a call only with history its participants may read.
+seeding with it. A browser on a
+[WebRTC call](deployment.md#browser-webrtc-server-sideband) can read the whole conversation,
+seeded tool results included, so seed a call only with history its participants may read.
 
 ```python
 from pydantic_ai import Agent
