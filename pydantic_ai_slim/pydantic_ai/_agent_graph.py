@@ -6740,7 +6740,7 @@ def _keep_loaded_state_across_response_compaction(
         for message in restored
         if id(message) not in existing
         for part in message.parts
-        if isinstance(part, _messages.CapabilityLoadDeltaPart | _messages.ToolAvailabilityDeltaPart)
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
     ]
     kept = len(request.parts) - len(delivered)
     request.parts = [*request.parts[:kept], *records, *request.parts[kept:]]
