@@ -518,6 +518,29 @@ agent = Agent(model)
 
 GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://api.gmi-serving.com/v1/models` lists the current model IDs and needs your API key; GMI Cloud also publishes a [list of its language models](https://docs.gmicloud.ai/model-quickstarts/text/overview).
 
+### Helmcode {#helmcode}
+
+[Helmcode](https://helmcode.com/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://helmcode.com/docs/authentication) at `https://api.helmcode.com/v1`. Pass your Helmcode API key (`HELMCODE_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'helmcode',
+    base_url='https://api.helmcode.com/v1',
+    api_key='your-helmcode-api-key',
+)
+model = OpenAIChatModel('glm5.3-flash', provider=provider)
+agent = Agent(model)
+...
+```
+
+Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a value Helmcode [lists for the model](https://helmcode.com/docs/models). `GET https://api.helmcode.com/v1/models` lists the current model IDs and needs your API key.
+
+Helmcode [does not stream the Responses API](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
