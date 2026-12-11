@@ -22,10 +22,7 @@ from tests.harness.dynamic_workflow._concurrent_sub_agents import (
 with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, DBOSContextSetAuth, SetWorkflowID
 
-    from pydantic_ai.durable_exec.dbos import (
-        DBOSDurability,
-        _durability as dbos_durability,  # pyright: ignore[reportPrivateUsage]
-    )
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
 
 pytestmark = [
     pytest.mark.xdist_group(name='harness-dbos'),
@@ -265,10 +262,12 @@ async def test_a_workflow_recorded_before_units_runs_sub_agents_one_at_a_time(
 ) -> None:
     """In a workflow whose probe finds no units patch, sub-agent calls run one at a time, as they did then."""
 
-    async def unpatched() -> bool:
-        return False
+    patch = DBOS.patch_async
 
-    monkeypatch.setattr(dbos_durability, 'units_patched', unpatched)
+    async def without_units(patch_name: str) -> bool:
+        return False if patch_name == 'pydantic_ai:concurrent_units' else await patch(patch_name)
+
+    monkeypatch.setattr(DBOS, 'patch_async', without_units)
     assert await sequential_workflow() == EXPECTED
     assert model_calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
 
