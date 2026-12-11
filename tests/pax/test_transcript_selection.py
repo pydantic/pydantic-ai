@@ -3,7 +3,7 @@
 import io
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import IO, ClassVar
 
 import anyio
 import pytest
@@ -12,6 +12,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, PartEndEvent, PartStartEvent, TextPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -19,9 +20,12 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionStart,
+    Transcript,
     TranscriptSelection,
     transcript_block,
 )
+from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.source_span import source_span
@@ -222,26 +226,33 @@ class SharedSelections(Selections):
 
 async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_path: Path) -> None:
     Selections.hosts.clear()
-    terminal = SurfaceTerminal(width=80, height=12)
-    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
-    shell = create_shell(
-        Agent(TestModel()),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=surface, force_terminal=True, width=80),
-        settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='shared', factory=f'{__name__}:SharedSelections')],
-        project=ProjectSettings(),
-        headless=True,
+    store = SettingsStore(tmp_path / 'config.db')
+    process = ProcessPlugins[None](
+        store=store, builtin=(PluginSettings(id='shared', factory=f'{__name__}:SharedSelections'),)
     )
-    await shell.loader.load_all()
-    [host] = Selections.hosts
+    surface = PromptSurface(output=SurfaceTerminal(width=80, height=12), size=lambda: (80, 12))
     answer = TextPart('words')
-    shell.session.replace_messages([ModelResponse(parts=[answer])])
+
+    def session(output: IO[str], conversation: Transcript) -> PluginLoader[None]:
+        return PluginLoader[None](
+            process=process,
+            console=Console(file=output, force_terminal=True, width=80),
+            conversation=conversation,
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    loading = session(io.StringIO(), Transcript())
+    shown = session(surface, Transcript(messages=[ModelResponse(parts=[answer])]))
+    await loading.load_all()
+    await shown.load_all()
+    [host] = Selections.hosts
     block = surface.markdown(render=markdown_rows, width=80)
     block.extend('words')
     block.part = answer
-    assert [listed.part for listed in host.transcript_blocks()] == [answer]
-    await shell.loader.close('exit')
+
+    assert host.transcript_blocks() == (), 'the loading session shows no transcript'
+    with handling(shown.live_session):
+        assert [listed.part for listed in host.transcript_blocks()] == [answer]
+    await shown.close('exit')
+    await loading.close('exit')

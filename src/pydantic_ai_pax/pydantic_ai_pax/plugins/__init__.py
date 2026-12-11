@@ -1260,7 +1260,7 @@ class PluginHost(Generic[DepsT]):
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
-        transcript_blocks: Callable[[], Sequence['TranscriptBlock']] | None = None,
+        transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 

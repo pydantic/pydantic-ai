@@ -46,7 +46,6 @@ from pydantic_ai_pax.plugins import (
     SessionCatalog,
     SessionEndReason,
     TaskCatalog,
-    TranscriptBlock,
 )
 from pydantic_ai_pax.plugins.factories import import_file
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -283,10 +282,6 @@ class LiveRuntime:
     def setting(self, key: str, /) -> JsonValue:
         """The effective value of a Pax setting in the session."""
         return self._host.setting(key)
-
-    def transcript_blocks(self) -> Sequence[TranscriptBlock]:
-        """The answers of the session's conversation that the live transcript shows."""
-        return self._host.transcript_blocks()
 
     def command_menu(self, name: str, /) -> SettingsMenu | None:
         """The menu bare `/NAME` opens in the session, built now from the session's own commands."""
