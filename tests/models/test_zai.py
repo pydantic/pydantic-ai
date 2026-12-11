@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import re
 from collections.abc import Callable
+from unittest.mock import ANY
 
 import pytest
 from dirty_equals import IsOneOf
@@ -16,6 +17,8 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseStartEvent,
     ModelSettingsDeltaPart,
     OutputToolCallEvent,
     OutputToolResultEvent,
@@ -795,6 +798,7 @@ async def test_zai_tool_stream_extra_body(
             ),
             snapshot(
                 [
+                    ModelResponseStartEvent(origin=ANY, model_name='glm-5.2', provider_name='zai'),
                     PartStartEvent(
                         index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
                     ),
@@ -839,6 +843,7 @@ async def test_zai_tool_stream_extra_body(
                             tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
                         ),
                     ),
+                    ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
                     FunctionToolCallEvent(
                         part=ToolCallPart(
                             tool_name='weather',
@@ -855,6 +860,7 @@ async def test_zai_tool_stream_extra_body(
                             timestamp=IsDatetime(),
                         )
                     ),
+                    ModelResponseStartEvent(origin=ANY, model_name='glm-5.2', provider_name='zai'),
                     PartStartEvent(
                         index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
                     ),
@@ -903,6 +909,7 @@ async def test_zai_tool_stream_extra_body(
                             content="The weather in Paris is currently **sunny**! ☀️ It looks like a great day to enjoy the city. Is there anything else you'd like to know?"
                         ),
                     ),
+                    ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
                     AgentRunResultEvent(
                         result=AgentRunResult(
                             output="The weather in Paris is currently **sunny**! ☀️ It looks like a great day to enjoy the city. Is there anything else you'd like to know?"
@@ -919,6 +926,7 @@ async def test_zai_tool_stream_extra_body(
             snapshot([{'thinking': {'clear_thinking': False}, 'tool_stream': True}]),
             snapshot(
                 [
+                    ModelResponseStartEvent(origin=ANY, model_name='glm-5.2', provider_name='zai'),
                     PartStartEvent(
                         index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
                     ),
@@ -1036,6 +1044,7 @@ async def test_zai_tool_stream_extra_body(
                             tool_kind='output',
                         ),
                     ),
+                    ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
                     OutputToolCallEvent(
                         part=ToolCallPart(
                             tool_name='final_result',

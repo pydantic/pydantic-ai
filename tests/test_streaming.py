@@ -6041,7 +6041,7 @@ async def test_run_stream_deferred_tool_call_ends_the_run_when_its_handler_is_no
         output = await result.get_output()
     assert isinstance(output, DeferredToolRequests)
     assert [call.tool_call_id for call in output.approvals] == ['c1']
-    assert event_kinds == ['part_start', 'final_result']
+    assert event_kinds == ['model_response_start', 'part_start', 'final_result']
 
 
 async def test_run_stream_deferred_tool_call_after_streamed_text_ends_the_run_without_its_handler():

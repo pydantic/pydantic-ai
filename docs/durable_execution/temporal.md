@@ -713,7 +713,7 @@ The topic also publishes the [`ModelResponseStartEvent`][pydantic_ai.messages.Mo
 
 A subscriber on Pydantic AI 2.77 or later skips an event kind it doesn't know. One on an earlier release fails to decode these events and ends its stream, so until every subscriber is upgraded, leave them off the topic with `events`:
 
-```python {title="temporal_workflow_streams_boundaries.py" test="skip"}
+```python {title="temporal_workflow_streams_boundaries.py"}
 from pydantic_ai.durable_exec.temporal import TemporalDurability, WorkflowStreamTopic
 from pydantic_ai.messages import ModelResponseEndEvent, ModelResponseStartEvent
 
