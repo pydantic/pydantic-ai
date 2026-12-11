@@ -1630,3 +1630,14 @@ async def test_replay_patch_applies_after_steps_the_attempt_reached(absurd: Asyn
         'quiet__model.request#2',
         'pydantic_ai:patch:tests:replay_patch',
     ]
+
+
+async def test_replay_patch_counts_a_step_named_like_an_occurrence_as_reached(absurd: AsyncAbsurd) -> None:
+    """A step whose own name ends in `#<n>` that the attempt reached isn't ahead of it, so the patch applies."""
+    answers: list[bool] = []
+
+    async with running_task_context(absurd, 'patched') as ctx:
+        await ctx.step('lookup#1', _answer_one)
+        assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+
+    assert answers == [True]

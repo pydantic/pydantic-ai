@@ -51,14 +51,15 @@ def _has_unreached_checkpoints(task: AsyncTaskContext) -> bool:
     """Whether the task recorded a checkpoint that this attempt hasn't reached yet.
 
     Absurd loads every checkpoint the task recorded when an attempt starts, and names the `n`th step of a name
-    `name#n` (the first just `name`), counting the steps this attempt has started per name.
+    `name#n` (the first just `name`), counting the steps this attempt has started per name. A step whose own name
+    ends in `#<n>` can't be told apart from the `n`th step of the rest, so it counts as reached when either is.
     """
     reached = task._step_name_counter  # pyright: ignore[reportPrivateUsage]
     for checkpoint_name in task._checkpoint_cache:  # pyright: ignore[reportPrivateUsage]
+        if checkpoint_name in reached:
+            continue
         name, separator, occurrence = checkpoint_name.rpartition('#')
-        if not separator or not occurrence.isdigit():
-            name, occurrence = checkpoint_name, '1'
-        if int(occurrence) > reached.get(name, 0):
+        if not (separator and occurrence.isdigit() and int(occurrence) <= reached.get(name, 0)):
             return True
     return False
 
