@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import cached_property
+from functools import cached_property, wraps
 from os import PathLike
 from pathlib import Path
 from typing import (
@@ -1428,16 +1428,13 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-_JOURNAL_CONTEXT: Mapping[str, Any] = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-"""The validation context durable execution decodes its own journal with.
-
-A journal entry written before tool results recorded their files carries no record, and the worker that
-wrote it is the application's own, so it loads as it did then rather than losing files mid-run.
-"""
-
-
 def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`."""
+    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
+
+    Only an application passes it, for history it vouches for. Pydantic AI's own loaders, such as durable
+    execution's journal codec and the harness's stores, don't, so record-less tool results load there by
+    the default rules in `_check_file_provenance`.
+    """
     if not isinstance(context, Mapping):
         return False
     options = cast(Mapping[str, Any], context).get('pydantic_ai')
@@ -3668,7 +3665,7 @@ class InstructionPart:
 
 
 @dataclass(repr=False, kw_only=True)
-class InstructionDeltaPart:
+class InstructionDeltaPart(_SerializesItself):
     """Replace or withdraw one instruction block from this point in history onward.
 
     Earlier statements remain in history; the latest statement for an id is effective. History holding it is
@@ -3693,21 +3690,68 @@ class InstructionDeltaPart:
     the hashes differ and the model sends `content` in full instead.
     """
 
-    authority: Authority = 'operator'
-    """The [authority][pydantic_ai.messages.Authority] the block's text carries, stored when the change is recorded.
+    source: CapabilityPartSource = field(default_factory=lambda: OperatorSource())
+    """Who wrote the block's text, which gives it its [authority][pydantic_ai.messages.Authority], stored when the change is recorded.
 
-    `'operator'` for the agent's own instructions and those of capabilities at operator authority: the block is part of
-    the instruction prefix, and its changes reach the model in the application's voice. Below `'operator'`, the
-    block is the instructions of a capability whose authority is lowered, by
+    An [`OperatorSource`][pydantic_ai.messages.OperatorSource] for the agent's own instructions and those of
+    capabilities at operator authority: the block is part of the instruction prefix, and its changes reach the model in
+    the application's voice. A [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] when the block is the
+    instructions of a capability whose authority is lowered, by
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] or its class's `authority`, such as
     an MCP server you don't trust. Such a block never enters the prefix: every statement of it is a change like this
     one, keyed `capability:<id>`, rendered as framed data at this authority the way a
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] at that authority is, never in the application's voice.
     A compaction ends it.
+
+    A lowered block from a capability with no `id` records `':<snake_class_name>'` as its `capability_id`. It is derived
+    from the block id, so it stays the same across runs, unlike the run-local key `ctx.enqueue` uses, and the leading
+    `:` keeps it from matching any real capability id, which can't contain a colon.
+
+    The constructor also takes the deprecated `authority=`, which stands for the matching source; a history stored
+    before `source` existed, with `authority` in place of it, loads the same way.
     """
 
     part_kind: Literal['instruction-delta'] = 'instruction-delta'
     """Part type identifier, used as a discriminator for deserialization."""
+
+    if TYPE_CHECKING:
+        # The dataclass's own `__init__`, plus the deprecated `authority=` that `_init_instruction_delta` accepts.
+        @overload
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            source: CapabilityPartSource = ...,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
+
+        # TODO(v3): remove `authority=`
+        @overload
+        @deprecated(
+            '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead.'
+        )
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            authority: Authority,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
+
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            source: CapabilityPartSource | _utils.Unset = _utils.UNSET,
+            authority: Authority | _utils.Unset = _utils.UNSET,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
 
     def render(self, *, inline_system: bool = True, previous: str | None = None) -> str:
         """Render this change as a `<pyai:context>` element that replaces the block's earlier one.
@@ -3740,7 +3784,126 @@ class InstructionDeltaPart:
         """Render the replacement in traces only when content capture is enabled."""
         return [_otel_messages.TextPart(type='text', content=self.render())] if settings.include_content else []
 
+    @property
+    def authority(self) -> Authority:
+        """The [authority][pydantic_ai.messages.Authority] the block's text carries, derived from its `source`."""
+        return self.source.authority
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: pydantic.GetCoreSchemaHandler
+    ) -> pydantic_core.core_schema.CoreSchema:
+        """Load a part stored with `authority` in place of `source` as the matching source, and dump `authority` too.
+
+        Whichever way it's validated, a stored `authority` is honored, and when both it and `source` are present the
+        lower of the two wins: a stored level only ever goes down. Every dump carries the derived `authority` beside
+        `source`, so a reader from before `source` existed keeps the right level.
+        """
+        schema = handler(source)
+        validator = pydantic_core.core_schema.no_info_wrap_validator_function(_validate_instruction_delta, schema)
+        # TODO(v3): stop emitting the legacy `authority` key
+        validator['serialization'] = pydantic_core.core_schema.wrap_serializer_function_ser_schema(
+            _serialize_instruction_delta, schema=schema
+        )
+        return validator
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before `source` existed, as a durable engine's codec or a stored workflow input holds it, has
+        # `authority` in its state instead: it loads as the matching source, as a stored history does.
+        # One pickled before `authority` existed either has neither, and is the operator's, as `authority`'s default was.
+        state = dict(state)
+        if 'source' not in state:
+            state['source'] = _delta_source_for_authority(state.get('id'), state.pop('authority', 'operator'))
+        self.__dict__.update(state)
+
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def _delta_source_for_authority(
+    instruction_id: InstructionId | str | None, authority: Authority
+) -> CapabilityPartSource:
+    """The `source` a stored `authority` stands for: the operator's, or the capability whose block `instruction_id` is."""
+    if authority == 'operator':
+        return OperatorSource()
+    return CapabilitySource(capability_id=_lowered_capability_id(instruction_id), authority=authority)
+
+
+def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] | None) -> str:
+    """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none.
+
+    A capability with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
+    across runs, and never a real capability id, since those can't contain a colon.
+    """
+    id_text = str(instruction_id) if instruction_id is not None else ''
+    return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
+
+
+_instruction_delta_init = InstructionDeltaPart.__init__
+
+
+@wraps(_instruction_delta_init)
+def _init_instruction_delta(
+    self: InstructionDeltaPart, *, authority: Authority | _utils.Unset = _utils.UNSET, **kwargs: Any
+) -> None:
+    # A wrapped `__init__`, not an `InitVar`: `authority` is a read-only property, which `replace()` must not pass back.
+    if not isinstance(authority, _utils.Unset):
+        if authority not in get_args(Authority):
+            # An explicit `None` or other non-level must not fall back to the default, operator source.
+            raise UserError(f'`authority` must be one of {list(get_args(Authority))}, not {authority!r}.')
+        # TODO(v3): remove `authority=`
+        warnings.warn(
+            '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead: '
+            "`OperatorSource()` by default, and `CapabilitySource(capability_id, authority)` for a lowered capability's block. "
+            'The `authority` property stays, derived from `source`.',
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
+        if 'source' in kwargs:
+            raise UserError(
+                'Pass `source` or `authority` to `InstructionDeltaPart`, not both: `authority` is derived from `source`.'
+            )
+        kwargs['source'] = _delta_source_for_authority(kwargs.get('id'), authority)
+    _instruction_delta_init(self, **kwargs)
+
+
+InstructionDeltaPart.__init__ = _init_instruction_delta
+
+
+def _translate_stored_instruction_delta(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored part with `authority` in place of `source`, with the matching source instead.
+
+    A lowered authority becomes a tagged `CapabilitySource` mapping, so validation checks the level against `Authority`
+    as the old field did: a value that isn't one is an error, not a source that renders wrongly.
+    """
+    authority = stored.pop('authority')
+    if authority != 'operator':
+        stored['source'] = {
+            'source_kind': 'capability',
+            'capability_id': _lowered_capability_id(_deserialize_instruction_id(stored.get('id'))),
+            'authority': authority,
+        }
+    return stored
+
+
+def _validate_instruction_delta(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
+    """Validate a stored `InstructionDeltaPart`, whose `authority` can stand in for `source` or only lower it."""
+    if not isinstance(value, Mapping) or 'authority' not in value:
+        return handler(value)
+    stored = dict(cast(Mapping[str, Any], value))
+    if 'source' not in stored:
+        return handler(_translate_stored_instruction_delta(stored))
+    legacy = stored.pop('authority')
+    part: Any = handler(stored)
+    if legacy == 'operator':
+        return part
+    # Validated as a source, so a level that isn't one is an error. The lower of the two levels wins.
+    without_source = {key: item for key, item in stored.items() if key != 'source'}
+    lowered: Any = handler(_translate_stored_instruction_delta({**without_source, 'authority': legacy}))
+    return lowered if _AUTHORITY_RANK[lowered.authority] < _AUTHORITY_RANK[part.authority] else part
+
+
+def _serialize_instruction_delta(part: InstructionDeltaPart, handler: pydantic.SerializerFunctionWrapHandler) -> Any:
+    return {**handler(part), 'authority': part.authority}
 
 
 def _instruction_text_hash(text: str) -> str:
@@ -3891,7 +4054,9 @@ class ToolAvailabilityDeltaPart:
 class CapabilityLoadDeltaPart:
     """Records a change to the set of loaded [on-demand capabilities](../capabilities/on-demand.md) at this point, without a `load_capability` call.
 
-    Additions only, in `loaded`: unloading a capability isn't supported yet.
+    Loads are in `loaded`, and unloads in `unloaded`: a capability a
+    [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
+    by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
 
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
@@ -3902,11 +4067,14 @@ class CapabilityLoadDeltaPart:
     and its model settings and hooks apply.
 
     Never sent to the model: `prepare_messages` drops it, and the model sees the capability's instructions and
-    tools instead.
+    tools instead, or, for an unload, its instructions withdrawn, its tools gone, and the catalog's change.
     """
 
     loaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities loaded at this point in history, in load order."""
+
+    unloaded: list[str] = field(default_factory=lambda: [])
+    """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
 
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""
@@ -3916,7 +4084,12 @@ class CapabilityLoadDeltaPart:
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
-        changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
+        changes = ', '.join(
+            [
+                *(f'-{capability_id}' for capability_id in self.unloaded),
+                *(f'+{capability_id}' for capability_id in self.loaded),
+            ]
+        )
         return [
             _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
         ]
@@ -7284,8 +7457,10 @@ def sanitize_messages(
       [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
       [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always dropped too: the UI adapters never send
       one to a client, a capability uses one as state, such as a marker that stops it surfacing a file again, and
-      a client's copy would be a forged marker. If stripping leaves a `ModelRequest` with no
-      parts, the request is dropped from history entirely.
+      a client's copy would be a forged marker. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
+      always has `unloaded` reset, whatever `max_authority` is, and is dropped if it loads nothing: the server enforces
+      an unload from the history it holds, so a client can't unload a capability. If stripping leaves a `ModelRequest`
+      with no parts, the request is dropped from history entirely.
     - [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions], resetting it to
       `None` (disable with `strip_instructions=False`). An agent run sends the agent's own
       instructions instead, but a direct [`Model.request`][pydantic_ai.models.Model.request] call
@@ -7888,6 +8063,8 @@ def _sanitize_request_parts(
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
+        if (part := _without_client_unload(part)) is None:
+            continue
         part, lowered = _bounded_system_voice(
             part, max_authority, strip_system_prompts, f'sanitize:{message_index}:{part_index}'
         )
@@ -7951,6 +8128,17 @@ def _bounded_system_voice(
     if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
         return _client_safe_retry_feedback(part), False
     return part, False
+
+
+def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
+    """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
+
+    The server enforces an unload from the history it holds, so a client's record of one is never taken, whatever the
+    options: it could otherwise deactivate a capability the server loaded, a guardrail included.
+    """
+    if not isinstance(part, CapabilityLoadDeltaPart) or not part.unloaded:
+        return part
+    return replace(part, unloaded=[]) if part.loaded else None
 
 
 def _filter_user_content(

@@ -573,8 +573,13 @@ messages contain only generic status text, never conversation content or errors.
 macOS uses `/usr/bin/osascript`; enable Script Editor notifications in System
 Settings > Notifications. Linux uses `/usr/bin/notify-send` when installed and a desktop
 notification service is available. OS permissions and Focus settings determine
-delivery. Windows, SSH, headless mode, and redirected output are skipped. Local
-tmux needs no passthrough because delivery uses the OS, not terminal escapes.
+delivery. Over SSH (`SSH_CONNECTION` or `SSH_TTY`), on Windows, or when the
+local OS notifier is missing, times out, or exits nonzero (such as in a
+container without D-Bus), the plugin falls back to an OSC 9 terminal
+notification written to `host.console.file` (wrapped in tmux DCS passthrough
+when `$TMUX` is set). Redirected output, headless mode, `TERM=dumb`, and legacy
+Windows consoles receive no OSC 9 escapes. Local desktop sessions where the OS
+notifier succeeds do not also emit OSC 9.
 The plugin does not detect focus and submits notifications even in the active
 terminal. Submission is awaited with a two-second timeout; missing services,
 nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emits
@@ -588,48 +593,61 @@ there are no background workers to stop.
 ## Terminal status
 
 The default-enabled `terminal_status` plugin (`pydantic_ai_pax.builtin_plugins.terminal_status`)
-writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status
-reports to the session's console, which Ghostty-based terminals such as cmux show
-per pane. Each one is for the terminal's root record and carries `app=pax`. `msg`
-is base64, as the protocol requires, and holds only generic status text, never
-conversation content or errors. It registers no tools or instructions and has no
-plugin settings.
+writes terminal-emulator status escape sequences to `host.console.file`:
+[OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status reports,
+OSC 0 tab/window titles, and OSC 9;4 tab progress bars. It registers no tools or
+instructions and exposes `TerminalStatusSettings` (`status: bool = True`,
+`title: Literal['auto', 'on', 'off'] = 'auto'`,
+`progress: Literal['auto', 'on', 'off'] = 'auto'`, tagged with
+`terminal-status-osc` in `SUPPORTED_FEATURES`) through `/plugins configure terminal_status`.
 
-It observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
-contributes one capability that wraps each run and observes
-`AskUserRequestedEvent`, `AskUserAnsweredEvent`, and core's
-`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`. It also follows its
-session's user waits, where `wait_for_sign_in` (`pydantic_ai_pax.plugins.sign_in`)
-reports `SIGNING_IN` while its waiting screen is open. At each change it reports
-the state they add up to, the first that applies:
+It observes `session_start`, `conversation_changed`, `turn_start`, `turn_end`,
+and `session_end`, and contributes one capability that wraps each run and observes
+`AskUserRequestedEvent`, `AskUserAnsweredEvent`, core's
+`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`, and harness
+`PlanCreatedEvent`, `PlanUpdatedEvent`, and `PlanDeletedEvent` for the current
+conversation. It also follows its session's user waits, where `wait_for_sign_in`
+(`pydantic_ai_pax.plugins.sign_in`) reports `SIGNING_IN` while its waiting screen
+is open.
 
-- `blocked` with `kind=permission` while `/permissions` holds a tool call for
-  the user to approve
-- `blocked` with `kind=question` while any `ask_user` question waits
-- `blocked` with `kind=auth` while a sign-in waits for the browser
-- `working` while any turn is open; a `/fork` runs one beside the foreground
-- otherwise how the last turn to end finished: `done` when it completed, `error`
-  when it failed, and `idle` when it was cancelled or before the first turn
-- `clear` on `session_end`
+- **OSC 7501 (`status`)**: reports the root record with `app=pax` and generic
+  base64 `msg` (never conversation content or errors) in precedence order:
+  `blocked` (`permission`, `question`, `auth`), `working`, `done`/`error`/`idle`
+  after the last running turn ends, and `clear` on `session_end`.
+- **OSC 0 (`title`)**: saves the shell's title (`CSI 22;0t`) before setting the
+  tab title to the active plan step (while a turn runs) or the conversation title,
+  and restores it (`CSI 23;0t`) when cleared or on `session_end`. In `auto` mode
+  it is sent only to terminals known to honour the title stack (Ghostty, WezTerm,
+  iTerm2, Kitty, VS Code/xterm.js, Windows Terminal, VTE 0.56+, xterm). Under
+  `title='on'` on terminals that ignore `CSI 22;0t`/`23;0t` (such as Apple
+  Terminal), inside tmux with `set-titles on`, or if Pax is killed before
+  `on_session_end`, the last title stays on the tab until the shell prompt next
+  sets one. Sent unwrapped inside tmux.
+- **OSC 9;4 (`progress`)**: sends `4;4` (paused) while blocked, `4;1;<pct>` from
+  completed non-cancelled plan steps or `4;3` (indeterminate) while working,
+  `4;2;100` (error) after a failed turn, and `4;0` (clear) when idle, completed,
+  cancelled, or on `session_end`. In `auto` mode it is sent only to terminals
+  known to draw it (explicitly excluding iTerm2 before 3.6.6); inside tmux it
+  sends both DCS passthrough and raw sequences.
 
 A cancelled run's open questions and approvals get no answer event, so they end
 with the run.
 
-Reports need a terminal console but not a local desktop, so SSH sessions send
-them. Headless runs, redirected output, a terminal with `TERM=dumb` (or
-`unknown`), and a legacy Windows console without VT processing get none, since
-the last two would print the sequence as text. They are sent without
-querying support first, since terminals ignore an OSC they do not know. tmux and
-screen drop OSC sequences they do not know, so a session inside them does not
-update the outer terminal.
-
-A live session the terminal does not show writes nothing. It follows its
-session's changes, so when the terminal switches to it, it reports its current
-state at once.
+Reports need a terminal console (`terminal_writable`), not a local desktop, so
+SSH sessions and containers send them. Headless runs, redirected output
+(including under `FORCE_COLOR`), `TERM=dumb`, and legacy Windows consoles get
+none. tmux and screen drop OSC sequences they do not know: OSC 7501 is sent
+unwrapped and does not reach the outer terminal through tmux or screen, while
+OSC 9;4 (and OSC 9 in `notifications`) wrap in tmux DCS passthrough, which
+requires `allow-passthrough on` in tmux (tmux 3.7+ also forwards raw OSC 9;4
+for the active pane). A live session the terminal does not show writes nothing;
+when the terminal switches to it, it reports its current status, progress, and
+title (restoring any previous session's title if the newly shown session is
+untitled).
 
 `/plugins disable terminal_status` persists an off override, and
 `/plugins remove terminal_status` restores the built-in default. Disabling it
-sends `clear`.
+clears status/progress and restores any saved title.
 
 ## Lifecycle hooks: commands from settings
 
@@ -697,7 +715,7 @@ subdirectory you start Pax in. Each command gets a JSON object on stdin:
 | `cwd` | all | the session's folder |
 | `tool_name`, `args` | `before_tool`, `after_tool` | the tool and its validated arguments |
 | `result` | `after_tool` | the tool's result as text, cut to 4,000 characters |
-| `prompt` | `turn_start`, `turn_end` | the prompt |
+| `prompt` | `turn_start`, `turn_end` | the prompt as submitted (for `turn_end`, the same text `turn_start` saw, override words included) |
 | `outcome` | `turn_end` | `completed`, `failed`, or `cancelled` |
 
 Exit code `0` means go on. A `before_tool` command that exits with `2` stops the
@@ -1680,16 +1698,29 @@ focus is free text, not shell arguments:
 `/compact don't lose the "auth" decisions` preserves the apostrophe and quotes in
 the summariser's prompt. Only `ModelAPIError`, `FallbackExceptionGroup`, and
 `UsageLimitExceeded` cause summarisation to fall back to truncation; other exceptions
-propagate. With the experimental `background_compaction` on, the chain also gets harness's
-`background_start`: it writes the summary in the background ahead of the threshold and swaps it in
+propagate. With `strategy` `reset`, the chain is harness `ResetCompaction` alone: `run.decision_model` adds no
+`RelevanceCompaction` ahead of it, and `/compact` runs it too. The plugin also binds harness `WorkLog`, the same
+instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore` (`builtin_plugins/work_logs.py`):
+each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the settings database (in memory on a
+host that saves no conversations, such as `pax acp`), and a delegated task's, an ID `host.tasks` lists or
+`on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
+`on_conversation_deleted` deletes with that conversation's log, keeping in memory what a task this session still
+runs logs after that. With another strategy, a capability function binds that `WorkLog` for each run whose history
+holds a `ResetNoticePart`, since an earlier reset's notice still names its tools. A fork's log starts with the entries its source logged up to the last one
+whose run the fork kept, copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or
+at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
+the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
+conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
+build without it keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also
+gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
 `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
 can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
-those provides it. `/plugins disable compaction` turns automatic compaction, `/compact`, and its context
-warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
+and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
@@ -1781,7 +1812,9 @@ in custom answers, except on Windows, where it steers; it never confirms a choic
 
 `/input` also sets Mac/PC/neutral labels and composer bindings, without detecting
 the remote keyboard. Mac hints say Return, Option, and Cmd for the effective
-bindings, independently of the server OS. `/input test` explicitly captures decoded keys without
+bindings, independently of the server OS. Transcript navigation, task controls, and
+generic dialogs use those labels too. Neutral navigation hints include compact Mac
+alternatives such as Fn+↓ for Page Down. `/input test` explicitly captures decoded keys without
 sending, steering, interrupting, or recording draft/paste contents. Ctrl+G closes
 it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
@@ -3505,3 +3538,36 @@ plugins never load. Each plugin gets `session_start` when the context opens and
 `session_end` when it closes, with reason `error` if the block raised. No turn hooks
 fire, no `/commands` run, and nothing renders: the host runs the agent. See
 [The stock agent in your own code](docs/reference.md#the-stock-agent-in-your-own-code).
+
+## Serving over ACP
+
+`pax acp` loads the user's enabled saved plugins, drop-in plugins, and `-x` / `--plugin`
+launches using the same `SessionPlugins` loader as the shell, excluding `ask_user` and
+`project_hooks`, without reading project `.pax/settings.json` (each ACP session opens a folder of its own).
+`coder`'s `sub_agents` is overridden to `false` unless the user-only `acp.sub_agents`
+setting is `true`. Pass `--stock` to opt out to `open_stock_agent` alone.
+
+What applies under `pax acp`:
+
+- `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
+  a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
+  `get_model_providers()`
+- Loaded per ACP session with `host.workspace` set to the folder the client opened
+  (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
+  plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
+
+What does not apply under `pax acp`:
+
+- `ask_user` (skipped before loading), plus any plugin `ApprovalHandler` (such as `web`'s) or
+  `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
+  stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
+  calls, with `approvals` masked so held writes and commands always reach the ACP client
+- `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
+  and `configure()`
+- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
+- Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
+  (skipped before loading and rejected via `-x project_hooks`)
+
+See [Serving it over ACP](docs/reference.md#serving-it-over-acp).

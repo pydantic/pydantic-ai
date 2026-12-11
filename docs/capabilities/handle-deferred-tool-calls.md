@@ -81,7 +81,7 @@ print(result.output)
 #> I've refunded $50 for order 1234.
 ```
 
-`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], and recorded as given, whatever `include_content` is set to, as the `pydantic_ai.approval.answered_by` attribute of the `execute_tool` span of each approved call. A denied call doesn't execute, so it has no span. If your app treats its user IDs as sensitive, pass an opaque ID. Pydantic AI does not check it.
+`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], and recorded as given, whatever `include_content` is set to, as the `pydantic_ai.approval.answered_by` attribute of the `execute_tool` span of each approved call. A denied call doesn't execute, so it has no span. An instrumented run records its decision as a `pydantic_ai.approval.decision` event instead, as [Logfire](../logfire.md#approval-decisions) describes. If your app treats its user IDs as sensitive, pass an opaque ID. Pydantic AI does not check it.
 
 To have a durable engine record the policy's answer, so a replay reuses it instead of deciding again, give the handler a `token` parameter: `def refund_policy(ctx, requests, token)`. It still answers in place.
 

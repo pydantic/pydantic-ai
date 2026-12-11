@@ -455,26 +455,37 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     """Serialize a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] for a UI data channel.
 
     The part rides through the client like a `ToolAvailabilityDeltaPart`, because it's what keeps a capability
-    loaded from code loaded: leaving it out would unload the capability on the request after a round trip.
+    loaded from code loaded: leaving it out would unload the capability on the request after a round trip. An unload
+    rides along too, as `unloaded` when there is one, for the client to show; `sanitize_messages` never takes one back
+    from a client, as unloads are enforced from the history the server holds.
     """
-    return {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
+    payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
+    if part.unloaded:
+        payload['unloaded'] = part.unloaded
+    return payload
 
 
 def capability_load_delta_from_payload(payload: Mapping[str, Any]) -> CapabilityLoadDeltaPart | None:
-    """Build a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] from a UI payload, or `None` if it loads nothing.
+    """Build a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] from a UI payload, or `None` if it changes nothing.
 
     Client-driven like `tool_availability_delta_from_payload`, and no more than a client could already do by
     sending a `load_capability` call and its return: a capability ID isn't sent to the model, and one the run
-    doesn't register as an on-demand capability loads nothing.
+    doesn't register as an on-demand capability loads nothing. An unload is less than a client could do by leaving
+    out a load's records.
     """
     try:
         part = _CAPABILITY_LOAD_DELTA_PART_ADAPTER.validate_python(
-            {'loaded': payload.get('loaded'), 'tool_call_id': payload.get('tool_call_id')}
+            {
+                'loaded': payload.get('loaded'),
+                'unloaded': payload.get('unloaded') or [],
+                'tool_call_id': payload.get('tool_call_id'),
+            }
         )
     except ValidationError:
         return None
     part.loaded = [capability_id for capability_id in part.loaded if capability_id]
-    if not part.loaded:
+    part.unloaded = [capability_id for capability_id in part.unloaded if capability_id]
+    if not part.loaded and not part.unloaded:
         return None
     if part.tool_call_id is not None and not part.tool_call_id.strip():
         part.tool_call_id = None
@@ -1432,6 +1443,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # A client-supplied compaction part would trim the trusted server-side history off the
                 # wire, so only the server's own boundaries are honored. See `_drop_compaction_parts`.
                 frontend_messages = _drop_compaction_parts(frontend_messages)
+                # A client-supplied unload is never taken either: `sanitize_messages` below resets it.
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after
@@ -1672,6 +1684,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         message_history: Sequence[ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: Model | KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1711,6 +1724,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`manage_message_history`][pydantic_ai.ui.UIAdapter.manage_message_history] is `'server'`.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
+            user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from the request body, `forwarded_props` or message metadata, which the client controls.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
                 Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
@@ -1797,6 +1811,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 message_history=message_history,
                 deferred_tool_results=deferred_tool_results,
                 conversation_id=None if conversation is not None else conversation_id,
+                user_id=user_id,
                 run_id=run_id,
                 cancellation_token=cancellation_token,
                 timeout=timeout,
@@ -1835,6 +1850,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         message_history: Sequence[ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: Model | KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1861,6 +1877,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`manage_message_history`][pydantic_ai.ui.UIAdapter.manage_message_history] is `'server'`.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
+            user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from the request body, `forwarded_props` or message metadata, which the client controls.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
                 Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
@@ -1891,6 +1908,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 message_history=message_history,
                 deferred_tool_results=deferred_tool_results,
                 conversation_id=conversation_id,
+                user_id=user_id,
                 run_id=run_id,
                 cancellation_token=cancellation_token,
                 timeout=timeout,
@@ -1919,6 +1937,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         message_history: Sequence[ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: Model | KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[DispatchDepsT] = None,
@@ -1962,6 +1981,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`manage_message_history`][pydantic_ai.ui.UIAdapter.manage_message_history] is `'server'`.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
+            user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from the request body, `forwarded_props` or message metadata, which the client controls.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
                 Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
@@ -2060,6 +2080,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 message_history=message_history,
                 deferred_tool_results=deferred_tool_results,
                 conversation_id=conversation_id,
+                user_id=user_id,
                 run_id=run_id,
                 cancellation_token=cancellation_token,
                 timeout=timeout,

@@ -7242,6 +7242,49 @@ async def test_tool_call_delta_dict_args_are_serialized_compactly():
     ]
 
 
+async def _dispatch_recording_user_id(body: dict[str, Any], *, user_id: str | None = None) -> list[str | None]:
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, user_id=user_id)
+    assert isinstance(response, StreamingResponse)
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    await response.stream_response(send)
+    return seen
+
+
+async def test_dispatch_request_user_id_is_set_by_the_server():
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    seen = await _dispatch_recording_user_id(run_input.model_dump(mode='json'), user_id='u-server')
+    assert seen == ['u-server']
+
+
+async def test_dispatch_request_ignores_client_supplied_user_id():
+    run_input = create_input(
+        UserMessage(id='msg_1', content='Hello'),
+        forwarded_props={'user_id': 'u-forwarded'},
+    )
+    body = {**run_input.model_dump(mode='json'), 'user_id': 'u-body'}
+    assert await _dispatch_recording_user_id(body) == [None]
+    # The server's own value stands against every client-supplied one.
+    assert await _dispatch_recording_user_id(body, user_id='u-server') == ['u-server']
+
+
 async def test_dispatch_request():
     agent = Agent(model=TestModel())
     run_input = create_input(
@@ -12379,13 +12422,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -12396,7 +12440,7 @@ def test_capability_load_record_ui_round_trip():
 
 
 def test_capability_load_delta_payload_hygiene():
-    """A malformed or empty load from the client is dropped, and a blank tool call id is cleared."""
+    """A malformed or empty load or unload from the client is dropped, and a blank tool call id is cleared."""
     loaded = AGUIAdapter.load_messages(
         [
             UserMessage(id='user-1', content='Hi'),
@@ -12407,6 +12451,7 @@ def test_capability_load_delta_payload_hygiene():
                         {'loaded': 'refunds'},
                         {'loaded': ['']},
                         {'loaded': ['refunds'], 'tool_call_id': '  '},
+                        {'loaded': [], 'unloaded': ['']},
                     ]
                 )
             ),
