@@ -1695,9 +1695,6 @@ class Session(Generic[DepsT, OutputT]):
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self._pending_deferred = None if pending is None else pending.requests
-            # `_load_pending_deferred` already flagged this conversation's row (live or cancelled);
-            # a live restored pause also sets it, so the flag reflects only this conversation.
-            self._pending_checkpoint = self._pending_checkpoint or (pending is not None and forking is None)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
@@ -2318,13 +2315,12 @@ class Session(Generic[DepsT, OutputT]):
         await self._save_running_turn(run_id=run_id, text=text, previous=previous, submitted=submitted)
         # A restored pause carries its results straight into the run (no results event on this
         # path), so strictly delete its checkpoint here, before any restored call executes; a lock
-        # error stops the run. An early cancel before execution then finds no row to settle — the
+        # error stops the run. An early cancel before execution then finds no row to settle: the
         # pause is gone, so restart still falls back interrupted and never re-asks it.
         # `_restore_messages` flags cancelled rows for cleanup without restoring them, so only a
         # live restored pause (`pending is not None`) reaches this delete.
         if pending is not None and content is None and self.pending_deferred_store is not None:
             await self._delete_checkpoint_row()
-            self._checkpoint_ids = frozenset()
 
     async def _clear_pending_deferred(self) -> None:
         """Drop the checkpoint after a turn settles, without failing the turn on a locked database.
@@ -2335,7 +2331,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.pending_deferred_store is not None and self._pending_checkpoint:
             # A settle that lost to a lock left the row pending (flag held); retry it now that the turn
             # is over, so a cancelled pause is never re-asked on the next restart. Only a row still in
-            # `pending` state needs settling — an already-`cancelled` row is deleted, not just re-settled.
+            # `pending` state needs settling: an already-`cancelled` row is deleted, not just re-settled.
             # `get`/`settle` degrade on lock (return `None`/`False`), so a locked store simply defers
             # to the next turn's clear, mirroring `_save_completed_turn`.
             pending = await self.pending_deferred_store.get(self.summary.id)

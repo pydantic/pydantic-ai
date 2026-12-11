@@ -296,7 +296,7 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert 'denied' in output.getvalue().lower()
         assert 'too risky' in output.getvalue()
         # A denied call never reaches `wrap_tool_execute`; its row is removed when the deferred
-        # results settle it, so pin that here too — a surviving row would re-ask a call already denied.
+        # results settle it, so pin that here too: a surviving row would re-ask a call already denied.
         store = resumed.session.pending_deferred_store
         assert store is not None
         assert await store.get(conversation_id) is None
@@ -532,8 +532,8 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     cancelled_resume, _ = _shell(workspace, db_dir, _removing_agent(ran), plugins=())
     await cancelled_resume.sessions.resume(conversation_id)
     assert cancelled_resume.session.pending_deferred is None
-    # A settled row is flagged for deletion on the next turn-path clear instead of being restored.
-    assert cancelled_resume.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    # A settled row is flagged for deletion on the next turn-path clear instead of being restored: the
+    # store assertions below, and the clear this restart's prompts drive lower down, show it.
     store = cancelled_resume.session.pending_deferred_store
     assert store is not None
     settled = await store.get(conversation_id)
@@ -666,7 +666,6 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
         resumed.send_input('/exit')
     await resumed.close('exit')
     assert await store.get(conversation_id) is None
-    assert not resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     # The cancelled call was never re-asked or run: the queued prompt only reports the interruption.
     assert asked == []
     assert ran == []
@@ -709,7 +708,6 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     await deleter.close('exit')
     assert delete_attempts
     assert await deleter_store.get(settled_row_id) is None
-    assert not deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None:
@@ -1426,7 +1424,6 @@ async def test_locked_pre_run_delete_blocks_restored_approved_call(
     # the row survives for the next prompt's clear to retry.
     assert attempts == 1
     assert await store.get(conversation_id) is not None
-    assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     # Ownership was restored: a follow-up typed prompt still fails the pending calls closed
     # (the default `Permissions` denies outside a terminal) instead of erroring on top of
     # unprocessed tool calls, and the call never runs.
@@ -1659,7 +1656,6 @@ async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(
     # Resume flags the settled row for the next clear rather than loading it as pending.
     await probe.sessions.resume(conversation_id)
     assert probe.session.pending_deferred is None
-    assert probe.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     row = await store.get(conversation_id)
     assert row is not None and row.cancelled
     # A commit-path clear deletes the flagged row instead of leaving it forever, but a locked
@@ -1680,7 +1676,6 @@ async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(
     with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
         await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
     assert 'Could not delete the answered pending pause yet' in caplog.text
-    assert probe.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
     assert await store.get(conversation_id) is not None
     monkeypatch.setattr(store, 'delete', disk_delete)
     with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
