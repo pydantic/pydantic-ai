@@ -457,18 +457,34 @@ class SpecPolicy:
         (document excerpts, readable reasoning); and `RaiseContentFilterError`, whose error carries the model's raw
         response. A built-in added later isn't allowed until it's added here.
 
+        `RetryOnModelErrors` is allowed, but a spec can't make it retry a `ContentFilterError`: the refusal is
+        the model's answer, and a retry would resubmit the request until the provider stops refusing it. Pass
+        your own `config` check for `RetryOnModelErrors` to replace that one.
+
         Args:
             allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
                 together with a `config` check of the servers you trust.
             config: Checks for the arguments of capabilities, as in
-                [`config`][pydantic_ai.agent.SpecPolicy.config].
+                [`config`][pydantic_ai.agent.SpecPolicy.config]. A check for `RetryOnModelErrors` replaces the
+                one that refuses `retry_on: ContentFilterError`.
         """
         if isinstance(allow, str):
             raise TypeError(f'`allow` takes a list of patterns, not a string: use `[{allow!r}]`.')
         return cls(
             allow=[*(f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS), *allow],
-            config=config or {},
+            config={'RetryOnModelErrors': _refuse_retrying_refusals, **(config or {})},
         )
+
+
+def _refuse_retrying_refusals(arguments: dict[str, Any]) -> dict[str, Any]:
+    """The strict preset's check for `RetryOnModelErrors`: a refusal ends the run, as the application expects."""
+    retry_on = arguments.get('retry_on')
+    names: Sequence[Any] = (
+        [retry_on] if isinstance(retry_on, str) else retry_on if isinstance(retry_on, Sequence) else []
+    )
+    if 'ContentFilterError' in names:
+        raise ValueError('`retry_on` may not include `ContentFilterError`: a refusal should end the run')
+    return arguments
 
 
 def _admit(policy: SpecPolicy, name: str, target: str) -> None:

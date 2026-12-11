@@ -28,6 +28,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     IncludeToolReturnSchemas,
     PrefixTools,
+    RetryOnModelErrors,
     SetToolMetadata,
     Thinking,
 )
@@ -862,6 +863,33 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
     )
     built_ins = {f'pydantic_ai.capabilities:{cls.__name__}' for cls in CAPABILITY_TYPES.values()}
     assert set(allow or ()) <= built_ins
+
+
+@pytest.mark.parametrize('retry_on', ['ContentFilterError', ['ModelRateLimitError', 'ContentFilterError']])
+def test_the_strict_policy_refuses_a_spec_that_retries_refusals(retry_on: object):
+    """A retry would resubmit a refused request, which overrides an application that stops the run on a refusal."""
+    with pytest.raises(UserError, match='`retry_on` may not include `ContentFilterError`'):
+        Agent.from_spec(_spec({'RetryOnModelErrors': {'retry_on': retry_on}}), spec_policy=SpecPolicy.strict())
+
+
+def test_the_strict_policy_refuses_a_nested_retry_of_refusals():
+    spec = _spec(
+        {'PrefixTools': {'prefix': 'p', 'capability': {'RetryOnModelErrors': {'retry_on': ['ContentFilterError']}}}}
+    )
+    with pytest.raises(ValueError, match='`retry_on` may not include `ContentFilterError`'):
+        Agent.from_spec(spec, spec_policy=SpecPolicy.strict())
+
+
+@pytest.mark.parametrize('arguments', [{}, {'retry_on': 'ModelRateLimitError'}, {'retry_on': ['ModelServerError']}])
+def test_the_strict_policy_allows_retrying_other_errors(arguments: dict[str, object]):
+    agent = Agent.from_spec(_spec({'RetryOnModelErrors': arguments}), spec_policy=SpecPolicy.strict())
+    assert [type(c) for c in _loaded(agent)] == [RetryOnModelErrors]
+
+
+def test_a_strict_policy_check_for_retry_on_model_errors_replaces_the_refusal_check():
+    policy = SpecPolicy.strict(config={'RetryOnModelErrors': lambda arguments: arguments})
+    agent = Agent.from_spec(_spec({'RetryOnModelErrors': {'retry_on': ['ContentFilterError']}}), spec_policy=policy)
+    assert [type(c) for c in _loaded(agent)] == [RetryOnModelErrors]
 
 
 def test_the_strict_policy_allows_a_nested_built_in():
