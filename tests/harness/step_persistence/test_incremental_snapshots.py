@@ -408,7 +408,12 @@ class TestIncrementalSnapshots:
             assert latest is not None
             assert latest.messages == result.all_messages()
 
-    async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path) -> None:
+    async def test_the_store_remembers_a_bounded_number_of_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Each filler run costs SQLite writes, so shrink the bound rather than run enough of them to reach 64.
+        monkeypatch.setattr('pydantic_ai_harness.step_persistence._store._LAST_SAVED_RUNS', 2)
+
         async def run_with_intervening(db: Path, intervening_runs: int) -> int:
             counting = Counting(db)
             filler = Agent(
@@ -435,9 +440,9 @@ class TestIncrementalSnapshots:
             await agent.run('start')
             return counting.media.puts - puts_after_intervening
 
-        # 65 intervening runs evict `'target'` from the bounded cache, so `'start'` is serialized again (5 vs 4 puts).
+        # 2 intervening runs evict `'target'` from the bounded cache, so `'start'` is serialized again (5 vs 4 puts).
         kept = await run_with_intervening(tmp_path / 'kept.db', intervening_runs=1)
-        evicted = await run_with_intervening(tmp_path / 'evicted.db', intervening_runs=65)
+        evicted = await run_with_intervening(tmp_path / 'evicted.db', intervening_runs=2)
         assert (kept, evicted) == (4, 5)
 
     @pytest.mark.parametrize(
