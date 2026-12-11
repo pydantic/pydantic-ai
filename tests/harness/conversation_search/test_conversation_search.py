@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -519,7 +519,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-                SlidingWindowCompaction(max_messages=2),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
         result = await agent.run('remember the ZEBRA passphrase')
@@ -539,8 +540,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
@@ -624,8 +625,8 @@ class TestConversationSearch:
             TestModel(custom_output_text='reply'),
             capabilities=[
                 StepPersistence(store=store),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),

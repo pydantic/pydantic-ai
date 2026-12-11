@@ -143,9 +143,10 @@ asyncio.run(main())
 
 Key parameters: `store` (default `InMemoryStepStore()`), `agent_name` (prefix for the derived run id),
 `run_id` (explicit, single-use), `parent_run_id` (auto-filled when a tool of one persisted agent runs
-another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the prompt
-and the model's proposed tool calls before execution, so a first-request failure or a kill mid-tool-cycle
-keeps them).
+another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the initial
+prompt, any later request whose history changed after the preceding `CallToolsNode` save, and the model's
+response before tool execution). Regardless of `capture_frontier`, a snapshot whose state and messages
+match the last save is skipped (neither re-saved nor re-announced via `SnapshotSavedEvent`).
 
 Stores, all in `pydantic_ai_harness.step_persistence`, all async, all accepting
 `max_snapshots_per_run=None` (unbounded by default):
@@ -672,7 +673,7 @@ or live agents, and raise `ValueError` if listed): `AWSLambdaDurability`, `Absur
 `PGTaskDurability`, `CapabilityCreation`, `DynamicOutput`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
 `SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. A spec can set `AskUser`'s
 `answerer`, and with it `timeout`, only to `null`, which pauses the run for the host's answer; an
-`AskUser` with an answerer callable is passed in code. `CompactOnRequest`, `DeduplicateFileReads`,
+`AskUser` with an answerer callable is passed in code. `DeduplicateFileReads`,
 `FallbackCompaction` and `TieredCompaction` have spec names too, but each requires strategies or a
 `file_key` callable that JSON cannot express, so the spec schema leaves them out and they are
 Python-only. Pass those instances with the
@@ -739,9 +740,10 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent through this adapter, each session rooted at the folder the client opens and every file write and
-command sent to the client for approval.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax through
+this adapter with each session rooted at the folder the client opens. User plugins load by default
+(`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells go to the
+client for approval, while other plugin tools run without a prompt.
 
 ## GitHub Agentic Workflows
 

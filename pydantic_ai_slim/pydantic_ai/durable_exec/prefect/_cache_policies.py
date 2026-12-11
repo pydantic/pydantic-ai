@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolsetInstructionSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
@@ -288,6 +289,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         unset.add('annotations')
+    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
+        unset.add('answered_by')
     return frozenset(unset)
 
 
@@ -305,6 +308,10 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
+    elif isinstance(obj, ModelRequestParameters):
+        # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
+        # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
+        excluded_fields |= {'may_add_deferred_tools'}
     return excluded_fields | _unset_newer_fields(obj)
 
 

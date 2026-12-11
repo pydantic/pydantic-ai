@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -36,6 +36,7 @@ from pydantic_ai._instrumentation import (
     redact_binary_content,
     redact_mcp_attachment_ids,
     root_conversation_attributes,
+    run_metadata_span_attributes,
     safe_to_json,
     serialize_any,
     tool_result_otel_value,
@@ -265,6 +266,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ) -> Instrumentation:
         """Build an `Instrumentation` capability from a YAML/JSON spec.
 
@@ -295,6 +297,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
+                span_metadata_keys=span_metadata_keys,
             ),
         )
 
@@ -341,6 +344,7 @@ class Instrumentation(AbstractCapability[Any]):
             'logfire.msg': f'{agent_name} run',
         }
         span_attributes.update(root_conversation_attributes(ctx.conversation_id))
+        span_attributes.update(run_metadata_span_attributes(settings, ctx.metadata))
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider
@@ -533,6 +537,7 @@ class Instrumentation(AbstractCapability[Any]):
             request_context,
             message_json_cache=self._message_json_cache,
             defer_request_attributes=True,
+            run_metadata=ctx.metadata,
         ) as (finish, _):
             captured_response: ModelResponse | None = None
             captured_time_to_first_chunk: float | None = None
@@ -664,7 +669,7 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(call)
+        attributes = self._tool_span_attributes(ctx, call)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
@@ -687,7 +692,7 @@ class Instrumentation(AbstractCapability[Any]):
             span.set_status(StatusCode.ERROR)
         raise error
 
-    def _tool_span_attributes(self, call: ToolCallPart) -> dict[str, Any]:
+    def _tool_span_attributes(self, ctx: RunContext[Any], call: ToolCallPart) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
@@ -702,6 +707,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.tool.call.id': call.tool_call_id,
             **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
             **get_agent_run_baggage_attributes(),
+            **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
             'logfire.json_schema': to_json(
                 {
@@ -841,7 +847,7 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        attributes = self._tool_span_attributes(call)
+        attributes = self._tool_span_attributes(ctx, call)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
@@ -903,6 +909,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': span_target,
             **get_agent_run_baggage_attributes(),
+            **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running output function: {span_target}',
         }
         if tool_call is not None and tool_call.tool_call_id:

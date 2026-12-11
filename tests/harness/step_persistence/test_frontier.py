@@ -1,16 +1,27 @@
 """Earlier checkpoints are opt-in and survive a real process kill without unwind hooks."""
 
+from __future__ import annotations
+
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import Hooks
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.capabilities import Hooks, ProcessHistory
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence import (
@@ -77,9 +88,10 @@ async def test_same_length_after_run_rewrite_gets_final_checkpoint(tmp_path: Pat
         capabilities=[StepPersistence(store=memory, capture_frontier=True), hooks],
     )
     result = await agent.run('hello', run_id='rewrite')
-    snapshot = await memory.latest_snapshot(run_id='rewrite')
-    assert snapshot is not None
-    assert snapshot.messages == result.all_messages()
+    snapshots = await memory.list_snapshots(run_id='rewrite', include_interrupted=True)
+    # The skipped CallToolsNode duplicate must not advance the snapshot sequence before after_run saves.
+    assert [s.idempotency_key for s in snapshots] == ['0:1:complete', '1:0:complete', '2:0:complete']
+    assert snapshots[-1].messages == result.all_messages()
 
 
 @pytest.mark.subprocess(reason='hard-kills a process mid-run to check what it leaves persisted')
@@ -134,3 +146,105 @@ async def test_recovery_inspection_reports_facts_not_replay_permission() -> None
     assert inspected.unresolved[0].tool_name == 'write'
     assert inspected.completed_tools == ('read',)
     assert inspected.failed_tools == ('push',)
+
+
+@pytest.mark.parametrize('backend', ['memory', 'sqlite'])
+async def test_frontier_saves_each_history_once(backend: str, tmp_path: Path) -> None:
+    store = InMemoryStepStore() if backend == 'memory' else SqliteStepStore(database=tmp_path / 'steps.db')
+    agent = Agent(TestModel(call_tools=['ping']), capabilities=[StepPersistence(store=store, capture_frontier=True)])
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    result = await agent.run('go', run_id='once')
+    snapshots = await store.list_snapshots(run_id='once', include_interrupted=True)
+    # Prompt, tool-call frontier, tool returns with the next request, final response: one save each.
+    assert [(s.state, len(s.messages)) for s in snapshots] == [
+        ('complete', 1),
+        ('interrupted', 2),
+        ('complete', 3),
+        ('complete', 4),
+    ]
+    assert snapshots[-1].messages == result.all_messages()
+
+
+def _redact_tool_returns(messages: list[ModelMessage]) -> list[ModelMessage]:
+    rewritten: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            parts = [
+                replace(part, content='[redacted]') if isinstance(part, ToolReturnPart) else part
+                for part in message.parts
+            ]
+            rewritten.append(replace(message, parts=parts))
+        else:
+            rewritten.append(message)
+    return rewritten
+
+
+async def test_frontier_saves_when_process_history_rewrites_tool_return() -> None:
+    store = InMemoryStepStore()
+    in_flight_returns: list[object] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(m, ModelResponse) for m in messages):
+            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+        snap = await store.latest_snapshot(run_id='redact')
+        assert snap is not None
+        assert isinstance(snap.messages[-1], ModelRequest)
+        part = snap.messages[-1].parts[-1]
+        assert isinstance(part, ToolReturnPart)
+        in_flight_returns.append(part.content)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[ProcessHistory(_redact_tool_returns), StepPersistence(store=store, capture_frontier=True)],
+    )
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return 'raw-secret'
+
+    await agent.run('go', run_id='redact')
+    assert in_flight_returns == ['[redacted]']
+    snapshots = await store.list_snapshots(run_id='redact', include_interrupted=True)
+    assert [(s.state, len(s.messages)) for s in snapshots] == [
+        ('complete', 1),
+        ('interrupted', 2),
+        ('complete', 3),
+        ('complete', 3),
+        ('complete', 4),
+    ]
+
+
+async def test_on_run_error_skips_identical_snapshot() -> None:
+    # With capture_frontier=True, before_model_request already saved the prompt; on_run_error must not repeat it.
+    store = InMemoryStepStore()
+    notices: list[SnapshotSavedEvent] = []
+    hooks = Hooks()
+
+    @hooks.on.event(SnapshotSavedEvent)
+    async def on_saved(ctx: RunContext[None], event: SnapshotSavedEvent) -> None:
+        notices.append(event)
+
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        assert len(await store.list_snapshots(run_id='err-frontier', include_interrupted=True)) == 1
+        raise RuntimeError('provider failed')
+        yield ''  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(stream_function=fail_stream),
+        capabilities=[StepPersistence(store=store, capture_frontier=True), hooks],
+    )
+    frontier_buffer: Sequence[object] = ()
+    with pytest.raises(RuntimeError, match='provider failed'):
+        async with agent.iter('prompt', run_id='err-frontier') as frontier_run:
+            frontier_buffer = frontier_run.ctx.state.event_stream_buffer
+            async for _ in frontier_run:
+                pass
+    assert len(await store.list_snapshots(run_id='err-frontier', include_interrupted=True)) == 1
+    assert len(notices) == 1
+    assert not any(isinstance(e, SnapshotSavedEvent) for e in frontier_buffer)
+    assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-frontier'))

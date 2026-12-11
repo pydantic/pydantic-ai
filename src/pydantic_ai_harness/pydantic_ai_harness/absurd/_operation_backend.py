@@ -13,6 +13,7 @@ from pydantic_ai.durable_exec import (
     RoleBasedOperationConfig,
     ToolsetCallToolId,
 )
+from pydantic_ai.messages import _FILE_DIGESTS_KEY  # pyright: ignore[reportPrivateUsage]
 
 from .._non_retryable import (
     is_recorded_failure,
@@ -30,8 +31,12 @@ from .._retry_after import (
 )
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value; a `ToolReturn` or a result carrying `side_effects` has no raw
-# form, so it goes under this key.
+# A tool-call checkpoint holds the raw return value. A `ToolReturn`, a result carrying `side_effects`, or a result
+# holding file items (whose record a raw value can't carry) has no raw form, so it goes under this key.
+#
+# `_FILE_DIGESTS_KEY` names the record of the file items in a tool result, which tells them apart from data shaped
+# like them when it loads. A raw checkpoint holds no file items, so it loads with an empty record and file-shaped data
+# in it stays data.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
@@ -69,7 +74,7 @@ def _is_control_flow(stored: object) -> TypeGuard[dict[str, object]]:
 
 
 def _to_checkpoint(payload: dict[str, object]) -> object:
-    """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value, or control flow whole."""
+    """Reduce an encoded `CallToolResult` to its checkpoint: the raw return value, or the result under a reserved key."""
     if payload['kind'] in _CONTROL_FLOW_KINDS:
         return {_CONTROL_FLOW_KEY: payload}
     result = payload['result']
@@ -80,6 +85,7 @@ def _to_checkpoint(payload: dict[str, object]) -> object:
         or _is_control_flow(result)
         or is_recorded_failure(result)
         or payload.get('side_effects') is not None
+        or payload.get(_FILE_DIGESTS_KEY)
         or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
     ):
         return {_ENVELOPE_KEY: payload}
@@ -95,8 +101,8 @@ def _from_checkpoint(stored: object) -> object:
         return stored[_ENVELOPE_KEY]
     if _is_tool_return_object(stored):
         # A raw dict whose `kind` would otherwise be decoded as a `ToolReturn`.
-        return {'kind': 'tool_content_result', 'result': stored}
-    return {'kind': 'tool_return', 'result': stored}
+        return {'kind': 'tool_content_result', 'result': stored, _FILE_DIGESTS_KEY: []}
+    return {'kind': 'tool_return', 'result': stored, _FILE_DIGESTS_KEY: []}
 
 
 def _retry_delay_seconds(strategy: object, attempt: int) -> float:

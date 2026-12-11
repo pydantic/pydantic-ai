@@ -4,7 +4,7 @@ import functools
 import itertools
 import time
 import warnings
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, assert_never
@@ -101,6 +101,7 @@ class InstrumentationSettings:
     include_message_history: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
+    span_metadata_keys: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -113,6 +114,7 @@ class InstrumentationSettings:
         include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ):
         """Create instrumentation options.
 
@@ -171,6 +173,17 @@ class InstrumentationSettings:
                 attributes across parent and child spans.
                 Note: `gen_ai.aggregated_usage.*` is a custom namespace, not part of the OpenTelemetry
                 Semantic Conventions. It may be updated if OTel introduces an official convention.
+            span_metadata_keys: Keys of the agent run's metadata to record on the run span and each of its model
+                request and tool execution spans, as `pydantic_ai.run.metadata.<key>` attributes set when the
+                span starts. Other spans of the run, such as `model request attempt` spans, don't get them. This
+                lets you filter or group model and tool calls by, for example, a tenant ID without joining on the
+                run span. Only top-level metadata keys are read, and a key the run's metadata doesn't have, or has
+                as `None`, is left out. Strings, numbers and booleans are recorded as-is, other values as JSON.
+                Defaults to no keys. You choose which keys are safe to record on these spans: they are recorded
+                regardless of `include_content`.
+                A single string raises a `TypeError`, as it would otherwise be read as one key per character.
+                Only spans of an agent run have run metadata, so this has no effect on an
+                `InstrumentedModel` used outside one.
         """
         from pydantic_ai import __version__
 
@@ -196,6 +209,11 @@ class InstrumentationSettings:
             )
         self.version = version
         self.use_aggregated_usage_attribute_names = use_aggregated_usage_attribute_names
+        if isinstance(span_metadata_keys, str):
+            raise TypeError(
+                f'`span_metadata_keys` must be a sequence of keys, not a single string: use `({span_metadata_keys!r},)`.'
+            )
+        self.span_metadata_keys = tuple(span_metadata_keys)
 
         # As specified in the OpenTelemetry GenAI metrics spec:
         # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage

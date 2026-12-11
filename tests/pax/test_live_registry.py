@@ -503,3 +503,143 @@ def test_sessions_command_rejects_windows(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(sys, 'argv', ['pax', 'sessions'])
     with pytest.raises(SystemExit, match='requires Unix sockets'):
         cli.run()
+
+
+async def socket_folder(directory: Path) -> Path:
+    """The folder Pax puts its sockets in, as a registry serving once finds it."""
+    registry = LiveRegistry(lambda: [], directory=directory)
+    async with registry.serving(subscribe):
+        assert registry.socket_path is not None
+        return registry.socket_path.parent
+
+
+def bound(sock: socket.socket, path: Path) -> int:
+    """Bind `sock` at `path` without listening, so connecting is refused; returns the socket's inode."""
+    sock.bind(str(path))
+    path.chmod(0o600)
+    return path.lstat().st_ino
+
+
+async def test_an_oversized_request_is_refused_before_connecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(live_registry, '_MAX_REQUEST', 1)
+    with pytest.raises(ValueError, match='exceeds 64 KiB'):
+        await request(tmp_path / 'none.sock', HelloRequest())
+
+
+async def test_records_pax_did_not_write_are_skipped_and_kept(private_runtime: Path, tmp_path: Path) -> None:
+    folder = await socket_folder(private_runtime)
+    pid, parent = os.getpid(), os.getppid()
+    shared = await save_record(private_runtime, LiveRecord(pid=pid, instance='a', socket=str(folder / f'{pid}.sock')))
+    shared.chmod(0o644)
+    renamed = private_runtime / '1.json'
+    await to_thread.run_sync(
+        write_private, renamed, _RECORD.dump_json(LiveRecord(pid=pid, instance='b', socket='')).decode()
+    )
+    # Its socket is a plain file, not one Pax made, so the record is left for whoever made it.
+    (folder / f'{parent}.sock').write_text('')
+    plain = await save_record(
+        private_runtime, LiveRecord(pid=parent, instance='c', socket=str(folder / f'{parent}.sock'))
+    )
+    assert await listing(directory=private_runtime) == []
+    assert shared.exists() and renamed.exists() and plain.exists()
+    assert await listing(directory=tmp_path / 'missing') == []
+
+
+async def test_a_live_process_refusing_its_socket_loses_its_record(private_runtime: Path) -> None:
+    pid = os.getpid()
+    path = await socket_folder(private_runtime) / f'{pid}.sock'
+    with socket.socket(socket.AF_UNIX) as sock:
+        bound(sock, path)
+        record = await save_record(private_runtime, LiveRecord(pid=pid, instance='a', socket=str(path)))
+        assert await listing(directory=private_runtime) == []
+        assert not record.exists() and path.exists()
+
+
+async def test_an_oversized_reply_from_a_dead_process_is_visible(
+    private_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = os.getpid() + 100_000_000
+    path = await socket_folder(private_runtime) / f'{pid}.sock'
+
+    async def oversized(path: Path, frame: HelloRequest) -> Hello:
+        raise ResponseTooLargeError('Reply exceeds 1 MiB')
+
+    monkeypatch.setattr(live_registry, 'request', oversized)
+    with socket.socket(socket.AF_UNIX) as sock:
+        bound(sock, path)
+        await save_record(private_runtime, LiveRecord(pid=pid, instance='a', socket=str(path)))
+        with pytest.raises(ResponseTooLargeError):
+            await listing(directory=private_runtime)
+
+
+async def test_unsafe_socket_paths_are_refused(
+    private_runtime: Path, runtime_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    (await socket_folder(private_runtime) / f'{registry.pid}.sock').write_text('')
+    with pytest.raises(PermissionError, match='Unsafe Pax socket'):
+        async with registry.serving(subscribe):
+            pass
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime_directory / ('x' * 100)))
+    with pytest.raises(OSError, match='too long'):
+        async with registry.serving(subscribe):
+            pass
+
+
+async def test_an_abandoned_socket_swapped_before_cleanup_is_left(
+    private_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    path = await socket_folder(private_runtime) / f'{registry.pid}.sock'
+
+    async def swapped(path: Path, frame: HelloRequest) -> Hello:
+        await to_thread.run_sync(path.unlink)
+        await to_thread.run_sync(path.write_text, '')
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(live_registry, 'request', swapped)
+    with socket.socket(socket.AF_UNIX) as sock:
+        bound(sock, path)
+        with pytest.raises(OSError, match='changed during cleanup'):
+            async with registry.serving(subscribe):
+                pass
+    assert path.exists()
+
+
+async def test_a_record_another_instance_wrote_is_left_on_exit(private_runtime: Path) -> None:
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    record = private_runtime / f'{registry.pid}.json'
+    async with registry.serving(subscribe):
+        await save_record(private_runtime, LiveRecord(pid=registry.pid, instance='other', socket=''))
+    assert record.exists()
+
+
+async def test_an_abandoned_socket_is_replaced_and_a_partial_frame_ignored(private_runtime: Path) -> None:
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    path = await socket_folder(private_runtime) / f'{registry.pid}.sock'
+    with socket.socket(socket.AF_UNIX) as sock:
+        abandoned = bound(sock, path)
+        async with registry.serving(subscribe):
+            assert path.lstat().st_ino != abandoned
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            writer.write(b'{')
+            writer.write_eof()
+            with suppress(ConnectionResetError):
+                assert await asyncio.wait_for(reader.read(), READINESS_WAIT_TIMEOUT) == b''
+            writer.close()
+            with suppress(ConnectionResetError):
+                await writer.wait_closed()
+
+
+async def test_a_failed_bind_closes_the_listener(private_runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(mask: int) -> int:
+        raise OSError('no umask')
+
+    monkeypatch.setattr(live_registry.os, 'umask', refused)
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    with pytest.raises(OSError, match='no umask'):
+        async with registry.serving(subscribe):
+            pass
+    assert registry.socket_path is not None and not registry.socket_path.exists()

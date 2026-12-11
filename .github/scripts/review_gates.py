@@ -62,8 +62,8 @@ REVIEWER_LOGINS: dict[str, str] = {
 }
 # gh-aw reviews share `github-actions[bot]`; each run's receipt names its workflow.
 GH_AW_REVIEWERS: dict[str, str] = {
+    # Both retired, but an open PR's head can still carry their comments.
     'pydantic/pydantic-ai/pydantic-ai-pr-review': 'CI Review',
-    # Retired, but an open PR's head can still carry its comments.
     'pydantic/pydantic-ai/pydantic-ai-ui-security-review': 'UI security review',
 }
 # Resolving a thread settled a finding started before this time. GitHub records no resolution time.
