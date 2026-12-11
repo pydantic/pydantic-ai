@@ -11,11 +11,12 @@ Not VCR tests: the claim is about what the framework rebuilds from history, befo
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 from _pytest.mark import ParameterSet
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -555,3 +556,5 @@ async def test_a_restart_that_loses_a_native_tool_or_changes_a_setting_is_detect
     assert (await restart_at(cut, agent_without(True, 0.5))).request.comparable() == cut.expected.comparable()
     assert (await restart_at(cut, agent_without(False, 0.5))).request.comparable() != cut.expected.comparable()
     assert (await restart_at(cut, agent_without(True, 0.9))).request.comparable() != cut.expected.comparable()
+    assert cut.expected.output_mode == snapshot('text')
+    assert replace(cut.expected, output_mode='tool').comparable() != cut.expected.comparable()

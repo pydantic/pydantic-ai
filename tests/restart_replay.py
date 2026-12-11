@@ -188,7 +188,11 @@ def _without_volatile(messages: list[JsonValue]) -> list[JsonValue]:
         message = stamped(message)
         parts = message['parts']
         assert isinstance(parts, list)
-        message['parts'] = [stamped(part) for part in parts if isinstance(part, dict)]
+        stamped_parts: list[JsonValue] = []
+        for part in parts:
+            assert isinstance(part, dict)
+            stamped_parts.append(stamped(part))
+        message['parts'] = stamped_parts
         result.append(message)
     return result
 
