@@ -65,7 +65,7 @@ def gate_tool_instance_defaults(toolset: AbstractToolset[AgentDepsT]) -> Abstrac
     return toolset
 
 
-async def patched(patch_name: str) -> bool:
+async def patch_taken(patch_name: str) -> bool:
     """Whether this workflow execution takes `patch_name`'s branch, probing its marker the first time it's asked.
 
     The first call for a name must not run concurrently with another step in the workflow: see `_patch`.
@@ -140,7 +140,7 @@ REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token
 
 async def patched_replay_stable_workspace_token() -> bool:
     """Whether this workflow execution draws a workspace create token, probing the patch marker the first time."""
-    return await patched(REPLAY_STABLE_WORKSPACE_TOKEN_PATCH)
+    return await patch_taken(REPLAY_STABLE_WORKSPACE_TOKEN_PATCH)
 
 
 def workflow_context() -> DBOSContext:
@@ -166,4 +166,4 @@ async def refuses_output_while_pending(*, in_tool: bool) -> bool:
     """
     if in_tool:
         return _refuses_output_while_pending_patched.get(workflow_context()) is True
-    return await patched(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
+    return await patch_taken(REFUSE_OUTPUT_WHILE_PENDING_PATCH)

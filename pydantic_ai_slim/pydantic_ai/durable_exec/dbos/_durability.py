@@ -60,8 +60,8 @@ from ._function_toolset import (
     ToolInstanceDefaultsGateToolset,
     dispatches_wrapped_capability_operations,
     patch_child_workflow_usage,
+    patch_taken,
     patch_wrapped_capability_operations,
-    patched,
     patched_replay_stable_workspace_token,
     refuses_output_while_pending,
     rolls_up_child_workflow_usage,
@@ -296,7 +296,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _patched(self, patch_id: str) -> bool:
         # A workflow recorded before the patch has another step where the probe looks, so it recovers without the
         # marker, as it was recorded. The workflow's runs share the answer, as with Temporal's `workflow.patched`.
-        return not self.in_durable_context or await patched(patch_id)
+        return await patch_taken(patch_id)
 
     @property
     def in_durable_unit(self) -> bool:

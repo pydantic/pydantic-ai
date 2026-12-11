@@ -683,7 +683,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         return workflow.uuid4().hex
 
     async def _patched(self, patch_id: str) -> bool:
-        return not self.in_durable_context or workflow.patched(patch_id)
+        return workflow.patched(patch_id)
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
