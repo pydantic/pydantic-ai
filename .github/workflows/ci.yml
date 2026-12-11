@@ -1612,7 +1612,7 @@ jobs:
             (( i == 1 )) || sleep 15
             rm -f ~/.hatchet/embedded/*/*.download
             if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
-              timeout 120 python -c "$script"; then
+              timeout 60 python -c "$script"; then
               exit 0
             fi
             echo "::warning::Hatchet engine download attempt $i failed."
@@ -2248,7 +2248,7 @@ jobs:
             (( i == 1 )) || sleep 15
             rm -f ~/.hatchet/embedded/*/*.download
             if uv run --all-extras --no-extra mcp-tasks --no-extra sentence-transformers --all-packages \
-              timeout 120 python -c "$script"; then
+              timeout 60 python -c "$script"; then
               exit 0
             fi
             echo "::warning::Hatchet engine download attempt $i failed."
