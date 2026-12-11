@@ -163,8 +163,8 @@ class OpenAIProvider(_OpenAISDKProvider):
                 openai_responses_tool_choice_accepts_additional_tools=bool(
                     profile.get('openai_supports_prompt_cache_breakpoints')
                 ),
-                # `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra` put the top-level `instructions` after `input` and bill them at
-                # the uncached rate, and OpenAI recommends leading input messages for reusable instructions
+                # `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra` put the top-level `instructions` after `input`
+                # and bill them at the uncached rate, and OpenAI recommends leading input messages for reusable instructions
                 # (measured live: https://github.com/pydantic/pydantic-ai/pull/14095). Set here rather than in
                 # `openai_model_profile` because OpenAI-compatible endpoints that share it may render instructions
                 # differently.

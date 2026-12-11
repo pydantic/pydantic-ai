@@ -1847,7 +1847,7 @@ async def _run_rewrite_change(model: Model, stable: str = 'Support policies.') -
     return [first, second, third]
 
 
-@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra'])
+@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'])
 async def test_openai_responses_rewrite_change_keeps_leading_instructions(allow_model_requests: None, model_name: str):
     """On GPT-6.2 a rewrite-mode change only moves the top-level field, after the input."""
     mock_client = MockOpenAIResponses.create_mock(responses_completion())

@@ -497,7 +497,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     included, with reasoning on, before anything is sent: the API rejects the combination with a 400 pointing at
     `/v1/responses` or `reasoning_effort='none'`. `OpenAIProvider` enables it for the GPT-5.4, GPT-5.6 and GPT-6
     families (verified live on gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.6, gpt-5.6-sol, gpt-5.6-luna,
-    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol, gpt-6.2-astra and gpt-6.3-astra).
+    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol, gpt-6.2-astra and
+    gpt-6.3-astra).
     GPT-5.4 reasons only when asked, so its tool requests are rejected only with reasoning turned on.
     `openai_model_profile` leaves it off, because the restriction is unverified on the OpenAI-compatible endpoints
     that share that profile.
@@ -651,8 +652,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
-    Set by `OpenAIProvider` (also for `gpt-6.3-astra`) and `AzureProvider` for `gpt-6.2-sol` and `gpt-6.2-astra` (on Azure, matched against the
-    deployment name), which put the top-level `instructions` after
+    Set by `OpenAIProvider` for `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`, and by `AzureProvider` for the
+    first two (matched against the deployment name), which put the top-level `instructions` after
     `input` and bill them at the uncached rate on every request:
     https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works.
     """
