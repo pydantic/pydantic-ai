@@ -285,7 +285,7 @@ async def test_keyed_client_keeps_the_provider_settings(allow_model_requests: No
 
 
 async def test_preconfigured_client_sends_no_key(allow_model_requests: None):
-    """A pre-configured `xai_client`'s settings, its own `x-grok-conv-id` included, can't be copied to a keyed client."""
+    """A pre-configured `xai_client`'s settings, its own `x-grok-conv-id` included, can't be copied to a client."""
     sent: list[Metadata] = []
     agent = Agent(
         model(XaiProvider(xai_client=recording_client(sent, [], api_key='test-key'))),
