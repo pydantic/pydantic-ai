@@ -6679,8 +6679,6 @@ def _capabilities_from_spec(
                     instantiate=_instantiate_cap,
                 )
             capabilities.append(capability)
-        if authority != 'operator':
-            capabilities = [capability.with_authority(authority) for capability in capabilities]
         return capabilities
     finally:
         _agent_spec.capability_spec_context.reset(token)
