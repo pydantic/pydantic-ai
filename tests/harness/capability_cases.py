@@ -25,17 +25,21 @@ merge needs something the field-by-field default cannot express, such as a budge
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import io
 import tempfile
+import threading
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, BinaryContent, RunContext
+from pydantic_ai import Agent, BinaryContent, RunContext, UserError
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -45,6 +49,7 @@ from pydantic_ai.capabilities import (
     Toolset,
 )
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
@@ -120,7 +125,7 @@ from pydantic_ai_harness import (
     WorkLog,
     WrapUpAtLimits,
 )
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
@@ -139,15 +144,18 @@ from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
+from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
-from ..append_only import CLOCK, Fixture, discover_capabilities
+from ..append_only import CLOCK, Fixture, ToolCall, discover_capabilities
 from ..capability_cases import (
     ECHO,
     ECHO_STEPS,
+    SCENARIO_SUPPORT,
+    SUITE_ENGINES,
     Anonymous,
     Calls,
     CapabilityCase,
@@ -162,6 +170,7 @@ from ..capability_cases import (
 )
 from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
+    REQUESTS,
     ExaAgentRuns,
     ExaClient,
     FirecrawlClient,
@@ -390,6 +399,22 @@ async def _decline(request: AskUserRequest) -> AskUserResponse:
     return AskUserResponse(cancelled=True)  # pragma: no cover
 
 
+async def _pick_first(request: AskUserRequest) -> AskUserResponse:
+    """An answerer that picks each question's first option, counting each call, which may hold several questions."""
+    REQUESTS['ask_user.answer'] += 1
+    return AskUserResponse(
+        answers=tuple(AskUserAnswer(header=q.header, selected=(q.options[0].label,)) for q in request.questions)
+    )
+
+
+_QUESTION = {
+    'header': 'Format',
+    'question': 'Which format should the report use?',
+    'options': [{'label': 'Markdown'}, {'label': 'PDF'}],
+}
+"""A question for `AskUser`'s `ask_user_question` tool."""
+
+
 COMBINE_ROOT_A = Path(tempfile.mkdtemp(prefix='combine-a-'))
 COMBINE_ROOT_B = Path(tempfile.mkdtemp(prefix='combine-b-'))
 """Two distinct roots, so a `Collides` pair differs in the way its `Anonymous` reason once claimed
@@ -411,6 +436,26 @@ def _check_planning(merged: Planning[None]) -> None:
 
 def _check_spend_limits(merged: SpendLimits[None]) -> None:
     assert merged.expose_tools is False
+
+
+def _flat_price(response: ModelResponse) -> Decimal:
+    """A price for the scripted model, which `genai-prices` doesn't know: an unpriced response would warn."""
+    return Decimal('0.01')
+
+
+def _spend_steps(*operations: str, separator: str) -> tuple[str, ...]:
+    """The names of `SpendLimits`' durable operations, as an engine that joins them with `separator` records them."""
+    return tuple(f'capability__spend_limits{separator}{operation}' for operation in operations)
+
+
+_SPEND_REQUEST = ('now', 'read', 'now', 'accrue')
+"""What `SpendLimits` records around each model request: the clock and counter read that checks the budget, then the
+clock read and accrual that record the response."""
+
+
+def _spend_limits(_: Path) -> SpendLimits[None]:
+    """`SpendLimits` with a daily counter and its `get_spend` tool, so the tool reads a budget the run accrues to."""
+    return SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, expose_tools=True)
 
 
 def _check_step_persistence(merged: StepPersistence[None]) -> None:
@@ -473,6 +518,106 @@ def _check_advisor(merged: Advisor[None]) -> None:
     assert merged.max_tokens == 4096
 
 
+class _Release:
+    """Whether a run has made the model request after the one that called the background `echo`, shared by every
+    copy of the capability that tracks it, as a run can use a copy of the instance it was given.
+
+    The request and the tool can run on different threads: under Temporal, the capability's hook runs in workflow code
+    on the workflow thread's own event loop, and `echo` in its activity on the worker's. So the flag and the event
+    change under a lock, and the event is set on the loop that waits on it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._released = False
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def start(self) -> None:
+        with self._lock:
+            self._released, self._waiters = False, []
+
+    def release(self) -> None:
+        with self._lock:
+            self._released = True
+            waiters, self._waiters = self._waiters, []
+        for loop, event in waiters:
+            loop.call_soon_threadsafe(event.set)
+
+    async def wait(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            event = asyncio.Event()
+            self._waiters.append((asyncio.get_running_loop(), event))
+        await event.wait()
+
+
+@dataclass
+class _FinishAtNextRequest(AbstractCapability[None]):
+    """Lets the background `echo` finish only once the run makes its next model request.
+
+    Its result then always arrives as a follow-up, one more request later. A result that arrived before that request
+    would join the history as a second request in a row instead, which depends on how the tasks are scheduled.
+    """
+
+    release: _Release = field(default_factory=_Release)
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step <= 1:
+            # A new run, such as another run of an agent that a suite builds once: nothing is released yet.
+            self.release.start()
+            if not _tracks_in_flight_work(ctx):
+                # `BackgroundTools` runs `echo` in the foreground, as under DBOS (#16537): the run awaits it before
+                # its next request, so it must not wait for that request.
+                self.release.release()
+        else:
+            self.release.release()
+        return request_context
+
+
+def _tracks_in_flight_work(ctx: RunContext[None]) -> bool:
+    """Whether the run can track work that outlives a step, which `BackgroundTools` needs to run a tool in the
+    background."""
+    try:
+        _ = ctx.in_flight
+    except UserError:
+        return False
+    return True
+
+
+_BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
+"""`ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the voice
+check finds on the wire by its text, and `ECHO`'s `'hi'` also turns up inside other words, such as `this`."""
+
+
+def _background_echo(_: Path) -> list[AbstractCapability[None]]:
+    """`BackgroundTools` with its default selector, beside an `echo` tool marked to run in the background.
+
+    Selecting by metadata rather than by name keeps the tool selected under a prefix.
+    """
+    finish = _FinishAtNextRequest()
+
+    async def echo(ctx: RunContext[None], text: str) -> str:
+        """Return `text`."""
+        # Only a call that runs in the background waits: one the run awaits holds up the next request itself, such
+        # as one another tool dispatches (code mode's `run_code`), or any call of a run whose tools run sequentially.
+        tool_manager = ctx.tool_manager
+        dispatcher = tool_manager.ctx if tool_manager is not None else None
+        dispatched = dispatcher is not None and dispatcher.tool_call_id is not None
+        sequential = tool_manager is not None and tool_manager.get_parallel_execution_mode() == 'sequential'
+        if not dispatched and not sequential:
+            await finish.release.wait()
+        return text
+
+    return [
+        BackgroundTools(),
+        finish,
+        Toolset(FunctionToolset([echo], id='echo', metadata={'background': True})),
+    ]
+
+
 def _check_background_tools(merged: BackgroundTools[None]) -> None:
     assert callable(merged.tools)
 
@@ -531,6 +676,11 @@ def _plan_mode_guard_calls(_: Path) -> list[AbstractCapability[None]]:
 def _check_sub_agents(merged: SubAgents[None]) -> None:
     # Rosters union: an agent either side could reach stays reachable through one delegate tool.
     assert [entry.agent.name for entry in merged.agents] == ['alpha', 'beta']
+
+
+def _computer_use(_: Path) -> list[AbstractCapability[None]]:
+    """`ComputerUse` on a fake screen, which never changes, so settling after an action would only wait it out."""
+    return [ScreenProvider().capability(), ComputerUse(settle_seconds=0)]
 
 
 def _check_computer_use(merged: ComputerUse[None]) -> None:
@@ -663,7 +813,22 @@ CASES: dict[str, CapabilityCase] = {
             'one spend authority per agent',
             lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
             _check_spend_limits,
-        )
+        ),
+        calls=Calls(
+            (('get_spend', {}),),
+            _spend_limits,
+            # Each request reads the clock and the counter before it's sent, and accrues its response after.
+            durable_steps=DurableSteps(
+                # Under DBOS, `get_spend` reads the clock and the counter in workflow code too.
+                dbos=_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
+                temporal=(
+                    *_spend_steps(*_SPEND_REQUEST, separator='__'),
+                    'toolset__spend__call_tool',
+                    *_spend_steps(*_SPEND_REQUEST, separator='__'),
+                ),
+                requests=('spend.accrue',) * 2,
+            ),
+        ),
     ),
     'WrapUpAtLimits': CapabilityCase(
         Combines(
@@ -758,8 +923,27 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (ComputerUse[None](native=False, settle_seconds=1), ComputerUse[None](native=False)),
             _check_computer_use,
         ),
-        # The fake screen never changes, so settling after an action would only wait out its interval.
-        build=lambda _: [ScreenProvider().capability(), ComputerUse(settle_seconds=0)],
+        build=_computer_use,
+        calls=Calls(
+            (('computer', {'actions': [{'type': 'click', 'x': 3, 'y': 4}]}),),
+            _computer_use,
+            # The screen is a provider workspace, which DBOS creates under a replay-stable token, from workflow code.
+            durable_steps=DurableSteps(
+                dbos=(
+                    'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
+                    'ComputerUse_agent.workspace_create_token',
+                    'capability__workspace.call',
+                    'capability__computer_use.display_size',
+                    'capability__computer_use.call',
+                ),
+                temporal=(
+                    'capability__workspace__call',
+                    'capability__computer_use__display_size',
+                    'capability__computer_use__call',
+                ),
+                requests=('display.act',),
+            ),
+        ),
     ),
     'SystemReminders': CapabilityCase(
         Combines(
@@ -835,7 +1019,24 @@ CASES: dict[str, CapabilityCase] = {
                 SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='beta'))]),
             ),
             _check_sub_agents,
-        )
+        ),
+        calls=Calls(
+            (('delegate_task', {'agent_name': 'helper', 'task': 'Summarize the notes.'}),),
+            lambda _: SubAgents[None](
+                agents=[
+                    SubAgent(
+                        Agent(
+                            counting_model('sub_agents.helper', lambda _: ModelResponse(parts=[TextPart('summary')])),
+                            name='helper',
+                        )
+                    )
+                ]
+            ),
+            # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
+            # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_sub_agents_delegate_request_again`
+            # pins the repeat (#16919).
+            durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.helper',)),
+        ),
     ),
     'AdaptiveReasoning': CapabilityCase(
         Combines(
@@ -882,7 +1083,18 @@ CASES: dict[str, CapabilityCase] = {
             'one background scheduler per agent; selectors combine without wrapping a tool twice',
             lambda: (BackgroundTools[None](tools=['first']), BackgroundTools[None](tools=['second'])),
             _check_background_tools,
-        )
+        ),
+        calls=Calls(
+            _BACKGROUND_ECHO,
+            _background_echo,
+            durable_steps=ECHO_STEPS,
+            follow_ups=1,
+            foreground_under=tuple(
+                engine
+                for engine in SUITE_ENGINES
+                if SCENARIO_SUPPORT['BackgroundTools.runs_in_background'][engine].level == 'limited'
+            ),
+        ),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
@@ -1262,6 +1474,16 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(answerer=_decline), cls(answerer=None)),
         ),
         build=lambda _: AskUser(answerer=None),
+        calls=Calls(
+            (('ask_user_question', {'questions': [_QUESTION]}),),
+            lambda _: AskUser(answerer=_pick_first),
+            # The answer is an external event the run waits for, which the answerer sends from the `ask` operation.
+            durable_steps=DurableSteps(
+                dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
+                temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
+                requests=('ask_user.answer',),
+            ),
+        ),
     ),
     'Peers': CapabilityCase(
         Narrows(

@@ -806,21 +806,21 @@ job's image: on another one it never finds the key and downloads the whole envir
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency, CI config and durable runtime changes
+# Code owners review dependency and CI config changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns two scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
   rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the durable runtime owners see every ownership change.
-- **The durable runtime and its deep harness integrations**, owned by `@DouweM` and `@adtyavrdhn`
-  only: the runtime under `pydantic_ai_slim/pydantic_ai/durable_exec/`, every harness durable
-  engine (a `BaseDurabilityCapability` subclass), the harness's shared durable helper, and the
-  `SubAgents` code that runs a delegated agent run inside a durable unit. Other capabilities that
-  use `@durable_operation` or check for durable execution stay outside this scope. `CODEOWNERS`
-  lists the exact paths.
+  too, so the lead maintainers see every ownership change.
+
+Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
+of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
+label and that area's owner reviews it. The `area-labeler` check in `PR Review Checks` adds those
+labels from `.github/scripts/review_areas.py`. No area has an owner or a gate there yet, so nothing
+requests these reviews automatically.
 
 GitHub requests a review from the owners of each path a PR changes. That request is not a merge
 gate. The `main` ruleset has no `pull_request` rule, so it does not require code-owner review, and

@@ -92,12 +92,13 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `--update`, `pax update` | Install the newest Pax from `updates.channel`, print how it went, and exit; see [Updating](#updating) |
 | `--request-limit N` | The full prompt's model-request budget |
 | `--login [NAME[@PROFILE]]` | Sign in as `/login NAME[@PROFILE]` does, or pick a sign-in, then exit; status 0 once signed in. `pax acp --login` does the same; see [Serving it over ACP](#serving-it-over-acp) |
+| `--stock` | With `pax acp`, serve `open_stock_agent` alone without saved or drop-in plugins; see [Serving it over ACP](#serving-it-over-acp) |
 | `--version` | Print the installed Pax version, plus the commit for a `main` install, and exit |
 | `--database PATH` | Use another settings database (and session folder) |
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
-| `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, and `--database`; see [Serving it over ACP](#serving-it-over-acp) |
+| `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
 
@@ -147,6 +148,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | User-only JSON list of user-global instruction files or directories loaded before repository instructions when `repo_context` `global_files` is on. Use `[]` to turn them off. |
 | `workspace.untrusted_paths` | `[]` | User-only JSON list of paths, relative to the workspace, `~/...` or absolute, whose files have no authority even in a trusted folder, added to the ones Pax always lowers. See [Code in a trusted folder that is not yours](#code-in-a-trusted-folder-that-is-not-yours). |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
+| `acp.sub_agents` | `false` | User-only: let Coder delegate tasks to itself in `pax acp`. Delegated tasks cannot ask the ACP client for approval, so a delegated file write or command fails instead of running, and named sub-agents are refused. |
 
 ### Environment variables at a glance
 
@@ -584,7 +586,7 @@ files are skipped with a diagnostic on stderr.
 
 Use `.env` for provider API keys and settings such as `PAX_MODEL` or
 `PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Keep `.env` files containing credentials out of version control.
+values. Keep `.env` files containing credentials out of version control. For `pax acp`, a `.env` cannot set an unset `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, or `USERPROFILE`; its plugin folder follows these, so they must come from the launcher.
 
 ### Settings and commands
 
@@ -1267,6 +1269,11 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
+Other connection failures (with an OpenAI key, a vllm server, a gateway, or any
+other provider) name the model, the transport phase when known, and the
+underlying transport cause in the terminal and stderr message, without changing
+`TurnEnd.error`. The Codex refresh advice above takes precedence over this format.
+
 When no usable keyring backend exists (keyring raises `NoKeyringError`, `InitError`,
 `RuntimeError`, or `PasswordSetError`, `kwallet.DBusKeyring` cannot open a wallet, Secret
 Service's default collection stays locked (`Failed to unlock the collection!`), or the backend
@@ -1499,6 +1506,30 @@ Manual entry still accepts a key from https://openrouter.ai/keys in a masked pro
 
 The connection is saved in the configured Python keyring backend after selection, or in a per-user `0600` file when no keyring backend exists, as described in [Codex authentication](#codex-authentication). Backend security depends on your keyring configuration. Tokens are not stored in SQLite or command history. The selected model persists across restarts. Select the provider again to browse its live models or reconfigure the saved connection. Discovery is explicit and has a 20-second network timeout; redirects are not followed. Agent inference uses Pydantic AI core.
 
+### OrcaRouter, Refuseless, Synthetic, and DeepInfra
+
+Pax runs these services through their OpenAI-compatible Chat Completions APIs:
+
+| Provider prefix | Environment variable | Default endpoint |
+| --- | --- | --- |
+| `orcarouter` | `ORCAROUTER_API_KEY` | `https://api.orcarouter.ai/v1` |
+| `refuseless` | `REFUSELESS_API_KEY` | `https://api.refuseless.com/v1` |
+| `synthetic` ([synthetic.new](https://synthetic.new)) | `SYNTHETIC_API_KEY` | `https://api.synthetic.new/openai/v1` |
+| `deepinfra` | `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` |
+
+Set the service's environment variable, or run `/login PROVIDER` to enter a key
+privately or choose a `/keys` entry. A saved login takes precedence over the
+environment. Named accounts work with `/login PROVIDER@PROFILE` too.
+
+Choose a starter model in `/model add`, or type `/model PROVIDER:MODEL_ID` for
+any model the service offers. Model IDs retain slashes and colons, for example
+`/model synthetic:syn:small:text`. The picker uses the bundled catalog, not a
+live discovery request. A model's **API key** and **Base URL** rows in
+`/model settings` can override the login key and default endpoint.
+
+These prefixes are Pax integrations, not Pydantic AI core model identifiers.
+In a Python agent, use core's `OpenAICompatibleProvider` with the endpoint above.
+
 ### Saved API keys
 
 Open `/keys` to browse and manage saved API keys in a full-screen menu.
@@ -1640,7 +1671,8 @@ model | context: ... | running: shell
 ```
 
 The prompt sits above the footer with one editable line when empty, after a `❯ `
-marker in the theme's accent colour; wrapped and multiline text is indented to match. It grows
+marker in the theme's accent colour (changing to `! ` while typing a `!` shell command);
+wrapped and multiline text is indented to match. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
 lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
 is still submitted and saved in input history. Move the cursor inside a folded
@@ -3022,8 +3054,8 @@ each turn's steps are recorded before the next compaction.
 
 In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
 searches both the current conversation's saved steps and earlier sessions in the same repository.
-When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
-search without cross-session recall — setting `search_history` to `true` (in
+When `coder` or its `session_recall` is off (for example, when you want current-conversation-only
+search without cross-session recall), setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
 tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
@@ -4452,6 +4484,14 @@ by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
 `block_private_addresses` settings. See
 [PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
 
+`/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
+on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
+code review on the current branch and fix the confirmed findings (the review tool is held for
+approval outside `full` or in plan mode), so it can modify workspace
+files. It needs the `macroscope` CLI installed and signed in, and a POSIX `sh` in the workspace,
+which the harness runs it through. Running a review uploads the branch diff to Macroscope.
+See [PLUGINS.md](../PLUGINS.md#macroscope-local-code-review-through-macroscope).
+
 ### Plugins for one launch
 
 ```sh
@@ -4542,7 +4582,7 @@ otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser` and `browser` plugins, load on demand: the model
+`web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
@@ -4588,11 +4628,13 @@ the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 macOS uses the system `osascript` notification service. Allow notifications for
 Script Editor in System Settings > Notifications; Focus modes can suppress them.
 Linux uses `/usr/bin/notify-send` when installed and a desktop notification service is
-available. Windows, redirected output, headless mode, and SSH sessions do not
-send notifications. These are local OS notifications, not terminal escape
-sequences, so local tmux sessions need no passthrough configuration. Pax does
+available. Over SSH, in containers where `notify-send` is unavailable or fails,
+and on Windows, Pax falls back to an OSC 9 terminal notification (wrapped in
+tmux DCS passthrough when `$TMUX` is set) without sending a second notification
+when the local OS service succeeds. Redirected output, headless mode,
+`TERM=dumb`, and legacy Windows consoles receive no OSC 9 escapes. Pax does
 not detect terminal focus; notifications are submitted even while you are
-looking at the terminal. Delivery and presentation depend on OS settings.
+looking at the terminal. Delivery and presentation depend on OS and terminal settings.
 
 Use `/plugins disable notifications` to persistently turn them off and
 `/plugins enable notifications` to restore them. `/plugins remove notifications`
@@ -4603,27 +4645,40 @@ emitted.
 ### Terminal status
 
 The built-in `terminal_status` plugin is enabled by default. It reports the
-session's state to the terminal with
-[OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
-Protocol), which Ghostty-based terminals such as cmux show per pane:
+session's state to the terminal through three OSC channels:
 
-- `idle` at start
-- `working` while a turn (or a `/fork`) runs
-- `blocked` while Pax waits on you: `kind=permission` for a `/permissions`
-  approval, `kind=question` for an `ask_user` question, and `kind=auth` while a
-  sign-in waits for the browser
-- `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
-- `clear` on exit
+- **[OSC 7501](https://control-codes.page/proposals/osc-7501/)** (`status`, on by default):
+  `idle` at start, `working` while a turn or `/fork` runs, `blocked` with
+  `kind=permission`, `question`, or `auth` while waiting on you, `done`/`error`
+  when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
+- **OSC 0 tab title** (`title`, `auto` by default): sets the tab title to the
+  active plan step while a turn runs, else the conversation title, saving the
+  shell's title first and restoring it on `/new` or exit. In `auto` mode it is
+  sent only to terminals known to honour the `CSI 22;0t`/`23;0t` title stack
+  (Ghostty, WezTerm, iTerm2, Kitty, VS Code/xterm.js, Windows Terminal,
+  VTE 0.56+, xterm). Sent unwrapped inside tmux (`title='on'`), where tmux
+  relays it with `set-titles on`; on terminals without title-stack support or if
+  Pax is killed before exit, the last title stays until the shell prompt next
+  sets one.
+- **OSC 9;4 tab progress** (`progress`, `auto` by default): indeterminate while
+  working, percentage progress from completed plan steps when `planning` is
+  active, paused while blocked on user input, error on failure, and cleared on
+  completion, cancellation, or exit. In `auto` mode it is sent only to terminals
+  known to draw it (Ghostty, WezTerm, VS Code, Mintty, Warp, Windows Terminal,
+  ConEmu, iTerm2 3.6.6+, VTE 0.79+, Konsole 26.04+) so older iTerm2 never pops
+  up `"4;3"` alerts; inside tmux it sends both DCS passthrough and raw sequences.
 
-Each report carries `app=pax` and, where it has one, a generic message, not
-prompts, answers, or errors. Reports are escape sequences, so they reach the
-terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
+All reports travel through the PTY, so they work over SSH and in containers.
 Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
-none. tmux and screen drop OSC sequences
-they do not know, so a Pax inside them does not update the outer terminal. With
-several live sessions, only the one the terminal shows reports, and a session
-reports its current state when the terminal switches to it.
-Use `/plugins disable terminal_status` to turn them off. See
+none. tmux and screen drop OSC sequences they do not know: OSC 7501 is sent
+unwrapped and does not reach the outer terminal through tmux or screen, while
+OSC 9;4 (and OSC 9 in `notifications`) use tmux DCS passthrough, which needs
+`allow-passthrough on` in tmux. With several live sessions, only the one the
+terminal shows reports, and a session reports its current state and title when
+the terminal switches to it.
+Use `/plugins configure terminal_status` to toggle `status`, `title` (`auto`,
+`on`, or `off`), or `progress` (`auto`, `on`, or `off`, e.g. `on` for
+Kitty 0.47+), or `/plugins disable terminal_status` to turn them all off. See
 [the plugin guide](../PLUGINS.md#terminal-status) for details.
 
 ### Herdr integration
@@ -5110,7 +5165,7 @@ failed tool result instead, pass harness
 
 #### Serving it over ACP
 
-`pax acp` serves this stock agent to an [Agent Client Protocol](https://agentclientprotocol.com)
+`pax acp` serves Pax to an [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
 over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
 install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
@@ -5129,42 +5184,62 @@ install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.j
 
 What it serves:
 
-- **The model** is `-m`, else `PAX_MODEL` (or `CLAI_MODEL`), else your saved `model`, as in `pax`. `--request-limit`
-  and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
-  `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
-  `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
-  The model you launched with stays the session default. The session also offers your saved
-  non-chain models through ACP's `model` config option; a saved model that depends on
-  `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
+- **The model** is `-m`, else `PAX_MODEL` (or `CLAI_MODEL`), else your saved `model`, as in `pax`.
+  `--request-limit`, `--database`, and `-x` / `--plugin` work as in `pax` too. Model names resolve as in
+  `pax`, including plugin-contributed model providers, `/model settings`, `chain:` fallback chains, and
+  `openai-codex:` / `github-copilot:` sign-ins saved with `/login`. The model you launched with stays the
+  session default, and, unless the launch model is a `chain:` fallback chain, the session also offers your
+  saved non-chain models through ACP's `model` config option (a `chain:` launch omits that option so saved
+  models do not override the chain). With `--stock`, `/model settings`, `/keys`, plugin model providers,
+  and `chain:` fallback chains do not apply, and `pax acp --stock` stops at launch when the model is a
+  chain.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. So are its
   Agent Skills, read there and in each folder above it up to its own repository root.
-- **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
-  the client shows each one as a permission request. An "always allow" answer covers the same call for
-  the rest of that session. Your saved `run.permissions` does not apply.
+- **File writes, shell commands, and IPython code execution ask the client first**, as under
+  `/permissions read-only`, and the client shows each one as a permission request. An "always allow"
+  answer covers the same call for the rest of that session. Your saved `run.permissions` does not
+  apply. Tools from loaded plugins that are not file-write, shell, or `IPythonCodeMode` tools (such
+  as MCP tools, API tools, or tools that do not declare a write `tool_kind`) run without the client's
+  approval prompt, as they do in the shell.
 - **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
-- **The plugins are this agent's**: `coder`, `repo_context`, and `compaction`, with `coder`'s
-  `sub_agents` off, since a delegated task cannot yet pass an approval up to the client
-  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
-  plugins load, and `.pax/settings.json` is not read. MCP servers the client offers are not
-  connected yet; stderr names them.
-- **Signing in**: what works is what `pax acp` reads without your settings database. That is
-  `/login openai-codex` and `/login github-copilot`, a key saved with `/login PROVIDER@PROFILE`
-  for `-m PROVIDER@PROFILE:MODEL`, and provider keys in the environment, such as
-  `ANTHROPIC_API_KEY`, when the client passes them on. A `/keys` entry reaches a model only through
-  `/model settings`, so it does not apply. To a client that can run ACP Terminal Auth, `pax acp`
-  offers `--login`, which the client adds to the command it runs `pax acp` with: `pax acp --login`
-  (or `pax --login`, for a client that replaces the arguments) opens the `openai-codex` and
-  `github-copilot` sign-in picker and exits when it is done, with status 0 once signed in. For a
-  key, run `pax --login PROVIDER@PROFILE` in a terminal yourself. A client says it can run Terminal
-  Auth with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
-  Registry's check do.
+- **Saved settings**: `model`, `run.request_limit`, `run.instructions`, `accounts.pool`,
+  `acp.sub_agents`, `repo_context.*`, `run.decision_model`, saved `/model settings`, and `chain:`
+  fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
+  `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
+- **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
+  plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
+  folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
+  apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
+  Terminal and shell-owned surfaces do not apply: `ask_user` and `project_hooks` are skipped (and
+  `-x ask_user` / `-x project_hooks` are rejected), plugin `ApprovalHandler` and `AskUser`
+  capabilities are stripped (other `HandleDeferredToolCalls` handlers still resolve `CallDeferred`
+  external tools, without seeing held approvals), project `.pax/settings.json` is not read, and
+  `/commands`, `render`, status segments,
+  spinners, side panels, and shell turn moments do not run (leaving plugins that rely on them, such
+  as `hooks` turn hooks, `persistence`, and `notifications`, inert). See
+  [Serving over ACP](../PLUGINS.md#serving-over-acp) for the full contract. `coder`'s `sub_agents`
+  stays off unless you set the user-only `acp.sub_agents`. When it is on, Coder can delegate tasks
+  to itself, but delegated tasks cannot ask the client for approval, so a delegated file write or
+  command fails instead of running, and named sub-agents are refused
+  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
+  `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved or drop-in
+  plugins). MCP servers the client offers are not connected yet; stderr names them.
+- **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`
+  with `/model settings`, and provider keys in the environment all work (with `--stock`, `/model settings`
+  does not apply). To a client that can run ACP Terminal Auth, `pax acp` offers `--login`, which the
+  client adds to the command it runs `pax acp` with: `pax acp --login` (or `pax --login`, for a client
+  that replaces the arguments) opens the `openai-codex` and `github-copilot` sign-in picker and exits
+  when it is done, with status 0 once signed in. For a key, run `pax --login PROVIDER@PROFILE` in a
+  terminal yourself. A client says it can run Terminal Auth with `auth.terminal`, or with
+  `_meta["terminal-auth"]`, as older clients and the ACP Registry's check do.
 - **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
 
 `pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,
-`--session-id`, `--fork-session`, `--worktree`, `--agent`, or `--plugin`.
+`--session-id`, `--fork-session`, `--worktree`, `--agent`, or `--minimal`, and `--stock` cannot
+be combined with `--plugin`.
 
 To serve the agent with settings of your own, open it yourself and hand it to harness
 [`run_acp_stdio`](../../../docs/harness/acp.md). This script asks the client before every shell
@@ -5291,7 +5366,12 @@ plugin.
 
 ### CI coverage
 
-The `Pax coverage` check requires 100% branch coverage for `src/pydantic_ai_pax`.
-It is separate from Harness coverage;
-passing Pax test jobs alone does not mean either coverage gate has passed.
-Tracked under [#875](https://github.com/pydantic/pydantic-ai-harness/issues/875).
+There is no separate Pax coverage check. The Pax source (`src/pydantic_ai_pax`) is in
+`[tool.coverage.run] include` alongside slim, evals, graph and harness source, and the shared
+`coverage` job holds it to 100% branch coverage (`fail_under`); `runtime/reloading.py` is omitted
+because it runs only in `tests/pax/test_reload.py`'s subprocesses on a copy of the package, where
+coverage cannot attribute it. A Pax-only change reports `src/pydantic_ai_pax/*` alongside
+`tests/pax/*` in the coverage report, and a harness-only change does too, since both run the Pax
+suite — so the fast tier reports the same Pax source the full run gates and a Pax change that fails
+coverage fails it on the PR itself. Passing Pax
+test jobs alone does not mean the coverage gate has passed.

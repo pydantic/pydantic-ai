@@ -1428,16 +1428,13 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-_JOURNAL_CONTEXT: Mapping[str, Any] = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-"""The validation context durable execution decodes its own journal with.
-
-A journal entry written before tool results recorded their files carries no record, and the worker that
-wrote it is the application's own, so it loads as it did then rather than losing files mid-run.
-"""
-
-
 def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`."""
+    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
+
+    Only an application passes it, for history it vouches for. Pydantic AI's own loaders, such as durable
+    execution's journal codec and the harness's stores, don't, so record-less tool results load there by
+    the default rules in `_check_file_provenance`.
+    """
     if not isinstance(context, Mapping):
         return False
     options = cast(Mapping[str, Any], context).get('pydantic_ai')
@@ -2924,6 +2921,19 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
 
     Metadata for your code only: it is never sent to the model, so it doesn't change the request or
     the provider's prompt cache.
+    """
+
+    answered_by: str | None = None
+    """Who answered the deferred call this return belongs to: an approval, a denial, a question, an external result, a failure or a retry.
+
+    Copied from [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by], so a
+    run resumed from stored history, or audited later, can still tell who answered. `None` when the call wasn't
+    deferred or nobody was named. Pydantic AI doesn't check the value, so authorize whoever answers before you
+    rely on it.
+
+    Metadata for your code only: it is never sent to the model, so it doesn't change the request or
+    the provider's prompt cache. It is only kept in server-held history: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    resets it on history a client sent.
     """
 
     part_kind: Literal['tool-return'] = 'tool-return'
@@ -7243,6 +7253,9 @@ def sanitize_messages(
       resetting it to `None`. It decides what a [UI adapter](../ui/overview.md#tool-visibility) sends a client of a
       tool's result, so only the server sets it: a call from this history that the run executes, such as one the
       user approved, is stamped again from its tool's definition before it runs.
+    - [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by], resetting it to `None`.
+      It says who answered a deferred tool call, so only the server records it: a client could otherwise name
+      itself or anyone else as the approver of a call.
     - The framework-reserved `__pydantic_ai__` key from
       [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
       [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
@@ -7844,7 +7857,7 @@ def _sanitize_tool_return_part(
     dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
-    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
+    """Sanitize the file references in a tool return part's content, and reset its `ui_visibility` and `answered_by`.
 
     See `_sanitize_tool_return_content` for the content. Typed parts are sanitized too: neither a
     client-claimed `tool_kind` nor a declared content shape guarantees the content is free of file
@@ -7863,6 +7876,9 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
+    # Only a server records who answered a deferred call, so a client's claim is dropped.
+    if isinstance(part, ToolReturnPart) and part.answered_by is not None:
+        part = replace(part, answered_by=None)
     if type(part) is base:
         return replace(part, content=content, ui_visibility=None)
     if content == part.content:

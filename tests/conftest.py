@@ -10,7 +10,7 @@ import re
 import secrets
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1509,18 +1509,25 @@ class RequestCapture:
     hooks run inside `AsyncClient.send`, above the transport VCR patches, so they fire on replay too
     and see what is actually going out. Pass `capture.client` as a provider's `http_client` and
     snapshot a projection of `capture.body(...)` to pin the fields a test's claim rests on.
-    A provider that needs a longer deadline than httpx's default takes `capture.http_client(...)`.
+    A provider that needs a longer deadline than httpx's default takes `capture.http_client(...)`, as does a
+    test that answers the requests itself rather than from a cassette.
     """
 
     paths: list[str] = field(default_factory=list[str])
     raw_bodies: list[bytes] = field(default_factory=list[bytes])
     headers: list[httpx2.Headers] = field(default_factory=list[httpx2.Headers])
+    extensions: list[Mapping[str, object]] = field(default_factory=list[Mapping[str, object]])
     client: httpx2.AsyncClient = field(init=False)
 
     def __post_init__(self) -> None:
-        self.client = httpx2.AsyncClient(event_hooks={'request': [self._record]})
+        self.client = self._new_client()
 
-    def http_client(self, *, timeout: float = _HTTPX_DEFAULT_TIMEOUT) -> httpx2.AsyncClient:
+    def _new_client(self, transport: httpx2.AsyncBaseTransport | None = None) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=transport, event_hooks={'request': [self._record]})
+
+    def http_client(
+        self, *, timeout: float = _HTTPX_DEFAULT_TIMEOUT, transport: httpx2.AsyncBaseTransport | None = None
+    ) -> httpx2.AsyncClient:
         """`client`, with `timeout` as the read timeout, for a provider that reads it back out.
 
         `GoogleProvider` reads the injected client's read timeout into google-genai's
@@ -1528,7 +1535,12 @@ class RequestCapture:
         `X-Server-Timeout` deadline the API enforces. Gemini rejects a deadline under 10 seconds, and
         httpx defaults to 5. The default here is httpx's own, so it leaves the client as `client` has
         it; only a caller that needs a longer deadline passes a `timeout`.
+
+        A `transport`, such as an `httpx2.MockTransport`, replaces `client` with one that sends through it,
+        so pass it before handing the client to a provider.
         """
+        if transport is not None:
+            self.client = self._new_client(transport)
         self.client.timeout = timeout
         return self.client
 
@@ -1540,6 +1552,7 @@ class RequestCapture:
         # The cassette serializer strips `anthropic-*` headers, so the wire is the only place a test
         # can see beta gating.
         self.headers.append(request.headers)
+        self.extensions.append(request.extensions)
 
     def bodies(self, path_suffix: str = '') -> list[dict[str, JsonValue]]:
         """Every captured body whose URL path ends with `path_suffix`, parsed on demand."""
