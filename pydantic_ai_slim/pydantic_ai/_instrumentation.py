@@ -728,6 +728,33 @@ def mcp_telemetry_url_toolset_ids(toolset: AbstractToolset[AgentDepsT]) -> set[s
     return identities
 
 
+def withhold_unowned_toolset_ids(
+    parameters: ModelRequestParameters, current: Sequence[InstructionPart] | None
+) -> ModelRequestParameters:
+    """Withhold from traces the toolset id of each instruction part sent that no `current` part comes from.
+
+    An append-mode part stays in the request after the toolset that wrote it is gone, and so does its id, which
+    may be URL-derived, as an `MCPToolset` takes its server's hostname. With the toolset gone, nothing says
+    whether it is, so the trace withholds it, as `mcp_telemetry_history_ids` does for MCP names in history.
+    The request itself is unchanged.
+    """
+    unowned = _toolset_source_ids(parameters.instruction_parts) - _toolset_source_ids(current)
+    if not unowned:
+        return parameters
+    toolset_ids = parameters._telemetry_mcp_url_toolset_ids | unowned  # pyright: ignore[reportPrivateUsage]
+    return replace(parameters, _telemetry_mcp_url_toolset_ids=toolset_ids)
+
+
+def _toolset_source_ids(parts: Sequence[InstructionPart] | None) -> set[str]:
+    from pydantic_ai.messages import ToolsetInstructionSource
+
+    return {
+        part.id.source.id
+        for part in parts or ()
+        if part.id is not None and isinstance(part.id.source, ToolsetInstructionSource)
+    }
+
+
 def mcp_telemetry_url_tool_names(tools: Mapping[str, ToolsetTool[AgentDepsT]] | None) -> set[str]:
     """Identify resolved tools owned by a URL-derived local MCP toolset."""
     names: set[str] = set()
@@ -1413,6 +1440,30 @@ def capture_current_context() -> Callable[[], AbstractContextManager[None]]:
             include_content_ctx.set(previous_include_content)
 
     return attach_captured_context
+
+
+def get_instruction_parts(
+    messages: Sequence[ModelMessage],
+    model_request_parameters: ModelRequestParameters | None = None,
+    *,
+    url_ids: set[str] | None = None,
+    toolset_ids: set[str] | None = None,
+) -> list[InstructionPart]:
+    """Get the instruction parts for the current request, with MCP-URL-derived source ids redacted.
+
+    The parts `get_instructions` joins, kept apart so telemetry can record each one with its source.
+    `url_ids` and `toolset_ids` are the MCP identities derived from URLs, as `_redact_mcp_instruction_parts` takes them.
+    """
+    from pydantic_ai.messages import InstructionPart
+    from pydantic_ai.models import _instruction_parts_of  # pyright: ignore[reportPrivateUsage]
+
+    if model_request_parameters:
+        parts = _instruction_parts_of(messages, model_request_parameters) or []
+    elif (source := get_instructions_source(messages)) is not None and source.instructions is not None:
+        parts = [InstructionPart(content=source.instructions)]
+    else:
+        parts = []
+    return _redact_mcp_instruction_parts(parts, url_ids or set(), toolset_ids or set()) or []
 
 
 def get_instructions(
