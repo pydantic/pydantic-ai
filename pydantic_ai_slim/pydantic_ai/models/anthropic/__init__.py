@@ -258,6 +258,7 @@ try:
     from ._containers import is_tool_result_only
     from ._deferred_loading import (
         append_revealed_tool_params,
+        declare_deferred_tools_placeholder,
         revealed_deferred_tool_order,
         validate_wire_tools_not_all_deferred,
     )
@@ -2135,6 +2136,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             native_tool_parameters,
             model_settings,
             code_execution_in_open_turn=open_turn_has_code_execution(messages, self.system),
+        )
+        declare_deferred_tools_placeholder(
+            tools, model_request_parameters, standalone=self.tool_deferral_mode == 'standalone'
         )
         append_revealed_tool_params(tools, revealed_tool_order)
         # Without a server tool, a request whose function tools are all deferred can't be counted either: the endpoint
