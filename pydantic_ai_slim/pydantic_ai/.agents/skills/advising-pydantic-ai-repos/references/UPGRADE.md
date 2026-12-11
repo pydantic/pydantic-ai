@@ -1,6 +1,6 @@
 # Upgrade notes
 
-Map what changes between the installed Pydantic AI version and the target version (the latest, unless the user names one) to the code you inventoried. The source is the [upgrade guide](https://pydantic.dev/docs/ai/project/changelog/), which is published for the latest release. When the target is an older release, read that release's copy, `https://raw.githubusercontent.com/pydantic/pydantic-ai/v<target>/docs/changelog.md`, or use the published guide and ignore releases newer than the target.
+Map what changes between the oldest written-against version (see [Date the code](#date-the-code); the installed version when the code has kept up) and the target version (the latest, unless the user names one) to the code you inventoried. The source is the [upgrade guide](https://pydantic.dev/docs/ai/project/changelog/), which is published for the latest release. When the target is an older release, read that release's copy, `https://raw.githubusercontent.com/pydantic/pydantic-ai/v<target>/docs/changelog.md`, or use the published guide and ignore releases newer than the target.
 
 ## Installed on V1 (1.x)
 
@@ -13,7 +13,7 @@ Report the changes from that list whose APIs the repository uses, then continue 
 
 ## Installed on V2
 
-1. Read [Catching up across V2 minor releases](https://pydantic.dev/docs/ai/project/changelog/#catching-up-across-v2-minor-releases). It lists, newest first, every compatibility note since v2.0.0, under the release that shipped it, with a link to its pull request. Take the notes from releases newer than the installed version, up to the target.
+1. Read [Catching up across V2 minor releases](https://pydantic.dev/docs/ai/project/changelog/#catching-up-across-v2-minor-releases). It lists, newest first, every compatibility note since v2.0.0, under the release that shipped it, with a link to its pull request. Take the notes from releases newer than the oldest written-against version (see [Date the code](#date-the-code)), up to the target.
 2. Releases v2.1.0 through v2.32.2 predate the compatibility-notes section: when the installed version is older than v2.33.0, also read those releases' notes on [GitHub Releases](https://github.com/pydantic/pydantic-ai/releases).
 3. Read [Breaking Changes](https://pydantic.dev/docs/ai/project/changelog/#breaking-changes) for the releases in the same range: a few changes, such as the v2.60.0 message-history change, are explained there in more depth.
 4. Read [Deprecations](https://pydantic.dev/docs/ai/project/changelog/#deprecations). Deprecated APIs keep working until V3 and warn with `PydanticAIDeprecationWarning`, which names the replacement; report each one the repository uses.
