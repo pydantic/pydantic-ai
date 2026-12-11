@@ -671,6 +671,164 @@ async def test_independent_joins_finalize_while_other_tails_are_running():
     assert sorted(result) == [10, 20]
 
 
+async def test_nested_join_finalizes_while_outer_sibling_waits():
+    """An inner join finalizes as soon as its own fork completes, without waiting for unrelated outer branches."""
+    g = GraphBuilder(output_type=str)
+    never = Event()
+
+    @g.step
+    async def start(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def wait_forever(ctx: StepContext[None, None, list[int]]) -> str:
+        await never.wait()
+        # Cancelled once the inner fork wins `join_outer`.
+        return 'slow'  # pragma: no cover
+
+    @g.step
+    async def double(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs * 2
+
+    join_inner = g.join(reduce_list_append, initial_factory=list[int], node_id=JoinID('join_inner'))
+
+    @g.step
+    async def format_inner(ctx: StepContext[None, None, list[int]]) -> str:
+        return f'inner:{sorted(ctx.inputs)}'
+
+    join_outer = g.join(ReduceFirstValue[str](), initial='', node_id=JoinID('join_outer'))
+
+    g.add(
+        g.edge_from(g.start_node).to(start),
+        g.edge_from(start).broadcast(
+            lambda b: [
+                b.to(wait_forever),
+                b.map(fork_id=ForkID('inner_fork'), downstream_join_id=JoinID('join_inner')).to(double),
+            ],
+            fork_id=ForkID('outer_fork'),
+        ),
+        g.edge_from(wait_forever).to(join_outer),
+        g.edge_from(double).to(join_inner),
+        g.edge_from(join_inner).to(format_inner),
+        g.edge_from(format_inner).to(join_outer),
+        g.edge_from(join_outer).to(g.end_node),
+    )
+
+    graph = g.build()
+    seen_nodes: list[str] = []
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with graph.iter() as run:
+            async for batch in run:
+                if not isinstance(batch, EndMarker):
+                    seen_nodes.extend(str(task.node_id) for task in batch)
+
+    assert run.output == 'inner:[2, 4]'
+    assert 'format_inner' in seen_nodes
+
+
+async def test_outer_reduce_first_value_drops_active_intermediate_join():
+    """Cancelling an outer fork run discards active intermediate joins inside it so they do not run downstream."""
+    g = GraphBuilder(output_type=str)
+    inner_opened = Event()
+    never = Event()
+    format_inner_ran = False
+
+    @g.step
+    async def start(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def fast_winner(ctx: StepContext[None, None, list[int]]) -> str:
+        with fail_after(READINESS_WAIT_TIMEOUT):
+            await inner_opened.wait()
+        return 'fast'
+
+    @g.step
+    async def inner_branch(ctx: StepContext[None, None, int]) -> int:
+        if ctx.inputs == 2:
+            await never.wait()
+            # Cancelled once `fast_winner` wins `join_outer`.
+            return 2  # pragma: no cover
+        return 1
+
+    def collect_inner(current: list[int], inputs: int) -> list[int]:
+        inner_opened.set()
+        return reduce_list_append(current, inputs)
+
+    join_inner = g.join(collect_inner, initial_factory=list[int], node_id=JoinID('join_inner'))
+
+    @g.step
+    async def format_inner(ctx: StepContext[None, None, list[int]]) -> str:  # pragma: no cover
+        nonlocal format_inner_ran
+        format_inner_ran = True
+        return f'inner:{sorted(ctx.inputs)}'
+
+    join_outer = g.join(ReduceFirstValue[str](), initial='', node_id=JoinID('join_outer'))
+
+    @g.step
+    async def after_outer(ctx: StepContext[None, None, str]) -> str:
+        return f'done:{ctx.inputs}'
+
+    g.add(
+        g.edge_from(g.start_node).to(start),
+        g.edge_from(start).broadcast(
+            lambda b: [
+                b.to(fast_winner),
+                b.map(fork_id=ForkID('inner_fork'), downstream_join_id=JoinID('join_inner')).to(inner_branch),
+            ],
+            fork_id=ForkID('outer_fork'),
+        ),
+        g.edge_from(fast_winner).to(join_outer),
+        g.edge_from(inner_branch).to(join_inner),
+        g.edge_from(join_inner).to(format_inner),
+        g.edge_from(format_inner).to(join_outer),
+        g.edge_from(join_outer).to(after_outer),
+        g.edge_from(after_outer).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == 'done:fast'
+    assert not format_inner_ran
+
+
+async def test_async_stream_map_does_not_finalize_join_before_stream_ends():
+    """An async-iterable map's join waits for the stream to finish even if earlier items finish first."""
+    g = GraphBuilder(output_type=list[int])
+    first_reduced = Event()
+
+    @g.stream()
+    async def produce(ctx: StepContext[None, None, None]) -> AsyncIterator[int]:
+        yield 1
+        with fail_after(READINESS_WAIT_TIMEOUT):
+            await first_reduced.wait()
+        yield 2
+
+    @g.step
+    async def double(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs * 10
+
+    def collect(current: list[int], inputs: int) -> list[int]:
+        if inputs == 10:
+            first_reduced.set()
+        return reduce_list_append(current, inputs)
+
+    collect_join = g.join(collect, initial_factory=list[int], node_id=JoinID('collect'))
+
+    g.add(
+        g.edge_from(g.start_node).to(produce),
+        g.edge_from(produce).map(downstream_join_id=JoinID('collect')).to(double),
+        g.edge_from(double).to(collect_join),
+        g.edge_from(collect_join).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert sorted(result) == [10, 20]
+
+
 async def test_early_termination_from_nested_generator():
     """Test that a generator wrapping an iteration can be terminated early."""
     g = GraphBuilder()
