@@ -1364,6 +1364,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     },
+    "RunContext.durability": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_patches.py::replay_patched"
+      ]
+    },
     "RunContext.emit": {
       "engines": [
         "durable_exec",
@@ -2062,6 +2073,19 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    }
+  },
+  "pydantic_ai_slim/pydantic_ai/_run_durability.py": {
+    "RunDurability._patched": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_patches.py::replay_patched"
       ]
     }
   },
