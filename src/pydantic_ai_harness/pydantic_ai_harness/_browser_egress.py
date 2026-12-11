@@ -29,6 +29,9 @@ UNRESOLVED_REASON = 'host that did not resolve, so the private-address block cou
 BLANK_PAGE = 'about:blank'
 """The blank page a context starts on, and where a disallowed navigation is sent."""
 
+NON_WEB_REASON = 'URL scheme other than http or https'
+"""Why a top-level navigation to a URL with a host but a non-web scheme, such as `chrome://settings/`, is refused."""
+
 
 def to_idna(host: str) -> str:
     """Return `host` in its ASCII/IDNA form so Unicode and `xn--` spellings compare equal.
@@ -313,11 +316,15 @@ class EgressPolicy:
         target a refused navigation is bounced to, so denying it would refuse every
         tool call made before the first navigation. Other hostless URLs (`data:`,
         `blob:`) are refused as navigation and allowed as page content, where they
-        are ordinary inline assets.
+        are ordinary inline assets. A top-level navigation to any other scheme than
+        `http` or `https` is refused too, even one with a host (`chrome://settings/`,
+        `chrome-extension://...`, `file://host/share`, `ftp://...`).
         """
         if request.url == BLANK_PAGE:
             return None
         host = url_host(request.url)
+        if host is not None and (reason := _scheme_reason(request)) is not None:
+            return reason
         if host is not None and self.block_private_addresses and is_blocked_address(host):
             return PRIVATE_ADDRESS_REASON
         if self.block_private_addresses and request.resolution_failed:
@@ -368,7 +375,9 @@ class EgressPolicy:
         host = url_host(request.url)
         if host is None or is_ip_literal(host):
             return False
-        return type(self).refuse is not EgressPolicy.refuse or self._domain_reason(host, request.kind) is None
+        if type(self).refuse is not EgressPolicy.refuse:
+            return True
+        return _scheme_reason(request) is None and self._domain_reason(host, request.kind) is None
 
     def enforced(self) -> bool:
         """Whether anything is restricted, i.e. whether a request guard is worth installing."""
@@ -399,6 +408,14 @@ class EgressPolicy:
         if self.block_private_addresses:
             domains += ' (private/internal addresses blocked)'
         return domains
+
+
+def _scheme_reason(request: EgressRequest) -> str | None:
+    """Why a top-level navigation to `request`'s URL, which has a host, is refused by its scheme, or `None`."""
+    if request.kind != 'navigation':
+        return None
+    scheme = urlparse(request.url.partition('?')[0].partition('#')[0]).scheme
+    return None if scheme in ('http', 'https') else NON_WEB_REASON
 
 
 async def refusal_reason(policy: EgressPolicy, request: EgressRequest) -> str | None:

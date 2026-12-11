@@ -1205,6 +1205,30 @@ class TestPlaywrightBrowserTools:
         assert result == f'Error: URL with no host: {url}'
         assert page.goto_calls == []
 
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'chrome://settings/',
+            'chrome://newtab/',
+            'chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html',
+            'devtools://devtools/bundled/inspector.html',
+            'file://host/share/notes.txt',
+            'ftp://example.com/file.txt',
+        ],
+    )
+    @pytest.mark.parametrize('block_private_addresses', [True, False])
+    async def test_navigate_rejects_a_non_web_url_with_a_host(
+        self, monkeypatch: pytest.MonkeyPatch, url: str, block_private_addresses: bool
+    ) -> None:
+        # The authority of such a URL is not a web host, so neither the lookup nor the domain lists decide it.
+        looked_up = TestNameResolutionBlocking._pointing_at(monkeypatch, '93.184.216.34')
+        page = _FakePage()
+        toolset = _toolset(page, block_private_addresses=block_private_addresses)
+        result = await toolset.navigate(url)
+        assert result == f'Error: URL scheme other than http or https: {url}'
+        assert page.goto_calls == []
+        assert looked_up == []
+
     async def test_fresh_page_is_usable_before_the_first_navigation(self) -> None:
         # A context opens on about:blank, which is also where a disallowed navigation
         # is sent. Denying it refused every tool call made before the first navigate.
@@ -1722,6 +1746,22 @@ class TestPrivateAddressBlocking:
         # about:blank is the context's own starting state, not a destination to deny.
         assert reason('about:blank', None, True) is None
         assert reason('file:///etc/passwd', None, True) == 'URL with no host'
+        assert reason('chrome://settings/', None, False) == 'URL scheme other than http or https'
+        assert reason('HTTPS://example.com/', None, False) is None
+
+    def test_a_non_web_scheme_is_refused_only_as_a_top_level_navigation(self) -> None:
+        policy = toolset_module.EgressPolicy(block_private_addresses=False)
+        url = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/icon.png'
+        verdicts = {
+            kind: policy.refuse(toolset_module.EgressRequest(url=url, kind=kind, top_level=kind == 'navigation'))
+            for kind in get_args(RequestKind)
+        }
+        assert verdicts == {
+            'navigation': 'URL scheme other than http or https',
+            'subframe': None,
+            'data': None,
+            'subresource': None,
+        }
 
     async def test_navigate_blocks_private_address_under_open_egress(self) -> None:
         page = _FakePage()

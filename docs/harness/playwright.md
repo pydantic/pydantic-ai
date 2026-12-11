@@ -531,6 +531,9 @@ first, so pointing a name at one of those addresses does not get past it. Set
 internal dashboard.
 
 With `allowed_domains=None` (the default) the agent can reach any public URL.
+A top-level navigation goes only to an `http` or `https` URL, or to `about:blank`,
+whatever the policy's fields allow: `chrome://`, `chrome-extension://`,
+`devtools://`, `file:`, `ftp:`, `data:` and other URLs are refused.
 When the agent may act on untrusted input, set `allowed_domains` to an explicit
 allowlist. Each entry matches its exact host and any subdomain (`example.com`
 reaches `api.example.com`), compared in the ASCII form Chromium itself uses, so
