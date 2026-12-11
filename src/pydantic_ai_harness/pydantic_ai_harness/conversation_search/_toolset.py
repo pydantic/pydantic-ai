@@ -414,7 +414,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
-        # One warning per toolset instance, so a retrying model does not repeat it on every call.
+        # One warning per instance, so a retrying model does not repeat it on every call. A
+        # `ConversationSearch` hands its own flag in here and reads it back, since it builds a
+        # toolset per search.
         self._scan_limit_warned = False
         self._max_matches = max_matches
         self._context_lines = context_lines
@@ -544,7 +546,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             f'the newest {scanned_messages} of {total_messages} persisted messages; older messages were not searched'
         )
         # The model sees the cut in the tool result; the developer who set up a long session does not,
-        # so surface it once per toolset instance rather than on every truncated search.
+        # so surface it once rather than on every truncated search. A `ConversationSearch` builds a
+        # toolset per search, so it hands this flag in and reads it back.
         if not self._scan_limit_warned:
             self._scan_limit_warned = True
             warnings.warn(
@@ -553,7 +556,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 f'{self._max_scanned_messages}; older messages were not searched. Raise '
                 'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',
                 UserWarning,
-                stacklevel=3,
+                stacklevel=2,
             )
         return searched
 

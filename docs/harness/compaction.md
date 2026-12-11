@@ -64,7 +64,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 ## Searching compacted history
 
-Compaction replaces older turns with a summary, so a summary of a long session keeps the gist but not the wording. To keep the original turns findable, add [`ConversationSearch`](conversation-search.md) alongside the compaction capability: it indexes persisted steps and returns the matching turns with their context. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's paraphrase. To keep the original turns findable, add [`StepPersistence`](step-persistence.md) and [`ConversationSearch`](conversation-search.md) on the same store alongside the compaction capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which still hold the original turns. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
 
 ## Triggers
 

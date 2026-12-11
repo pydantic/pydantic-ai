@@ -1653,7 +1653,9 @@ class TestSearchBounds:
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation', max_scanned_messages=1)
             ],
         )
+        # One warning for the capability, not one per search: `_search` builds a toolset per call.
         await agent.run('find it', conversation_id='conv')
+        await agent.run('find it again', conversation_id='conv')
         [warning] = [w for w in recwarn if issubclass(w.category, UserWarning)]
         assert 'max_scanned_messages=1' in str(warning.message)
 
