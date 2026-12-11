@@ -13660,6 +13660,31 @@ def test_processed_history_reruns_when_the_latest_run_rebuilt_what_the_run_befor
     assert run.messages == [seed, cut, second]
 
 
+def test_processed_history_drops_evicted_audio_from_a_rebuilt_copy() -> None:
+    """Audio the retained-audio budget evicts goes from the processors' copy too, even one an earlier run rebuilt.
+
+    So processed history stays within the budget, and the copy keeps the transcript the processors made.
+    """
+    seed = _request('seed')
+    audio = BinaryContent(data=b'\x00\x01' * 8, media_type='audio/pcm')
+    turn = ModelRequest(parts=[SpeechPart(speaker='user', transcript='my code is 7', audio=audio)])
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, turn])
+    assert run is not None
+    redacted = replace(turn, parts=[replace(turn.parts[0], transcript='[redacted]')])
+    history.finish_run(run, [seed, redacted])
+    reply = _response('reply')
+    run = history.start_run([seed, turn, reply])
+    assert run is not None
+    history.finish_run(run, run.messages)
+
+    evicted = replace(turn, parts=[replace(turn.parts[0], audio=None)])
+    assert history.swapped(turn, evicted) is False
+    view = history.view([seed, evicted, reply])
+    assert view[0] is seed and view[2] is reply
+    assert view[1].parts == [SpeechPart(speaker='user', transcript='[redacted]')]
+
+
 def test_processed_history_follows_a_message_taken_out() -> None:
     """A recorded message taken out of history (an image evicted, say) goes from the processors' output too."""
     seed, image, reply = _request('seed'), _request('image'), _response('reply')

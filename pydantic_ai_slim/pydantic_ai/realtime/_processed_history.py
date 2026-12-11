@@ -14,9 +14,9 @@ run is run again with the updated copy.
 from __future__ import annotations as _annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from ..messages import ModelMessage
+from ..messages import ModelMessage, SpeechPart
 
 
 @dataclass(frozen=True)
@@ -48,13 +48,49 @@ class _Processed:
         return any(id(message) not in self._covered for message in raw[:last_seen])
 
     def swapped(self, old: ModelMessage, new: ModelMessage | None) -> _Processed:
-        """This output with `old` swapped for `new` (or taken out, for `None`), where it holds it."""
+        """This output with `old` swapped for `new` (or taken out, for `None`), where it holds it.
+
+        Audio the swap evicted also goes from the processors' own copies of `old`, which share its audio's data: a
+        copy they made stands for the message, but doesn't hold on to audio the session's budget let go of.
+        """
+        evicted = _evicted_audio(old, new)
 
         def swap(messages: list[ModelMessage]) -> list[ModelMessage]:
             swapped = [new if message is old else message for message in messages]
             return [message for message in swapped if message is not None]
 
-        return _Processed(swap(self.messages), swap(self.covers))
+        messages = swap(self.messages)
+        if evicted:
+            messages = [_without_audio(message, evicted) for message in messages]
+        return _Processed(messages, swap(self.covers))
+
+
+def _evicted_audio(old: ModelMessage, new: ModelMessage | None) -> set[int]:
+    """The ids of the audio data the core dropped from `old` in `new`, as the retained-audio budget does."""
+    if new is None:
+        return set()
+    return {
+        id(old_part.audio.data)
+        for old_part, new_part in zip(old.parts, new.parts)
+        if isinstance(old_part, SpeechPart)
+        and isinstance(new_part, SpeechPart)
+        and old_part.audio is not None
+        and new_part.audio is None
+    }
+
+
+def _without_audio(message: ModelMessage, evicted: set[int]) -> ModelMessage:
+    """`message`, or a copy without the speech audio whose data is `evicted`."""
+    if not any(
+        isinstance(part, SpeechPart) and part.audio is not None and id(part.audio.data) in evicted
+        for part in message.parts
+    ):
+        return message
+    parts = list(message.parts)
+    for index, part in enumerate(parts):
+        if isinstance(part, SpeechPart) and part.audio is not None and id(part.audio.data) in evicted:
+            parts[index] = replace(part, audio=None)
+    return replace(message, parts=parts)
 
 
 @dataclass(frozen=True)
