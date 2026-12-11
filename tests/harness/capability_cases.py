@@ -613,7 +613,7 @@ def _tracks_in_flight_work(ctx: RunContext[None]) -> bool:
 
 _BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
 """`ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the voice
-check finds on the wire by its text, and `ECHO`'s `'hi'` also turns up inside other words, such as `this`."""
+check finds on the wire by its text."""
 
 
 def _background_echo(_: Path) -> list[AbstractCapability[None]]:
