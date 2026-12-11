@@ -7356,6 +7356,7 @@ def sanitize_messages(
     allowed_file_url_force_download: Collection[ForceDownloadMode] = (),
     allow_uploaded_files: bool = False,
     strip_workspace_refs: bool = True,
+    strip_provider_part_state: bool = False,
     resolved_tool_call_ids: Collection[str] = (),
 ) -> list[ModelMessage]:
     """Strip message parts that aren't safe to honor from untrusted input.
@@ -7462,6 +7463,34 @@ def sanitize_messages(
     [Loading untrusted history](../message-history.md#loading-untrusted-history) lists them and what to do when
     the history comes from a client.
 
+    With `strip_provider_part_state=True`, which the [UI adapters](../ui/overview.md) pass, it also drops the
+    provider state that a response's parts carry and a model sends back to the provider that produced them:
+
+    - [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart]s and
+      [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]s, call and return alike, so no call is
+      left without its return. They can carry references the provider resolves to its own state, such as a code
+      execution container or a file, and opaque provider data. The text, thinking and tool calls around them are
+      kept, so the model still sees what it wrote about their results. If that leaves a response with no parts,
+      the response is dropped from history entirely.
+    - The `id` of each [`TextPart`][pydantic_ai.messages.TextPart],
+      [`ThinkingPart`][pydantic_ai.messages.ThinkingPart], [`FilePart`][pydantic_ai.messages.FilePart],
+      [`SpeechPart`][pydantic_ai.messages.SpeechPart] and [`ToolCallPart`][pydantic_ai.messages.ToolCallPart],
+      resetting it to `None`. Some providers resolve these ids to items they stored, such as OpenAI Responses
+      reasoning and message items. A `ThinkingPart` keeps an `id` that names a kind of thinking rather than an
+      item: `redacted_thinking` and `redacted_content` for redacted thinking, and `content`, `reasoning` and
+      `reasoning_content` for thinking sent back in tags or in a Chat Completions field.
+    - Every key of those parts' `provider_details` except `phase`, `tool_plan`, `type`, `format`, `index` and
+      `thought_signature`: the keys models send back that hold a label or the provider's own signature rather
+      than a reference to its state. Keys such as `citations`, which can name provider files, and
+      `extra_content`, which is sent to the provider as it is, are dropped.
+
+    A [`ThinkingPart.signature`][pydantic_ai.messages.ThinkingPart.signature] and
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart]s are kept. Every round trip of a conversation that
+    used a native tool carries this state, so dropping it doesn't warn. Some continuity goes with it: a later
+    request doesn't continue the provider's state from an earlier native tool call, such as its code execution
+    container, and doesn't send OpenAI Responses reasoning items back. Keep the history on the server where
+    that continuity matters.
+
     Args:
         messages: Messages to sanitize.
         strip_system_prompts: Whether to strip
@@ -7489,6 +7518,9 @@ def sanitize_messages(
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
             On by default; pass `False` only when the history comes from storage the application
             trusts, so that a run continues in the environment those responses were produced in.
+        strip_provider_part_state: Whether to drop native tool parts, and the provider ids and `provider_details`
+            keys listed above, from response parts. Off by default, so history you load yourself keeps them as
+            sent; the [UI adapters](../ui/overview.md) pass `True`.
         resolved_tool_call_ids: Tool call IDs to preserve when the final response ends with tool calls.
             Use this for human-in-the-loop resumption when matching tool results are being submitted
             with the same request.
@@ -7503,6 +7535,7 @@ def sanitize_messages(
         allowed_file_url_force_download=allowed_file_url_force_download,
         allow_uploaded_files=allow_uploaded_files,
         strip_workspace_refs=strip_workspace_refs,
+        strip_provider_part_state=strip_provider_part_state,
         resolved_tool_call_ids=resolved_tool_call_ids,
     )
     return sanitized
@@ -7517,6 +7550,7 @@ def _sanitize_messages(
     allowed_file_url_force_download: Collection[ForceDownloadMode],
     allow_uploaded_files: bool,
     strip_workspace_refs: bool,
+    strip_provider_part_state: bool,
     resolved_tool_call_ids: Collection[str],
 ) -> tuple[list[ModelMessage], list[int]]:
     """Sanitize like [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], without dropping compaction parts.
@@ -7532,6 +7566,7 @@ def _sanitize_messages(
         allowed_force_download=set(allowed_file_url_force_download),
         allow_uploaded_files=allow_uploaded_files,
         strip_workspace_refs=strip_workspace_refs,
+        strip_provider_part_state=strip_provider_part_state,
     )
     resolved_ids = set(resolved_tool_call_ids)
 
@@ -7566,6 +7601,7 @@ class _SanitizeMessagesContext:
     allowed_force_download: set[ForceDownloadMode]
     allow_uploaded_files: bool
     strip_workspace_refs: bool
+    strip_provider_part_state: bool
 
     stripped_system_prompt: bool = False
     dropped_capability_part: bool = False
@@ -7606,6 +7642,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
 def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse) -> ModelResponse | None:
     new_response_parts = _sanitize_response_parts(
         message.parts,
+        strip_provider_part_state=context.strip_provider_part_state,
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
         allow_uploaded_files=context.allow_uploaded_files,
@@ -8164,6 +8201,7 @@ def _sanitize_tool_return_item(
 def _sanitize_response_parts(
     parts: Sequence[ModelResponsePart],
     *,
+    strip_provider_part_state: bool,
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
@@ -8176,7 +8214,8 @@ def _sanitize_response_parts(
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
     Strips compaction provenance stamps from `CompactionPart.provider_details`, and resets `ui_visibility`
-    on tool call and return parts. Drops
+    on tool call and return parts. With `strip_provider_part_state`, drops native tool parts and the other
+    parts' provider state, as `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
@@ -8189,6 +8228,8 @@ def _sanitize_response_parts(
     return [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata key was
     dropped.
     """
+    if strip_provider_part_state:
+        parts = _without_provider_part_state(parts)
     new_parts: list[ModelResponsePart] = []
     for part in parts:
         if (
@@ -8220,6 +8261,30 @@ def _sanitize_response_parts(
         else:
             new_parts.append(part)
     return new_parts
+
+
+def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
+    """Untrusted response `parts` without the native tool parts, provider ids and `provider_details` keys we drop."""
+    # `ThinkingPart.id`s that name how the thinking is sent back, not an item the provider stored. See
+    # `REDACTED_THINKING_PART_IDS` and `OpenAIChatModel`'s thinking fields.
+    thinking_kind_ids = {'redacted_thinking', 'redacted_content', 'content', 'reasoning', 'reasoning_content'}
+    # Keys models send back that hold a label or the provider's own signature, not a reference to its state:
+    # OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and
+    # Gemini's `thought_signature`.
+    kept_details_keys = {'phase', 'tool_plan', 'type', 'format', 'index', 'thought_signature'}
+    kept: list[ModelResponsePart] = []
+    for part in parts:
+        if isinstance(part, NativeToolCallPart | NativeToolReturnPart):
+            # A native call and its return are both response parts, so dropping both leaves no call unanswered.
+            continue
+        if isinstance(part, TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart):
+            keeps_id = isinstance(part, ThinkingPart) and part.id in thinking_kind_ids
+            provider_details = {
+                key: value for key, value in (part.provider_details or {}).items() if key in kept_details_keys
+            }
+            part = replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
+        kept.append(part)
+    return kept
 
 
 @dataclass(repr=False)

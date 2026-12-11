@@ -126,11 +126,13 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     server_history_agent,
     tool_return_identities,
     try_import,
@@ -13578,6 +13580,56 @@ async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
         await _server_history_turn(agent, run_input, stored)
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
+
+
+@requires_ag_ui('0.1.11')
+async def test_client_held_history_drops_provider_part_state():
+    """A client's history reaches the model without native tool parts, part provider ids or unlisted `provider_details`.
+
+    AG-UI round-trips native tool calls and results, and a reasoning message's provider fields in `encrypted_value`
+    (from 0.1.11, which added `ReasoningMessage`), so the model would otherwise be sent the native call's container
+    and the reasoning item the provider stored.
+    """
+    agent, requests, _ = server_history_agent()
+    ag_ui_history = AGUIAdapter.dump_messages(history_with_provider_part_state())
+    adapter = AGUIAdapter(agent, create_input(*ag_ui_history, UserMessage(id='u2', content='and now?')))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [('ThinkingPart', None, {'type': 'reasoning.text'}), ('ToolCallPart', None, None), ('TextPart', None, None)]
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: You are in Paris.',
+            'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_server_held_history_keeps_provider_part_state():
+    """With the history on the server, the model is sent the stored native tool parts and provider state as they are."""
+    agent, requests, _ = server_history_agent()
+    stored = history_with_provider_part_state()
+    run_input = create_input(*AGUIAdapter.dump_messages(stored), UserMessage(id='u2', content='and now?'))
+
+    await _server_history_turn(agent, run_input, stored)
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', 'rs_1', {'type': 'reasoning.text', 'container_id': 'cntr_1'}),
+            ('NativeToolCallPart', 'ci_1', {'container_id': 'cntr_1'}),
+            ('NativeToolReturnPart', None, {'container_id': 'cntr_1'}),
+            ('ToolCallPart', 'fc_1', {'extra_content': {'item': 'fc_1'}}),
+            ('TextPart', 'msg_1', {'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]}),
+        ]
+    )
 
 
 @pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])

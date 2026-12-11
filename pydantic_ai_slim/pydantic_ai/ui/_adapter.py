@@ -1348,6 +1348,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
           [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] is `True`.
         - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] is reset
           unless [`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs] is `False`.
+        - Native tool parts, part-level provider ids and `provider_details` keys outside a short list of labels
+          and signatures are dropped (`strip_provider_part_state=True`), so a later request doesn't continue
+          provider state from the client's copy of an earlier response. Keep the history on the server with
+          [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history] or a
+          [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store] to keep that state.
         - Tool calls at the end of the history are kept when they correspond to a resolution in
           `deferred_tool_results`, so human-in-the-loop resumption continues to work.
         - The UI message id that [`load_messages`][pydantic_ai.ui.UIAdapter.load_messages] keeps on each
@@ -1370,6 +1375,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             allowed_file_url_force_download=self.allowed_file_url_force_download,
             allow_uploaded_files=self.allow_uploaded_files,
             strip_workspace_refs=self.strip_workspace_refs,
+            strip_provider_part_state=True,
             resolved_tool_call_ids=resolved_tool_call_ids,
         )
         for message, source in zip(sanitized, sources):

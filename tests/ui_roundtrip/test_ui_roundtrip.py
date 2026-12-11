@@ -1890,7 +1890,8 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
     The AI SDK keeps the `providerMetadata` of the `tool-input-error` chunk that closes the call as the part's
     `resultProviderMetadata`, so the request has to accept it and loading has to read the outcome claim from it. A
     unit test of the stream: no model in the test suite streams a tool call with an `id`, so the events are built by
-    hand, as the base class sends them for an output tool call the cancellation cut off before its call event.
+    hand, as the base class sends them for an output tool call the cancellation cut off before its call event. The
+    call's provider `id` comes back too, and the adapter's sanitizing drops it before the model is sent the history.
     """
     call = ToolCallPart('final_result', {'response': 'done'}, tool_call_id='out_1', id='fc_1', provider_name='openai')
 
@@ -1918,7 +1919,6 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
                     tool_name='final_result',
                     args={'response': 'done'},
                     tool_call_id='out_1',
-                    id='fc_1',
                     provider_name='openai',
                 ),
                 ToolReturnPart(
