@@ -1952,7 +1952,11 @@ async def test_responses_streaming_request_carries_additional_tools(allow_model_
 
 
 def test_an_unchecked_tool_name_that_is_not_a_plain_name_is_not_announced() -> None:
-    """Without the request's tools, a history's name can't speak in the system voice through the announcement."""
+    """Without the request's tools, a history's name can't speak in the system voice through the announcement.
+
+    A unit test, not a recording: it pins how a forged history tool name is rendered before any request is sent,
+    which no provider response exercises.
+    """
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[

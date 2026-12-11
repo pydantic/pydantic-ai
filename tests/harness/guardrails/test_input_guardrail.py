@@ -66,7 +66,6 @@ from pydantic_ai_harness._callable import is_run_context
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.guardrails._capability import (
     _find_prompt_part,  # pyright: ignore[reportPrivateUsage]
-    _prompt_text,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails._shared import takes_ctx
 from pydantic_ai_harness.guardrails.detectors import redact_secrets
@@ -195,6 +194,19 @@ class TestInputGuardrail:
 
         assert result.output == 'ok'
         assert calls == ['hello']
+
+    async def test_a_prompt_without_text_reaches_the_guard_as_its_repr(self):
+        """With no text item to send, the guard sees the content's repr, as the model's text rendering would."""
+        prompt = [ImageUrl('https://example.com/a.png')]
+        seen: list[str] = []
+
+        agent = Agent(
+            TestModel(custom_output_text='ok'),
+            capabilities=[InputGuardrail(guard=lambda text: seen.append(text) or True)],
+        )
+        await agent.run(prompt)
+
+        assert seen == [str(prompt)]
 
     @pytest.mark.parametrize('metadata', [None, 'tag', [], {'origin': 'caller'}])
     async def test_singleton_textcontent_user_prompt_keeps_legacy_guardrail_behavior(self, metadata: object):
@@ -1766,7 +1778,7 @@ class TestInputGuardrailParallelStreaming:
 
 
 class TestFindPromptPart:
-    """Unit tests for `_find_prompt_part` and `_prompt_text`."""
+    """Unit tests for `_find_prompt_part`."""
 
     def test_returns_the_most_recent_prompt_in_the_history(self):
         second = UserPromptPart(content='second')
@@ -1917,10 +1929,6 @@ class TestFindPromptPart:
         messages: list[ModelMessage] = [ModelResponse(parts=[TextPart(content='only model parts here')])]
         run_ctx, _ = _build_ctx_and_req(messages=messages)
         assert _find_prompt_part(run_ctx, messages) == ([], None)
-
-    def test_stringifies_content_without_text_items(self):
-        content = [ImageUrl('https://example.com/a.png')]
-        assert _prompt_text(content) == str(content)
 
 
 class TestIsRunContext:
