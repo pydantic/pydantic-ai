@@ -104,7 +104,9 @@ reports = await asyncio.gather(
 await summarizer(task='Summarize these review findings:\n' + '\n\n'.join(reports))
 ```
 
-Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently (except in the cases under [Running under other durable engines](#running-under-other-durable-engines)); the last expression supplies the tool result.
+Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently
+(except in the cases under [Running under other durable engines](#running-under-other-durable-engines));
+the last expression supplies the tool result.
 
 Each call is an isolated `Agent.run` with its own model loop, history, tools, and output.
 Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens;
