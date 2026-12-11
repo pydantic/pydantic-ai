@@ -2202,7 +2202,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await override.close()
             self._report_invalid_model_settings(target_model, exc)
             return TurnEnd(text=start.text, outcome='failed', error=exc)
-        if not override.active:
+        if override.active:
+            # The override run carries turn_settings/turn_defaults; the session keeps its own model's, so
+            # compaction and other between-turn work see the session model's saved settings (see F1).
+            try:
+                self.session.model_settings = self.context.live_model_overrides(session_model)
+            except ValidationError as exc:
+                await override.close()
+                self._report_invalid_model_settings(session_model, exc)
+                return TurnEnd(text=start.text, outcome='failed', error=exc)
+            self.session.model_defaults = self.context.model_defaults(session_model)
+        else:
             self.session.model_settings = turn_settings
             self.session.model_defaults = turn_defaults
         try:

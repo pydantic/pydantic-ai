@@ -3,16 +3,16 @@
 from collections.abc import AsyncIterator, Sequence
 from io import StringIO
 from pathlib import Path
-from typing import Self
+from typing import Self, cast
 
 import anyio
 import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import ModelHTTPError, UserError
-from pydantic_ai.messages import BinaryImage, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import BinaryImage, CompactionPart, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
@@ -1286,5 +1286,45 @@ async def test_inline_model_without_credentials_fails_turn_instead_of_staying_te
         assert calls == []
         plain = await shell.run_turn(TurnStart(text='Show $foo:bar and $USD:50 here'))
         assert plain.outcome == 'completed', plain.error
+    finally:
+        await shell.close('exit')
+
+
+class _SettingsCapturingCompaction(AbstractCapability[None]):
+    """Records the settings the compaction run would send with, and yields a one-request summary history."""
+
+    def __init__(self) -> None:
+        self.seen_settings: list[ModelSettings | None] = []
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.seen_settings.append(request.conversation_request.settings)
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='capture')
+
+
+async def test_first_turn_override_syncs_session_settings_for_compaction(tmp_path: Path) -> None:
+    """An override first turn leaves the session model's saved settings loaded, so compaction carries them."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai:gpt-5', {'openai_reasoning_effort': 'low', 'max_tokens': 123})
+    shell, _, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 explain closures'))
+        assert ended.outcome == 'completed', ended.error
+        assert calls[0][0] == 'anthropic:claude-opus-4-6'
+        # Session state now carries the session model's saved settings, not the override's.
+        # `live_model_overrides` returns a callable settings provider, so resolve it.
+        assert shell.session.model_settings is not None
+        provider = shell.session.model_settings
+        session_settings = provider(cast('RunContext[None]', None)) if callable(provider) else provider
+        assert session_settings.get('openai_reasoning_effort') == 'low'
+        assert session_settings.get('max_tokens') == 123
+        capture = _SettingsCapturingCompaction()
+        result = await shell.session.compact_history(capabilities=[capture])
+        assert result.compactions, result
+        # The compaction request the run built carries the session model's saved settings.
+        assert capture.seen_settings and capture.seen_settings[0] is not None
+        seen = capture.seen_settings[0] or {}
+        assert seen.get('openai_reasoning_effort') == 'low'
+        assert seen.get('max_tokens') == 123
     finally:
         await shell.close('exit')

@@ -1040,7 +1040,7 @@ model's next request.
 
 To override the model or effort for one turn without changing the session model or saved settings,
 include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare `+EFFORT`
-in a prompt (interactive or headless); a bare `+EFFORT` counts only as the first or last word of
+in a prompt sent as its own turn (interactive or headless; prompts steered into a running turn do not take overrides); a bare `+EFFORT` counts only as the first or last word of
 the prompt unless a `$MODEL` word is also present. At most one model word and one effort word
 apply per prompt; the matched words are stripped from the text sent to the model, and in
 interactive mode a muted line notes which model and effort the turn ran on (headless turns print
