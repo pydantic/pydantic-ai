@@ -240,7 +240,8 @@ def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
 def _replaying_engine(ctx: RunContext[object]) -> tuple[str, str] | None:
     """The name of the engine replaying this code and what it calls that code, or `None` where nothing replays it.
 
-    Where an elapsed-time limit could make the replay diverge, so it's dropped: see `_in_replayed_durable_code`.
+    There an elapsed-time limit could make a replay diverge, so `CodeMode` drops it. Read from `ctx.durability`, which
+    names the engine for messages, and the name keys the once-per-engine warning.
     """
     durability = ctx.durability
     if durability.replays_code and (name := durability.name) and (container := durability.container_noun):
