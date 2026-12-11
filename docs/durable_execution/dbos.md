@@ -563,6 +563,12 @@ You can customize DBOS step behavior, such as retries, by passing [`StepConfig`]
 - `model_step_config`: The DBOS step config to use for model request steps. No retries if omitted. The model request step carries the [durable-execution retry layer](../retries.md#the-layers) — see [Retry multiplication](../retries.md#retry-multiplication) for how `StepConfig` retries stack with the SDK client's and transport's retries.
 - `event_stream_handler_step_config`: The DBOS step config to use for event stream handler steps (`DBOSDurability` only). No retries if omitted.
 
+Besides the retry policy (`retries_allowed`, `max_attempts`, `interval_seconds` and `backoff_rate`), a `StepConfig` takes DBOS's other [step options](https://docs.dbos.dev/python/reference/decorators#step):
+
+- `should_retry`: a function that decides which errors are retried; see [Step Retries](#step-retries). It may be called more than once for the same error, so make it a pure function of the error.
+- `timeout_seconds`: DBOS cancels a step that runs longer than this and raises a `DBOSStepTimeoutError`. With `retries_allowed`, that error is retried like any other, and each attempt gets a fresh timeout. On a model step, the timeout covers the whole response, including streaming it and the event stream handler that consumes the stream inside the step.
+- `preemptible`: when `True`, DBOS cancels a running step when its workflow is cancelled, instead of letting it finish.
+
 Unlike the [Temporal](temporal.md#per-tool-activity-config) and [Prefect](prefect.md#tool-wrapping) integrations, DBOS takes no per-tool step config: tool metadata other than [`child_workflow`](#child-workflows) is ignored, and there's no way to opt an individual tool out of step wrapping.
 
 For custom tools, you can annotate them directly with [`@DBOS.step`](https://docs.dbos.dev/python/reference/decorators#step) or [`@DBOS.workflow`](https://docs.dbos.dev/python/reference/decorators#workflow) decorators as needed. These decorators have no effect outside DBOS workflows, so tools remain usable in non-DBOS agents.
@@ -578,7 +584,23 @@ You can customize DBOS's retry policy using [step configuration](#step-configura
 
 DBOS retries a step inside the step, after sleeping its backoff in the process that runs it. A model step (a model request, and also the steps that compact messages or cancel a suspended response) is different when the model error says how long to wait before trying again, in its [`retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] (read from a `Retry-After` or `retry-after-ms` header, for example), and `model_step_config` allows another attempt: the step records the failed attempt, the workflow waits that long with a durable [`DBOS.sleep`](https://docs.dbos.dev/python/reference/contexts#sleep), which a recovered workflow doesn't sleep again, and the request runs again in a new step with the attempts the step had left. The step's journal then shows the model step, a `DBOS.sleep` step, and the model step again. The wait is capped at DBOS's own backoff for that attempt or a minute, whichever is longer, so a provider asking for hours doesn't park the workflow for hours. A model error without a `retry_after` gets DBOS's own backoff, as before, and the deprecated `DBOSAgent` doesn't wait `retry_after`.
 
-Whatever `max_attempts` says, a step with `retries_allowed` isn't retried when it fails with an error a retry can't fix: a [`UserError`][pydantic_ai.exceptions.UserError], `PydanticUserError`, [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded], [`SuspendedResponseExpired`][pydantic_ai.exceptions.SuspendedResponseExpired], `WorkspaceTimeoutError`, `WorkspaceOutputLimitError`, `WorkspaceReadOnlyError` or `WorkspaceUnavailableError`, or a subclass of one of them ([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]). The same goes for an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] raised for a `fallback_on` that names it, and for a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] whose every error is one a retry can't fix. A fallback chain that ran into rate limits or outages is still retried. The step fails once, with that error itself rather than DBOS's `DBOSMaxStepRetriesExceeded`. The deprecated `DBOSAgent`'s MCP steps still retry every error.
+Whatever `max_attempts` says, a step with `retries_allowed` isn't retried when it fails with an error a retry can't fix: a [`UserError`][pydantic_ai.exceptions.UserError], `PydanticUserError`, [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded], [`SuspendedResponseExpired`][pydantic_ai.exceptions.SuspendedResponseExpired], `WorkspaceTimeoutError`, `WorkspaceOutputLimitError`, `WorkspaceReadOnlyError` or `WorkspaceUnavailableError`, or a subclass of one of them ([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]). The same goes for an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] raised for a `fallback_on` that names it, and for a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] whose every error is one a retry can't fix. A fallback chain that ran into rate limits or outages is still retried. The step fails once, with that error itself rather than DBOS's `DBOSMaxStepRetriesExceeded`. The deprecated `DBOSAgent`'s MCP steps still retry every error their step config's `should_retry` allows, including errors a retry can't fix.
+
+To choose which other errors are retried, set `should_retry` in the step config to a function that takes the exception and returns whether to retry it (or an awaitable of that). When it returns `False`, the step fails at once with that error, and a model error's `retry_after` isn't waited out either:
+
+```python {title="dbos_should_retry.py"}
+from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
+from pydantic_ai.exceptions import ModelAuthenticationError
+
+
+def should_retry(error: BaseException) -> bool:
+    return not isinstance(error, ModelAuthenticationError)
+
+
+durability = DBOSDurability(
+    model_step_config=StepConfig(retries_allowed=True, max_attempts=5, should_retry=should_retry)
+)
+```
 
 When the provider rejects the Native Output schema the model inferred as [too complex](../models/anthropic.md#schema-complexity-limits), workflow code attempts the request again in Tool Output, in a new step. The switch lasts for the agent run: a new run in the same or another workflow infers Native Output again and waits for the rejection once more. To skip that wait, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput].
 

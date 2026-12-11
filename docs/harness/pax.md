@@ -214,8 +214,8 @@ These are on from the start:
 - `diffs`: `/diffs`, a Git diff browser with review checkpoints and line notes for the prompt draft
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
-- `notifications`: a desktop notification when a turn finishes
-- `terminal_status`: OSC 7501 status reports, which terminals such as cmux show per pane
+- `notifications`: desktop or OSC 9 terminal notification when a turn finishes or input is needed
+- `terminal_status`: OSC 7501 status reports, OSC 0 tab titles, and OSC 9;4 tab progress
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
@@ -403,6 +403,10 @@ The sandbox stands in for the launch directory for that conversation, and `/work
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
+Some hosted sandboxes have a lifetime. Modal and Render sandboxes are terminated, with their files,
+24 hours after they start. An E2B sandbox pauses after an hour, the longest E2B's Hobby plan allows:
+a turn still running then fails, and the next turn resumes the sandbox with its files.
+
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
 its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
@@ -545,7 +549,7 @@ You can also skip Pax and use what it is built on. [`Coder`](coder.md) is a capa
 other, so adding it to an agent of your own gives that agent the same file, shell and context
 tools Pax drives, with no terminal involved:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Coder

@@ -1566,7 +1566,8 @@ loaded, not a `load_capability` call the model never made. The capability stays 
 stay in the request, and Pydantic AI restates its current instructions in the system voice.
 Summaries leave out every load record, the model's own exchanges included: the re-recorded records,
 never the summary, say what is loaded. Only capabilities the run registers as on-demand are
-recorded.
+recorded. Provider compaction inside a model request is covered for responses that carry `run_id`:
+a history rebuilt without it, such as by a UI adapter, still resets loads and discoveries.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them.
