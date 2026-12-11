@@ -7444,7 +7444,7 @@ def test_dump_load_roundtrip_tool_return_multimodal(
     on load through the `ToolReturnContent` union. No sidecar `ActivityMessage` and no `preserve_file_data`
     flag are involved: inline content round-trips verbatim through any frontend, whereas a custom sidecar
     only round-trips if the frontend echoes it back. A file nested in a mapping (unreachable by
-    `BaseToolReturnPart.files`) comes back as the data it was sent to the model as.
+    `BaseToolReturnPart.files`) round-trips too.
     """
     contents: dict[str, Any] = {
         'plain-string': 'just some text',
@@ -7473,8 +7473,6 @@ def test_dump_load_roundtrip_tool_return_multimodal(
 
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     tool_returns = list(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
-    if case_id == 'dict-with-nested-image':
-        content = {'caption': 'see image', 'attachment': json.loads(tool_msgs[0].content)['attachment']}
     assert tool_returns == snapshot(
         [ToolReturnPart(tool_name='get_files', tool_call_id='tc-1', content=content, timestamp=IsDatetime())]
     )

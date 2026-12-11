@@ -6718,9 +6718,9 @@ async def test_adapter_dump_load_roundtrip_tool_return_multimodal(
 ):
     """Multimodal `ToolReturnPart.content` round-trips through `ToolOutputAvailablePart.output`.
 
-    The `output` field always carries the dumped `ToolReturnContent` shape directly (no flag); on load, the
-    output itself, or each item of a list it is, is rehydrated as the `MultiModalContent` item it spells. A file
-    nested deeper comes back as the data it was sent to the model as.
+    The `output` field always carries the dumped `ToolReturnContent` shape directly (no flag); on load,
+    `tool_return_content_ta` rehydrates `MultiModalContent` items by resolving the recursive
+    `ToolReturnContent` union.
     """
     contents: dict[str, Any] = {
         'single-image': tiny_image,
@@ -6745,9 +6745,8 @@ async def test_adapter_dump_load_roundtrip_tool_return_multimodal(
 
     reloaded = VercelAIAdapter.load_messages(ui_messages)
     tool_returns = list(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
-    expected_content = expected_output if case_id == 'dict-with-nested-image' else content
     assert tool_returns == snapshot(
-        [ToolReturnPart(tool_name='get_files', tool_call_id='tc-1', content=expected_content, timestamp=IsDatetime())]
+        [ToolReturnPart(tool_name='get_files', tool_call_id='tc-1', content=content, timestamp=IsDatetime())]
     )
 
 
@@ -7096,9 +7095,7 @@ async def test_adapter_load_tool_return_completes_documented_file_shapes(
 
     tool_returns = list(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert tool_returns[0].content == expected
-    stored = json.loads(ModelMessagesTypeAdapter.dump_json(reloaded))[-1]['parts'][0]
-    # A file is stored apart from the output, in `files`; data stays in the output.
-    assert (stored['files'][0]['item'] if stored.get('files') else stored['content']) == expected_dump
+    assert json.loads(ModelMessagesTypeAdapter.dump_json(reloaded))[-1]['parts'][0]['content'] == expected_dump
 
 
 async def test_adapter_tool_return_text_only_unchanged():

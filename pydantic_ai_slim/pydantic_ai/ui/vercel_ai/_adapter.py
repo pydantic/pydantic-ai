@@ -56,7 +56,6 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
-    _loads_untrusted_input,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
@@ -438,7 +437,6 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         ]
 
     @classmethod
-    @_loads_untrusted_input
     def load_messages(cls, messages: Sequence[UIMessage]) -> list[ModelMessage]:
         """Transform Vercel AI messages into Pydantic AI messages."""
         builder = MessagesBuilder()

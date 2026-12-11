@@ -64,7 +64,6 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
-    _loads_untrusted_input,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
@@ -617,7 +616,6 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         return DeferredToolResults(approvals=approvals)
 
     @classmethod
-    @_loads_untrusted_input
     def load_messages(cls, messages: Sequence[Message], *, preserve_file_data: bool = False) -> list[ModelMessage]:
         """Transform AG-UI messages into Pydantic AI messages."""
         builder = MessagesBuilder()

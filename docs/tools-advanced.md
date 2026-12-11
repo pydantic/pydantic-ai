@@ -70,7 +70,7 @@ Some models (e.g. Gemini) natively support semi-structured return values, while 
 
 ### Where a returned file is sent {#tool-return-file-provenance}
 
-This applies to a file a tool returns on its own and to each file in a list or tuple it returns, such as `return caption, image`. A file nested deeper, such as in a dictionary, is sent as data, and it's stored in [message history](message-history.md#storing-and-loading-messages-to-json) as that data too. Whether a file can travel inside the tool result depends on the model **and** the file's media type:
+This applies to a file a tool returns on its own and to each file in a list or tuple it returns, such as `return caption, image`. Whether a file can travel inside the tool result depends on the model **and** the file's media type:
 
 - **Inside the tool result**, where the API and the media type both allow it: Anthropic and OpenAI Responses for images and documents, Gemini 3 for the types listed in its [`GoogleModelProfile`][pydantic_ai.profiles.google.GoogleModelProfile]'s `google_supported_mime_types_in_tool_returns`, and Bedrock for the media kinds a model family supports.
 - **On the user channel** — the same channel the person talking to your agent uploads on — for everything else: OpenAI Chat Completions, Groq, Mistral, xAI, Hugging Face and Gemini 2.5 and earlier accept only text in a tool result, and Gemini 3 and Bedrock fall back here for a media type they can't carry (audio and video on Gemini 3, or a kind outside a Bedrock family's set).
