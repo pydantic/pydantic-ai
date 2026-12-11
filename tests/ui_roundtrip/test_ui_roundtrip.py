@@ -801,9 +801,9 @@ _NO_OUTPUT_DEMOTED = (
     'user-voice feedback and renders differently; no issue yet'
 )
 _SERVER_SYSTEM_PROMPT = (
-    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back with "
-    'client-held history: the stream never sends it to the client, and a dumped copy is stripped with the '
-    "client's other system prompts; server-held history keeps it"
+    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back as one with "
+    'client-held history: the stream never sends it to the client, and a dumped copy is lowered to framed '
+    "user-level data with the client's other system prompts; server-held history keeps it"
 )
 _SERVER_ENQUEUED_PROMPT_LOWERED = (
     "in `manage_system_prompt='server'` the stream never sends the enqueued system prompt to the client, so "
