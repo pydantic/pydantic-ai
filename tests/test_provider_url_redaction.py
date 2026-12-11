@@ -24,7 +24,7 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
-REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED'
+REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
 
 
 @pytest.mark.parametrize(
@@ -34,7 +34,7 @@ REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED'
         pytest.param('https://token@proxy.example:8443/v1', 'https://proxy.example:8443/v1', id='user-info'),
         pytest.param(
             'https://proxy.example/v1?api-version=1&&abc',
-            'https://proxy.example/v1?api-version=REDACTED&&REDACTED',
+            'https://proxy.example/v1?api-version=REDACTED-07d17b00&&REDACTED-4c3bf6ce',
             id='query',
         ),
         pytest.param('HTTPS://Proxy.Example:443/v1/', 'HTTPS://Proxy.Example:443/v1/', id='no-credential'),
@@ -93,3 +93,24 @@ async def test_run_with_credential_in_base_url(allow_model_requests: None):
     assert model.accepts_server_state(loaded[-1])
     assert provider.shares_server_state_with(CREDENTIAL_URL)
     assert not provider.shares_server_state_with('https://other.example/v1/?key=abc')
+
+
+def test_query_values_keep_endpoints_apart():
+    provider = OpenAIProvider(base_url='https://proxy.example/v1?tenant=a', api_key='k')
+    model = OpenAIChatModel('gpt-5', provider=provider)
+
+    def stored(url: str) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('hi')], provider_name='openai', provider_url=url)
+
+    assert model.accepts_server_state(stored('https://proxy.example/v1/?tenant=a'))
+    assert not model.accepts_server_state(stored('https://proxy.example/v1/?tenant=b'))
+    # History stored before URLs were redacted still holds the raw value.
+    assert provider.shares_server_state_with('https://proxy.example/v1/?tenant=a')
+    assert not provider.shares_server_state_with('https://proxy.example/v1/?tenant=b')
+
+
+def test_configured_value_shaped_like_a_digest_is_digested():
+    """Only a URL read back from history keeps its digests; the provider's own value is never taken for one."""
+    provider = OpenAIProvider(base_url='https://proxy.example/v1?key=REDACTED-0123abcd', api_key='k')
+    assert 'REDACTED-0123abcd' not in repr(provider)
+    assert not provider.shares_server_state_with('https://proxy.example/v1/?key=REDACTED-0123abcd')

@@ -182,10 +182,13 @@ class Provider(ABC, Generic[InterfaceClient]):
         client tool calls, is sent either way.
 
         Defaults to comparing `provider_url` with [`base_url`][pydantic_ai.providers.Provider.base_url], ignoring
-        the case of the scheme and host, a default port, a trailing `/`, user info and query values. Override this
-        when two URLs reach the same stored state, like a proxy alias for the API.
+        the case of the scheme and host, a default port, a trailing `/` and user info. Query values are compared by
+        the short digests that `provider_url` records in their place. Override this when two URLs reach the same
+        stored state, like a proxy alias for the API.
         """
-        return _normalized_url(redact_url(provider_url)) == _normalized_url(redact_url(self.base_url))
+        return _normalized_url(redact_url(provider_url, keep_digests=True)) == _normalized_url(
+            redact_url(self.base_url)
+        )
 
     @property
     def model_id_namespace(self) -> str:

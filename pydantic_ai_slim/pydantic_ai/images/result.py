@@ -63,13 +63,15 @@ class ImageGenerationResult:
     provider_url: str | None = None
     """Provider API URL, if available.
 
-    Any user info is removed and every query value is replaced with `REDACTED`. A URL too malformed to split is
-    recorded as just `REDACTED` when it may hold either.
+    Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
+    so someone holding the history can confirm a guess at a low-entropy value. Put a password in a header or the
+    `http_client`'s auth rather than the query. A URL too malformed to split is recorded as just `REDACTED` when it
+    may hold either.
     """
 
     def __post_init__(self) -> None:
         if self.provider_url is not None:
-            self.provider_url = redact_url(self.provider_url)
+            self.provider_url = redact_url(self.provider_url, keep_digests=True)
 
     @property
     def image(self) -> BinaryImage:

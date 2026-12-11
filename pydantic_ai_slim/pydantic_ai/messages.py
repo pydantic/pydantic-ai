@@ -6375,8 +6375,10 @@ class ModelResponse:
     provider_url: str | None = None
     """The base URL of the LLM provider that generated the response.
 
-    Any user info is removed and every query value is replaced with `REDACTED`. A URL too malformed to split is
-    recorded as just `REDACTED` when it may hold either.
+    Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
+    so someone holding the history can confirm a guess at a low-entropy value. Put a password in a header or the
+    `http_client`'s auth rather than the query. A URL too malformed to split is recorded as just `REDACTED` when it
+    may hold either.
     """
 
     pricing_provider: str | None = None
@@ -6502,7 +6504,7 @@ class ModelResponse:
         if not _CHECKED_PART_TYPES.isdisjoint(map(type, self.parts)):
             self.parts = _check_parts(self.parts, 'assistant')
         if self.provider_url is not None:
-            self.provider_url = _utils.redact_url(self.provider_url)
+            self.provider_url = _utils.redact_url(self.provider_url, keep_digests=True)
 
     @property
     def text(self) -> str | None:

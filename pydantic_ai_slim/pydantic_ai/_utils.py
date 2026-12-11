@@ -4,6 +4,7 @@ import ast
 import asyncio
 import copy
 import functools
+import hashlib
 import inspect
 import linecache
 import math
@@ -48,7 +49,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlparse, urlsplit, urlunsplit
 
 import anyio
 from anyio.to_thread import run_sync
@@ -1624,10 +1625,18 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
         raise
 
 
-def redact_url(url: str) -> str:
+_REDACTED_QUERY_VALUE = re.compile(r'REDACTED-[0-9a-f]{8}')
+
+
+def redact_url(url: str, *, keep_digests: bool = False) -> str:
     """`url` without its user info and with every query value replaced, so it can be recorded or printed.
 
-    A URL with neither is returned unchanged. One too malformed to split, which has either, becomes `REDACTED`.
+    Each query value becomes `REDACTED-` and a short digest of its key and value, so that endpoints that differ
+    only in a query value stay distinct. Pass `keep_digests=True` for a URL that may have been redacted before,
+    such as one read back from history, to leave its digests as they are.
+
+    A URL with neither user info nor a query is returned unchanged. One too malformed to split, which may have
+    either, becomes `REDACTED`.
     """
     # This runs for every response, so most URLs are passed over without being parsed.
     if '@' not in url and '?' not in url:
@@ -1640,7 +1649,11 @@ def redact_url(url: str) -> str:
         return url
     params: list[str] = []
     for param in parts.query.split('&'):
-        key, separator, _ = param.partition('=')
-        # A parameter without `=` is all value.
-        params.append(f'{key}=REDACTED' if separator else 'REDACTED' if param else '')
+        key, separator, value = param.partition('=')
+        if not separator:  # a parameter without `=` is all value
+            key, value = '', param
+        if param and not (keep_digests and _REDACTED_QUERY_VALUE.fullmatch(value)):
+            hashed = f'pydantic-ai provider_url v1\0{unquote_plus(key)}={unquote_plus(value)}'
+            value = f'REDACTED-{hashlib.sha256(hashed.encode()).hexdigest()[:8]}'
+        params.append(f'{key}{separator}{value}')
     return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))
