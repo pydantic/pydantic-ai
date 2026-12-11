@@ -309,7 +309,21 @@ def review_verdicts(
     resolved: set[int],
 ) -> dict[ReviewGate, Verdict]:
     """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
-    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'github-dir': github_dir_change(github, pull)}
+    return {
+        'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
+        'github-dir': github_dir_change(github, pull),
+    }
+
+
+def douwebot_verdict(
+    github: ReviewGitHub,
+    pull: ReviewPullRequest,
+    reviews: list[Review],
+    comments: list[ReviewComment],
+    resolved: set[int],
+) -> Verdict:
+    """Apply the size-dependent review bar: the size label checks, then the clean douwebot approval."""
+    verdict = Verdict()
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
     if not size_labels:
@@ -319,21 +333,15 @@ def review_verdicts(
             if pull.head.repo.id == pull.base.repo.id
             else 'PR Bots skips fork PRs. A maintainer recreates the change as a same-repository PR.'
         )
-        verdicts['douwebot'].failures.append(f'No size label (computed `{size}`): {next_step}')
-        return verdicts
+        verdict.failures.append(f'No size label (computed `{size}`): {next_step}')
+        return verdict
     if size_labels != {size}:
-        verdicts['douwebot'].failures.append(
-            f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.'
-        )
-        return verdicts
+        verdict.failures.append(f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.')
+        return verdict
     if size == 'size: S':
-        verdicts['douwebot'].summary.append(
-            'Size S: automated review enforcement is skipped; the manual merge bar still applies.'
-        )
-        return verdicts
-
-    verdicts['douwebot'] = douwebot_approval(github, pull, reviews, comments, resolved)
-    return verdicts
+        verdict.summary.append('Size S: automated review enforcement is skipped; the manual merge bar still applies.')
+        return verdict
+    return douwebot_approval(github, pull, reviews, comments, resolved)
 
 
 def is_protected(path: str) -> bool:
@@ -734,13 +742,41 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
     return carried
 
 
-def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
-    """Judge the `.github/` changes of every pull request that the merge group commit carries.
+def _live_review_verdicts(
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
+) -> tuple[Verdict, Verdict, bool, ReviewPullRequest]:
+    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews.
 
-    Each pull request is judged with the rule at admission, against the base branch the queue merges into. The other
-    review requirements are enforced before admission.
+    Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    """
+    for _ in range(3):
+        reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
+        approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
+        dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+        # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
+        # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
+        latest = queued.pull_request()
+        if (
+            latest == pull
+            and queued.reviews() == reviews
+            and queued.review_comments() == comments
+            and queued.resolved_comment_ids() == resolved
+        ):
+            return approval, dispositioned, lookup_failed, pull
+        pull = latest
+    raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
+
+
+def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
+    """Judge every pull request that the merge group commit carries.
+
+    Each pull request is judged with the rules at admission: the `.github/` changes against the base branch the queue
+    merges into, and, for a pull request still open, the clean douwebot approval and the finding dispositions on its
+    current head, read live because a status from admission can be stale by now.
     """
     verdict = Verdict()
+    douwebot = Verdict()
+    dispositions = Verdict()
     failed = False
     try:
         queue = github.merge_queue(QUEUE_BASE)
@@ -768,6 +804,14 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
+                approval, dispositioned, lookup_failed, pull = _live_review_verdicts(queued, pull, number)
+                failed = failed or lookup_failed
+                for gate_verdict, result in (
+                    (douwebot, approval),
+                    (dispositions, dispositioned),
+                ):
+                    gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]
+                    gate_verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 files = queued.changed_files()
                 result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
@@ -801,10 +845,11 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                             )
     except (GateError, ValidationError, OSError) as error:
         failed = True
-        verdict.failures.append(f'{type(error).__name__}: {error}')
-    for gate in ('douwebot', 'dispositions'):
-        github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
-    publish_verdicts(github, group, {'github-dir': verdict}, env, url)
+        for gate_verdict in (verdict, douwebot, dispositions):
+            gate_verdict.failures.append(f'{type(error).__name__}: {error}')
+    publish_verdicts(
+        github, group, {'github-dir': verdict, 'douwebot': douwebot, 'dispositions': dispositions}, env, url
+    )
     return int(failed)
 
 
