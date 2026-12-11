@@ -420,6 +420,7 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
     # whole-conversation rewrite does not wipe the earlier row. A second `make_web` cannot
     # share this test's tmp_path (its static dir is built once per fixture), so a fresh
     # `Session` over the same store stands in for the new runtime.
+    assert web_.shell.session.conversations is not None
     conversation_id = web_.shell.session.summary.id
     database = web_.shell.session.conversations.database
     committed = web_.shell.session.write_diffs.committed_entries()

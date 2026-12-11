@@ -1,5 +1,7 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
+# pyright: reportPrivateUsage=false
+
 import logging
 import os
 import sqlite3
@@ -481,7 +483,7 @@ async def test_a_save_failing_for_another_reason_still_fails(
 
     monkeypatch.setattr(conversations, 'save', failing_save)
     if retrying:
-        session._unsaved_turn = True  # pyright: ignore[reportPrivateUsage]
+        session._unsaved_turn = True
         saves = 1
         with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
             await session.save_unsaved_turn()
@@ -1291,3 +1293,19 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
         assert await sessions.resume('saved') == ''
     finally:
         sessions.close()
+
+
+def test_session_without_a_conversation_store_has_no_write_diff_store() -> None:
+    """An unsaved session has no side store to bind or load, and adopts history unstamped when no `clean` is given."""
+    session = Session(
+        Agent(TestModel()),
+        deps=None,
+        message_history=[ModelRequest(parts=[UserPromptPart('hi')])],
+    )
+    assert session._conversation_database() is None
+    assert session._write_diff_store() is None
+    assert session._write_diff_store_for('anywhere') is None
+    session._bind_write_diff_store(load=True)
+    session._rebind_write_diff_store_to('a', 'b', copied=[])
+    adopted = session._adopt_history([ModelRequest(parts=[UserPromptPart('again')])])
+    assert len(adopted) == 1

@@ -1,7 +1,10 @@
 """`WriteDiffs`: announced writes are committed, stamped at save, and restored on reload."""
 
+# pyright: reportPrivateUsage=false
+
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -14,7 +17,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.tools import ToolDefinition, ToolReturn
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, apply_saved_write_diffs, stamped_history
 
 
 async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
@@ -208,3 +211,20 @@ async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: 
     bare.unstamp(stamped)
     kept_after = parts['w1'].metadata
     assert kept_after is None or WRITE_DIFF not in kept_after
+
+
+async def test_apply_saved_write_diffs_with_no_entries_is_noop() -> None:
+    """An empty side-store entry set leaves history untouched, and `_commit_part` drops a cancelled write."""
+    apply_saved_write_diffs([], {})
+    assert stamped_history([], {}) == []
+
+    @dataclass
+    class FakeRequest:
+        cancelled: bool = True
+
+    bare = WriteDiffs()
+    bare.load_store()  # unbound: returns the empty cache
+    part = ToolReturnPart(tool_name='write_file', tool_call_id='x1', content='refused', outcome='success')
+    bare._writes['x1'] = FakeRequest()  # type: ignore[assignment]
+    bare._commit_part(part)
+    assert bare.committed_entries() == {}
