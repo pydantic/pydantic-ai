@@ -7,7 +7,7 @@ Let a person react or reply to a span of an earlier assistant message. The model
 ## Usage
 
 ```bash
-pip/uv-add pydantic-ai-harness
+uv add pydantic-ai-harness
 ```
 
 ```python
