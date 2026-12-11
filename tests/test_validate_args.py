@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -19,9 +19,9 @@ from pydantic_core import ValidationError
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool
 from pydantic_ai._json_schema_validation import json_schema_args_validator
 from pydantic_ai.capabilities.hooks import Hooks
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
@@ -202,6 +202,57 @@ def test_external_toolset_default_defers_invalid_args():
 
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.args for call in result.output.calls] == [{'count': 'lots', 'extra': 1}]
+
+
+def streams_set_count(args: str) -> FunctionModel:
+    """A model that streams one `set_count` call with the JSON arguments `args`."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='set_count', json_args=args, tool_call_id='c1')}
+
+    return FunctionModel(stream_function=stream)
+
+
+@pytest.mark.parametrize(
+    ('validate_args', 'args', 'deferred'),
+    [
+        pytest.param(True, '{"count": 3}', '{"count": 3}', id='valid'),
+        pytest.param(False, '{"count": -1}', '{"count": -1}', id='unchecked'),
+    ],
+)
+async def test_external_toolset_run_stream_defers_args_it_does_not_reject(
+    validate_args: bool, args: str, deferred: str
+):
+    """`run_stream()` defers a valid call, and with `validate_args` left off, any call, as before."""
+    agent = Agent(
+        streams_set_count(args),
+        toolsets=[ExternalToolset([external_tool_def()], validate_args=validate_args)],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    async with agent.run_stream('go') as result:
+        output = await result.get_output()
+
+    assert isinstance(output, DeferredToolRequests)
+    assert [call.args for call in output.calls] == [deferred]
+
+
+async def test_external_toolset_validate_args_run_stream_raises_for_invalid_args():
+    """`run_stream()` can't send the model a retry as `run()` does, so an invalid call raises rather than being deferred.
+
+    Before, the streamed call reached `DeferredToolRequests` unchecked, for the application to run.
+    """
+    agent = Agent(
+        streams_set_count('{"count": -1}'),
+        toolsets=[ExternalToolset([external_tool_def()], validate_args=True)],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    with pytest.raises(UnexpectedModelBehavior, match='retries are not supported in `run_stream\\(\\)`') as exc_info:
+        async with agent.run_stream('go') as result:
+            await result.get_output()
+
+    assert isinstance(exc_info.value.__cause__, ValidationError)
 
 
 def test_external_toolset_validate_args_invalid_schema():
