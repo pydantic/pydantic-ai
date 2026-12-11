@@ -1,23 +1,16 @@
-"""Threshold-driven fallback chains through real agent requests."""
+"""`FallbackCompaction` as a chain of `compact_history` handlers, through real agent requests."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import ModelAPIError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
-from pydantic_ai.models import AbstractModel, ModelRequestContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.compaction import (
-    FallbackCompaction,
-    SlidingWindowCompaction,
-    SummarizingCompaction,
-    compact_now,
-    estimate_context_tokens,
-    pin,
-)
+from pydantic_ai_harness.compaction import FallbackCompaction, SummarizingCompaction, compact_now, pin
 
 
 def history() -> list[ModelMessage]:
@@ -25,125 +18,118 @@ def history() -> list[ModelMessage]:
 
 
 @dataclass
-class Tail:
+class Tail(AbstractCapability[None]):
+    """Keeps the request being answered after a note, recording each request's model and focus."""
+
+    calls: list[tuple[Model, str | None]] = field(default_factory=list[tuple[Model, str | None]])
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.calls.append((request.conversation_request.model, request.focus))
+        part = CompactionPart(content='Earlier messages were left out.')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='tail', kept_from=1
+        )
+
+
+@dataclass
+class Decline(AbstractCapability[None]):
     calls: int = 0
-    model: AbstractModel | str | None = None
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls += 1
-        self.model = ctx.model
-        return messages[-1:]
+        return None
 
 
-@pytest.mark.parametrize('offset', [-1, 0, 1, None])
-async def test_threshold_boundary_and_manual_bypass(offset: int | None) -> None:
-    messages = [*history(), ModelRequest.user_text_prompt('new')]
-    tokens = estimate_context_tokens(messages)
+@dataclass
+class Fail(AbstractCapability[None]):
+    error: Exception
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        raise self.error
+
+
+async def test_compacts_only_when_asked() -> None:
     tail = Tail()
-    chain = FallbackCompaction(fallback_chain=[tail], max_tokens=None if offset is None else tokens + offset)
-    result = await Agent(TestModel(), deps_type=type(None), capabilities=[chain]).run(
-        'new', message_history=messages[:-1]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[FallbackCompaction(fallback_chain=[tail])])
+    result = await agent.run('new', message_history=history())
+    assert tail.calls == []
+    assert len(result.all_messages()) == 4
+
+    result = await agent.run('new', message_history=history(), compact={'focus': 'the plan'})
+    [(model, focus)] = tail.calls
+    assert focus == 'the plan'
+    assert model.model_name == 'test'
+    assert [record.handler for record in result.compactions] == ['tail']
+
+
+async def test_a_declining_strategy_leaves_the_request_to_the_next() -> None:
+    decline, tail = Decline(), Tail()
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[CompactionThreshold(tokens=1), FallbackCompaction(fallback_chain=[decline, tail])],
     )
-    fired = offset == -1
-    assert tail.calls == int(fired)
-    assert len(result.all_messages()) == (2 if fired else 4)
-    assert await compact_now(chain, messages, model=TestModel()) == messages[-1:]
-    assert tail.calls == int(fired) + 1
+    result = await agent.run('new', message_history=history())
+    assert decline.calls == 1
+    assert len(tail.calls) == 1
+    assert len(result.all_messages()) == 3
 
 
-@pytest.mark.parametrize('override', [None, 100])
-async def test_fraction_fallback_window(override: int | None) -> None:
+async def test_a_failing_strategy_falls_back_and_the_last_error_is_raised() -> None:
     tail = Tail()
-    chain = FallbackCompaction(
-        fallback_chain=[tail], max_fraction=0.5, context_window=override, fallback_context_window=100
-    )
-    result = await Agent(TestModel(), deps_type=type(None), capabilities=[chain]).run('new', message_history=history())
-    assert tail.calls == 1
-    assert len(result.all_messages()) == 2
-
-
-async def test_fraction_uses_request_model_and_passes_it_to_strategy() -> None:
-    class CatalogModel(TestModel):
-        @property
-        def model_id(self) -> str:
-            return 'openai:gpt-4o'
-
-    replacement = CatalogModel()
-
-    class SwitchModel(AbstractCapability[None]):
-        async def before_model_request(
-            self, ctx: RunContext[None], request_context: ModelRequestContext
-        ) -> ModelRequestContext:
-            request_context.model = replacement
-            return request_context
-
-    tail = Tail()
-    chain = FallbackCompaction(fallback_chain=[tail], max_fraction=0.0005, fallback_context_window=1_000_000)
-    result = await Agent(TestModel(), deps_type=type(None), capabilities=[SwitchModel(), chain]).run(
+    chain = FallbackCompaction(fallback_chain=[Fail(ModelAPIError('test', 'unavailable')), tail])
+    result = await Agent(TestModel(), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), chain]).run(
         'new', message_history=history()
     )
-    assert tail.model is replacement
-    assert len(result.all_messages()) == 2
+    assert len(tail.calls) == 1
+    assert [record.handler for record in result.compactions] == ['tail']
+
+    failing = FallbackCompaction(
+        fallback_chain=[Fail(ModelAPIError('test', 'first')), Fail(UnexpectedModelBehavior('second'))]
+    )
+    with pytest.raises(UnexpectedModelBehavior, match='second'):
+        await compact_now(failing, history(), model=TestModel())
+
+
+async def test_a_manual_summary_failure_falls_back_to_the_next_strategy() -> None:
+    """A `'manual'` compaction raises the summary's failure, which `fallback_on` catches by default."""
+    tail = Tail()
+    summarizer = SummarizingCompaction(TestModel(custom_output_text='   '), keep_messages=1, retries=0)
+    compacted = await compact_now(FallbackCompaction(fallback_chain=[summarizer, tail]), history(), model=TestModel())
+    assert len(tail.calls) == 1
+    assert isinstance(compacted[0].parts[0], CompactionPart)
 
 
 async def test_pins_survive_and_compacted_history_persists() -> None:
     pinned = pin('durable state')
     messages = [ModelRequest(parts=[pinned]), *history()]
-    tail = Tail()
-    agent = Agent(
-        TestModel(), deps_type=type(None), capabilities=[FallbackCompaction(fallback_chain=[tail], max_tokens=1)]
-    )
+    summarizer = SummarizingCompaction(TestModel(custom_output_text='summary'), keep_messages=1)
+    agent = Agent(TestModel(), capabilities=[CompactionThreshold(tokens=1), FallbackCompaction([summarizer])])
     result = await agent.run('new', message_history=messages)
     persisted = result.all_messages()
-    assert len(persisted) == 3
-    assert isinstance(persisted[0], ModelRequest) and persisted[0].parts == [pinned]
+    # The summary is where the compacted history starts, and the pin follows it, once.
+    assert _pinned_layout(persisted, pinned) == ['summary', 'pin', 'new', 'response']
     assert all(message not in persisted for message in history())
     next_result = await agent.run('next', message_history=persisted)
-    assert isinstance(next_result.all_messages()[0], ModelRequest)
-    assert next_result.all_messages()[0].parts == [pinned]
+    assert _pinned_layout(next_result.all_messages(), pinned) == ['summary', 'pin', 'next', 'response']
 
 
-async def test_automatic_failure_uses_fallback() -> None:
-    class Fail:
-        async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-            raise ModelAPIError('test', 'unavailable')
-
-    tail = Tail()
-    chain = FallbackCompaction(fallback_chain=[Fail(), tail], max_tokens=1)
-    result = await Agent(TestModel(), deps_type=type(None), capabilities=[chain]).run('new', message_history=history())
-    assert tail.calls == 1
-    assert len(result.all_messages()) == 2
-
-
-async def test_trigger_counts_request_instructions() -> None:
-    tail = Tail()
-    chain = FallbackCompaction(fallback_chain=[tail], max_tokens=500, tokenizer=len)
-    await Agent(TestModel(), deps_type=type(None), instructions='x' * 1000, capabilities=[chain]).run('new')
-    assert tail.calls == 1
-
-
-@pytest.mark.parametrize('fraction', [False, True])
-def test_focus_preserves_trigger_configuration(fraction: bool) -> None:
-    chain: FallbackCompaction[None] = FallbackCompaction(
-        fallback_chain=[SummarizingCompaction(max_messages=1), SlidingWindowCompaction(max_messages=1)],
-        max_tokens=None if fraction else 100,
-        max_fraction=0.5 if fraction else None,
-        context_window=1000,
-        fallback_context_window=2000,
-        tokenizer=len,
-        fallback_on=(ValueError,),
-    )
-    focused = chain.with_focus('auth')
-    assert focused.max_tokens == chain.max_tokens
-    assert focused.max_fraction == chain.max_fraction
-    assert focused.context_window == 1000
-    assert focused.fallback_context_window == 2000
-    assert focused.tokenizer is len
-    assert focused.fallback_on == (ValueError,)
-    summarizer = focused.fallback_chain[0]
-    assert isinstance(summarizer, SummarizingCompaction)
-    assert 'auth' in summarizer.summary_prompt
-    assert focused.fallback_chain[1] is chain.fallback_chain[1]
+def _pinned_layout(messages: list[ModelMessage], pinned: UserPromptPart) -> list[str]:
+    """What each message is: the summary, the pin alone, a prompt, or a response."""
+    layout: list[str] = []
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            layout.append('response')
+        elif message.parts == [pinned]:
+            layout.append('pin')
+        elif [type(part) for part in message.parts] == [CompactionPart]:
+            layout.append('summary')
+        else:
+            assert pinned not in message.parts, 'the pin is in its own request, once'
+            [prompt] = message.parts
+            assert isinstance(prompt, UserPromptPart)
+            layout.append(str(prompt.content))
+    return layout
 
 
 @pytest.mark.parametrize(
@@ -158,7 +144,9 @@ def test_focus_preserves_trigger_configuration(fraction: bool) -> None:
         (None, None, None, 0),
     ],
 )
-def test_invalid_triggers(tokens: int | None, fraction: float | None, window: int | None, fallback: int) -> None:
+def test_invalid_background_triggers(
+    tokens: int | None, fraction: float | None, window: int | None, fallback: int
+) -> None:
     with pytest.raises(ValueError):
         FallbackCompaction(
             fallback_chain=[Tail()],
@@ -166,4 +154,5 @@ def test_invalid_triggers(tokens: int | None, fraction: float | None, window: in
             max_fraction=fraction,
             context_window=window,
             fallback_context_window=fallback,
+            background_start=0.5,
         )

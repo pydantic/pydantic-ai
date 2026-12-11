@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal, TypeAlias, cast
@@ -16,7 +16,7 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
-from pydantic_ai._run_context import dispatch_event_ahead
+from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -535,13 +535,18 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT], None, None]:
         # Temporal applies its durable-operation guards while deserializing the run context;
         # wrapping it again would replace activity-specific compatibility state.
-        if ctx.deadline is None:
-            yield ctx
-            return
-        # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
-        # run's deadline from the serialized context instead.
-        with provide_run_deadline(ctx.deadline):
-            yield ctx
+        # Restored with `set` rather than `reset`: a tool call that runs workflow-side (a child workflow) is
+        # closed in a different `Context` when Temporal evicts the workflow, where `reset` raises `ValueError`.
+        previous = swap_current_run_context(ctx)
+        try:
+            with ExitStack() as stack:
+                if ctx.deadline is not None:
+                    # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
+                    # run's deadline from the serialized context instead.
+                    stack.enter_context(provide_run_deadline(ctx.deadline))
+                yield ctx
+        finally:
+            swap_current_run_context(previous)
 
     def _resolve_temporal_tool_config(
         self, operation_id: DurableOperationId, tool: object | None, name: str

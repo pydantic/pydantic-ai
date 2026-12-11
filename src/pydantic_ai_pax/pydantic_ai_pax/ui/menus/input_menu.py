@@ -69,10 +69,7 @@ def _rebind(context: CommandContext, action: InputAction, key: str) -> tuple[str
     values[action] = key
     if holder is not None:
         values[holder] = replaced
-    try:
-        saved = context.set_setting(['input.bindings', json.dumps(values)])
-    except ValueError as exc:
-        return (str(exc),)
+    saved = context.set_setting(['input.bindings', json.dumps(values)])
     if holder is None:
         return (saved,)
     return (saved, f'{action.capitalize()} is now {key}; {holder.capitalize()} moved to {replaced}.')

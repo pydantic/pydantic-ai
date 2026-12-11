@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from io import StringIO
 from pathlib import Path
@@ -464,3 +465,77 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Background check'
     assert received_wakeups[0].source == ModelSource('timers')
+
+
+async def started_timers(wakes: list[bool]) -> TimersPlugin[None]:
+    def wake() -> bool:
+        wakes.append(True)
+        return True
+
+    host = PluginHost[None](name='timers', console=Console(file=StringIO()), settings={}, wake=wake)
+    plugin = load_plugin(TimersPlugin, host).plugin
+    assert isinstance(plugin, TimersPlugin)
+    await plugin.on_session_start(SessionStart(agent=Agent('test')))
+    return plugin
+
+
+async def test_a_timer_wakes_only_its_own_conversation() -> None:
+    wakes: list[bool] = []
+    plugin = await started_timers(wakes)
+    clock = FakeClock()
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    mine = plugin.host.conversation.conversation_id
+    plugin.timers.schedule(prompt='elsewhere', delay_seconds=10, conversation_id='another-conversation')
+    await clock.advance(10)
+    # The foreign timer has fired and queued; deleting the conversation guard in `_on_wakeup`
+    # would wake here, which the wake count (not `_active`, already popped) catches.
+    assert plugin.timers.waiting(conversation_id='another-conversation')
+    assert wakes == []
+    plugin.timers.schedule(prompt='here', delay_seconds=10, conversation_id=mine)
+    await clock.advance(10)
+    assert plugin.timers.waiting(conversation_id=mine)
+    assert wakes == [True]
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_a_cancelled_session_end_still_closes_the_timers() -> None:
+    wakes: list[bool] = []
+    plugin = await started_timers(wakes)
+    clock = FakeClock()
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    conversation_id = plugin.host.conversation.conversation_id
+    plugin.timers.schedule(prompt='pending', delay_seconds=3600, conversation_id=conversation_id)
+    await clock.timer_scheduled.wait()
+
+    # A raw asyncio task: `cancel()` delivers once, so the drain wait in the except block can
+    # finish (an anyio cancel scope would keep cancelling it and the raise would never run).
+    task = asyncio.ensure_future(plugin.on_session_end(SessionEnd(reason='exit')))
+    await anyio.lowlevel.checkpoint()
+    await anyio.lowlevel.checkpoint()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not plugin.timers.is_open
+    assert not plugin.timers.has_active(conversation_id=conversation_id)
+
+
+async def test_a_runner_cancelled_elsewhere_ends_the_session_cleanly() -> None:
+    wakes: list[bool] = []
+    plugin = await started_timers(wakes)
+    clock = FakeClock()
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    conversation_id = plugin.host.conversation.conversation_id
+    plugin.timers.schedule(prompt='pending', delay_seconds=3600, conversation_id=conversation_id)
+    await clock.timer_scheduled.wait()
+
+    # e.g. loop teardown cancelling outstanding tasks: `asyncio.wait` returns normally for a
+    # cancelled child, so the hook must not turn that into a CancelledError for its caller.
+    runner = next(task for task in asyncio.all_tasks() if task.get_name() == 'pax-timers')
+    runner.cancel()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await plugin.on_session_end(SessionEnd(reason='exit'))
+    assert not plugin.timers.is_open
+    assert not plugin.timers.has_active(conversation_id=conversation_id)

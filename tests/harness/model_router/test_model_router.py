@@ -9,7 +9,7 @@ from inline_snapshot import snapshot
 
 # `_display` is private: the banner test resets the once-per-process banner state, as core's banner tests do.
 from pydantic_ai import Agent, AgentCapability, RunContext, _display
-from pydantic_ai.capabilities import Instrumentation, WrapperCapability
+from pydantic_ai.capabilities import CompactionThreshold, Instrumentation, WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -637,10 +637,10 @@ class TestCompositionConstraints:
             default='fast',
             mode='per_step',
         )
-        compaction = SummarizingCompaction[None](
-            model=_answer_model('SUMMARY'), max_messages=4, keep_messages=2, preserve_first_user_message=False
+        compaction = SummarizingCompaction[None](model=_answer_model('SUMMARY'), keep_messages=2)
+        agent = Agent[None, str](
+            main_model, deps_type=type(None), capabilities=[router, CompactionThreshold(tokens=100), compaction]
         )
-        agent = Agent[None, str](main_model, deps_type=type(None), capabilities=[router, compaction])
 
         @agent.tool_plain
         def work(n: int) -> str:
@@ -651,12 +651,12 @@ class TestCompositionConstraints:
         assert len(routing_inputs) == steps
 
         summarized = ['SUMMARY' in repr(routing_input) for routing_input in routing_inputs]
-        assert summarized == [False, False, False, True, True, True], (
+        # The threshold is first crossed on the second step, with a tool return after the first response.
+        assert summarized == [False, False, True, True, True, True], (
             'the step that compacts routes on the history compaction is about to replace'
         )
         # Past that step the router reads the compacted history, so its input stops growing.
-        assert len(set(len(routing_input) for routing_input in routing_inputs[3:])) == 1
-        assert max(len(routing_input) for routing_input in routing_inputs) == len(routing_inputs[2])
+        assert len(set(len(routing_input) for routing_input in routing_inputs[2:])) == 1
 
     async def test_an_input_guardrail_does_not_cover_the_router_request(self) -> None:
         """Selection precedes `wrap_model_request`, so the guard cannot gate the router's own call."""

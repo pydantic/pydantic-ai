@@ -152,3 +152,7 @@ Pass `client` when you need control of the connection itself: your own FastMCP c
 A `client` is one connection shared by every run; see [Per-user credentials](#per-user-credentials) to connect each user separately. To use two connections, give each a distinct `id` and `tool_prefix`.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/logfire_mcp/)
+
+## Telemetry
+
+`LogfireMCP` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each Logfire tool call as a tool span. The guidance it adds to the instructions, including the current UTC hour, appears on the `chat` span; when the hour changes mid-conversation, the new hour is appended to the message history. With `read_only=True`, a server that marks none of its tools as read-only gives the agent no tools and emits an `MCPReadOnlyNoToolsWarning`.
