@@ -10,7 +10,6 @@ HTTP cassettes the other model tests use, and cassette matching wouldn't check t
 from __future__ import annotations as _annotations
 
 from dataclasses import replace
-from typing import Any
 
 import pytest
 
@@ -210,8 +209,13 @@ async def test_xai_response_is_signed_over_the_history_it_was_sent(
     history: list[ModelMessage] = [sent_first, ModelResponse(parts=[TextPart('noted')])]
     original = XaiModel._create_chat  # pyright: ignore[reportPrivateUsage]
 
-    async def create_chat(self: XaiModel, messages: list[ModelMessage], *args: Any) -> Any:
-        chat = await original(self, messages, *args)
+    async def create_chat(
+        self: XaiModel,
+        messages: list[ModelMessage],
+        model_settings: XaiModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> object:
+        chat = await original(self, messages, model_settings, model_request_parameters)
         messages[0] = ModelRequest(parts=[UserPromptPart('redacted')])
         return chat
 
