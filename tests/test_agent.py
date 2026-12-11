@@ -4227,10 +4227,13 @@ def test_structured_dict_validate_lists_a_bounded_number_of_problems(monkeypatch
     required: Callable[..., Iterator[object]] = validator_class.VALIDATORS['required']
     reported: list[object] = []
 
+    def record(error: object) -> object:
+        reported.append(error)
+        return error
+
     def counting_required(*args: object) -> Iterator[object]:
-        for error in required(*args):
-            reported.append(error)
-            yield error
+        # A lazy `map`, not a generator loop: validation abandons it early, so a loop's exit would never run.
+        return map(record, required(*args))
 
     monkeypatch.setitem(validator_class.VALIDATORS, 'required', counting_required)
     Rows = StructuredDict(schema, validate=True)
