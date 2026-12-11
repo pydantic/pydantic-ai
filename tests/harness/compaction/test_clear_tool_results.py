@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 from inline_snapshot import snapshot
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ToolOutput, ToolReturn
 from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -20,13 +24,17 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
+from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.compaction import ClearToolResults, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import compacted
 
 CLEARED = '[tool result cleared]'
+_BLOBS_CODE = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
+
+
+def _call_id_placeholder(part: ToolReturnPart) -> str:
+    return f'[{part.tool_call_id}]'
 
 
 def _first_line(part: ToolReturnPart) -> str:
@@ -67,10 +75,6 @@ def _contents(messages: list[ModelMessage]) -> dict[str, str]:
     return {tool_call_id: str(part.content) for tool_call_id, part in _returns(messages).items()}
 
 
-def _ctx() -> RunContext[None]:
-    return RunContext(deps=None, model=TestModel(), usage=RunUsage())
-
-
 def _recording_agent(capability: ClearToolResults[None]) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
     """An agent that answers at once and records the history each request sent."""
     sent: list[list[ModelMessage]] = []
@@ -79,47 +83,49 @@ def _recording_agent(capability: ClearToolResults[None]) -> tuple[Agent[None, st
         sent.append(list(messages))
         return ModelResponse(parts=[TextPart('done')])
 
-    return Agent(FunctionModel(respond), deps_type=type(None), capabilities=[capability]), sent
+    return Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), capability]
+    ), sent
 
 
 class TestClearToolResultsTargeting:
     def test_tools_and_exclude_tools_are_exclusive(self):
         with pytest.raises(UserError, match='Set at most one of `tools` or `exclude_tools`'):
-            ClearToolResults(max_tokens=1, tools=['search'], exclude_tools=frozenset({'fetch'}))
+            ClearToolResults(tools=['search'], exclude_tools=frozenset({'fetch'}))
 
     def test_tools_rejects_a_bare_string(self):
         # A `str` is a `Sequence[str]`, so `tools='search'` typechecks but would test substrings.
         with pytest.raises(UserError, match='`tools` takes a sequence of tool names'):
-            ClearToolResults(max_tokens=1, tools='search')
+            ClearToolResults(tools='search')
 
     def test_keep_pairs_and_keep_turns_are_exclusive(self):
         with pytest.raises(UserError, match='Set at most one of `keep_pairs` or `keep_turns`'):
-            ClearToolResults(max_tokens=1, keep_pairs=2, keep_turns=1)
+            ClearToolResults(keep_pairs=2, keep_turns=1)
 
     async def test_keep_turns_replaces_the_default_pair_count(self):
         # An explicit `keep_pairs=3` can't be told apart from the default, so `keep_turns` wins.
         messages = [*_turn('one', 'a', 'b', 'c', 'd'), _user('two')]
-        cap = ClearToolResults[None](max_tokens=1, keep_pairs=3, keep_turns=0)
-        assert _contents(await cap.compact(messages, _ctx())) == dict.fromkeys('abcd', CLEARED)
+        cap = ClearToolResults[None](keep_pairs=3, keep_turns=0)
+        assert _contents(await compacted(cap, messages)) == dict.fromkeys('abcd', CLEARED)
 
     def test_negative_keep_turns(self):
         with pytest.raises(ValueError, match='`keep_turns` must be non-negative'):
-            ClearToolResults(max_tokens=1, keep_turns=-1)
+            ClearToolResults(keep_turns=-1)
 
     async def test_default_keeps_three_pairs(self):
         messages = _turn('go', 'a', 'b', 'c', 'd')
-        cleared = await ClearToolResults[None](max_tokens=1).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](), messages)
         assert _contents(cleared) == {'a': CLEARED, 'b': 'b result', 'c': 'c result', 'd': 'd result'}
 
     async def test_tools_clears_only_the_listed_tools(self):
         messages = [*_turn('go', 'a'), *_turn('more', 'b', tool_name='fetch')]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_pairs=0, tools=['search']).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](keep_pairs=0, tools=['search']), messages)
         assert _contents(cleared) == {'a': CLEARED, 'b': 'b result'}
 
     async def test_keep_pairs_counts_only_the_listed_tools_pairs(self):
         """Another tool's newer pair doesn't take a slot in the window, so the listed result is kept."""
         messages = [*_turn('go', 'a', 'b'), *_turn('more', 'c', tool_name='fetch')]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_pairs=1, tools=['search']).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](keep_pairs=1, tools=['search']), messages)
         assert _contents(cleared) == {'a': CLEARED, 'b': 'b result', 'c': 'c result'}
 
     async def test_tools_with_keep_pairs_clears_by_position_when_an_id_is_reused(self):
@@ -142,8 +148,8 @@ class TestClearToolResultsTargeting:
             _call('lookup', 'call_2'),
             _return('lookup', 'call_2', 'price\n29.90'),
         ]
-        cap = ClearToolResults[None](max_tokens=1, keep_pairs=1, tools=['search'], placeholder=placeholder)
-        cleared = await cap.compact(messages, _ctx())
+        cap = ClearToolResults[None](keep_pairs=1, tools=['search'], placeholder=placeholder)
+        cleared = await compacted(cap, messages)
         contents = [
             (part.tool_call_id, str(part.content))
             for message in cleared
@@ -158,7 +164,7 @@ class TestClearToolResultsTargeting:
             ('call_2', 'price\n29.90'),
         ]
         assert calls == ['id=old\nbody']
-        assert await cap.compact(cleared, _ctx()) == cleared
+        assert await compacted(cap, cleared) == cleared
         assert calls == ['id=old\nbody']
 
     async def test_keep_pairs_window_is_shared_across_the_listed_tools(self):
@@ -170,8 +176,8 @@ class TestClearToolResultsTargeting:
                 for message in (_call(tool_name, tool_call_id), _return(tool_name, tool_call_id, tool_call_id))
             ),
         ]
-        cap = ClearToolResults[None](max_tokens=1, keep_pairs=2, tools=['search', 'fetch'])
-        assert _contents(await cap.compact(messages, _ctx())) == {'s1': CLEARED, 'f1': 'f1', 'l1': 'l1', 's2': 's2'}
+        cap = ClearToolResults[None](keep_pairs=2, tools=['search', 'fetch'])
+        assert _contents(await compacted(cap, messages)) == {'s1': CLEARED, 'f1': 'f1', 'l1': 'l1', 's2': 's2'}
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_cheap_calls_after_a_retrieval_keep_its_result(self):
@@ -189,7 +195,7 @@ class TestClearToolResultsTargeting:
 
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[ClearToolResults(max_messages=1, keep_pairs=1, tools=['retrieve'])],
+            capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_pairs=1, tools=['retrieve'])],
         )
 
         @agent.tool_plain
@@ -242,7 +248,10 @@ class TestClearToolResultsTargeting:
 
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[ClearToolResults(max_tokens=1, tools=['search'], keep_turns=0, placeholder=placeholder)],
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                ClearToolResults(tools=['search'], keep_turns=0, placeholder=placeholder),
+            ],
         )
 
         @agent.tool_plain
@@ -286,10 +295,10 @@ class TestClearToolResultsTargeting:
             calls.append(part.tool_call_id)
             return f'[{part.tool_call_id} cleared]'
 
-        cap = ClearToolResults[None](max_tokens=1, keep_pairs=0, placeholder=placeholder, clear_tool_inputs=True)
+        cap = ClearToolResults[None](keep_pairs=0, placeholder=placeholder, clear_tool_inputs=True)
         messages = _turn('go', 'a', 'b')
-        once = await cap.compact(messages, _ctx())
-        twice = await cap.compact(once, _ctx())
+        once = await compacted(cap, messages)
+        twice = await compacted(cap, once)
         assert calls == ['a', 'b']
         assert twice == once
         assert _contents(twice) == {'a': '[a cleared]', 'b': '[b cleared]'}
@@ -302,13 +311,13 @@ class TestClearToolResultsTargeting:
             calls.append(part.tool_call_id)
             return _first_line(part)
 
-        cap = ClearToolResults[None](max_tokens=1, keep_pairs=0, placeholder=placeholder, min_clear_tokens=1_000)
+        cap = ClearToolResults[None](keep_pairs=0, placeholder=placeholder, min_clear_tokens=1_000)
         messages = [_user('go'), _call('search', 'a'), _return('search', 'a', 'id=1\nbody')]
-        assert await cap.compact(messages, _ctx()) is messages
+        assert await compacted(cap, messages) is messages
         assert calls == ['a']
 
         messages += [_call('search', 'b'), _return('search', 'b', 'id=2\n' + 'body ' * 2_000)]
-        cleared = await cap.compact(messages, _ctx())
+        cleared = await compacted(cap, messages)
         assert calls == ['a', 'a', 'b']
         assert _contents(cleared) == {'a': 'id=1', 'b': 'id=2'}
 
@@ -330,9 +339,7 @@ class TestClearToolResultsTargeting:
             _call('search_tools', 'found'),
             ModelRequest(parts=[ToolSearchReturnPart(content=search_content, tool_call_id='found')]),
         ]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_pairs=0, placeholder=placeholder).compact(
-            messages, _ctx()
-        )
+        cleared = await compacted(ClearToolResults[None](keep_pairs=0, placeholder=placeholder), messages)
         returns = _returns(cleared)
         assert calls == ['tagged']
         assert returns['opaque'].content == 'result'
@@ -345,98 +352,31 @@ class TestClearToolResultsTargeting:
         }
 
         # A string placeholder clears the opaque one, as it always has.
-        cleared = await ClearToolResults[None](max_tokens=1, keep_pairs=0).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](keep_pairs=0), messages)
         assert _returns(cleared)['opaque'].content == CLEARED
-
-    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-    async def test_callable_placeholder_with_max_messages_clears_in_batches(self):
-        """`max_messages` counts from the last result the callable cleared, found by its mark."""
-        sent: list[list[ModelMessage]] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            sent.append(list(messages))
-            step = len(sent)
-            if step > 11:
-                return ModelResponse(parts=[TextPart('done')])
-            return ModelResponse(parts=[ToolCallPart('lookup', {'q': step}, tool_call_id=f'c{step}')])
-
-        agent = Agent(
-            FunctionModel(respond),
-            capabilities=[
-                ClearToolResults(max_messages=8, keep_pairs=2, placeholder=lambda part: f'[{part.tool_call_id}]')
-            ],
-        )
-
-        @agent.tool_plain
-        def lookup(q: int) -> str:
-            return f'result {q}'
-
-        await agent.run('go')
-
-        rewritten = [i for i in range(1, len(sent)) if sent[i][: len(sent[i - 1])] != sent[i - 1]]
-        assert rewritten == [4, 7, 10]
-        assert list(_contents(sent[-1]).values())[-4:] == ['[c8]', 'result 9', 'result 10', 'result 11']
-
-    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-    async def test_callable_placeholder_max_messages_ignores_other_strategies_clears(self):
-        """`DeduplicateFileReads` marks the reads it clears too; those must not reset the `max_messages` count."""
-        sent: list[list[ModelMessage]] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            sent.append(list(messages))
-            step = len(sent)
-            if step > 12:
-                return ModelResponse(parts=[TextPart('done')])
-            if step % 2:
-                return ModelResponse(parts=[ToolCallPart('lookup', {'q': step}, tool_call_id=f'c{step}')])
-            return ModelResponse(parts=[ToolCallPart('read', {'path': 'a.py'}, tool_call_id=f'r{step}')])
-
-        def file_key(call: ToolCallPart) -> str | None:
-            return 'a.py' if call.tool_name == 'read' else None
-
-        agent = Agent(
-            FunctionModel(respond),
-            capabilities=[
-                DeduplicateFileReads(file_key=file_key),
-                ClearToolResults(max_messages=8, keep_pairs=2, placeholder=lambda part: f'[{part.tool_call_id}]'),
-            ],
-        )
-
-        @agent.tool_plain
-        def lookup(q: int) -> str:
-            return f'result {q}'
-
-        @agent.tool_plain
-        def read(path: str) -> str:
-            return f'contents of {path}'
-
-        await agent.run('go')
-
-        contents = _contents(sent[-1])
-        assert [contents[f'c{step}'] for step in (1, 3, 5)] == ['[c1]', '[c3]', '[c5]']
 
     async def test_keep_turns_keeps_the_last_completed_turns_and_the_current_one(self):
         messages = [*_turn('one', 'a'), *_turn('two', 'b'), *_turn('three', 'c'), _user('four')]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_turns=1).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](keep_turns=1), messages)
         assert _contents(cleared) == {'a': CLEARED, 'b': CLEARED, 'c': 'c result'}
 
     async def test_keep_turns_never_clears_the_current_turn(self):
         messages = [*_turn('one', 'a'), _user('two'), _call('search', 'b'), _return('search', 'b', 'b result')]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_turns=0).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](keep_turns=0), messages)
         assert _contents(cleared) == {'a': CLEARED, 'b': 'b result'}
 
     async def test_keep_turns_with_fewer_turns_or_none_clears_nothing(self):
-        cap = ClearToolResults[None](max_tokens=1, keep_turns=2)
+        cap = ClearToolResults[None](keep_turns=2)
         messages = [*_turn('one', 'a'), *_turn('two', 'b')]
-        assert await cap.compact(messages, _ctx()) is messages
+        assert await compacted(cap, messages) is messages
         # Without a user prompt the whole history is the current turn.
         no_prompt: list[ModelMessage] = [_call('search', 'a'), _return('search', 'a')]
-        assert await ClearToolResults[None](max_tokens=1, keep_turns=0).compact(no_prompt, _ctx()) is no_prompt
+        assert await compacted(ClearToolResults[None](keep_turns=0), no_prompt) is no_prompt
 
     async def test_keep_turns_ignores_harness_prompts_between_turns(self):
         """A pinned message is user-role content a harness capability added: it doesn't start a turn."""
         messages = [*_turn('one', 'a'), *_turn('two', 'b'), ModelRequest(parts=[pin('Remember this.')]), _user('three')]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_turns=1).compact(messages, _ctx())
+        cleared = await compacted(ClearToolResults[None](keep_turns=1), messages)
         assert _contents(cleared) == {'a': CLEARED, 'b': 'b result'}
 
     async def test_keep_turns_does_not_reach_a_reused_tool_call_id_in_a_kept_turn(self):
@@ -449,9 +389,7 @@ class TestClearToolResultsTargeting:
             _call('search', 'same', '{"query": "new"}'),
             _return('search', 'same', 'new'),
         ]
-        cleared = await ClearToolResults[None](max_tokens=1, keep_turns=0, clear_tool_inputs=True).compact(
-            messages, _ctx()
-        )
+        cleared = await compacted(ClearToolResults[None](keep_turns=0, clear_tool_inputs=True), messages)
         returns = [
             str(part.content)
             for message in cleared
@@ -483,7 +421,9 @@ class TestClearToolResultsTargeting:
                 return ModelResponse(parts=[TextPart('answer')])
             return ModelResponse(parts=[ToolCallPart(tool_name, {}, tool_call_id=f'{tool_name}_{len(sent)}')])
 
-        agent = Agent(FunctionModel(respond), capabilities=[ClearToolResults(max_tokens=1, keep_turns=0)])
+        agent = Agent(
+            FunctionModel(respond), capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_turns=0)]
+        )
 
         @agent.tool_plain
         def search() -> str:
@@ -519,7 +459,7 @@ class TestClearToolResultsTargeting:
         agent = Agent(
             FunctionModel(respond),
             output_type=ToolOutput(str),
-            capabilities=[ClearToolResults(max_tokens=1, keep_turns=1)],
+            capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_turns=1)],
         )
 
         @agent.tool_plain
@@ -551,7 +491,7 @@ class TestClearToolResultsTargeting:
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_keep_turns_on_a_resumed_history_counts_its_last_turn_as_current(self):
         """A run resumed without a new prompt answers the history's last turn, so that turn is kept."""
-        agent, sent = _recording_agent(ClearToolResults(max_tokens=1, keep_turns=0))
+        agent, sent = _recording_agent(ClearToolResults(keep_turns=0))
         history = [*_turn('one', 'a'), _user('two'), _call('search', 'b'), _return('search', 'b', 'b result')]
         await agent.run(message_history=history)
         assert _contents(sent[0]) == {'a': CLEARED, 'b': 'b result'}
@@ -565,12 +505,12 @@ class TestClearToolResultsTargeting:
     )
     async def test_loads_from_an_agent_spec(self, kwargs: dict[str, object], expected: dict[str, str]):
         agent = Agent.from_spec(
-            {'model': 'test', 'capabilities': [{'ClearToolResults': {'max_tokens': 1, **kwargs}}]},
+            {'model': 'test', 'capabilities': [{'ClearToolResults': kwargs}]},
             custom_capability_types=[ClearToolResults],
         )
         [cap] = [c for c in agent.root_capability.capabilities if isinstance(c, ClearToolResults)]
         messages = [*_turn('one', 'a'), *_turn('two', 'b', tool_name='fetch')]
-        assert _contents(await cap.compact(messages, _ctx())) == expected
+        assert _contents(await compacted(cap, messages)) == expected
 
     def test_agent_spec_accepts_only_a_string_placeholder(self):
         params = AgentSpec.model_json_schema_with_capabilities([ClearToolResults])['$defs'][
@@ -578,3 +518,73 @@ class TestClearToolResultsTargeting:
         ]['properties']
         assert params['placeholder'] == snapshot({'title': 'Placeholder', 'type': 'string'})
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
+
+
+@pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
+async def test_clearing_again_clears_nested_returns_an_older_clear_left(
+    placeholder: str | Callable[[ToolReturnPart], str],
+):
+    """A `run_code` result cleared before #16758 keeps its outer content, but its nested returns get cleared."""
+    marks = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    if not isinstance(placeholder, str):
+        marks['pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'] = True
+    nested = ToolReturnPart('read_blob', 'A' * 2_000, tool_call_id='n')
+    content = '[legacy]' if callable(placeholder) else placeholder
+    metadata = {'code_mode': True, 'tool_returns': {'n': nested}, **marks}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it')]),
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': 'x'}, tool_call_id='rc')]),
+        ModelRequest(parts=[ToolReturnPart('run_code', content, tool_call_id='rc', metadata=metadata)]),
+        ModelResponse(parts=[TextPart('Done')]),
+        ModelRequest(parts=[UserPromptPart('Again')]),
+    ]
+    clear = ClearToolResults[None](keep_pairs=0, placeholder=placeholder)
+
+    cleared = _returns(await compacted(clear, history))['rc']
+    assert cleared.content == content
+    assert cleared.metadata['tool_returns']['n'].content == '[cleared with the enclosing result]'
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    ('code', 'placeholder', 'expected'),
+    [
+        pytest.param(_BLOBS_CODE, CLEARED, CLEARED, id='string'),
+        pytest.param(_BLOBS_CODE, _call_id_placeholder, '[rc]', id='function'),
+        # Code returning the placeholder itself doesn't count as an earlier clear.
+        pytest.param(
+            f'await read_blob(i=0)\nawait read_blob(i=1)\n{CLEARED!r}', CLEARED, CLEARED, id='placeholder-output'
+        ),
+    ],
+)
+async def test_clearing_a_run_code_result_clears_its_nested_returns(
+    code: str, placeholder: str | Callable[[ToolReturnPart], str], expected: str
+):
+    """`CodeMode` keeps each nested call's full result in `metadata['tool_returns']`, unseen by the model (#16758)."""
+    responses = [
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='rc')]),
+        ModelResponse(parts=[TextPart('done')]),
+        ModelResponse(parts=[TextPart('again')]),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0)
+
+    def read_blob(i: int) -> str:
+        """Return a large blob."""
+        return 'A' * 2_000
+
+    def agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(respond), deps_type=type(None), tools=[read_blob], capabilities=[CodeMode(), *capabilities]
+        )
+
+    history = (await agent().run('Read the blobs')).all_messages()
+    clear = ClearToolResults[None](keep_pairs=0, placeholder=placeholder)
+    result = await agent(CompactionThreshold(tokens=1), clear).run('Again', message_history=history)
+
+    cleared = _returns(result.all_messages())['rc']
+    assert cleared.content == expected
+    assert cleared.metadata['pydantic-ai-harness.compaction.cleared-tool-result.v1'] is True
+    nested = to_jsonable_python(cleared.metadata['tool_returns'])
+    assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2

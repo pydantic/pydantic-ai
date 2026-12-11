@@ -52,7 +52,9 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, load_plugin
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
     PLAN_UNANSWERED,
     ApprovalHandler,
     approval_handler,
@@ -242,7 +244,7 @@ async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Pa
         )
         async with prompt.opened():
             # With no completion list open, Shift+Tab toggles plan mode.
-            assert prompt.input_action('backtab') == 'toggle plan mode'
+            assert prompt.calibration.input_action('backtab') == 'toggle plan mode'
             prompt.feed('backtab')
             assert shell.plan_mode.active is True
             assert 'Plan mode on' in prompt.notice
@@ -253,12 +255,12 @@ async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Pa
             # With an open completion list, Shift+Tab cycles completions backwards without toggling plan mode.
             pipe.send_text('/he')
             await ready.wait()
-            assert prompt.input_action('backtab') == 'complete'
+            assert prompt.calibration.input_action('backtab') == 'complete'
             prompt.feed('backtab')
             assert shell.plan_mode.active is False
             prompt.feed('enter')
             assert prompt.buffer.text == '/hello'
-            assert prompt.input_action('backtab') == 'toggle plan mode'
+            assert prompt.calibration.input_action('backtab') == 'toggle plan mode'
 
     # Without `toggle_plan_mode`, `LivePrompt` keeps reverse completion.
     plain = LivePrompt(
@@ -269,7 +271,7 @@ async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Pa
         interrupts=Interrupts(signals=False),
         toolbar=lambda: [],
     )
-    assert plain.input_action('backtab') == 'complete'
+    assert plain.calibration.input_action('backtab') == 'complete'
 
 
 async def test_plan_approval_question_and_decisions() -> None:
@@ -305,42 +307,60 @@ async def test_terminal_answerer_plan_approval_picker_and_composer(tmp_path: Pat
     del tmp_path
     output = io.StringIO()
     console = Console(file=output, width=100, color_system=None)
+    live = LiveRuntime(
+        live_id='plan-live',
+        host=PluginHost[None](name='test', console=console, settings={}),
+        running=lambda: True,
+    )
 
     @asynccontextmanager
     async def full_screen():
         yield
 
-    # 1. Picker path with long summary prints full preamble above the menu.
+    # 1. Picker path with long summary prints full preamble above the menu and reports `PLAN_APPROVAL_WAIT`.
     seen_menus: list[QuestionMenu] = []
+    picker_waiting: list[str | None] = []
 
     def run_menu(menu: QuestionMenu) -> tuple[str, ...]:
         seen_menus.append(menu)
+        picker_waiting.append(live.waiting_for)
         return (APPROVE,)
 
     answerer = TerminalAnswerer(full_screen=full_screen, console=console, runner=run_menu)
     approver = terminal_plan_approver(answerer)
     long_req = _plan_request('step ' * 150)
-    assert await approver(long_req) == PlanApprovalDecision(approved=True)
+    with handling(live):
+        assert await approver(long_req) == PlanApprovalDecision(approved=True)
     assert 'Proposed plan:' in output.getvalue()
     assert len(seen_menus) == 1
+    assert picker_waiting == [PLAN_APPROVAL_WAIT]
+    assert live.waiting_for is None
 
-    # 2. Composer path sets `approval=True` so generic Enter never approves.
-    composer_calls: list[tuple[bool, bool]] = []
+    # 2. Composer path sets `approval=True` so generic Enter never approves, and reports `PLAN_APPROVAL_WAIT`.
+    composer_calls: list[tuple[bool, bool, str | None]] = []
 
     async def composer(request: AskUserRequest, /, *, approval: bool, preamble: object) -> AskUserResponse:
         del request
-        composer_calls.append((approval, preamble is not None))
+        composer_calls.append((approval, preamble is not None, live.waiting_for))
         return AskUserResponse(answers=(AskUserAnswer(header='Approve plan?', custom_answer='Refine step 2'),))
 
     composer_answerer = TerminalAnswerer(full_screen=full_screen, console=console, composer=composer)
-    decision = await terminal_plan_approver(composer_answerer)(_plan_request('short summary'))
+    with handling(live):
+        decision = await terminal_plan_approver(composer_answerer)(_plan_request('short summary'))
     assert decision == PlanApprovalDecision(approved=False, feedback='Refine step 2')
-    assert composer_calls == [(True, False)]
+    assert composer_calls == [(True, False, PLAN_APPROVAL_WAIT)]
+    assert live.waiting_for is None
 
 
 async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> None:
     published: list[object] = []
     asked = anyio.Event()
+    live = LiveRuntime(
+        live_id='plan-live',
+        host=PluginHost[None](name='test', console=Console(file=io.StringIO(), color_system=None), settings={}),
+        running=lambda: True,
+    )
+    waiting_for: list[str | None] = []
 
     def publish(message: object, session: str | None) -> None:
         del session
@@ -351,15 +371,19 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
 
     async def reply_later() -> None:
         await asked.wait()
+        waiting_for.append(live.waiting_for)
         req_id = answerer.questions[0].id
         answerer.reply(req_id, [AskUserAnswer(header='Approve plan?', selected=(APPROVE,))])
 
     decision: PlanApprovalDecision | None = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(reply_later)
-        decision = await answerer.approve_plan(_plan_request('plan via web'))
+        with handling(live):
+            decision = await answerer.approve_plan(_plan_request('plan via web'))
     assert decision == PlanApprovalDecision(approved=True)
     assert answerer.questions == []
+    assert waiting_for == [PLAN_APPROVAL_WAIT]
+    assert live.waiting_for is None
 
     # `ask_call_approvals` skips `exit_plan_mode` requests held by `PlanMode`.
     held_plan = DeferredToolRequests(

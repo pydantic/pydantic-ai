@@ -24,6 +24,7 @@ from pydantic_graph._utils import get_traceparent
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
     from typing import Self
@@ -70,6 +71,10 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'presence_penalty',
     'frequency_penalty',
 )
+
+# Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
+_PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
+_PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'
 
 ANY_ADAPTER = TypeAdapter[Any](Any)
 _BASE64_ANY_ADAPTER = TypeAdapter[Any](Any, config=ConfigDict(ser_json_bytes='base64'))
@@ -331,6 +336,9 @@ def track_top_level_conversation(conversation_id: str | None) -> Generator[None]
 
 CIRCULAR_REFERENCE_PLACEHOLDER = '<circular reference>'
 
+_PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+_PLAIN_CONTAINER_TYPES = frozenset({list, tuple, dict})
+
 
 def redact_binary_content(value: Any, settings: InstrumentationSettings) -> object:
     """Strip binary data out of a value that's about to be serialized into a span attribute.
@@ -401,6 +409,10 @@ def _walk_binary_content(
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
+    # Plain containers make up most of a large result, so they skip the imports and type checks below.
+    if type(value) in _PLAIN_CONTAINER_TYPES:
+        return _replace_in_container(value, active, media_part, redact)
+
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
     from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
@@ -408,9 +420,9 @@ def _replace_binary_content(
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
     identity = id(value)
-    if not isinstance(
-        value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
-    ):
+    if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)):
+        if isinstance(value, list | tuple | Mapping):
+            return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
         return value
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER
@@ -452,9 +464,9 @@ def _replace_binary_content(
                 return replace(
                     part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
                 )
-            case DeferredToolRequests():
-                # Carries the metadata a deferring tool attached, so the run's own output has to drop
-                # the same binary the tool's span already did.
+            case _:
+                # Only `DeferredToolRequests` survives the guards above. It carries the metadata a deferring
+                # tool attached, so the run's own output has to drop the same binary the tool's span already did.
                 return {
                     'calls': walk(value.calls),
                     'approvals': walk(value.approvals),
@@ -464,11 +476,33 @@ def _replace_binary_content(
                     # Kind names, so never binary; serialized only when there are questions, as the type does.
                     **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
                 }
-            case Mapping():
-                return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
-            case _:  # pyright: ignore[reportUnknownVariableType]
-                # Only a list or tuple survives the guard above.
-                return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    finally:
+        active.discard(identity)
+
+
+def _replace_in_container(
+    value: Mapping[Any, Any] | list[Any] | tuple[Any, ...],
+    active: set[int],
+    media_part: Callable[[MultiModalContent], object] | None,
+    redact: bool,
+) -> object:
+    identity = id(value)
+    if identity in active:
+        return CIRCULAR_REFERENCE_PLACEHOLDER
+    active.add(identity)
+    try:
+        # Plain scalars never change, so they skip the call.
+        if isinstance(value, list | tuple):
+            return [
+                item if type(item) in _PLAIN_SCALAR_TYPES else _replace_binary_content(item, active, media_part, redact)
+                for item in value
+            ]
+        return {
+            key: item
+            if type(item) in _PLAIN_SCALAR_TYPES
+            else _replace_binary_content(item, active, media_part, redact)
+            for key, item in value.items()
+        }
     finally:
         active.discard(identity)
 
@@ -991,6 +1025,7 @@ def response_price_calculation(response: ModelResponse) -> PriceCalculation | No
         model_name=response.model_name,
         provider_api_url=response.provider_url,
         provider_name=response.provider_name,
+        pricing_provider=response.pricing_provider,
         genai_request_timestamp=response.timestamp,
         price_context=response.provider_details,
     )
@@ -1069,16 +1104,26 @@ def record_exception(
     if include_content:
         span.record_exception(error, attributes=attributes, escaped=escaped)
         return
-    error_type = type(error)
-    type_name = (
-        f'{error_type.__module__}.{error_type.__qualname__}'
-        if error_type.__module__ != 'builtins'
-        else error_type.__qualname__
-    )
     # The SDK stringifies `escaped`, so match its shape rather than mixing attribute types.
     span.add_event(
-        'exception', attributes={'exception.type': type_name, 'exception.escaped': str(escaped), **(attributes or {})}
+        'exception',
+        attributes={
+            'exception.type': exception_type_name(error),
+            'exception.escaped': str(escaped),
+            **(attributes or {}),
+        },
     )
+
+
+def exception_type_name(error: BaseException) -> str:
+    """`error`'s type as `module.QualName`, or just the name for a builtin.
+
+    The form OTel's `exception.type` and `error.type` use.
+    """
+    error_type = type(error)
+    if error_type.__module__ == 'builtins':
+        return error_type.__qualname__
+    return f'{error_type.__module__}.{error_type.__qualname__}'
 
 
 def set_error_status(span: Span, error: BaseException, *, include_content: bool) -> None:
@@ -1117,6 +1162,30 @@ def record_uncaught_errors(
         record_exception(span, error, include_content=include_content, escaped=False, attributes=attributes)
         set_error_status(span, error, include_content=include_content)
         raise
+
+
+@contextmanager
+def record_provider_request_id(span: Span) -> Generator[None]:
+    """Put the provider's request ID on `span` when a `ModelHTTPError` leaves its scope.
+
+    The ID is an opaque handle the provider issues for support, not content, so it is recorded
+    whether or not `include_content` is set. Enter this inside `record_uncaught_errors`.
+    """
+    try:
+        yield
+    except ModelHTTPError as error:
+        set_provider_request_id(span, error)
+        raise
+
+
+def set_provider_request_id(span: Span, error: BaseException) -> None:
+    """Put the provider's request ID on `span` if `error` is a `ModelHTTPError` whose response carried one."""
+    if (
+        isinstance(error, ModelHTTPError)
+        and error.headers
+        and (request_id := next((error.headers[h] for h in _PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None))
+    ):
+        span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
 
 
 @contextmanager
@@ -1167,6 +1236,7 @@ def open_model_request_span(
                 set_status_on_exception=False,
             ) as span,
             record_uncaught_errors(span, include_content=settings.include_content),
+            record_provider_request_id(span),
         ):
             # Set inside the `with`, because the policy names the span it speaks for.
             include_content_ctx.set(ContentPolicy(span, settings.include_content, settings.tracer))

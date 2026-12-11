@@ -6,7 +6,9 @@ project's `.pax/settings.json` (or `.clai/settings.json` fallback) declares, onc
 
 import asyncio
 import errno
+import ntpath
 import re
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -22,14 +24,14 @@ from pydantic_core import to_json
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import SkipToolExecution
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS, HookCommand, HookEvent, HooksSettings, project_program
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime import agent_instrumentation
-from pydantic_ai_pax.runtime.processes import kill_process_tree
+from pydantic_ai_pax.runtime.processes import kill_process_tree, program_executable
 
 BLOCK = 2
 """The exit code with which a `before_tool` command stops the call; the model gets its stderr as the result."""
@@ -38,6 +40,8 @@ RESULT_CHARS = 4000
 SHOWN_CHARS = 1000
 """How much of a command, with its filled arguments, a warning or span shows."""
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
+_BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
+"""What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -62,6 +66,8 @@ def fill(part: str, args: Mapping[str, object]) -> str:
 
 def summary(result: object) -> str:
     """A tool result as text, cut to `RESULT_CHARS`."""
+    if isinstance(result, ToolReturn):
+        result = result.return_value
     return _cut(result if isinstance(result, str) else to_json(result, fallback=str).decode(), RESULT_CHARS)
 
 
@@ -101,8 +107,10 @@ async def _run(command: str | list[str], *, cwd: Path, stdin: IO[bytes], stderr:
             command, cwd=cwd, start_new_session=True, stdin=stdin, stdout=DEVNULL, stderr=stderr
         )
     else:
+        program, *args = command
+        executable = await anyio.to_thread.run_sync(program_executable, program)
         spawning = asyncio.create_subprocess_exec(
-            *command, cwd=cwd, start_new_session=True, stdin=stdin, stdout=DEVNULL, stderr=stderr
+            executable, *args, cwd=cwd, start_new_session=True, stdin=stdin, stdout=DEVNULL, stderr=stderr
         )
     spawn = asyncio.ensure_future(spawning)
     try:
@@ -203,20 +211,36 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             else nullcontext(INVALID_SPAN)
         )
         with span_context as span:
-            done = await self._refusal(argv, event) or await self._spawn(
+            done = await self._refusal(command, argv, args=args or {}, event=event) or await self._spawn(
                 argv, payload, cwd=workspace, timeout=command.timeout, event=event
             )
             self._report(span, event, shown, done, tool=tool, timeout=command.timeout, content=content)
         return done
 
-    async def _refusal(self, argv: str | list[str], event: HookEvent) -> HookRun | None:
-        """The refusal of a project program whose bytes are not the ones approved, or `None` to run it.
+    async def _refusal(
+        self, command: HookCommand, argv: str | list[str], *, args: Mapping[str, object], event: HookEvent
+    ) -> HookRun | None:
+        """The refusal of a command that does not run as filled, or `None` to run it.
 
-        The approval is read each time, so `/plugins enable` takes effect at once. Like an argument the OS
-        cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
+        On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
+        matches whole. A project program runs only with the bytes `/plugins enable` approved. The approval is
+        read each time, so `/plugins enable` takes effect at once. Like an argument the OS cannot take, a
+        refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         if isinstance(argv, str):
             return None
+        refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
+        # Windows drops trailing dots and spaces from a file name.
+        base = ntpath.basename(argv[0].rstrip('. ')).lower()
+        if sys.platform == 'win32' and (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
+            for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
+                value = args.get(name)
+                if isinstance(value, str) and not _BATCH_VALUE.fullmatch(value):
+                    return HookRun(
+                        outcome=refused,
+                        stderr=f'The hook cannot take these arguments: {argv[0]} takes only ASCII letters, digits,'
+                        f' spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
+                    )
         program = Path(argv[0])
         if str(program) not in self.programs:
             return None
@@ -224,7 +248,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         if approved is not None and await anyio.to_thread.run_sync(file_sha256, program) == approved:
             return None
         return HookRun(
-            outcome='blocked' if event == 'before_tool' else 'failed',
+            outcome=refused,
             stderr=f'{program} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
         )
 
