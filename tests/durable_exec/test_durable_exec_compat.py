@@ -1518,13 +1518,23 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         outside.nondeterminism_error_types,
         outside.name,
         outside.container_noun,
-    ) == (False, False, True, False, False, (), None, None)
+        outside.waits_for_external_events,
+        outside.keeps_tasks_across_waits,
+    ) == (False, False, True, False, False, (), None, None, True, True)
+
+    # The defaults: no waiter, so a wait is refused, and a run that isn't ended to park keeps its tasks.
+    plain = RunDurability(JournalDurability())
+    assert (plain.waits_for_external_events, plain.keeps_tasks_across_waits) == (False, True)
 
     class Suspended(Exception):
         pass
 
     class Diverged(Exception):
         pass
+
+    class Waiter(durable_exec.ExternalEventWaiter):
+        async def wait(self, name: str, *, ask: Callable[[str], Awaitable[Any]], timeout: timedelta | None) -> Any:
+            raise NotImplementedError
 
     class UnusualJournalDurability(JournalDurability):
         """Every spec field `RunDurability` reads set away from its default, so each property's mapping is pinned."""
@@ -1538,7 +1548,11 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
             control_flow_error_types=(Suspended,),
             wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
             nondeterminism_error_types=(Diverged,),
+            _suspends_by_ending_run=True,
         )
+
+        def external_event_waiter(self) -> Waiter:
+            return Waiter()
 
     durability = RunDurability(UnusualJournalDurability())
     assert (
@@ -1550,7 +1564,9 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.nondeterminism_error_types,
         durability.name,
         durability.container_noun,
-    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
+        durability.waits_for_external_events,
+        durability.keeps_tasks_across_waits,
+    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger', True, False)
 
 
 _NON_USER_CONTENT_ITEMS = [

@@ -47,7 +47,6 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     UserError,
 )
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import AgentStreamEvent, ModelResponse, ModelResponseRejectedEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, infer_model
 from pydantic_ai.output import OutputDataT
@@ -719,7 +718,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Disable threads inside Temporal workflows, keep replayed work out of telemetry, and wait for external events durably."""
+        """Disable threads inside Temporal workflows and keep replayed work out of telemetry."""
         if not self.in_durable_context:
             return await handler()
         if (
@@ -733,14 +732,15 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 'model request activity leaves retrying model errors to it. Add it to the agent instead of the run.'
             )
 
-        waiter = self._external_event_waiter
-        assert waiter is not None
-        with (
-            disable_threads(),
-            replay_scope(is_replaying=_replaying_history),
-            external_event_scope(waiter),
-        ):
+        with disable_threads(), replay_scope(is_replaying=_replaying_history):
             return await super().wrap_run(ctx, handler=handler)
+
+    def external_event_waiter(self) -> TemporalExternalEventWaiter:
+        """Wait for external events durably, with a signal the workflow waits for with `workflow.wait_condition`."""
+        waiter = self._external_event_waiter
+        # Built when the capability is bound to its agent, which a workflow running the agent guarantees.
+        assert waiter is not None
+        return waiter
 
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """Pair with the terminal-event publisher when a topic is set; it wraps outside the base's companions."""

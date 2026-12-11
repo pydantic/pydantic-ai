@@ -14,7 +14,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import anyio.lowlevel
 import pytest
+from inline_snapshot import snapshot
 
 pytest.importorskip('absurd_sdk')
 
@@ -24,7 +26,7 @@ from psycopg.rows import TupleRow
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import CallDeferred, UserError
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -320,6 +322,37 @@ async def test_an_answer_from_ask_does_not_suspend(absurd: AsyncAbsurd) -> None:
 
     assert result.output == 'success: deleted a.txt'
     assert 'approvals__external_event.deferred_tool_calls.ask' in await checkpoints(absurd, ctx.task_id)
+
+
+class _StartsBackgroundWork(AbstractCapability[None]):
+    """Starts work to keep running alongside the run while it waits for an answer on the deferred calls."""
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[None], *, requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        ctx.in_flight.start(anyio.lowlevel.checkpoint, kind='report', name='report', id='report')
+
+
+async def test_background_work_across_the_wait_is_refused(absurd: AsyncAbsurd) -> None:
+    """Waiting suspends the task by ending the run, so no work can keep running alongside it across the wait.
+
+    `ctx.in_flight` refuses the work with a `UserError` before the run reaches the wait, so no token is handed out.
+    """
+    records = _Records()
+    agent = _agent(records)
+
+    async with running_task_context(absurd) as ctx:
+        with pytest.raises(UserError) as error:
+            await agent.run('delete a.txt', capabilities=[_StartsBackgroundWork()])
+
+    assert str(error.value) == snapshot(
+        '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it '
+        'starts in, so on recovery work running alongside the run could start its steps in a different order and read '
+        'the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in '
+        'the tool call itself instead.'
+    )
+    assert records.tokens == []
+    assert list(await checkpoints(absurd, ctx.task_id)) == ['approvals__model.request']
 
 
 async def test_an_event_not_emitted_by_resolve_external_event_fails_the_wait(absurd: AsyncAbsurd) -> None:

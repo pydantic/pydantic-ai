@@ -250,6 +250,13 @@ The event key is in the task's checkpoints and isn't a secret: anyone who can wr
 database can emit the event and resolve the wait without going through your approval endpoint, so
 protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
 
+No work keeps running alongside the run across a wait, as the suspension ends the run:
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a `UserError` in a task
+([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), so a wait can't be combined with
+background work, and [`BackgroundTools`](background-tools.md) runs its tools in the foreground, or
+refuses `parallel_execution_mode='parallel_ordered_events'`. See
+[Waiting inside a run](../durable_execution/overview.md#waiting-inside-a-run).
+
 The suspension leaves `agent.run` as Absurd's `SuspendTask`, as a durable sleep does; let it
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
