@@ -373,7 +373,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """
     model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False)
     """The parameters of the model request in progress, read-only. Set only while
-    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs, and `None` elsewhere.
+    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs for a request step, and
+    `None` elsewhere, including when a realtime session processes the history it was seeded with.
 
     With [`model`][pydantic_ai.tools.RunContext.model] and
     [`model_settings`][pydantic_ai.tools.RunContext.model_settings] it describes the request the history is

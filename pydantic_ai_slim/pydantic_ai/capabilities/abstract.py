@@ -1438,9 +1438,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         step's first attempt. A compaction keeps the standing system prompt of the history it's given ahead of its
         summary, so a processor that drops or reorders the leading system prompt changes what it keeps.
 
-        While it runs, `ctx.model`, `ctx.model_settings` and the read-only `ctx.model_request_parameters` describe
-        the request as it enters the step. `ctx.model` is the model the run or
-        [`get_model`][pydantic_ai.capabilities.AbstractCapability.get_model] selected for the step, or the one a
+        While it runs for a request step, `ctx.model`, `ctx.model_settings` and the read-only
+        `ctx.model_request_parameters` describe the request as it enters the step. (When a realtime session processes
+        the history it was seeded with, `ctx.model_request_parameters` is `None` and `ctx.model_settings` holds the
+        session's [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings].) `ctx.model` is the model the
+        run or [`get_model`][pydantic_ai.capabilities.AbstractCapability.get_model] selected for the step, or the one a
         [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request] hook set on
         `request_context`. It isn't a model that a later swap picks: not one a `before_model_request` hook assigns,
         since that runs after every `process_history`, and not the model that serves an attempt, which is chosen per
