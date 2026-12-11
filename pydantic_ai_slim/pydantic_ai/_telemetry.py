@@ -481,8 +481,8 @@ class RunInstrumentation:
         `'run'` puts it under the run's span even where that span isn't current, such as in a task that outlives the
         step that started it or in a durable unit on another worker; when the run span isn't known, the span goes under
         the current one. A [`SpanReference`][pydantic_ai.tools.SpanReference] puts it under that span, and `None`
-        makes it the root of a new trace, for work that outlives the run, which `links` can relate back to; a new trace doesn't
-        carry the run's baggage either, such as the agent name and run id that Logfire copies onto spans.
+        makes it the root of a new trace, for work that outlives the run, which `links` can relate back to; a new
+        trace doesn't carry the run's baggage either, such as the agent name and run id that Logfire copies onto spans.
         `link_tool_call=True` adds a link, carrying `gen_ai.tool.call.id`, to the `execute_tool` span of the tool call
         this context belongs to, from [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span]; it adds
         nothing when the context doesn't belong to a tool call.
@@ -510,8 +510,7 @@ class RunInstrumentation:
         """The run's span, to parent or link to from work that runs where it isn't current.
 
         `None` when the run isn't traced or its span isn't recording. It is stored on the context, so it travels with
-        it, also into a durable unit
-        on another worker.
+        it, also into a durable unit on another worker.
         """
         reference = self._ctx._run_span  # pyright: ignore[reportPrivateUsage]
         return reference if reference is not None else current_run_span(self._ctx.run_id)
