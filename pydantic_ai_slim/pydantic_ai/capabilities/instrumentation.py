@@ -869,9 +869,19 @@ class Instrumentation(AbstractCapability[Any]):
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
+
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
-            with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
+            def record_executed_args(executed_args: dict[str, Any]) -> None:
+                if self.settings.include_content:
+                    span.set_attribute(
+                        self._instrumentation_names.tool_arguments_attr,
+                        safe_to_json(redact_binary_content(executed_args, self.settings)).decode(),
+                    )
+
+            with bind_tool_call_span(
+                span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=record_executed_args
+            ):
                 return await handler(args)
 
         return await self._run_tool_span(

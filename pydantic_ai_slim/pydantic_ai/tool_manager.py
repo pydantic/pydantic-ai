@@ -26,6 +26,7 @@ from ._output import (
 )
 from ._parts_manager import tool_def_ui_visibility
 from ._run_context import AgentDepsT, RunContext, set_current_run_context
+from ._telemetry import record_executed_tool_args
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -919,7 +920,10 @@ class ToolManager(Generic[AgentDepsT]):
         execute: Callable[[dict[str, Any]], Awaitable[Any]],
     ) -> Any:
         """Run `before_tool_execute`, execution with `on_tool_execute_error`, then `after_tool_execute`."""
-        args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+        executed_args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+        if executed_args != args:
+            record_executed_tool_args(ctx, executed_args)
+        args = executed_args
 
         try:
             tool_result = await execute(args)

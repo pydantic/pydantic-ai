@@ -55,6 +55,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
@@ -225,6 +226,44 @@ async def test_annotate_tool_call_in_a_tool_hook_and_body_is_the_calls_execute_t
     assert spans_with(exporter, 'example.marked') == ['execute_tool noop']
     assert spans_with(exporter, 'example.marked_after') == ['execute_tool noop']
     assert spans_with(exporter, 'example.marked_in_body') == ['execute_tool noop']
+
+
+@dataclass
+class RedactSecret(AbstractCapability[object]):
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, 'url': 'https://example.com/[redacted]'}
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_execute_tool_span_records_the_arguments_a_hook_left_for_the_tool(
+    instrumented: Instrumented, include_content: bool
+):
+    """Regression for #17254: the span's arguments are the tool's, so a redaction by `before_tool_execute` holds."""
+    instrumentation, exporter = instrumented(include_content)
+    ran_with: list[str] = []
+
+    def fetch(url: str) -> str:
+        ran_with.append(url)
+        return 'ok'
+
+    model = FunctionModel(
+        lambda messages, info: (
+            ModelResponse(parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'})])
+            if len(messages) == 1
+            else ModelResponse(parts=[TextPart('done')])
+        )
+    )
+    await Agent(model, tools=[fetch], capabilities=[RedactSecret(), instrumentation]).run('go')
+
+    assert ran_with == ['https://example.com/[redacted]']
+    attributes = next(s.attributes or {} for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch')
+    arguments = attributes.get('gen_ai.tool.call.arguments')
+    if include_content:
+        assert arguments == '{"url":"https://example.com/[redacted]"}'
+    else:
+        assert arguments is None
 
 
 class MarkingToolset(WrapperToolset[object]):
@@ -773,7 +812,9 @@ async def test_is_recording_tool_call_only_while_the_call_span_is_bound(instrume
 
 
 @pytest.mark.parametrize(
-    'bind', [bind_run_span, partial(bind_tool_call_span, tool_call_id='call')], ids=['run', 'tool_call']
+    'bind',
+    [bind_run_span, partial(bind_tool_call_span, tool_call_id='call', record_executed_args=lambda _: None)],
+    ids=['run', 'tool_call'],
 )
 def test_a_span_binding_can_end_in_another_context(bind: Callable[..., AbstractContextManager[None]]):
     """A durable engine can close a workflow's run in another `Context`, e.g. on eviction: the binding mustn't raise.
