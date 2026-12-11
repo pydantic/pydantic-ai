@@ -235,15 +235,19 @@ jobs:
               }
               head = pull.head.sha;
             }
-            for (const gate of ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
-                                'Gate: review findings dispositioned']) {
+            const gates = ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
+                           'Gate: review findings dispositioned'];
+            // Set before the first POST: a POST that fails partway must still let the cleanup step run.
+            core.setOutput('head', head);
+            core.setOutput('gates', JSON.stringify(gates));
+            core.setOutput('active', 'true');
+            for (const gate of gates) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: head, context: gate,
                 state: 'pending', description: 'Reading current files, size and reviews.',
                 target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
               });
             }
-            core.setOutput('active', 'true');
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,3 +307,32 @@ jobs:
           # A file can stay behind a failed download: the action checks the digest after it extracts.
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome == 'success' && 'success' || steps.download-again.outcome }}
         run: python3 .github/scripts/review_gates.py
+      # A run that dies after marking the gates pending would leave them pending for good, blocking every merge.
+      # A timeout counts as a cancellation, so this runs on `cancelled()` too; a newer run's statuses are left alone,
+      # since they carry its own URL.
+      - name: Mark the review gates this run left pending as error
+        if: (failure() || cancelled()) && steps.pending.outputs.active == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ steps.pending.outputs.head }}
+          GATES: ${{ steps.pending.outputs.gates }}
+        with:
+          github-token: ${{ steps.status-token.outputs.token }}
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const gates = JSON.parse(process.env.GATES);
+            const newest = new Map();
+            for await (const page of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef,
+                                                              {...context.repo, ref: process.env.HEAD_SHA, per_page: 100})) {
+              for (const status of page.data) {
+                if (gates.includes(status.context) && !newest.has(status.context)) newest.set(status.context, status);
+              }
+            }
+            for (const [gate, status] of newest) {
+              if (status.state !== 'pending' || status.target_url !== url) continue;
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: process.env.HEAD_SHA, context: gate,
+                state: 'error', description: 'The gate run failed before its verdict; re-run PR Review Gates.',
+                target_url: url
+              });
+            }

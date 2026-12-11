@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -952,6 +953,23 @@ def merge_protected_files(remote: str, number: int, head_sha: str, before: str, 
         return files
 
 
+# Seconds to wait before each retry of a status POST: three attempts in all.
+STATUS_RETRY_DELAYS = (2.0, 5.0)
+# What `gh api` reports, lowercased, for an empty reply, a server error, a dropped connection or a timeout.
+TRANSIENT_STATUS_ERRORS = (
+    'unexpected end of json input',
+    'http 500',
+    'http 502',
+    'http 503',
+    'http 504',
+    'connection reset',
+    'eof',
+    'timeout',
+    'timed out',
+)
+_sleep = time.sleep
+
+
 class ReviewGhCli(GhCli):
     """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
@@ -1188,15 +1206,24 @@ class ReviewGhCli(GhCli):
             'description': description,
             'target_url': url,
         }
-        self._api(
-            '--method',
-            'POST',
-            '--input',
-            '-',
-            f'{self._repo}/statuses/{head}',
-            input=json.dumps(payload),
-            token=self._status_token,
-        )
+        # A status POST is idempotent, so a transient failure is safe to retry; a gate left `pending` blocks merges.
+        for delay in (*STATUS_RETRY_DELAYS, None):
+            try:
+                self._api(
+                    '--method',
+                    'POST',
+                    '--input',
+                    '-',
+                    f'{self._repo}/statuses/{head}',
+                    input=json.dumps(payload),
+                    token=self._status_token,
+                )
+            except GateError as error:
+                if delay is None or not any(marker in str(error).lower() for marker in TRANSIENT_STATUS_ERRORS):
+                    raise
+                _sleep(delay)
+            else:
+                return
 
 
 def verify_merge_group(

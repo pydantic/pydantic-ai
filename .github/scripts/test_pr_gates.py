@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field
 
 WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'pr-gates.yml'
 REVIEW_WORKFLOW = WORKFLOW.with_name('pr-review-gates.yml')
+# What the pending step publishes for the cleanup step to read.
+GATE_LIST = json.dumps(
+    ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer', 'Gate: review findings dispositioned'],
+    separators=(',', ':'),
+)
 PATH = f'.github/api-compatibility-waivers/{"a" * 64}.json'
 OTHER_PATH = f'.github/api-compatibility-waivers/{"b" * 64}.json'
 ALLOWLIST = '.github/api-compatibility-allowlist.json'
@@ -279,7 +284,7 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
     assert pending.id == 'pending'
     assert pending.settings['github-token'] == status_token
-    *setup, download, wait, again, evaluate = rest
+    *setup, download, wait, again, evaluate, _cleanup = rest
     assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in [*setup, evaluate])
     # Only a merge group has a verification to download.
     assert download.condition == "steps.pending.outputs.active == 'true' && needs.review-target.outputs.group != ''"
@@ -330,8 +335,9 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     publisher = workflow.jobs['review-statuses']
     assert publisher.needs == ['review-target', 'merge-group-verify']
     assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
-    evaluate = publisher.steps[-1].model_dump()['env']
-    (produce, upload), (download, _, again) = verify.steps[-2:], publisher.steps[-4:-1]
+    # The last step is the cleanup after a failed run; the evaluation comes just before it.
+    evaluate = publisher.steps[-2].model_dump()['env']
+    (produce, upload), (download, _, again) = verify.steps[-2:], publisher.steps[-5:-2]
     assert upload.uses.startswith('actions/upload-artifact@')
     assert upload.settings['path'] == produce.model_dump()['env']['MERGE_VERIFICATION']
     assert upload.settings['if-no-files-found'] == 'error'
@@ -615,12 +621,12 @@ console.log(JSON.stringify(results));
             continue
         assert output['returncode'] == 0
         if scenario == 'checks-group':
-            assert output['outputs'] == {'group': OLD_HEAD, 'active': 'true'}
+            assert output['outputs'] == {'group': OLD_HEAD, 'head': OLD_HEAD, 'gates': GATE_LIST, 'active': 'true'}
             assert output['calls'] == [['run', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'run_id': 900}]]
         else:
             expected: dict[str, str | int] = {'number': 8, 'head': OLD_HEAD, 'repository': 888}
             if outcome == 'active':
-                expected['active'] = 'true'
+                expected |= {'gates': GATE_LIST, 'active': 'true'}
             assert output['outputs'] == expected
             # A review run cannot name a fork's owner, so it looks the branch up across repositories.
             lookup = (
@@ -1731,6 +1737,143 @@ def test_a_carried_pull_request_with_no_protected_change_makes_no_merge_call():
     assert carried.merges == 0
 
 
+def test_a_transient_status_failure_is_retried_until_the_post_succeeds(monkeypatch: pytest.MonkeyPatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(review_gates, '_sleep', sleeps.append)
+    errors = ['`gh api x` failed: unexpected end of JSON input', '`gh api x` failed: HTTP 502: Bad Gateway']
+    calls: list[str] = []
+
+    def api(*args: str, input: str | None = None, token: str | None = None) -> str:
+        calls.append(args[-1])
+        if len(calls) <= len(errors):
+            raise GateError(errors[len(calls) - 1])
+        return ''
+
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token')
+    monkeypatch.setattr(github, '_api', api)
+    github.status(HEAD, 'douwebot', 'success', 'ok', 'https://example.com')
+    assert len(calls) == 3
+    assert sleeps == [2.0, 5.0]
+
+
+@pytest.mark.parametrize(
+    ('error', 'attempts'),
+    [
+        ('`gh api x` failed: unexpected end of JSON input', 3),
+        ('`gh api x` failed: HTTP 503: Service Unavailable', 3),
+        ('`gh api x` failed: Post "https://api.github.com/x": unexpected EOF', 3),
+        ('`gh api x` failed: Post "https://api.github.com/x": net/http: Client.Timeout exceeded', 3),
+        ('`gh api x` failed: HTTP 403: rate limit exceeded', 1),
+        ('`gh api x` failed: HTTP 422: Validation Failed', 1),
+    ],
+)
+def test_a_status_failure_is_raised_after_the_retries_it_deserves(
+    monkeypatch: pytest.MonkeyPatch, error: str, attempts: int
+):
+    sleeps: list[float] = []
+    monkeypatch.setattr(review_gates, '_sleep', sleeps.append)
+    calls: list[int] = []
+
+    def api(*args: str, input: str | None = None, token: str | None = None) -> str:
+        calls.append(1)
+        raise GateError(error)
+
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token')
+    monkeypatch.setattr(github, '_api', api)
+    with pytest.raises(GateError, match=re.escape(error)):
+        github.status(HEAD, 'douwebot', 'success', 'ok', 'https://example.com')
+    assert len(calls) == attempts
+    assert len(sleeps) == attempts - 1
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node.js is required to execute the workflow JavaScript')
+def test_the_cleanup_marks_only_this_runs_still_pending_gates_as_error():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    script = workflow.jobs['review-statuses'].steps[-1].settings['script']
+    ours, theirs = (f'https://github.com/pydantic/pydantic-ai/actions/runs/{run}' for run in (1, 2))
+    # Newest first, over two pages, as `listCommitStatusesForRef` returns them.
+    pages = [
+        [
+            {'context': 'Gate: clean douwebot approval', 'state': 'pending', 'target_url': ours},
+            {'context': 'Gate: .github changes by a maintainer', 'state': 'success', 'target_url': ours},
+            {'context': 'Gate: review findings dispositioned', 'state': 'pending', 'target_url': theirs},
+        ],
+        [
+            {'context': 'Gate: .github changes by a maintainer', 'state': 'pending', 'target_url': ours},
+            {'context': 'Gate: review findings dispositioned', 'state': 'pending', 'target_url': ours},
+            {'context': 'check', 'state': 'pending', 'target_url': ours},
+        ],
+    ]
+    harness = (
+        """
+const [pages, gateList] = JSON.parse(process.argv[1]);
+process.env.HEAD_SHA = 'head-sha';
+process.env.GATES = JSON.stringify(gateList);
+const context = {serverUrl: 'https://github.com', runId: 1, repo: {owner: 'pydantic', repo: 'pydantic-ai'}};
+const writes = [];
+const github = {
+  rest: {repos: {listCommitStatusesForRef: 'list', createCommitStatus: async value => {writes.push(value);}}},
+  paginate: {iterator: async function* (method, args) {
+    if (method !== 'list' || args.ref !== 'head-sha') throw new Error('Unexpected API');
+    for (const data of pages) yield {data};
+  }}
+};
+"""
+        + script
+        + """
+console.log(JSON.stringify(writes));
+"""
+    )
+    gates = json.loads(GATE_LIST)
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', harness, json.dumps([pages, gates])], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    # Only the gate whose newest status is still this run's `pending`: not a final verdict, not another run's.
+    assert json.loads(result.stdout) == [
+        {
+            'owner': 'pydantic',
+            'repo': 'pydantic-ai',
+            'sha': 'head-sha',
+            'context': 'Gate: clean douwebot approval',
+            'state': 'error',
+            'description': 'The gate run failed before its verdict; re-run PR Review Gates.',
+            'target_url': ours,
+        }
+    ]
+
+
+def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fails():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    steps = workflow.jobs['review-statuses'].steps
+    pending = next(step for step in steps if step.id == 'pending')
+    cleanup = steps[-1]
+    assert "core.setOutput('head', head);" in pending.settings['script']
+    assert "core.setOutput('gates', JSON.stringify(gates));" in pending.settings['script']
+    # A POST that fails partway through must still leave `active` set, or the cleanup never runs.
+    assert pending.settings['script'].index("core.setOutput('active'") < pending.settings['script'].index(
+        'createCommitStatus'
+    )
+    assert cleanup.condition == "(failure() || cancelled()) && steps.pending.outputs.active == 'true'"
+    assert cleanup.uses == pending.uses
+    assert (
+        cleanup.settings['github-token']
+        == pending.settings['github-token']
+        == '${{ steps.status-token.outputs.token }}'
+    )
+    assert cleanup.env == {
+        'HEAD_SHA': '${{ steps.pending.outputs.head }}',
+        'GATES': '${{ steps.pending.outputs.gates }}',
+    }
+    script = cleanup.settings['script']
+    assert '${{' not in script
+    assert "state: 'error'" in script
+    assert "status.state !== 'pending' || status.target_url !== url" in script
+    # The pending step's list is the only one, so the cleanup can't miss a gate it marks pending.
+    assert 'JSON.parse(process.env.GATES)' in script
+    assert not re.findall(r"'Gate: [^']+'", script)
+
+
 def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dict[str, str]) -> ReviewGitHub:
     """Point `main()` at a queue of one pull request whose own diff changes a protected path."""
     real = review_gates.ReviewGhCli
@@ -1840,7 +1983,7 @@ def test_the_publisher_reads_the_file_only_after_a_successful_download(
     expected: review_gates.CommitStatus,
 ):
     workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
-    expression = workflow.jobs['review-statuses'].steps[-1].env['DOWNLOAD_OUTCOME']
+    expression = workflow.jobs['review-statuses'].steps[-2].env['DOWNLOAD_OUTCOME']
     # Actions' `&&` and `||` return an operand, as Python's `and` and `or` do.
     for source, value in {
         'steps.download.outcome': repr(first),
