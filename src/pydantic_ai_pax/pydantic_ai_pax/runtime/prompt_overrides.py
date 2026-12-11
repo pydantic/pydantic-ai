@@ -445,7 +445,9 @@ def _mask_code_spans(text: str) -> str:
 
 def _blank(chars: list[str], start: int, end: int) -> None:
     for index in range(start, end):
-        if chars[index] != '\n':
+        if (
+            chars[index] != '\n'
+        ):  # pragma: no branch -- callers bound `_blank` to a single line, so it holds no newline.
             chars[index] = ' '
 
 

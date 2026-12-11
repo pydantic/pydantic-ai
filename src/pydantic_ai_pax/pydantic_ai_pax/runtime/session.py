@@ -1862,7 +1862,9 @@ class Session(Generic[DepsT, OutputT]):
             self._bound_plugins = tuple(self.plugins)
             self._bound_model = agent_model
             self._bound_selection = bound_selection
-            self._bound_fallback = next((c for c in selection if isinstance(c, SelectionFallback)), None)
+            self._bound_fallback = next(
+                (cast('SelectionFallback[DepsT]', c) for c in selection if isinstance(c, SelectionFallback)), None
+            )
         return agent_model
 
     def _apply_override_selection(
@@ -2330,11 +2332,9 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Literal['new'] | None,
     ) -> AgentRunResult[OutputT]:
         """Run one turn, suppressing the bound session fallback while an override runs."""
-        suppressed = (
-            frozenset({token})
-            if model is not None and (token := self._reselect_for_override(active_models)) is not None
-            else frozenset()
-        )
+        suppressed: frozenset[object] = frozenset()
+        if model is not None and (token := self._reselect_for_override(active_models)) is not None:
+            suppressed = frozenset({token})
         with _override_models(
             active_models if model is not None and len(active_models) == 1 else (), suppressed=suppressed
         ):

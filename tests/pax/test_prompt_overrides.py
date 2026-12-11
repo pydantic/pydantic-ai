@@ -36,6 +36,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
     InlineEffortError,
     ModelBuildError,
     PromptOverrideError,
+    _mask_code_spans,  # pyright: ignore[reportPrivateUsage]
     parse_prompt_overrides,
 )
 from pydantic_ai_pax.runtime.session import Session
@@ -949,6 +950,34 @@ async def test_invalid_saved_settings_on_override_model_closes_resolved_model(tm
         await shell.close('exit')
 
 
+async def test_effort_with_custom_params_but_no_effort_override_passes(tmp_path: Path) -> None:
+    # Saved `custom_params` that do not override the effort key: the effort check falls through.
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai:gpt-5', {'custom_params': {'temperature': 0.5}})
+    shell, _buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        ended = await shell.run_turn(TurnStart(text='+high think hard'))
+        assert ended.outcome == 'completed', ended.error
+        assert calls and calls[-1][0] == 'openai:gpt-5'
+    finally:
+        await shell.close('exit')
+
+
+async def test_invalid_saved_settings_on_session_model_fails_override_turn(tmp_path: Path) -> None:
+    # Valid override model, invalid saved settings on the *session* model: refreshing the session's
+    # own settings for between-turn work fails the turn the same friendly way.
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai:gpt-5', {'max_tokens': -5})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hello'))
+        assert ended.outcome == 'failed', ended.error
+        assert calls == []
+        assert 'Invalid saved model settings for openai:gpt-5' in buf.getvalue()
+    finally:
+        await shell.close('exit')
+
+
 async def test_lone_override_word_refuses_turn_and_sends_nothing(tmp_path: Path) -> None:
     shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
     try:
@@ -1249,12 +1278,12 @@ async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path)
     sandbox.mkdir()
 
     class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            raise AssertionError('probe must not run')
+        async def before_run(self, ctx: RunContext[None]) -> None:  # pragma: no cover
+            raise AssertionError('probe must not run')  # pragma: no cover
 
     class SandboxGroup(CombinedCapability[None]):
-        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:
-            return LocalWorkspaceBackend(sandbox)
+        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:  # pragma: no cover
+            return LocalWorkspaceBackend(sandbox)  # pragma: no cover
 
     session = Session(
         Agent(TestModel(custom_output_text='answer'), deps_type=type(None)),
@@ -1294,6 +1323,103 @@ async def test_inline_model_without_credentials_fails_turn_instead_of_staying_te
         assert plain.outcome == 'completed', plain.error
     finally:
         await shell.close('exit')
+
+
+async def test_expand_failure_for_known_provider_raises_model_build_error(tmp_path: Path) -> None:
+    # `expand_model` raising `UserError` for a known provider surfaces as ModelBuildError (want of
+    # credentials/account), not a quiet miss; a `ValueError` stays a miss.
+    async def expand_raises(name: str) -> list[str]:
+        raise UserError('missing credentials')
+
+    async def expand_value_error(name: str) -> list[str]:
+        raise ValueError('cannot expand')
+
+    with pytest.raises(ModelBuildError, match='missing credentials'):
+        await parse_prompt_overrides(
+            '$openai:gpt-5 hi',
+            session_model='test',
+            expand_model=expand_raises,
+            resolve_model=lambda name: name,
+            settings_model=lambda name: name,
+        )
+    missed = await parse_prompt_overrides(
+        '$openai:gpt-5 hi',
+        session_model='test',
+        expand_model=expand_value_error,
+        resolve_model=lambda name: name,
+        settings_model=lambda name: name,
+    )
+    assert missed.model is None and missed.text == '$openai:gpt-5 hi'
+
+
+async def test_probe_member_build_failures_raise_model_build_error(tmp_path: Path) -> None:
+    # A resolver `UserError` on a known provider, and a core-probe `UserError` after a `None` build,
+    # both surface as ModelBuildError; an unknown provider's resolver error stays a miss.
+    async def resolve_user_error(name: str) -> Model | str:
+        raise UserError('signed out')
+
+    with pytest.raises(ModelBuildError, match='signed out'):
+        await parse_prompt_overrides(
+            '$openai:gpt-5 hi',
+            session_model='test',
+            expand_model=lambda name: [name],
+            resolve_model=resolve_user_error,
+            settings_model=lambda name: name,
+        )
+    # Resolver returns the name unchanged (`None` build in `resolve_model_name`): core must infer it.
+    # CI has no provider keys, so the core probe raises ModelBuildError; with a key it builds.
+    try:
+        probed = await parse_prompt_overrides(
+            '$openai:gpt-5 hi',
+            session_model='test',
+            expand_model=lambda name: [name],
+            resolve_model=lambda name: name,
+            settings_model=lambda name: name,
+        )
+    except ModelBuildError:
+        pass
+    else:  # pragma: no cover -- CI has no provider keys, so the probe always raises above.
+        assert probed.model == 'openai:gpt-5'
+    missed = await parse_prompt_overrides(
+        '$foo:bar hi',
+        session_model='test',
+        expand_model=lambda name: [name],
+        resolve_model=resolve_user_error,
+        settings_model=lambda name: name,
+    )
+    assert missed.model is None and missed.text == '$foo:bar hi'
+
+
+async def test_try_resolve_unknown_member_build_failure_raises(tmp_path: Path) -> None:
+    # `_try_resolve_model`'s `UserError` guard: a member build failure on a known-provider candidate
+    # surfaces as ModelBuildError; on an unknown provider it is a miss. The candidate's own provider
+    # is consulted, so an unknown member of a known candidate still raises.
+    async def resolve_unknown_member(name: str) -> Model | str:
+        raise UserError('unknown model')
+
+    with pytest.raises(ModelBuildError, match='unknown model'):
+        await parse_prompt_overrides(
+            '$openai:gpt-5 hi',
+            session_model='test',
+            expand_model=lambda name: ['unknown:bad'],
+            resolve_model=resolve_unknown_member,
+            settings_model=lambda name: name,
+        )
+    missed = await parse_prompt_overrides(
+        '$foo:bar hi',
+        session_model='test',
+        expand_model=lambda name: ['unknown:bad'],
+        resolve_model=resolve_unknown_member,
+        settings_model=lambda name: name,
+    )
+    assert missed.model is None and missed.text == '$foo:bar hi'
+
+
+def test_mask_code_spans_blanks_unclosed_inline_run() -> None:
+    # An inline run with no closer blanks nothing; a closed run blanks its span; newlines are kept.
+    assert _mask_code_spans('`$openai:gpt-5') == '`$openai:gpt-5'
+    assert _mask_code_spans('a `$x:y` b') == 'a        b'
+    assert _mask_code_spans('`a\nb`') == '`a\nb`'
 
 
 class _SettingsCapturingCompaction(AbstractCapability[None]):
