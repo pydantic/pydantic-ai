@@ -703,7 +703,7 @@ _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    assert merged.watcher.poll_max == 9.0
+    assert merged.watcher._poll_max == 9.0  # pyright: ignore[reportPrivateUsage]
 
 
 CASES: dict[str, CapabilityCase] = {

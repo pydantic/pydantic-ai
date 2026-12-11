@@ -1359,3 +1359,8 @@ class TestShellJobWatcherAndReports:
             # No-op for conversation with no `shell` jobs.
             watcher.on_job_collected('z' * 32, conversation_id='conv-other')
             watcher.clear()
+
+            # `clear()` drops observed jobs, so a later run cannot settle them undelivered.
+            watcher._observed['conv-a'] = {'3' * 32}  # pyright: ignore[reportPrivateUsage]
+            watcher.clear(conversation_id='conv-a')
+            assert 'conv-a' not in watcher._observed  # pyright: ignore[reportPrivateUsage]

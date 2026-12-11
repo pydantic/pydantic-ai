@@ -169,11 +169,11 @@ class ShellJobWatcher:
         self._conversation_id = conversation_id
         self._can_wake = can_wake
         self._wake = wake
-        self.poll_min = poll_min
-        self.poll_max = poll_max
-        self.liveness_check_interval = liveness_check_interval
-        self.sleep = sleep
-        self.clock = clock
+        self._poll_min = poll_min
+        self._poll_max = poll_max
+        self._liveness_check_interval = liveness_check_interval
+        self._sleep = sleep
+        self._clock = clock
         self._group: TaskGroup | None = None
         self._watched: dict[str, _WatchedJob] = {}
         self._settled_jobs: dict[str, set[str]] = {}
@@ -254,19 +254,17 @@ class ShellJobWatcher:
             self._pending.clear()
             self._settled_jobs.clear()
             self._known.clear()
+            self._observed.clear()
         else:
             self._pending.pop(conversation_id, None)
             self._settled_jobs.pop(conversation_id, None)
             self._known.pop(conversation_id, None)
+            self._observed.pop(conversation_id, None)
         self._drop_in_flight(job_id=None, conversation_id=conversation_id)
 
     def waiting(self, conversation_id: str) -> bool:
         """Whether at least one finished shell job notice awaits delivery for `conversation_id`."""
         return bool(self._pending.get(conversation_id))
-
-    def watched_job_ids(self, conversation_id: str) -> tuple[str, ...]:
-        """The job ids currently being watched for `conversation_id`."""
-        return tuple(job_id for job_id, watched in self._watched.items() if watched.conversation_id == conversation_id)
 
     @contextmanager
     def _receiving(
@@ -288,6 +286,8 @@ class ShellJobWatcher:
             failed = True
             raise
         finally:
+            if failed:
+                self._observed.pop(conversation_id, None)
             for cid, completion in self._delivery.unregister(conversation_id, receiver):
                 self._pending.setdefault(cid, []).append(completion)
             if (
@@ -379,8 +379,8 @@ class ShellJobWatcher:
 
     async def _watch(self, watched: _WatchedJob) -> None:
         job = watched.job
-        delay = self.poll_min
-        last_liveness_check = self.clock()
+        delay = self._poll_min
+        last_liveness_check = self._clock()
         try:
             with watched.scope:
                 while True:
@@ -389,8 +389,8 @@ class ShellJobWatcher:
                         if exit_code is None:
                             return
                         break
-                    await self.sleep(delay)
-                    delay = min(delay * 2, self.poll_max)
+                    await self._sleep(delay)
+                    delay = min(delay * 2, self._poll_max)
                 completion = _CompletedJob(
                     job_id=job.job_id,
                     pid=job.pid,
@@ -414,8 +414,8 @@ class ShellJobWatcher:
             if exit_code is None:
                 _LOGGER.debug('Stopping watch for shell job %s after process exited without status', job.job_id)
             return exit_code, True, last_liveness_check
-        now = self.clock()
-        if now - last_liveness_check < self.liveness_check_interval:
+        now = self._clock()
+        if now - last_liveness_check < self._liveness_check_interval:
             return None, False, last_liveness_check
         last_liveness_check = now
         try:

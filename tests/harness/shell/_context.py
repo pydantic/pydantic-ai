@@ -57,6 +57,7 @@ def fake_job(
     launch_tool: ShellLaunchTool = 'shell',
     tool_call_id: str | None = 'call_1',
     output_path: str = '/tmp/output.log',
+    status_path: str = '/tmp/status.json',
     is_alive: Callable[[], Awaitable[bool]] | None = None,
 ) -> BackgroundShellJob:
     return FakeJob(
@@ -66,6 +67,7 @@ def fake_job(
         tool_call_id=tool_call_id,
         conversation_id=conversation_id,
         output_path=output_path,
+        status_path=status_path,
         status_fn=status,
         alive_fn=is_alive,
     )
