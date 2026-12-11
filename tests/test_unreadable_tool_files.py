@@ -867,3 +867,6 @@ def test_vertex_leaves_a_model_without_an_image_set_judged_by_kind():
     gemma = GoogleModel('gemma-3-27b-it', provider=GoogleCloudProvider(project='test', location='us-central1'))
 
     assert 'supported_image_media_types' not in gemma.profile
+    documents = gemma.profile.get('supported_document_media_types', ())
+    assert 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' in documents
+    assert 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' in documents

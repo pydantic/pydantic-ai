@@ -16,7 +16,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
-from ..._file_input import files_outside_media_types
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from ..._http import DEFAULT_HTTP_TIMEOUT
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -26,6 +26,7 @@ from ...messages import (
     BinaryContent,
     CachePoint,
     CompactionPart,
+    DocumentMediaType,
     FilePart,
     FileUrl,
     InstructionBaselinePart,
@@ -114,6 +115,7 @@ too, as a `str`.
 
 _MODEL_NAME = TypeAdapter(gi.ModelParam)
 _ERROR_LIST = TypeAdapter(list[JsonValue])
+_GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset({'application/pdf', 'text/csv'})
 _CONTENT_PARAM = TypeAdapter(gi.ContentParam, config=ConfigDict(arbitrary_types_allowed=True))
 _RESPONSE_FORMAT = TypeAdapter(
     gi.CreateModelInteractionResponseFormatParam, config=ConfigDict(arbitrary_types_allowed=True)
@@ -237,12 +239,23 @@ class GoogleInteractionsModel(Model[Client]):
         """Add the Interactions API's profile, and `deprecation` from the schedule of the API the client reaches.
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
-        `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
+        `supported_document_media_types` is also narrowed to PDF and CSV, the documents the API accepts there.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
-            profile = merge_profile(profile, GoogleModelProfile(google_supports_computer_use=False))
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            profile = merge_profile(
+                profile,
+                GoogleModelProfile(
+                    google_supports_computer_use=False,
+                    # On Google Cloud, a document `content` part takes only PDF and CSV ("Only application/pdf, text/csv, and
+                    # supported Office/OpenDocument MIME types are supported"), and Office files are then rejected too
+                    # (`tests/models/test_file_format_support.py`).
+                    supported_document_media_types=document_media_types & _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES,
+                ),
+            )
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
 
     @cached_property

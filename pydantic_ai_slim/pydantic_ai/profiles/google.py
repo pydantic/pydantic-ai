@@ -451,7 +451,7 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
 
 
 def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
-    """`profile` with the image media types Vertex AI reads beyond the Gemini API: TIFF (checked live, 2026-11-04)."""
+    """`profile` with the TIFF images Vertex AI reads (checked live, 2026-11-04), which the Gemini API rejected."""
     if (image_media_types := profile.get('supported_image_media_types')) is None:
         return profile
     return merge_profile(profile, ModelProfile(supported_image_media_types=image_media_types | {'image/tiff'}))
