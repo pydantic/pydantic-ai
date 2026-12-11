@@ -785,8 +785,10 @@ _(This example is complete, it can be run "as is")_
     stays that mapping, even one that spells out one of our items in full, and a round trip hands back
     exactly what your tool returned. A [`ToolReturn`][pydantic_ai.messages.ToolReturn] you serialize, such
     as in [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], lists the files of its
-    `return_value` and its `content` the same way. Keep `file_positions` when you transform stored history,
-    and keep the paths pointing at the items if you move them around.
+    `return_value` and its `content` the same way. One in a deferred tool call's answer in JSON form without
+    `file_positions` loads its files as earlier versions did, with a deprecation warning; see
+    [Handle deferred tool calls](capabilities/handle-deferred-tool-calls.md). Keep `file_positions` when you
+    transform stored history, and keep the paths pointing at the items if you move them around.
 
     A tool return also records its URL-based and [`UploadedFile`][pydantic_ai.messages.UploadedFile] items
     under `content_file_digests`, the record versions before `file_positions` read, so history you save
