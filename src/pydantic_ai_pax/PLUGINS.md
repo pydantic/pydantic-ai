@@ -1672,7 +1672,9 @@ Some plugins already include others. `coder` includes task delegation, so while
 `coder` has `sub_agents` turned off: `/plugins` shows it greyed out with
 `in coder`, `/plugins list` says `included in coder`, and enabling it says to
 disable `coder` first. Turning `coder` off loads any of them you had enabled.
-`coder` only clears old tool results, so `compaction` runs beside it, listed first: the first compaction handler to answer a request wins, and `coder`'s tool-result clearing answers every unscoped one. Were `coder`
+`coder` only clears old tool results, so `compaction` runs beside it, listed first: the first
+compaction handler to answer a request wins, and `coder`'s tool-result clearing answers whenever it
+has old tool results to clear, which in a tool loop is almost every time. Were `coder`
 to bind its own history compaction, `compaction` would be greyed out the same way,
 so two compaction chains never run together.
 

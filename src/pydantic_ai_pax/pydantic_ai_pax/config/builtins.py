@@ -58,7 +58,8 @@ module unless Pax ships them as curated built-ins.
 
 `coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
 `compaction` runs alongside `coder` and is listed first: the first compaction handler to answer a request wins, and `coder`'s
-`ClearToolResults` answers every unscoped request, so the summarizer chain would never run after it; see `plugins.compatibility`.
+`ClearToolResults` answers whenever it has old tool results to clear, so in a tool loop the summarizer chain would almost
+never run after it; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
 
