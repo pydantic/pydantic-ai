@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AbstractContextManager as ContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 
 import anyio
@@ -46,7 +46,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _AUTOMATIC_NOTIFICATION_HINT = (
     'Background shell jobs you start in this session notify you automatically when they finish; do not poll '
-    'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice — '
+    'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice. '
     'check those yourself.'
 )
 
@@ -225,7 +225,16 @@ class ShellJobWatcher:
 
     def reports(self, *, conversation_id: str | None = None) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
-        return ShellJobReports(watcher=self, conversation_id=conversation_id)
+        return ShellJobReports(
+            on_job_started=self.on_job_started,
+            on_job_collected=lambda job_id: self.on_job_collected(job_id, conversation_id=None),
+            _drain_when_idle=self._drain_when_idle,
+            _acknowledge=self._acknowledge,
+            _receiving=self._receiving,
+            _conversation_id=self._conversation_id,
+            _is_active=lambda: self.active,
+            conversation_id=conversation_id,
+        )
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -416,7 +425,13 @@ class ShellJobWatcher:
 class ShellJobReports(AbstractCapability[object]):
     """Deliver finished background shell job notices into a run via core's queued-message seam."""
 
-    watcher: ShellJobWatcher
+    on_job_started: Callable[[BackgroundShellJob], None]
+    on_job_collected: Callable[[str], None]
+    _drain_when_idle: Callable[[str | None], None]
+    _acknowledge: Callable[[str], None]
+    _receiving: Callable[..., ContextManager[None]]
+    _conversation_id: Callable[[], str | None]
+    _is_active: Callable[[], bool]
     conversation_id: str | None = None
     """Fallback delivery key when `ctx.conversation_id` is `None`; normally the run's own id wins."""
     id: str | None = 'shell_job_reports'
@@ -430,29 +445,29 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            self.watcher._drain_when_idle(ctx.conversation_id or self.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            self._drain_when_idle(ctx.conversation_id or self.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.watcher._acknowledge(event.enqueue_id)  # pyright: ignore[reportPrivateUsage]
+        self._acknowledge(event.enqueue_id)
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
-        self.watcher.on_job_collected(event.job_id, conversation_id=ctx.conversation_id)
+        self.on_job_collected(event.job_id)
 
     @on_event(CommandBackgroundedEvent)
     async def job_backgrounded(self, ctx: RunContext[object], event: CommandBackgroundedEvent) -> None:
         """Watch a job once its launch emitted `CommandBackgroundedEvent`."""
         job = event.job
         if job is not None:
-            self.watcher.on_job_started(job)
+            self.on_job_started(job)
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:
         """Tell the model about automatic background-job notifications when active, cache-safely."""
 
         def _instructions(ctx: RunContext[object]) -> InstructionPart:
-            text = _AUTOMATIC_NOTIFICATION_HINT if (self.watcher.active and _has_background_shell(ctx)) else ''
+            text = _AUTOMATIC_NOTIFICATION_HINT if (self._is_active() and _has_background_shell(ctx)) else ''
             return InstructionPart(text, dynamic=True, name='notifications', on_change='append')
 
         return _instructions
@@ -461,8 +476,8 @@ class ShellJobReports(AbstractCapability[object]):
         def deliver(completion: _CompletedJob, priority: PendingMessagePriority) -> str | None:
             return enqueue_while_open(ctx, _completion_part(completion), priority=priority)
 
-        with self.watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-            conversation_id=ctx.conversation_id or self.conversation_id or self.watcher._conversation_id(),  # pyright: ignore[reportPrivateUsage]
+        with self._receiving(
+            conversation_id=ctx.conversation_id or self.conversation_id or self._conversation_id(),
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):

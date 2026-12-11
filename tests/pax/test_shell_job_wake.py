@@ -45,7 +45,7 @@ from tests.pax.function_models import streamed
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
-pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
+_requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
 
 
 async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
@@ -254,6 +254,7 @@ def _fake_job(
     )
 
 
+@_requires_posix
 async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_path: Path) -> None:
     """When a background `shell` job finishes while Pax is idle, one automated turn notifies the model to read its log."""
     gate = tmp_path / 'gate'
@@ -357,6 +358,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert 'build-ok' in shell_returns[1].content
 
 
+@_requires_posix
 async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check_command(tmp_path: Path) -> None:
     """`start_command` jobs wake an idle session with a `check_command` hint so output flows through real tools."""
     gate = tmp_path / 'gate'
@@ -437,6 +439,7 @@ async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check
     assert '[exit code: 7]' in checks[0].content
 
 
+@_requires_posix
 async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp_path: Path) -> None:
     """Fast foreground `shell` calls never wake; a timed-out foreground `shell` call wakes once it finishes."""
     gate = tmp_path / 'gate'
@@ -511,6 +514,7 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
     assert notices[0].exit_code == 0
 
 
+@_requires_posix
 async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
     """Stopping a `start_command` job cancels a live watch or drops an already-polled notice without waking."""
     gate1 = tmp_path / 'gate1'
@@ -599,6 +603,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
     assert _job_notices(shell.session.messages) == []
 
 
+@_requires_posix
 async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_path: Path) -> None:
     """A background job finishing before the launching turn ends delivers its notice `when_idle` in that same turn."""
     gate = tmp_path / 'gate'
@@ -746,6 +751,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
     assert 'exit code 2' in by_call['c2'].content
 
 
+@_requires_posix
 async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_path: Path) -> None:
     """`/new` keeps watches silent on the new conversation; `/resume` back wakes with the pending notice."""
     gate = tmp_path / 'gate'
@@ -865,6 +871,7 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
     await line_shell.close('exit')
 
 
+@_requires_posix
 async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: Path) -> None:
     """Collecting woken output via `check_command` runs every `after_tool_execute` hook without double-running."""
     gate1 = tmp_path / 'gate1'
@@ -1016,6 +1023,7 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
     assert '[custom-cap-checked]' in checks[1].content
 
 
+@_requires_posix
 async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notice(tmp_path: Path) -> None:
     """Killing a `shell` job mid-turn delivers one notice at turn end, settled by delivery ack; `kill -0` does not."""
     gate = tmp_path / 'gate'
@@ -1084,6 +1092,7 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
     assert len(_job_notices(shell.session.messages)) == 1
 
 
+@_requires_posix
 async def test_persistent_shell_status_observation_settles_only_once_finished(tmp_path: Path) -> None:
     """Reading `status.json` while running keeps the watch; once finished the completion notice is delivered once."""
     gate = tmp_path / 'gate'
@@ -1149,6 +1158,7 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
     assert len(_job_notices(shell.session.messages)) == 1
 
 
+@_requires_posix
 async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_path: Path) -> None:
     """A guarded `&& kill` that never stops a running `shell` job keeps the watch and still delivers its completion."""
     gate = tmp_path / 'gate'
@@ -1215,6 +1225,7 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
     assert notices[0].exit_code == 0
 
 
+@_requires_posix
 async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path: Path) -> None:
     """A process group killed with `SIGKILL` without publishing a status drops its watch instead of polling forever."""
     gate = tmp_path / 'gate'

@@ -47,7 +47,7 @@ from pydantic_ai_harness.shell import (
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from ._context import streamed
 
-pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
+_requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
 
 
 class _RecordingEvents(AbstractCapability[object]):
@@ -226,6 +226,7 @@ async def _wait_alive(job: BackgroundShellJob) -> None:
 class TestShellBackgroundEvents:
     """`Shell` emits `CommandBackgroundedEvent` and `CommandCollectedEvent` on the capability event stream."""
 
+    @_requires_posix
     async def test_persistent_shell_background_and_foreground(self, tmp_path: Path) -> None:
         gate = tmp_path / 'gate'
         os.mkfifo(gate)
@@ -285,6 +286,7 @@ class TestShellBackgroundEvents:
         finally:
             _release_fifo(gate)
 
+    @_requires_posix
     async def test_persistent_shell_foreground_timeout_emits_backgrounded_event(self, tmp_path: Path) -> None:
         gate = tmp_path / 'gate'
         os.mkfifo(gate)
@@ -325,6 +327,7 @@ class TestShellBackgroundEvents:
         finally:
             _release_fifo(gate)
 
+    @_requires_posix
     async def test_start_check_stop_command_events(self, tmp_path: Path) -> None:
         gate1 = tmp_path / 'gate1'
         gate2 = tmp_path / 'gate2'
@@ -416,6 +419,7 @@ class TestShellBackgroundEvents:
             _release_fifo(gate1)
             _release_fifo(gate2)
 
+    @_requires_posix
     async def test_sigkilled_job_liveness_check_reports_dead(self, tmp_path: Path) -> None:
         """A job killed with `SIGKILL` without publishing `status.json` reports `is_alive() is False`."""
         gate = tmp_path / 'gate'
@@ -616,6 +620,7 @@ class TestShellBackgroundEvents:
             ).run('resumed', conversation_id='conv-1')
         assert 'Jobs started before a restart' in resumed_instructions[0]
 
+    @_requires_posix
     async def test_failed_stop_or_check_does_not_emit_collected_event(self, tmp_path: Path) -> None:
         """If `stop_command`'s kill or `check_command`'s read fails, `CommandCollectedEvent` is not emitted."""
         gate = tmp_path / 'gate'

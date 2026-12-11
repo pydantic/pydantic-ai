@@ -703,8 +703,7 @@ _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    assert merged.watcher is not None  # the case's merged pair share one watcher
-    assert (merged.conversation_id, merged.watcher.poll_max) == ('c2', 9.0)
+    assert (merged.conversation_id, merged._is_active()) == ('c2', False)  # pyright: ignore[reportPrivateUsage]
 
 
 CASES: dict[str, CapabilityCase] = {
