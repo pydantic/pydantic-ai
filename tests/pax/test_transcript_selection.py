@@ -389,6 +389,13 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
         assert asked == (['asked'] if plugins else [])
 
 
+class Neighbour(Plugin):
+    ended: ClassVar[anyio.Event]
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self.ended.set()
+
+
 class Stubborn(Plugin):
     started: ClassVar[anyio.Event]
     release: ClassVar[anyio.Event]
@@ -410,6 +417,7 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Stubborn.started, Stubborn.release, Stubborn.finished = anyio.Event(), anyio.Event(), anyio.Event()
+    Neighbour.ended = anyio.Event()
     monkeypatch.setattr(session_runtime.SessionRuntime, '_SELECTION_DRAIN_SECONDS', 0.05)
     answer = TextPart('words')
     shell = create_shell(
@@ -420,7 +428,10 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[PluginSettings(id='stubborn', factory=f'{__name__}:Stubborn')],
+        builtin_plugins=[
+            PluginSettings(id='stubborn', factory=f'{__name__}:Stubborn'),
+            PluginSettings(id='neighbour', factory=f'{__name__}:Neighbour'),
+        ],
         project=ProjectSettings(),
         headless=True,
     )
@@ -430,6 +441,8 @@ async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_canc
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Stubborn.started.wait()
         await shell.close('exit')
+    assert Neighbour.ended.is_set(), 'the other plugin ended while the stubborn handler still ran'
+    assert not Stubborn.finished.is_set()
     Stubborn.release.set()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Stubborn.finished.wait()

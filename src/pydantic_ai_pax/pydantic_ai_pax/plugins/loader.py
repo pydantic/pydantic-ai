@@ -294,6 +294,8 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] = []
         self._holds = 0
+        self._handlers = 0
+        self._closing = False
         self._turning = False
         self.enabled = enabled
         self._agent_includes = agent_includes
@@ -883,7 +885,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def retire(self, name: str, loaded: LoadedPlugin[DepsT], *, reason: SessionEndReason) -> bool:
         """Hold back the end of an unloaded plugin until the running turn and handlers are over; `False` otherwise."""
-        if not self._holds:
+        if not self._held():
             return False
         self._retired.append((name, loaded, reason))
         return True
@@ -903,20 +905,30 @@ class SessionPlugins(Generic[DepsT]):
         """Whether a turn is running, so plugin changes reach the agent only on the next prompt."""
         return self._turning
 
+    def _held(self) -> bool:
+        """Whether a turn, or a handler `close` has not given up on, still holds back the end of unloaded plugins."""
+        return bool(self._holds or (self._handlers and not self._closing))
+
     @asynccontextmanager
-    async def hold(self) -> AsyncGenerator[None]:
+    async def hold(self, *, handler: bool = False) -> AsyncGenerator[None]:
         """Hold back `session_end` for plugins unloaded meanwhile, then end them in order.
 
-        A running agent run still uses the capabilities it bound, and a running handler still uses its
-        plugin, so a plugin unloaded meanwhile ends once the last holder is done, even if it was
-        cancelled. Everything else the plugin declared is gone at once.
+        A running agent run still uses the capabilities it bound, and a running handler (`handler=True`) still
+        uses its plugin, so a plugin unloaded meanwhile ends once the last holder is done, even if it was
+        cancelled. Everything else the plugin declared is gone at once. `close` stops waiting for handlers.
         """
-        self._holds += 1
+        if handler:
+            self._handlers += 1
+        else:
+            self._holds += 1
         try:
             yield
         finally:
-            self._holds -= 1
-            if not self._holds:
+            if handler:
+                self._handlers -= 1
+            else:
+                self._holds -= 1
+            if not self._held():
                 retired, self._retired = self._retired, []
                 with CancelScope(shield=True):
                     for name, loaded, reason in retired:
@@ -968,8 +980,10 @@ class SessionPlugins(Generic[DepsT]):
     async def close(self, reason: SessionEndReason) -> None:
         """Unload every plugin, last loaded first, as the session ends; process-scoped ones only leave it.
 
-        Once no live session remains, the process-scoped plugins end too.
+        Once no live session remains, the process-scoped plugins end too. A running turn still holds
+        their end back, but a handler that outlived the wait for it does not keep every other plugin from ending.
         """
+        self._closing = True
         for name in reversed(list(self._loaded)):
             if self._is_shared(name):
                 self.detach(name, self._loaded[name])

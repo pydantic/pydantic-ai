@@ -1840,7 +1840,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task.add_done_callback(self._selections.discard)
 
     async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
-        async with self.loader.hold():
+        async with self.loader.hold(handler=True):
             for event in events:
                 await self.loader.fire(event)
 
