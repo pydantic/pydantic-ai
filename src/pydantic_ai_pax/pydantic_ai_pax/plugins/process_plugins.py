@@ -53,6 +53,7 @@ from pydantic_ai_pax.plugins.user_waits import UserWaits
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
+from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -173,6 +174,7 @@ class LiveRuntime:
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
         idle: Callable[[], bool] | None = None,
         consoles: Callable[[], Iterable[Console]] = tuple,
+        title_state: Callable[[], TerminalTitleState | None] = lambda: None,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
@@ -189,6 +191,7 @@ class LiveRuntime:
         self._forks = forks
         self._idle = idle
         self._consoles = consoles
+        self._title_state = title_state
         self._changed = changed
         self._watchers = 0
         self._listeners: list[Callable[[], None]] = []
@@ -197,6 +200,11 @@ class LiveRuntime:
     def is_session_console(self, console: Console) -> bool:
         """Whether `console` belongs to any live session in this process."""
         return any(existing is console for existing in self._consoles())
+
+    @property
+    def title_state(self) -> TerminalTitleState | None:
+        """Shared OSC 0 title-stack state of the terminal showing this session, or `None` when none shows it."""
+        return self._title_state()
 
     @property
     def id(self) -> str:

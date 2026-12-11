@@ -1,10 +1,13 @@
 """A folder's `.env` loads only once the folder is trusted, and never moves Pax's own folders."""
 
+import argparse
 import io
 import ntpath
 import os
+import runpy
 import subprocess
 import sys
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -31,6 +34,7 @@ from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -613,6 +617,54 @@ def test_dotenv_without_values(
         assert stderr.startswith(f'Ignoring `.env` at {str(tmp_path / ".env")!r}: {error}')
 
 
+def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`python -m pydantic_ai_pax acp` (module launch) ignores `.env` config-dir variables too.
+
+    `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch: `__main__` is a separate
+    module from `pydantic_ai_pax.__main__`, so the launcher snapshot travels from `main()` to
+    `cli.run()`/`_launch()` as an argument instead of shared module state.
+    """
+    (tmp_path / '.env').write_text(
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\nCLAI_DOTENV_TEST=ok\n',
+        encoding='utf-8',
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    launcher_home = tmp_path / 'launcher-home'
+    monkeypatch.setenv('HOME', str(launcher_home))
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        return None
+
+    monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
+    observed: list[tuple[str | None, str | None, str, str]] = []
+    real_init = SettingsStore.__init__
+
+    def observe(self: SettingsStore, path: Path | None = None) -> None:
+        observed.append(
+            (os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir()), str(state_dir()))
+        )
+        real_init(self, path)
+
+    monkeypatch.setattr(SettingsStore, '__init__', observe)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore', category=RuntimeWarning, message=r"'pydantic_ai_pax.__main__' found in sys.modules.*"
+        )
+        runpy.run_module('pydantic_ai_pax', run_name='__main__')
+    assert observed == [
+        (
+            None,
+            None,
+            str(launcher_home / '.config' / 'pydantic-ai-pax'),
+            str(launcher_home / '.local' / 'state' / 'pydantic-ai-pax'),
+        )
+    ], observed
+
+
 @pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')
 def test_trusted_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
     config = tmp_path / 'config'
@@ -640,7 +692,7 @@ main()
         capture_output=True,
         text=True,
         check=False,
-        timeout=15,
+        timeout=READINESS_WAIT_TIMEOUT,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'

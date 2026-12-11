@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, overload
 
 from typing_extensions import TypeVar
 
-from pydantic_ai._run_context import CapabilityEventT, CustomEventT
+from pydantic_ai._run_context import CapabilityEventT, CustomEventT, set_current_run_context
 from pydantic_ai.durable_exec._run_context import DurableRunContext, restore_tracer
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent
@@ -82,3 +84,20 @@ def deserialize_run_context(
     ctx = run_context_type.restore(serialized, deps=deps, agent=agent, engine_spec=TEMPORAL_ENGINE_SPEC)
     restore_tracer(ctx, agent)
     return ctx
+
+
+@contextmanager
+def activity_run_context(
+    run_context_type: type[TemporalRunContext[Any]],
+    serialized: dict[str, Any],
+    *,
+    deps: Any,
+    agent: AbstractAgent[Any, Any] | None,
+) -> Generator[RunContext[Any]]:
+    """Deserialize the run context for an activity and install it as the ambient run context for the activity's body.
+
+    So code the activity runs without a `RunContext` argument finds the run it belongs to, as it does in-process.
+    """
+    ctx = deserialize_run_context(run_context_type, serialized, deps=deps, agent=agent)
+    with set_current_run_context(ctx):
+        yield ctx

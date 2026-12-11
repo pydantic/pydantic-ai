@@ -13,12 +13,17 @@ from typing import Generic
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
-from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai_harness.cdp_browser import CDPBrowser
+from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
+from pydantic_ai_harness.cdp_browser import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    FILE_UPLOAD_CDP_METHODS,
+    CDPBrowser,
+    uploads_outside,
+)
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
-from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
@@ -108,7 +113,8 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check.
 
     One Chrome serves every prompt of the session, delegated tasks included, one command at a time, and closes when
-    the session ends or the plugin unloads.
+    the session ends or the plugin unloads. Uploads are allowed; one from outside the workspace is held for approval
+    in every permission mode.
     """
 
     def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:
@@ -123,6 +129,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             chrome_sandbox=settings.chrome_sandbox,
             allowed_domains=settings.allowed_domains,
             block_private_addresses=settings.block_private_addresses,
+            allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS),
         )
 
     def _permission_mode(self) -> str:
@@ -135,13 +142,23 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             return str(exc)
         return None
 
+    async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
+        outside = await uploads_outside(str(args.get('method')), args.get('params'), root=self.host.workspace)
+        # Name the file Chrome will read, which a symlink can hide.
+        return [
+            f'{u.written} -> {u.resolved}' if u.resolved is not None and str(u.resolved) != u.written else u.written
+            for u in outside
+        ]
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
             self._browser,
-            BrowserGuard[DepsT](
+            ToolHoldGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
+                reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
+                outside_uploads=self._outside_uploads,
             ),
         )
 

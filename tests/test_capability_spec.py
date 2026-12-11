@@ -240,6 +240,7 @@ def test_instrumentation_spec_covers_every_serializable_setting() -> None:
         Instrumentation.from_spec(include_model_request_parameters=False).settings.include_model_request_parameters
         is False
     )
+    assert Instrumentation.from_spec(span_metadata_keys=['tenant']).settings.span_metadata_keys == ('tenant',)
 
 
 def test_instrumentation_spec_will_not_name_the_capability() -> None:
@@ -2000,6 +2001,7 @@ def test_model_json_schema_with_capabilities():
                         'huggingface:moonshotai/Kimi-K3',
                         'huggingface:openai/gpt-oss-120b',
                         'huggingface:zai-org/GLM-5.3',
+                        'meta:muse-ember-1.1',
                         'meta:muse-spark-1.3',
                         'meta:muse-spark-1.3-contributor',
                         'meta:muse-wonder-1.0',
@@ -2969,6 +2971,11 @@ def test_model_json_schema_with_capabilities():
                         'use_aggregated_usage_attribute_names': {
                             'title': 'Use Aggregated Usage Attribute Names',
                             'type': 'boolean',
+                        },
+                        'span_metadata_keys': {
+                            'items': {'type': 'string'},
+                            'title': 'Span Metadata Keys',
+                            'type': 'array',
                         },
                     },
                     'title': 'spec_params_Instrumentation',

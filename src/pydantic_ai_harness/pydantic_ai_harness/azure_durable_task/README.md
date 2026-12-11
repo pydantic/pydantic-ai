@@ -147,6 +147,9 @@ completed results from history. This shapes how you write agents for it:
   each model request runs as an activity.
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
   `ModelResponseRejectedEvent` is delivered to it in an activity.
+- **A retried model activity doesn't report its attempt.** The SDK doesn't tell a running activity
+  which attempt it is, so the [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events stays `1`.
 - **Drain running orchestrations before upgrading.** A release can change which operations run as
   activities, which breaks replay for orchestrations already in flight.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so
@@ -395,3 +398,7 @@ In addition to the retry and inline-tool options in [Retries and inline tools](#
 | `name` | Stable prefix for generated activity names. Defaults to the agent's `name`. |
 | `models` | Extra models keyed by model ID for `agent.run(model=...)`. |
 | `event_stream_handler` | Handler for agent stream events, run as activities. |
+
+## Telemetry
+
+`AzureDurableTaskDurability` emits no spans of its own. Pydantic AI spans created in orchestrator code are emitted again on every replay, so one instrumented run shows its agent run and model request spans several times (see [Replay and side effects](#replay-and-side-effects)); the spans of work done in activities are not repeated.

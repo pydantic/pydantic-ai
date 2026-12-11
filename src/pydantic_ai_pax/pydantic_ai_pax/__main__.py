@@ -36,6 +36,11 @@ def main() -> None:
 
     A folder's `.env` is not loaded here: `cli.cli` loads it once the folder is trusted (`dotenv_loading.py`).
     """
+    from pydantic_ai_pax.cli.config_env import launcher_env_vars
+
+    # Taken before any `.env` loads, so `pax acp` can put back what the launcher passed.
+    launcher_env = launcher_env_vars()
+
     from pydantic_ai_pax.paths import config_dir
     from pydantic_ai_pax.ui.rendering.splash import Splash
 
@@ -64,7 +69,7 @@ def main() -> None:
                 # (Logfire's `InspectArgumentsFailedWarning` subclasses `Warning`). `-W` or `PYTHONWARNINGS`
                 # restores them.
                 warnings.simplefilter('ignore', Warning)
-            run(splash=splash)
+            run(splash=splash, launcher_env=launcher_env)
     finally:
         splash.stop()
 

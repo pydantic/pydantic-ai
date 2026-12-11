@@ -315,6 +315,7 @@ OpenAIChatCompatibleProvider = TypeAliasType(
         'crusoe',
         'deepseek',
         'fireworks',
+        # TODO(v3): remove `'github'`
         'github',
         'github-copilot',
         'heroku',
@@ -487,6 +488,24 @@ class ModelRequestParameters:
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
+    """
+
+    # Left out of serialized parameters while `False`, so durable engines that compare a task's input on replay, such
+    # as Hatchet, see the same input as before the field was added for every run without a deferred capability.
+    may_add_deferred_tools: Annotated[bool, Field(exclude_if=lambda value: not value)] = field(
+        default=False, repr=False
+    )
+    """Whether the run can reveal deferred tools that this request's `tools` don't declare yet.
+
+    `True` on every request of a run that has a [deferred capability](../../capabilities/on-demand.md) that may
+    contribute tools, whether or not the conversation has loaded one: one with a toolset, including an MCP server
+    whose tools aren't known until it connects, or a wrapper toolset. A deferred capability that only loads
+    instructions or settings doesn't count. Decided once at the run's first request and kept for the run, so a tool added
+    to a capability mid-run doesn't change it. A model that has to declare something up front to take deferred tools later
+    without moving the cached prefix reads it: Anthropic models that take standalone `defer_loading` send a
+    placeholder deferred tool, which adds a one-time preamble to the prefix from the first request rather than
+    on the request where the first real deferred tool appears. Depends only on the run's configuration, so every
+    request of a conversation, including those of later runs, renders alike.
     """
 
     output_mode: OutputMode = 'text'
@@ -978,26 +997,23 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     """
     supported_tool_addition_modes: ClassVar[frozenset[ToolAdditionMode]] = frozenset()
     """`tool_addition_mode` values this adapter's renderer implements. See `supported_tool_deferral_modes`."""
+    # TODO(v3): remove, along with `OpenAIResponsesModel`'s declaration.
     compaction_requires_encrypted_content: ClassVar[bool] = False
-    """Whether this adapter's API only honors a [`CompactionPart`][pydantic_ai.messages.CompactionPart]
-    that carries encrypted content.
-
-    When set, a part without it isn't a wire boundary: the adapter would omit it, so letting it hide
-    the earlier history would send nothing in its place.
-
-    Declared by the adapter rather than the model profile: how an API carries compaction state is a
-    property of the API, not of the model behind it — the same model reached through OpenAI's Chat
-    Completions and Responses APIs answers differently, and eight providers route a profile of their
-    own through `OpenAIResponsesModel`. Independent of `compaction_retains_standing_prompt`, which
-    today's two adapters happen to answer the same way."""
+    """Deprecated, and no longer read: a [`CompactionPart`][pydantic_ai.messages.CompactionPart] is a wire
+    boundary whenever the adapter accepts it and it carries a payload, and an adapter that can't send the payload
+    an accepted part carries raises instead of skipping it."""
     compaction_retains_standing_prompt: ClassVar[bool] = False
     """Whether this adapter's compaction item keeps serving the leading system items of the window
     it replaced.
 
     When set, re-sending the standing prompt after the boundary would duplicate it. When not (the
     default), the standing prompt travels in a per-request channel rebuilt from those items, so the
-    trim has to re-insert them or it is silently dropped from every subsequent request. See
-    `compaction_requires_encrypted_content` for why this is declared here and not on the profile."""
+    trim has to re-insert them or it is silently dropped from every subsequent request.
+
+    Declared by the adapter rather than the model profile: how an API carries compaction state is a
+    property of the API, not of the model behind it — the same model reached through OpenAI's Chat
+    Completions and Responses APIs answers differently, and eight providers route a profile of their
+    own through `OpenAIResponsesModel`."""
     _unsupported_file_inputs: ClassVar[frozenset[FileInputKind]] = frozenset()
     """Kinds of file this adapter's message mapping cannot send, whatever the model.
 
@@ -1703,6 +1719,16 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return None
         return model.accepts_stateless_artifacts
 
+    def _restate_instructions_after_compaction(
+        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> list[ModelMessage]:
+        """`messages` with the request's instructions sent again after the latest compaction item this model sends."""
+        instruction_parts = model_request_parameters.instruction_parts if model_request_parameters else None
+        instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
+        if instructions is None or not self._honors_compaction_boundaries:
+            return messages
+        return _insert_instruction_restatement(messages, instructions, self.accepts_stateless_artifacts)
+
     def _trim_before_compaction(
         self,
         messages: list[ModelMessage],
@@ -1712,7 +1738,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """Drop history before the latest compaction boundary this adapter's API honors.
 
         Called only by adapters that render `CompactionPart`s on the wire, and the one place their
-        declared `compaction_*` facts are turned into trim behavior — so an adapter states what its
+        declared `compaction_retains_standing_prompt` is turned into trim behavior — so an adapter states what its
         API does rather than what to do about it. See `_trim_messages_before_compaction` for what
         the trim preserves.
 
@@ -1723,7 +1749,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return _trim_messages_before_compaction(
             messages,
             self.accepts_stateless_artifacts,
-            requires_encrypted_content=self.compaction_requires_encrypted_content,
             standing_prompt_retained=self.compaction_retains_standing_prompt
             if standing_prompt_retained is None
             else standing_prompt_retained,
@@ -1754,11 +1779,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         messages it maps is in what `_is_plain_history_before` refuses, so `messages` is returned whole when the
         history before the boundary holds any of it.
         """
-        boundary = _latest_compaction_boundary(
-            messages,
-            self.accepts_stateless_artifacts,
-            requires_encrypted_content=self.compaction_requires_encrypted_content,
-        )
+        boundary = _latest_compaction_boundary(messages, self.accepts_stateless_artifacts)
         if boundary is None or not _is_plain_history_before(messages, *boundary):
             return messages
         return self._trim_before_compaction(messages, standing_prompt_retained=False)
@@ -2147,6 +2168,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 params,
                 tool_visibility={t.name: 'visible' for t in params.function_tools},
             )
+        # Checked once tools are resolved: a deferred tool that's withheld or sent through history isn't in `tools`.
+        _check_profile_supports_tools(self.model_name, self.profile, params)
 
         return model_settings, params
 
@@ -2269,6 +2292,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         mid-conversation effort change and the profile sets `supports_mid_conversation_effort`; everywhere else it
         drops them, so the current effort goes out as the request-level setting.
 
+        After the latest compaction item this model sends, restates the request's current instructions as a
+        `SystemPromptPart` in the request that follows it: after that request's own content, and before its first
+        `InstructionDeltaPart`.
+
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
@@ -2328,6 +2355,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
+        messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
             # `_wrap_non_leading_system_prompts` below `<system>`-wraps the update. Projection must run
@@ -3204,7 +3232,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             and not self.profile.get('supports_inline_system_prompts', False)
             and not _first_request_has_standing_prompt(messages)
         ):
-            announcement = lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks)
+            announcement = lookalike_note_announcement(
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                omits_quoted_content=self.profile.get('announcement_omits_quoted_content', False),
+            )
             parts = [_FrameworkInstructionPart(content=announcement), *(parts or [])]
         return parts
 
@@ -3258,7 +3290,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             (i, message) for i, message in enumerate(messages) if isinstance(message, ModelRequest)
         )
         announcement = _FrameworkNote(
-            content=lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks),
+            content=lookalike_note_announcement(
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                omits_quoted_content=self.profile.get('announcement_omits_quoted_content', False),
+            ),
             timestamp=first_request.timestamp or _utils.now_utc(),
         )
         parts = [announcement, *first_request.parts]
@@ -5043,7 +5079,6 @@ def _trim_messages_before_compaction(
     messages: list[ModelMessage],
     accepts: _StatelessArtifactPredicate,
     *,
-    requires_encrypted_content: bool = False,
     standing_prompt_retained: bool = False,
 ) -> list[ModelMessage]:
     """Drop history before the latest compaction part the request will send.
@@ -5053,14 +5088,14 @@ def _trim_messages_before_compaction(
     is a boundary exactly when the adapter sends it.
 
     Reached through [`Model._trim_before_compaction`][pydantic_ai.models.Model._trim_before_compaction],
-    which derives both flags from the adapter's declarations; adapters call that from their own
+    which derives `standing_prompt_retained` from the adapter's declaration; adapters call that from their own
     message-prep step, since where in a request build the trim belongs is provider mechanics.
     Anthropic ignores (and doesn't bill) pre-boundary blocks,
     so there the trim only saves request size; the OpenAI Responses API processes and bills
     replayed items that precede a compaction item (live-verified), so there it is what makes
-    compaction actually compact. `requires_encrypted_content` is this caller's own render condition,
-    passed to the shared wire-boundary predicate: a part the adapter would omit must not act as a
-    boundary either, or the history is dropped with nothing sent to stand in for it.
+    compaction actually compact. A boundary is what the shared `_compaction_part_is_wire_boundary`
+    says it is, the same predicate the adapters render by, so the history is never dropped with
+    nothing sent to stand in for it.
 
     The standing prompt survives via `_standing_prompt_request`; nothing else from the prefix does.
     `standing_prompt_retained` mirrors where the calling API carries the standing prompt: on
@@ -5084,7 +5119,7 @@ def _trim_messages_before_compaction(
     `tool_result` whose `tool_use` was trimmed away — validation runs even on ignored content.
     Idempotent: re-applying to an already-trimmed list is a no-op.
     """
-    boundary = _latest_compaction_boundary(messages, accepts, requires_encrypted_content=requires_encrypted_content)
+    boundary = _latest_compaction_boundary(messages, accepts)
     if boundary is None:
         return messages
     message_index, part_index = boundary
@@ -5105,8 +5140,6 @@ def _trim_messages_before_compaction(
 def _latest_compaction_boundary(
     messages: Sequence[ModelMessage],
     accepts: _StatelessArtifactPredicate,
-    *,
-    requires_encrypted_content: bool = False,
 ) -> tuple[int, int] | None:
     """The message and part index of the latest compaction part that is a wire boundary, see `_trim_messages_before_compaction`."""
     for message_index in range(len(messages) - 1, -1, -1):
@@ -5115,9 +5148,7 @@ def _latest_compaction_boundary(
             continue
         for part_index in range(len(message.parts) - 1, -1, -1):
             part = message.parts[part_index]
-            if isinstance(part, CompactionPart) and _compaction_part_is_wire_boundary(
-                message, part, accepts, requires_encrypted_content=requires_encrypted_content
-            ):
+            if isinstance(part, CompactionPart) and _compaction_part_is_wire_boundary(message, part, accepts):
                 return message_index, part_index
     return None
 
@@ -5161,6 +5192,44 @@ def _is_plain_request_part(part: ModelRequestPart) -> bool:
 
 def _is_plain_response_part(part: ModelResponsePart) -> bool:
     return isinstance(part, TextPart | ThinkingPart) or type(part) is ToolCallPart
+
+
+def _insert_instruction_restatement(
+    messages: list[ModelMessage],
+    instructions: str,
+    accepts: _StatelessArtifactPredicate,
+) -> list[ModelMessage]:
+    """Send the current instructions again at the end of the request after the latest provider compaction.
+
+    A provider's compaction item carries the instructions in force when it was made, at the authority the
+    provider gives it, after the instruction prefix. An instruction changed since then (the prefix is sent fresh
+    on every request) lost to the stale one in the item, on both OpenAI and Anthropic. Restating the current
+    instructions after the item makes them the latest the model reads. It follows the request's own content, so an
+    adapter never hoists it as the standing prompt, and precedes the request's instruction changes, which are newer
+    than the prefix it restates. It's the same text on every request after that compaction, so the prompt cache
+    keeps it: its tokens are paid once per compaction.
+    """
+    boundary = _latest_compaction_boundary(messages, accepts)
+    if boundary is None:
+        return messages
+    compaction_index = boundary[0]
+    found = next(
+        ((index, m) for index, m in enumerate(messages) if index > compaction_index and isinstance(m, ModelRequest)),
+        None,
+    )
+    if found is None:
+        return messages
+    request_index, request = found
+    restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
+    at = next(
+        (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
+        len(request.parts),
+    )
+    return [
+        *messages[:request_index],
+        replace(request, parts=[*request.parts[:at], restatement, *request.parts[at:]]),
+        *messages[request_index + 1 :],
+    ]
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:
@@ -5869,6 +5938,12 @@ def _note_if_unsupported(item: object, profile: ModelProfile) -> object:
         return item
     unsupported = unsupported_file_input(item, profile)
     return item if unsupported is None else unsupported_file_note(item, unsupported)
+
+
+def _check_profile_supports_tools(model_name: str, profile: ModelProfile, params: ModelRequestParameters) -> None:
+    """Raise when the resolved request sends function tools and the profile says the model lacks them."""
+    if params.declared_function_tools and not profile.get('supports_tools', True):
+        raise ModelFeatureUnsupportedError(model_name, 'function_tools', 'Tools are not supported by this model.')
 
 
 def _render_append_blocks(params: ModelRequestParameters) -> ModelRequestParameters:

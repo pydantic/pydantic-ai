@@ -153,6 +153,8 @@ SECRETS = {
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
+    'helper_content': 'SENTINEL-helper-content',
+    'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
@@ -171,6 +173,8 @@ def _span_text(span: ReadableSpan) -> str:
     for event in span.events:
         parts.append(event.name)
         parts += [f'{key}={value}' for key, value in (event.attributes or {}).items()]
+    for link in span.links:
+        parts += [f'{key}={value}' for key, value in (link.attributes or {}).items()]
     return '\n'.join(parts)
 
 
@@ -201,6 +205,31 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes is not None
     assert attributes['pydantic_ai.workspace.provider'] == 'local'
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=False, tracer_provider=provider, span_metadata_keys=('tenant',))
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'ok'
+
+    await agent.run('go', metadata={'tenant': 'acme', 'other': 'SENTINEL-unnamed-metadata'})
+
+    spans = [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()]
+    assert sorted((name, attributes.get('pydantic_ai.run.metadata.tenant')) for name, attributes in spans) == snapshot(
+        [('chat test', 'acme'), ('chat test', 'acme'), ('execute_tool lookup', 'acme'), ('invoke_agent agent', 'acme')]
+    )
+    # An unnamed key gets no attribute of its own anywhere: it's only in the run span's `metadata`,
+    # which records the whole run metadata by design.
+    assert [name for name, attributes in spans if 'pydantic_ai.run.metadata.other' in attributes] == []
+    assert [name for name, attributes in spans if 'SENTINEL-unnamed-metadata' in str(attributes)] == snapshot(
+        ['invoke_agent agent']
+    )
 
 
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:
@@ -1069,6 +1098,8 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
+            answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
     assert result.output == 'done'
@@ -1451,6 +1482,67 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
     assert ('capability:sentinel_lowered_block' in exported) is include_content
 
 
+def _record_with_a_context(ctx: RunContext[None]) -> str:
+    """What a tool records with the `ctx` helpers, including on its tool call's span."""
+    with ctx.instrumentation.open_span('example span', content={'example.first': SECRETS['helper_content']}):
+        pass
+    ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    with ctx.instrumentation.open_span(
+        'example linked', parent='run', link_tool_call=True, content={'example.linked': SECRETS['helper_content']}
+    ):
+        pass
+    return 'done'
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('mode', ['run', 'realtime'])
+async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
+    include_content: bool, mode: Literal['run', 'realtime']
+) -> None:
+    """The run's content setting reaches the `ctx` helpers, in a run and in a realtime session."""
+    settings, exporter = redacted_setup(include_content)
+
+    @dataclass
+    class Lookup(AbstractCapability[None]):
+        """A capability's tool: the helpers are for capabilities."""
+
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset([lookup])
+
+    def lookup(ctx: RunContext[None]) -> str:
+        return _record_with_a_context(ctx)
+
+    capabilities: list[AbstractCapability[None]] = [Lookup(), Instrumentation(settings=settings)]
+    if mode == 'run':
+        agent = Agent(TestModel(call_tools=['lookup']), deps_type=type(None), capabilities=capabilities)
+        await agent.run('go')
+    else:
+        connection = FakeRealtimeConnection(
+            [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
+        )
+        realtime = Agent(deps_type=type(None), capabilities=capabilities).realtime(FakeRealtimeModel(connection))
+        async with realtime.session() as session:
+            _ = [event async for event in session]
+
+    check(exporter, include_content, {'helper_content', 'decision_content'})
+    # Each channel on its own span, so one that stops recording can't hide behind another that still does.
+    attributes = {span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()}
+    helper_content = SECRETS['helper_content'] if include_content else None
+    assert attributes['example span'].get('example.first') == helper_content
+    assert attributes['execute_tool lookup'].get('example.later') == helper_content
+    decision_content = SECRETS['decision_content'] if include_content else None
+    assert attributes['example decision'].get('example.reason') == decision_content
+    assert attributes['example linked'].get('example.linked') == helper_content
+    # The link the library adds carries only the call's id, which the `execute_tool` span records whatever the setting.
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert [dict(link.attributes or {}) for link in spans['example linked'].links] == [
+        {'gen_ai.tool.call.id': attributes['execute_tool lookup']['gen_ai.tool.call.id']}
+    ]
+
+
 @dataclass(frozen=True)
 class Swept:
     """A parameter a scenario in this module drives a sentinel through, so the sweep covers it."""
@@ -1659,7 +1751,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'end_strategy'): NotContent('A `Literal` saying when the run stops.'),
     ('run', 'metadata'): ExportedByDesign(
         "The module docstring says why; the run span's `metadata`, per "
-        '`tests/test_logfire.py::test_logfire_metadata_values`.'
+        '`tests/test_logfire.py::test_logfire_metadata_values`. Keys named in `span_metadata_keys` are also '
+        "copied onto the run's `invoke_agent`, `chat` and `execute_tool` spans, and no other key is, per "
+        '`test_span_metadata_keys_copy_only_the_named_keys_without_content`.'
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
@@ -1680,7 +1774,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'deferred_tool_results'): Swept(
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
-        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`.',
+        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
+        "design as the approved call's `pydantic_ai.approval.answered_by`, per "
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."

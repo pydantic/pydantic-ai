@@ -1497,12 +1497,13 @@ class GoogleRealtimeModel(RealtimeModel):
         )
         if advertised_tools:
             async_tool_calls = self._async_tool_calls(settings)
+            non_blocking_tools = self._long_running_non_blocking_tools(settings, advertised_tools)
             genai_tools.append(
                 genai_types.Tool(
                     function_declarations=[
                         _tool_def_to_genai(
                             t,
-                            async_tool_calls=async_tool_calls,
+                            async_tool_calls=async_tool_calls or t.name in non_blocking_tools,
                             explicit_blocking=self._google_profile.get('google_async_tool_calls_by_default', False),
                         )
                         for t in advertised_tools
@@ -1511,6 +1512,24 @@ class GoogleRealtimeModel(RealtimeModel):
             )
         genai_tools.extend(_native_tool_to_genai(t) for t in native_tools or [])
         return genai_tools
+
+    def _long_running_non_blocking_tools(
+        self, settings: GoogleRealtimeModelSettings, tools: Sequence[ToolDefinition] | None
+    ) -> frozenset[str]:
+        """The tools declared `NON_BLOCKING` on their own, for being `long_running`, in a session whose other calls block.
+
+        Only a model that offers the choice (`async_tool_call_mode='optional'`) has any, and only while the
+        `async_tool_calls` setting is unset: `True` makes every call non-blocking already, and an explicit `False`
+        asks for blocking calls, which a tool's `long_running` doesn't override.
+        """
+        if (
+            self.profile.get('async_tool_call_mode', 'never') != 'optional'
+            or settings.get('async_tool_calls') is not None
+        ):
+            return frozenset()
+        return frozenset(
+            tool.name for tool in tools or () if tool.annotations is not None and tool.annotations.long_running
+        )
 
     @asynccontextmanager
     async def connect(
@@ -1599,6 +1618,10 @@ class GoogleRealtimeModel(RealtimeModel):
                 reconnect=reconnect,
                 input_transcription_enabled=self._input_transcription(settings),
                 async_tool_calls=self._async_tool_calls(settings),
+                non_blocking_tools=self._long_running_non_blocking_tools(
+                    settings,
+                    resolve_advertised_tools(model_request_parameters.function_tools, settings.get('tool_choice'))[0],
+                ),
                 text_output=settings.get('output_modality', 'audio') == 'text',
                 vertexai=client.vertexai,
             )
@@ -1695,6 +1718,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
         reconnect: ReconnectPolicy | None = None,
         input_transcription_enabled: bool = True,
         async_tool_calls: bool = False,
+        non_blocking_tools: frozenset[str] = frozenset(),
         provider_url: str = '',
         text_output: bool = False,
         vertexai: bool = False,
@@ -1712,6 +1736,9 @@ class GoogleRealtimeConnection(RealtimeConnection):
         self._reconnects_used = 0
         self._gave_up = False
         self._async_tool_calls_enabled = async_tool_calls
+        # The tools declared `NON_BLOCKING` in a session whose other calls block (a `long_running` tool's), so their
+        # calls are run asynchronously and the others aren't. Empty when `async_tool_calls` covers every call.
+        self._non_blocking_tools = frozenset[str]() if async_tool_calls else non_blocking_tools
         # Whether the model takes a `scheduling` field at all: extended thinking paces results against its
         # own reasoning and closes the session if one is sent. A connection built without a profile keeps
         # sending it, as it did before the flag existed; `GoogleRealtimeModel.connect` always passes one.
@@ -1812,18 +1839,30 @@ class GoogleRealtimeConnection(RealtimeConnection):
             and self._reconnects_used < self._reconnect.get('max_reconnects', DEFAULT_MAX_RECONNECTS)
         )
 
-    @property
-    def _talks_through_tool_calls(self) -> bool:
+    def _is_non_blocking(self, tool_name: str) -> bool:
+        """Whether a call to this tool is declared `NON_BLOCKING`: every call in an async session, or a `long_running` tool's."""
+        return self._async_tool_calls_enabled or tool_name in self._non_blocking_tools
+
+    def _talks_through_tool_calls(self, function_calls: Sequence[genai_types.FunctionCall]) -> bool:
         # A model whose asynchronous calls' results cut into what it's saying (`scheduling: INTERRUPT`) keeps
         # talking in the turn that made them while they run (recorded on the native-audio models). Extended
         # thinking, which takes no scheduling, ends what it says before the call and answers after the result.
-        return self._async_tool_calls_enabled and self._async_tool_call_scheduling_enabled
+        # A frame with a blocking call in it waits for that call's result, as a blocking frame does.
+        return self._async_tool_call_scheduling_enabled and all(
+            self._is_non_blocking(call.name or '') for call in function_calls
+        )
 
     @property
     def _answers_tool_calls_per_response(self) -> bool:
         # A blocking tool-call frame is answered once, when every call has its result. A non-blocking
         # call's result cuts into the speech on its own, so it may get an answer of its own.
         return not self._async_tool_calls_enabled
+
+    @property
+    def _tools_answered_alone(self) -> frozenset[str]:
+        # A `long_running` tool declared `NON_BLOCKING` in an otherwise blocking session: its result cuts in on its
+        # own, as every result does in an async session.
+        return self._non_blocking_tools
 
     @property
     def input_transcription_enabled(self) -> bool:
@@ -1942,7 +1981,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
             # while the model said "15 degrees with clouds".) A model calls a tool because it
             # needs the result, so cut in with it.
             scheduling=genai_types.FunctionResponseScheduling.INTERRUPT
-            if self._async_tool_calls_enabled and self._async_tool_call_scheduling_enabled
+            if self._is_non_blocking(name) and self._async_tool_call_scheduling_enabled
             else None,
         )
         if media:
@@ -2339,7 +2378,11 @@ class GoogleRealtimeConnection(RealtimeConnection):
                     )
                 )
             )
-        elif message.tool_call is not None and message.tool_call.function_calls and not self._talks_through_tool_calls:
+        elif (
+            message.tool_call is not None
+            and message.tool_call.function_calls
+            and not self._talks_through_tool_calls(message.tool_call.function_calls)
+        ):
             # A tool-call frame carries no usage of its own (the turn's usage comes with a later
             # `turn_complete`), but the calls above were promised some: an empty report closes their
             # response now, since Gemini answers only once it has their results.
@@ -2357,6 +2400,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
 
     def _map_tool_calls(self, function_calls: Sequence[genai_types.FunctionCall]) -> list[ToolCall]:
         events: list[ToolCall] = []
+        talks_through = self._talks_through_tool_calls(function_calls)
         for call in function_calls:
             name = call.name or ''
             # Gemini usually assigns an id, but fall back to the same synthetic id a standard
@@ -2378,8 +2422,8 @@ class GoogleRealtimeConnection(RealtimeConnection):
                     tool_call_id=call_id,
                     tool_name=name,
                     args=to_json(call.args or {}).decode(),
-                    response_usage_follows=not self._talks_through_tool_calls,
-                    response_continues=self._talks_through_tool_calls,
+                    response_usage_follows=not talks_through,
+                    response_continues=talks_through,
                 )
             )
         return events
