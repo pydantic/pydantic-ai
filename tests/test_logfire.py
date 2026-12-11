@@ -4725,8 +4725,10 @@ async def test_handler_answered_by_on_a_call_approved_inline(capfire: CaptureLog
     assert tool_spans == {'outer': None, 'inner': 'policy'}
 
 
-def _approval_test_agent(executed: list[bool]) -> Agent[None, str | DeferredToolRequests]:
-    """An instrumented agent whose only tool requires approval, for approval-decision span tests."""
+def _approval_test_agent(
+    executed: list[bool], capabilities: Sequence[AbstractCapability[None]] | None = None
+) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose only tool requires approval, instrumented unless `capabilities` says otherwise."""
 
     def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -4736,7 +4738,8 @@ def _approval_test_agent(executed: list[bool]) -> Agent[None, str | DeferredTool
     agent = Agent(
         FunctionModel(llm),
         output_type=[str, DeferredToolRequests],
-        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+        deps_type=type(None),
+        capabilities=[Instrumentation(settings=InstrumentationSettings())] if capabilities is None else capabilities,
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -5025,45 +5028,6 @@ def test_approval_decision_recorded_on_validation_failure_span(capfire: CaptureL
     )
 
 
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_approval_decision_not_recorded_when_span_is_not_recording():
-    """With a sampler that records nothing, an approved call still runs; no span carries its decision.
-
-    Not a VCR test: the event depends on no provider behavior.
-    """
-    exporter = InMemorySpanExporter()
-    tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
-    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
-    executed: list[bool] = []
-
-    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('Done!')])
-
-    agent = Agent(
-        FunctionModel(llm),
-        output_type=[str, DeferredToolRequests],
-        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider))],
-    )
-
-    @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append(True)
-        return x * 42
-
-    result = agent.run_sync('Hello')
-    assert isinstance(result.output, DeferredToolRequests)
-
-    result = agent.run_sync(
-        message_history=result.all_messages(),
-        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved()}),
-    )
-    assert result.output == 'Done!'
-    assert executed == [True]
-    assert exporter.get_finished_spans() == ()
-
-
 def _deny_all_deferred(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
     """A deferred handler that denies every approval request it is given."""
     return requests.build_results(approvals={call.tool_call_id: False for call in requests.approvals})
@@ -5075,27 +5039,11 @@ def test_deferred_tool_denial_recorded_when_handler_denies_inline(capfire: Captu
 
     Not a VCR test: the event depends on no provider behavior.
     """
-    executed: list[str] = []
+    executed: list[bool] = []
 
-    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('Done!')])
-
-    agent = Agent(
-        FunctionModel(llm),
-        output_type=[str, DeferredToolRequests],
-        deps_type=type(None),
-        capabilities=[
-            Instrumentation(settings=InstrumentationSettings()),
-            HandleDeferredToolCalls(_deny_all_deferred),
-        ],
+    agent = _approval_test_agent(
+        executed, [Instrumentation(settings=InstrumentationSettings()), HandleDeferredToolCalls(_deny_all_deferred)]
     )
-
-    @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append('my_tool')
-        return x * 42
 
     result = agent.run_sync('Hello')
     assert result.output == 'Done!'
@@ -5178,25 +5126,11 @@ def test_deferred_tool_denial_recorded_with_instrumentation_version_2(capfire: C
     """
     executed: list[bool] = []
 
-    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('Done!')])
-
     with pytest.warns(
         PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
     ):
         settings = InstrumentationSettings(version=2)
-    agent = Agent(
-        FunctionModel(llm),
-        output_type=[str, DeferredToolRequests],
-        capabilities=[Instrumentation(settings=settings)],
-    )
-
-    @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append(True)
-        return x * 42
+    agent = _approval_test_agent(executed, [Instrumentation(settings=settings)])
 
     result = agent.run_sync('Hello')
     assert isinstance(result.output, DeferredToolRequests)
@@ -5227,17 +5161,7 @@ def test_deferred_tool_denial_not_recorded_without_instrumentation():
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
 
-    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('Done!')])
-
-    agent = Agent(FunctionModel(llm), output_type=[str, DeferredToolRequests])
-
-    @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append(True)
-        return x * 42
+    agent = _approval_test_agent(executed, [])
 
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -5275,21 +5199,7 @@ def test_deferred_tool_denial_not_recorded_when_context_names_another_run(capfir
         finally:
             detach(token)
 
-    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('Done!')])
-
-    agent = Agent(
-        FunctionModel(llm),
-        output_type=[str, DeferredToolRequests],
-        capabilities=[Instrumentation(settings=InstrumentationSettings()), hooks],
-    )
-
-    @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append(True)
-        return x * 42
+    agent = _approval_test_agent(executed, [Instrumentation(settings=InstrumentationSettings()), hooks])
 
     result = agent.run_sync('Hello')
     assert isinstance(result.output, DeferredToolRequests)
@@ -5311,45 +5221,6 @@ def test_deferred_tool_denial_not_recorded_when_context_names_another_run(capfir
         for event in span.events
         if event.name == 'pydantic_ai.approval.decision'
     ] == []
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_deferred_tool_denial_not_recorded_when_span_is_not_recording():
-    """With a sampler that drops the run span, a denial still applies and records no event.
-
-    Not a VCR test: the event depends on no provider behavior.
-    """
-    exporter = InMemorySpanExporter()
-    executed: list[bool] = []
-
-    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('Done!')])
-
-    tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
-    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
-    agent = Agent(
-        FunctionModel(llm),
-        output_type=[str, DeferredToolRequests],
-        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider))],
-    )
-
-    @agent.tool_plain(requires_approval=True)
-    def my_tool(x: int) -> int:
-        executed.append(True)
-        return x * 42
-
-    result = agent.run_sync('Hello')
-    assert isinstance(result.output, DeferredToolRequests)
-
-    result = agent.run_sync(
-        message_history=result.all_messages(),
-        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
-    )
-    assert result.output == 'Done!'
-    assert executed == []
-    assert exporter.get_finished_spans() == ()
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

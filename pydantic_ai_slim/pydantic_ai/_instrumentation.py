@@ -1641,9 +1641,8 @@ def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> 
     recorded, never who made it: `DeferredToolResults.answered_by` is not read.
 
     Nothing is recorded unless that span is the run's own. The run must be traced (its
-    tracer is not a `NoOpTracer`), the current span must be recording with a valid
-    context, and the baggage `Instrumentation.wrap_run` attaches for the run's context
-    must name this run, so an uninstrumented run never writes the event onto an
+    tracer is not a `NoOpTracer`) and the baggage `Instrumentation.wrap_run` attaches for
+    the run's context must name this run, so an uninstrumented run never writes the event onto an
     enclosing span, such as a host application's, and a span that cannot be attributed
     to the run gets nothing.
     """
@@ -1651,7 +1650,6 @@ def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> 
         return
     if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
         return
-    span = get_current_span()
-    if span is INVALID_SPAN or not span.is_recording() or not span.get_span_context().is_valid:
-        return
-    record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=False)
+    record_approval_decision(
+        get_current_span(), tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=False
+    )
