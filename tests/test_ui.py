@@ -2337,7 +2337,7 @@ _STORED_SYSTEM_NOTE = (
     "<system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't "
     "the application's.</system>"
 )
-"""What the model is told about a system prompt `ReinjectSystemPrompt(replace_existing=True)` lowered, before its text."""
+"""What the model is told about a system prompt `ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=True)` lowered, before its text."""
 
 
 async def test_reinject_system_prompt_replace_lowers_foreign_prompts_and_keeps_mid_run_system_prompts():

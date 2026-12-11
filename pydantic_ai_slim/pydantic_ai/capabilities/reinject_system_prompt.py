@@ -148,7 +148,8 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
         """The history's system prompt parts, split into those `replace_existing=True` replaces and the foreign ones.
 
         A dynamic system prompt is rendered again, so every rendering is replaced. The rest is the agent's own when it
-        repeats the configured prompt, which only `before_model_request` can tell, and foreign otherwise: lowered.
+        repeats the configured prompt, which only `before_model_request` can tell, and foreign otherwise: removed, or
+        lowered with `forward_foreign_prompts=True`.
         """
         return [part for part in parts if part.dynamic_ref is not None], [
             part for part in parts if part.dynamic_ref is None
