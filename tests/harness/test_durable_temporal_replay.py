@@ -155,14 +155,15 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
     return breaks + journal_breaks(
         activities,
         prefix=f'agent__{AGENTS[name].name}__',
-        model_request='model_request',
+        model_requests=('model_request_stream',) if calls.durable_steps.streams else ('model_request',),
         calls=len(calls.made),
+        follow_ups=calls.follow_ups_under('temporal'),
         expected=calls.durable_steps.temporal,
         engine='temporal',
     )
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_TEMPORAL))
+@pytest.mark.parametrize('name', contract_cases(DURABLE_TEMPORAL, runs_calls=True))
 async def test_a_case_replays_equal_under_temporal(
     name: str, temporal: _Temporal, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

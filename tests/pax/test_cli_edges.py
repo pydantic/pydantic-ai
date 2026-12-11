@@ -188,7 +188,7 @@ def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
@@ -232,7 +232,7 @@ def test_no_splash_env_prefers_pax_and_accepts_clai(
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
