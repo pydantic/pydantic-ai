@@ -42,12 +42,6 @@ def _instrumentation_tracer() -> Tracer:
     return (InstrumentationSettings() if default is True else default).tracer
 
 
-class _ManualCompaction(AbstractCapability[Any]):
-    """Stands in as the capability a `compact_now` span is recorded for, since there is no run to attribute it to."""
-
-    telemetry_namespace = 'compaction'
-
-
 @overload  # pragma: no cover -- a typing-only stub, never executed
 async def compact_now(
     strategy: AbstractCapability[None],

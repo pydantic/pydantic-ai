@@ -4429,7 +4429,10 @@ class TestCompactionSpan:
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
         assert attrs['pydantic_ai.compaction.strategy'] == 'sliding_window'
-        assert (attrs['pydantic_ai.compaction.handler'], attrs['pydantic_ai.compaction.reason']) == ('sliding_window', 'threshold')
+        assert (attrs['pydantic_ai.compaction.handler'], attrs['pydantic_ai.compaction.reason']) == (
+            'sliding_window',
+            'threshold',
+        )
         assert attrs['pydantic_ai.compaction.messages_before'] > attrs['pydantic_ai.compaction.messages_after']
         assert attrs['pydantic_ai.compaction.tokens_before'] > attrs['pydantic_ai.compaction.tokens_after']
 

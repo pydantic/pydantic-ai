@@ -57,6 +57,9 @@ class Summarizer:
     release: asyncio.Event = field(default_factory=asyncio.Event)
     started: asyncio.Event = field(default_factory=asyncio.Event)
     failures: int = 0
+    error: Exception = field(
+        default_factory=lambda: ModelHTTPError(status_code=503, model_name='summarizer', body=None)
+    )
     cancel: bool = False
     calls: int = 0
     finished: int = 0
@@ -75,7 +78,7 @@ class Summarizer:
             raise asyncio.CancelledError
         if self.failures:
             self.failures -= 1
-            raise ModelHTTPError(status_code=503, model_name='summarizer', body=None)
+            raise self.error
         self.finished += 1
         return ModelResponse(parts=[TextPart(f'summary {self.calls}')])
 
@@ -201,7 +204,7 @@ async def test_starts_above_the_background_threshold_only(input_tokens: int, sta
     result = await agent(Main([input_tokens]), compaction).run(
         'next', message_history=opening(input_tokens), conversation_id='c'
     )
-    assert ('c' in pydantic_ai.compaction.background_conversations) == starts
+    assert ('c' in compaction.background_conversations) == starts
     if starts:
         await summarizer.wait_started()
     assert summarizer.calls == int(starts)
@@ -214,7 +217,7 @@ async def test_off_by_default_compacts_only_at_the_trigger() -> None:
     summarizer.release.set()
     compaction = chain(summarizer, background_start=None)
     first = await agent(Main([1_900]), compaction).run('next', message_history=opening(1_900), conversation_id='c')
-    assert 'c' not in pydantic_ai.compaction.background_conversations and summarizer.calls == 0
+    assert 'c' not in compaction.background_conversations and summarizer.calls == 0
     second = await agent(Main([500]), compaction).run(
         'more ' * 200, message_history=first.all_messages(), conversation_id='c'
     )
@@ -230,7 +233,7 @@ async def test_held_summary_swaps_in_and_keeps_what_came_after_verbatim() -> Non
             'next', message_history=opening(1_100), conversation_id='c'
         )
         await summarizer.wait_started()
-        assert 'c' in pydantic_ai.compaction.background_conversations and summarizer.finished == 0
+        assert 'c' in compaction.background_conversations and summarizer.finished == 0
         # The run called a tool and answered while the summary was still being written.
         added = first.all_messages()[3:]
         assert [type(message) for message in added] == [ModelResponse, ModelRequest, ModelResponse]
@@ -245,7 +248,7 @@ async def test_held_summary_swaps_in_and_keeps_what_came_after_verbatim() -> Non
     assert kept == first.all_messages()[2], 'the request the snapshot ended with is the tail the summary kept'
     assert rest[:3] == added, 'the tool call and its return, added during the summary, are kept verbatim'
     assert summarizer.calls == 1, 'no second summary: the held one was used'
-    assert 'c' not in pydantic_ai.compaction.background_conversations
+    assert 'c' not in compaction.background_conversations
     assert first.usage.requests == 3, 'the summary request counts toward the run that started it'
     assert second.usage.requests == 1
     [background] = named(spans, 'background_compaction')
@@ -286,7 +289,7 @@ async def test_cancelled_wait_leaves_the_summary_for_later() -> None:
     await requesting.wait()
     run.cancel()
     await asyncio.wait((run,))
-    assert 'c' in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 0
+    assert 'c' in compaction.background_conversations and summarizer.cancelled == 0
     summarizer.release.set()
     second = await agent(Main([500]), compaction).run(OVER, message_history=history, conversation_id='c')
     assert summarizer.calls == 1
@@ -308,7 +311,7 @@ async def test_discarding_while_a_request_waits_falls_back_to_blocking_compactio
     second = await run
     assert summarizer.calls == 2 and summarizer.finished == 1
     assert summaries(second.all_messages()) == ['summary 2']
-    assert not pydantic_ai.compaction.background_conversations
+    assert not compaction.background_conversations
 
 
 async def compact_after(
@@ -320,7 +323,7 @@ async def compact_after(
     summarizer.release.set()
     with traced() as spans:
         second = await agent(Main([500]), compaction, model).run(prompt, message_history=history, conversation_id='c')
-    assert 'c' not in pydantic_ai.compaction.background_conversations
+    assert 'c' not in compaction.background_conversations
     [compacted] = named(spans, 'compact_messages')
     assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == outcome
     return second.all_messages()
@@ -423,8 +426,11 @@ async def test_summary_failure_falls_back_to_blocking_compaction() -> None:
 
 @pytest.mark.parametrize('include_content', [False, True])
 async def test_a_failed_summary_records_its_error_message_only_with_content(include_content: bool) -> None:
-    """The error message can quote the conversation, so it is content."""
-    summarizer = Summarizer(failures=1)
+    """The error message can quote the conversation, so it is content.
+
+    An error a summary's skip list doesn't cover, since one it does is skipped without failing the span.
+    """
+    summarizer = Summarizer(failures=1, error=RuntimeError('quotes the conversation'))
     compaction = chain(summarizer)
     with traced(include_content=include_content) as spans:
         history = await start_background(summarizer, compaction)
@@ -432,9 +438,9 @@ async def test_a_failed_summary_records_its_error_message_only_with_content(incl
         await agent(Main([500]), compaction).run(OVER, message_history=history, conversation_id='c')
     [background] = named(spans, 'background_compaction')
     [event] = [event for event in background.events if event.name == 'exception']
-    message = str(ModelHTTPError(status_code=503, model_name='summarizer', body=None))
+    message = 'quotes the conversation'
     assert background.status.status_code.name == 'ERROR'
-    assert background.status.description == (f'ModelHTTPError: {message}' if include_content else None)
+    assert background.status.description == (f'RuntimeError: {message}' if include_content else None)
     assert (event.attributes or {}).get('exception.message') == (message if include_content else None)
 
 
@@ -451,11 +457,11 @@ async def test_rewritten_history_drops_the_summary() -> None:
     history = await start_background(summarizer, compaction)
     # A side run with a history of its own leaves it alone.
     await agent(Main([10]), compaction).run('side', conversation_id='c')
-    assert 'c' in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 0
+    assert 'c' in compaction.background_conversations and summarizer.cancelled == 0
     # Rewinding the conversation below the background threshold cancels it.
     rewound = [history[0], ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=200))]
     await agent(Main([210]), compaction).run('again', message_history=rewound, conversation_id='c')
-    assert 'c' not in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 1
+    assert 'c' not in compaction.background_conversations and summarizer.cancelled == 1
 
 
 async def test_another_history_above_the_threshold_replaces_the_summary() -> None:
@@ -470,7 +476,7 @@ async def test_another_history_above_the_threshold_replaces_the_summary() -> Non
     await agent(Main([1_150]), compaction).run('next', message_history=other, conversation_id='c')
     await summarizer.wait_started()
     assert summarizer.cancelled == 1 and summarizer.calls == 2
-    assert 'c' in pydantic_ai.compaction.background_conversations
+    assert 'c' in compaction.background_conversations
     await compaction.aclose()
     assert summarizer.cancelled == 2
 
@@ -482,7 +488,7 @@ async def test_a_conversations_first_run_leaves_its_summary_running() -> None:
     main = Main([1_100, 1_200], tool_first=True, answer_after=summarizer)
     result = await agent(main, compaction).run('go', conversation_id='c')
     assert summarizer.calls == 1, 'started on the second request'
-    assert 'c' in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 0
+    assert 'c' in compaction.background_conversations and summarizer.cancelled == 0
     assert len(result.all_messages()) == 4
     await compaction.discard_background_compaction('c')
     assert summarizer.cancelled == 1
@@ -493,7 +499,7 @@ async def test_a_run_ending_over_the_trigger_keeps_its_summary_for_the_next_requ
     compaction = chain(summarizer)
     await agent(Main([2_100]), compaction).run('next', message_history=opening(1_100), conversation_id='c')
     await summarizer.wait_started()
-    assert 'c' in pydantic_ai.compaction.background_conversations and summarizer.calls == 1
+    assert 'c' in compaction.background_conversations and summarizer.calls == 1
     await compaction.aclose()
 
 
@@ -518,7 +524,7 @@ async def test_take_background_compaction_outside_a_run() -> None:
         'summarizing',
     )
     assert compacted[-3:] == history[-3:]
-    assert summarizer.calls == 1 and 'c' not in pydantic_ai.compaction.background_conversations
+    assert summarizer.calls == 1 and 'c' not in compaction.background_conversations
     assert await compaction.take_background_compaction(history, model=main, conversation_id='c') is None
 
 
@@ -528,7 +534,7 @@ async def test_take_background_compaction_drops_a_stale_one() -> None:
     history = await start_background(summarizer, compaction)
     other = FunctionModel(Main([]), model_name='other')
     assert await compaction.take_background_compaction(history, model=other, conversation_id='c') is None
-    assert 'c' not in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 1
+    assert 'c' not in compaction.background_conversations and summarizer.cancelled == 1
 
 
 async def test_discard_and_aclose_cancel_running_work() -> None:
@@ -539,13 +545,13 @@ async def test_discard_and_aclose_cancel_running_work() -> None:
     await compaction.discard_background_compaction('c')
     assert discarded.done()
     await compaction.discard_background_compaction('c')
-    assert 'c' not in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 1
+    assert 'c' not in compaction.background_conversations and summarizer.cancelled == 1
     summarizer.started.clear()
     await start_background(summarizer, compaction)
     (closed,) = [task for task in asyncio.all_tasks() if task.get_name() == 'background_compaction']
     await compaction.aclose()
     assert closed.done()
-    assert 'c' not in pydantic_ai.compaction.background_conversations and summarizer.cancelled == 2
+    assert 'c' not in compaction.background_conversations and summarizer.cancelled == 2
 
 
 async def test_a_run_ending_in_the_background_band_starts_a_summary_for_the_next_run() -> None:
@@ -553,7 +559,7 @@ async def test_a_run_ending_in_the_background_band_starts_a_summary_for_the_next
     compaction = chain(summarizer)
     first = await agent(Main([1_200]), compaction).run('next', message_history=opening(900), conversation_id='c')
     await summarizer.wait_started()
-    assert 'c' in pydantic_ai.compaction.background_conversations and summarizer.calls == 1, 'started when the run ended'
+    assert 'c' in compaction.background_conversations and summarizer.calls == 1, 'started when the run ended'
     summarizer.release.set()
     second = await agent(Main([500]), compaction).run(
         'more ' * 900, message_history=first.all_messages(), conversation_id='c'
@@ -571,14 +577,14 @@ async def test_holds_a_bounded_number_of_conversations() -> None:
         await agent(Main([1_150]), compaction).run(
             'next', message_history=opening(1_100), conversation_id=conversation_id
         )
-    assert pydantic_ai.compaction.background_conversations == frozenset(conversations[1:]), 'the oldest was cancelled'
+    assert compaction.background_conversations == frozenset(conversations[1:]), 'the oldest was cancelled'
     # Replacing a held conversation's summary reuses its slot instead of evicting another.
     other = [
         ModelRequest.user_text_prompt('elsewhere'),
         ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1_100)),
     ]
     await agent(Main([1_150]), compaction).run('next', message_history=other, conversation_id=conversations[3])
-    assert pydantic_ai.compaction.background_conversations == frozenset(conversations[1:])
+    assert compaction.background_conversations == frozenset(conversations[1:])
     await compaction.aclose()
 
 
@@ -669,7 +675,7 @@ async def compact_image_history(summarizer: Summarizer, prompt: str) -> list[Mod
     await summarizer.wait_started()
     summarizer.release.set()
     second = await agent(Main([500]), compaction).run(prompt, message_history=first.all_messages(), conversation_id='c')
-    assert 'c' not in pydantic_ai.compaction.background_conversations
+    assert 'c' not in compaction.background_conversations
     return second.all_messages()
 
 

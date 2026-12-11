@@ -40,7 +40,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import RunInstrumentation, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
@@ -81,6 +81,10 @@ class _FakeModel:
 
     model_id: str = 'anthropic:claude-sonnet-4-6'
     context_window: int | None = None
+
+
+class _CompactionCapability(AbstractCapability[None]):
+    telemetry_namespace = 'compaction'
 
 
 def _ctx(model: Any = None) -> Any:
@@ -895,7 +899,7 @@ class TestCompactNowSpan:
         assert {
             key: value
             for key, value in attributes.items()
-            if key.startswith('compaction.') or key == 'gen_ai.conversation.compacted'
+            if key.startswith('pydantic_ai.compaction.') or key == 'gen_ai.conversation.compacted'
         } == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
@@ -951,7 +955,10 @@ class TestCompactNowSpan:
         await compact_now(tiered, _history(6), model=TestModel(), focus='auth')
 
         [span] = self._spans(capfire)
-        assert (span['attributes']['pydantic_ai.compaction.strategy'], span['attributes']['pydantic_ai.compaction.handler']) == (
+        assert (
+            span['attributes']['pydantic_ai.compaction.strategy'],
+            span['attributes']['pydantic_ai.compaction.handler'],
+        ) == (
             'tiered',
             'tiered',
         )
