@@ -1798,7 +1798,7 @@ class TestStreamingHooks:
 
         selected: list[list[ModelMessage]] = []
 
-        def select(ctx: ModelSelectionContext[None]) -> Model:
+        def select(ctx: ModelSelectionContext[object]) -> Model:
             selected.append(list(ctx.messages))
             return FunctionModel(respond)
 
