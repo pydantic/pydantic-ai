@@ -146,9 +146,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     search_when: SearchWhen = 'when_needed'
     """How readily the model is told to search past runs.
 
-    `when_needed` tells it to search when the task depends on earlier work, or names someone or something there
-    is history with. `always` tells it to search before acting, which costs more per task. Has no effect when
-    `add_instructions` is `False`.
+    `when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
+    specified, to check first if it names someone or something there is history with. `always` tells it to search
+    before acting, which costs more per task. Has no effect when `add_instructions` is `False`.
     """
 
     domain: str | None = None
