@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
@@ -1653,7 +1653,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         return announce
 
-    def encode_stream(self, stream: AsyncIterator[EventT]) -> AsyncIterator[str]:
+    def encode_stream(self, stream: AsyncIterator[EventT]) -> AsyncGenerator[str, None]:
         """Encode a stream of protocol-specific events as strings according to the `Accept` header value.
 
         Args:

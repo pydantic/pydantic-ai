@@ -297,7 +297,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """Encode a protocol-specific event as a string."""
         raise NotImplementedError
 
-    def encode_stream(self, stream: AsyncIterator[EventT]) -> AsyncIterator[str]:
+    def encode_stream(self, stream: AsyncIterator[EventT]) -> AsyncGenerator[str, None]:
         """Encode a stream of protocol-specific events as strings according to the `Accept` header value.
 
         While the stream is quiet, an SSE stream also yields a `: keepalive` comment every
@@ -316,7 +316,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             return (self.encode_event(event) async for event in stream)
         return self._encode_with_keepalive(stream, keepalive_interval)
 
-    async def _encode_with_keepalive(self, stream: AsyncIterator[EventT], interval: float) -> AsyncIterator[str]:
+    async def _encode_with_keepalive(self, stream: AsyncIterator[EventT], interval: float) -> AsyncGenerator[str, None]:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
