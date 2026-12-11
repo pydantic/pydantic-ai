@@ -38,6 +38,7 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     features,
+    settings_store,
 )
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.input_bindings import InputBindings
@@ -2727,30 +2728,103 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     await second.close('exit')
 
 
-def test_settings_store_creates_owner_only_directory_and_database(tmp_path: Path) -> None:
+def test_settings_store_creates_owner_only_directory_and_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / 'nested' / 'pax' / 'config.db'
+    real_connect = sqlite3.connect
+    checked = False
+
+    def connect(database: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        nonlocal checked
+        if not checked:
+            checked = True
+            assert database == path
+            assert path.is_file() and path.stat().st_size == 0
+            if os.name != 'nt':  # pragma: no branch
+                assert path.parent.stat().st_mode & 0o777 == 0o700
+                assert path.stat().st_mode & 0o777 == 0o600
+        return real_connect(database, timeout=timeout)
+
+    monkeypatch.setattr(settings_store.sqlite3, 'connect', connect)
     previous_umask = os.umask(0o022)
     try:
         store = SettingsStore(path)
     finally:
         os.umask(previous_umask)
+    assert checked
     assert store.load() == Settings()
     if os.name != 'nt':  # pragma: no branch
         assert path.parent.stat().st_mode & 0o777 == 0o700
         assert path.stat().st_mode & 0o777 == 0o600
 
 
-def test_settings_store_tightens_existing_permissions_without_losing_data(tmp_path: Path) -> None:
-    path = tmp_path / 'pax' / 'config.db'
-    store = SettingsStore(path)
+def test_settings_store_tightens_existing_permissions_without_losing_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SettingsStore()
+    path = store.path
     store.set('model', 'test')
     store.save_model_settings('test', {'max_tokens': 64})
     path.parent.chmod(0o755)
     path.chmod(0o644)
 
-    reopened = SettingsStore(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_store.os, 'close', None)
+        reopened = SettingsStore()
     assert reopened.load().model == 'test'
     assert reopened.model_settings('test') == {'max_tokens': 64}
     if os.name != 'nt':  # pragma: no branch
         assert path.parent.stat().st_mode & 0o777 == 0o700
         assert path.stat().st_mode & 0o777 == 0o600
+
+    path.parent.chmod(0o755)
+    path.chmod(0o644)
+    explicit_default = SettingsStore(path)
+    assert explicit_default.load().model == 'test'
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_preserves_explicit_parent_directory_permissions(tmp_path: Path) -> None:
+    shared = tmp_path / 'shared'
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    path = shared / 'config.db'
+    previous_umask = os.umask(0o022)
+    try:
+        store = SettingsStore(path)
+    finally:
+        os.umask(previous_umask)
+    store.set('model', 'test')
+    if os.name != 'nt':  # pragma: no branch
+        assert shared.stat().st_mode & 0o777 == 0o755
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    path.chmod(0o644)
+    reopened = SettingsStore(path)
+    assert reopened.load().model == 'test'
+    if os.name != 'nt':  # pragma: no branch
+        assert shared.stat().st_mode & 0o777 == 0o755
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'windows' / 'config.db'
+    existed_before_connect: list[bool] = []
+    real_connect = sqlite3.connect
+
+    def connect(database: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        existed_before_connect.append(path.exists())
+        return real_connect(database, timeout=timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'name', 'nt')
+        patch.setattr(Path, 'chmod', None)
+        patch.setattr(settings_store.sqlite3, 'connect', connect)
+        store = SettingsStore(path)
+    assert existed_before_connect == [False]
+    assert store.load() == Settings()
