@@ -79,9 +79,9 @@ engine stands:
 - Render needs no gate: a retried run starts over with no recorded progress.
 - Prefect answers `True`, a known limit: it can't tell a flow started before a change from a new one yet.
   It doesn't replay flow code, but it keys each recorded task on its inputs plus a sequence counter, and all
-  workspace calls in a run share one counter. So when a flow in flight retries on code that adds workspace
-  calls, every later workspace call's key shifts: the call runs again, or, if its parameters match an earlier
-  call's, reuses that call's recorded result.
+  workspace calls in a run share one counter. So when a flow in flight retries on code that adds or removes
+  workspace calls, every later workspace call's ordinal shifts: the call runs again, or, if its parameters
+  match those of the call recorded at its new ordinal, reuses that call's result.
 - Absurd, AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
   now: a run they recorded before a gated change replays along the new path.
 
