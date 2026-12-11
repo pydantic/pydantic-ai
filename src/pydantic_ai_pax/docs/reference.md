@@ -624,9 +624,11 @@ choices in order, wrapping from the last to the first, and saves immediately
 without moving the selection or scroll position. If the current value is unset
 or not listed, Space selects the first choice. This includes booleans, model,
 theme, spinner, and other settings with multiple choices; Space does nothing on
-free-text or single-choice rows. Enter still opens a picker for fields with
-choices (the model list is searchable, with "Type a value..." for anything not
-listed), or a typed input that validates as you go for other fields.
+free-text, single-choice, or action rows. For API Key in `/model settings`,
+press Enter to choose a saved key or add one; Space does not cycle keys.
+Enter still opens a picker for fields with choices (the model list is searchable,
+with "Type a value..." for anything not listed), or a typed input that validates
+as you go for other fields.
 The input opens holding the current value unless it is the default or not
 set: Enter without changes saves nothing, and an empty input resets.
 `R` resets the highlighted setting outside search. Every edit saves and applies
@@ -1220,6 +1222,11 @@ if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` po
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
+
+In `/model settings`, choose **API Key** to select a saved key, or choose **Add an API key**
+to name and enter a new one through the masked editor. The new key is saved in `/keys`
+and selected for this model. Esc at any prompt keeps the current selection. Reset the
+row to return to the default credential.
 
 For `/set` and `/model add`, Tab completes setting names, boolean values, and model names from Pydantic AI's
 built-in catalog without network access. Provider prefixes include `openai-codex:`,
