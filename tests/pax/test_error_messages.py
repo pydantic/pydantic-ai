@@ -12,6 +12,7 @@ import httpcore2
 import httpx2
 import pytest
 from anthropic import RateLimitError
+from botocore.exceptions import HTTPClientError
 from httpx2 import Request, Response
 from openai import APIConnectionError
 from rich.console import Console
@@ -29,6 +30,7 @@ from pydantic_ai.exceptions import (
     TransportPhase,
 )
 from pydantic_ai.models import override_allow_model_requests
+from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -306,3 +308,29 @@ def test_raw_transport_error_redacts_header_value() -> None:
     rendered = error_message(error)
     assert rendered == "Illegal header value '[redacted]'"
     assert 'malformedVALUE9f3a2b' not in rendered
+
+
+ECHO = "Illegal header value b'Bearer malformedVALUE9f3a2b'"
+
+
+@pytest.mark.parametrize(
+    'provider, cause, message',
+    [
+        ('mistral', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
+        ('cohere', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
+        ('huggingface', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
+        (
+            'bedrock',
+            HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid'))),
+            str(HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid')))),
+        ),
+    ],
+)
+def test_connection_error_redacts_header_value_in_its_own_message(
+    provider: str, cause: BaseException, message: str
+) -> None:
+    """Providers put the transport's text in the error's own message, where a chained cause is not the only copy."""
+    rendered = error_message(connection_error(cause, message=message))
+    assert 'malformedVALUE9f3a2b' not in rendered
+    assert "header value '[redacted]'" in rendered
+    assert rendered.startswith('An HTTP Client raised' if provider == 'bedrock' else 'Illegal header value')
