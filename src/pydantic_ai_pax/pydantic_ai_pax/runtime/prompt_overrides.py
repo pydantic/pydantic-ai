@@ -70,6 +70,14 @@ class PromptOverrides:
             return f'Using {target} (effort: {self.effort}) for this turn.'
         return f'Using {target} for this turn.'
 
+    def take_models(self) -> dict[str, Model] | None:
+        """Hand the pre-resolved models to a run, giving up ownership of them."""
+        if not self.resolved_models:
+            return None
+        models = self.resolved_models
+        self.resolved_models = {}
+        return models
+
     async def close(self) -> None:
         """Close any pre-resolved models that were not handed off to a run."""
         if not self.resolved_models:

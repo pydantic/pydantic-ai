@@ -673,10 +673,6 @@ class SelectionFallback(ModelFallback[DepsT]):
     """Fresh per `__init__`, shared with the per-run `for_run` copies core makes (`replace_no_init` copies
     subclass fields). The session fallback's token keys its one-turn suppression."""
 
-    @property
-    def reselect_token(self) -> object:
-        return self._reselect
-
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: int | None = field(repr=False)
@@ -1881,15 +1877,14 @@ class Session(Generic[DepsT, OutputT]):
         cannot happen here. Preserving the group while composing is core's job (#16708).
         """
         additions: list[AgentCapability[DepsT]] = []
-        if not isinstance(self._base_agent, StockAgent):
-            additions.append(SessionModels[DepsT](self._resolve_model_id))
-        elif selected is None:
+        is_stock = isinstance(self._base_agent, StockAgent)
+        if not is_stock or selected is None:
             additions.append(SessionModels[DepsT](self._resolve_model_id))
         if len(override_models) > 1:
             additions.append(SelectionFallback[DepsT](*override_models))
         if not additions:
             return override_models[0], capabilities
-        base = [*self.plugins] if not isinstance(self._base_agent, StockAgent) else capabilities
+        base = capabilities if is_stock else [*self.plugins]
         return override_models[0], [*base, *additions]
 
     def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
@@ -2199,17 +2194,26 @@ class Session(Generic[DepsT, OutputT]):
     async def _enter_resolved_models(self, resolved_models: dict[str, Model] | None) -> None:
         """Take ownership of pre-resolved override models on this turn's exit stack.
 
-        `resolved_models` is consumed: entries are popped as they are handed off, so a caller that
-        keeps the dict afterwards (e.g. `PromptOverrides.close`) must not close them again.
+        The overrides give up ownership (see `PromptOverrides.take_models`), so a caller that
+        keeps its own bookkeeping must not close the handed-off models again.
         """
         if not resolved_models:
             return
         async with self._models_lock:
-            for model_id in list(resolved_models):
-                resolved = resolved_models.pop(model_id)
+            for model_id, resolved in resolved_models.items():
                 self._resolved[model_id] = await self._models_stack.enter_async_context(resolved)
 
     async def prompt(
+        self,
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent] = (),
+        model: str | None = None,
+    ) -> AgentRunResult[OutputT]:
+        """Execute the complete native agent loop, including tool calls."""
+        return await self._prompt(text, images=images, model=model)
+
+    async def _prompt(
         self,
         text: str | None,
         *,
@@ -2219,11 +2223,7 @@ class Session(Generic[DepsT, OutputT]):
         model_defaults: FamilyDefaults | None = None,
         resolved_models: dict[str, Model] | None = None,
     ) -> AgentRunResult[OutputT]:
-        """Execute the complete native agent loop, including tool calls.
-
-        `resolved_models` is consumed by this call (see `_enter_resolved_models`); pass the dict
-        itself, not a copy, or the models would be entered twice and closed by both owners.
-        """
+        """`prompt` with the wiring a per-prompt override needs; see `_enter_resolved_models` for the handoff."""
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
         if model is not None:
@@ -2316,7 +2316,7 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self._bound_fallback is None or not any(m in self._bound_fallback.selection for m in active_models):
             return None
-        return self._bound_fallback.reselect_token
+        return self._bound_fallback._reselect  # pyright: ignore[reportPrivateUsage]
 
     async def _run_prompt_turn(
         self,

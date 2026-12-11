@@ -2268,13 +2268,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         model_defaults: FamilyDefaults,
     ) -> TurnEnd:
         try:
-            result = await self.session.prompt(
+            result = await self.session._prompt(  # pyright: ignore[reportPrivateUsage]
                 None if automated else override.text,
                 images=images,
                 model=override.model,
                 model_settings=model_settings if override.active else None,
                 model_defaults=model_defaults if override.active else None,
-                resolved_models=override.resolved_models or None,
+                resolved_models=override.take_models(),
             )
         except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
             return TurnEnd(text=start.text, outcome='failed', error=exc)
@@ -2327,7 +2327,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             model=override.model,
                             model_settings=model_settings if override.active else None,
                             model_defaults=model_defaults if override.active else None,
-                            resolved_models=override.resolved_models or None,
+                            resolved_models=override.take_models(),
                         )
                     finally:
                         self._mid_turn_commands = None
@@ -2426,7 +2426,7 @@ async def _prompt_with_steering(
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
     prompt_call = partial(
-        session.prompt,
+        session._prompt,  # pyright: ignore[reportPrivateUsage]
         text,
         images=images,
         model=model,

@@ -36,7 +36,6 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
     InlineEffortError,
     ModelBuildError,
     PromptOverrideError,
-    _mask_code_spans,  # pyright: ignore[reportPrivateUsage]
     parse_prompt_overrides,
 )
 from pydantic_ai_pax.runtime.session import Session
@@ -1419,11 +1418,40 @@ async def test_try_resolve_unknown_member_build_failure_raises(tmp_path: Path) -
     assert missed.model is None and missed.text == '$foo:bar hi'
 
 
-def test_mask_code_spans_leaves_unclosed_inline_run_intact() -> None:
-    # An inline run with no closer blanks nothing; a closed run blanks its span; newlines are kept.
-    assert _mask_code_spans('`$openai:gpt-5') == '`$openai:gpt-5'
-    assert _mask_code_spans('a `$x:y` b') == 'a        b'
-    assert _mask_code_spans('`a\nb`') == '`a\nb`'
+async def test_mask_code_spans_leaves_unclosed_inline_run_intact() -> None:
+    # No VCR test applies: masking decides whether a word is an override before any request.
+    # An inline run with no closer blanks nothing, so the word stays live as an override;
+    # a closed run blanks its span, leaving only surrounding prose; newlines are kept.
+    async def expand(name: str) -> list[str]:
+        return [name]
+
+    def identity(name: str) -> str:
+        return name
+
+    unclosed = await parse_prompt_overrides(
+        '`$openai:gpt-5 explain',
+        session_model='test',
+        expand_model=expand,
+        resolve_model=identity,
+        settings_model=identity,
+    )
+    assert unclosed.model is None and unclosed.text == '`$openai:gpt-5 explain'
+    closed = await parse_prompt_overrides(
+        'a `$openai:gpt-5` b',
+        session_model='test',
+        expand_model=expand,
+        resolve_model=identity,
+        settings_model=identity,
+    )
+    assert closed.model is None and closed.text == 'a `$openai:gpt-5` b'
+    fenced = await parse_prompt_overrides(
+        '`$openai:gpt-5\ncode` done',
+        session_model='test',
+        expand_model=expand,
+        resolve_model=identity,
+        settings_model=identity,
+    )
+    assert fenced.model is None and fenced.text == '`$openai:gpt-5\ncode` done'
 
 
 class _SettingsCapturingCompaction(AbstractCapability[None]):
