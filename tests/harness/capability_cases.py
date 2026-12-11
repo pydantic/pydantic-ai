@@ -1418,14 +1418,16 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_file', {'path': 'src/app.py'}),),
             _nested_repo_context,
-            # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
+            # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The
+            # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
+            # `src/.git` to tell a submodule or clone apart.
             durable_steps=DurableSteps(
                 streams=True,
-                dbos=_workspace_steps(21),
+                dbos=_workspace_steps(24),
                 temporal=(
                     *('capability__workspace__call',) * 10,
                     'toolset__file_system__call_tool',
-                    *('capability__workspace__call',) * 7,
+                    *('capability__workspace__call',) * 10,
                 ),
             ),
         ),

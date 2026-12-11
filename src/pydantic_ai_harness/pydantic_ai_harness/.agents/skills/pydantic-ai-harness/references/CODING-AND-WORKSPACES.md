@@ -758,18 +758,22 @@ display labels.
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
-prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
-(`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
-`pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the
+prefix stays stable. Notes are workspace-sourced capability parts from `pydantic_ai_harness.repo_context`:
+`ContextFilePathPart` (`<context_file_path>` data) for a pointer, and for contents a kind that follows the
+file's own authority (`Workspace.authority_of`), as the walk-up's does: `ContextFileInstructionPart` (a
+mid-conversation system message holding the walk-up's `<context-file path="...">` block) for a file at
+`'operator'`, else `ContextFilePart` (`<context_file path="...">` data), which a file whose text looks like a
+framework frame also falls back to; find them by type, and their `directory` field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
 `nested_max_chars` (32,000 by default) caps the `'contents'` inlined per conversation, counting the
 inlined notes still in history, so a compaction frees room: a file that would go past it becomes a pointer;
 `None` removes the cap. It doesn't apply with
 `nested_inject='pointer'`.
-`nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages')` by default) lists `fnmatch` patterns for
-directory names below the working directory whose instruction files nested traversal never surfaces, nor
-anything beneath them.
+`nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')` by default) lists
+`fnmatch` patterns for directory names below the working directory whose instruction files nested traversal never
+surfaces, nor anything beneath them; a directory holding a `.git` file (a submodule or linked worktree) is skipped
+too, and the working directory never is.
 
 To pin files a user accepted (instruction files, `SKILL.md`, sub-agent definitions), record
 `file_digest(workspace, path)` at acceptance and pass the digests to

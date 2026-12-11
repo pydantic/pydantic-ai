@@ -10,7 +10,7 @@ the predicate the in-process sink check (C2) uses too, here applied to what each
 developer voice, including tool definitions, needs `'operator'`, the unframed user turn `'user'` or above, framed
 data and tool results take any authority, and no request part may reach the assistant's turn. A part may land lower
 than its authority, never higher. Its text must land somewhere, checked by its first line and every later line of at
-least 12 characters: a line that reaches the model in no voice at all has lost its voice.
+least 12 characters that isn't only a closing tag: a line that reaches the model in no voice at all has lost its voice.
 
 A provider that breaks this for a case is a known finding in `KNOWN`, a strict `xfail` with what fixes it, so the fix
 fails the suite until its entry is removed.
@@ -21,6 +21,7 @@ check itself on hand-written wire bodies. No provider exchange happens.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -67,11 +68,15 @@ def voice_authority(voice: Voice) -> Authority | None:
 _MIN_MARKER = 12
 """The shortest line looked for on the wire, past a part's first: shorter ones, like `}`, also turn up in other text."""
 
+_CLOSING_TAG = re.compile(r'</[^<>\s]+>')
+"""A line that only closes a tag, like a framed file's `</context-file>`: other text closes the same tag."""
+
 
 def markers(part: CapabilityPart) -> list[str]:
     """Stretches of `part`'s text to find it by on the wire, empty if it has no text.
 
-    These are the first line of its text and every later line of at least `_MIN_MARKER` characters.
+    These are the first line of its text and every later line of at least `_MIN_MARKER` characters that isn't only a
+    closing tag.
 
     A part with no text, such as only a file, can't be found by its text, so it's left out of the check.
     """
@@ -79,7 +84,11 @@ def markers(part: CapabilityPart) -> list[str]:
     items = [content] if isinstance(content, str | StructuredContent) else list(content)
     texts = [item if isinstance(item, str) else item.content for item in items if isinstance(item, str | TextContent)]
     lines = [line.strip() for text in texts for line in text.splitlines() if line.strip()]
-    return [line for index, line in enumerate(lines) if index == 0 or len(line) >= _MIN_MARKER]
+    return [
+        line
+        for index, line in enumerate(lines)
+        if index == 0 or (len(line) >= _MIN_MARKER and not _CLOSING_TAG.fullmatch(line))
+    ]
 
 
 def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]) -> list[str]:
