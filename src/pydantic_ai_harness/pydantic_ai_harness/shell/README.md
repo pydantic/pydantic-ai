@@ -287,7 +287,7 @@ Background commands and the `shell` tool keep their status and output in files, 
 
 `Shell` does not wake an agent on its own when a background command exits. Instead, `Shell` emits `CommandBackgroundedEvent` (carrying an in-process `BackgroundShellJob` handle, excluded from serialization) whenever `start_command` or `shell` (in background mode or after a foreground timeout) leaves a job running, and `CommandCollectedEvent` when `check_command` collects a finished job or `stop_command` stops one.
 
-A host (such as a CLI or session runner) can attach `ShellJobWatcher` and `ShellJobReports` from `pydantic_ai_harness.shell` (`ShellJobReports` is also exported from `pydantic_ai_harness`):
+A host (such as a CLI or session runner) can attach `ShellJobWatcher` and `ShellJobReports` from `pydantic_ai_harness.shell` (both are also exported from `pydantic_ai_harness`):
 
 | Export | Role |
 |---|---|

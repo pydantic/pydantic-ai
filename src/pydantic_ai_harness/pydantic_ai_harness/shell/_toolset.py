@@ -19,7 +19,7 @@ from typing import Any, NoReturn
 import anyio
 
 from pydantic_ai import RunContext
-from pydantic_ai.exceptions import ModelRetry, ToolFailed
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
@@ -747,8 +747,22 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
 
 def _emit_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT] | None:
-    """`ctx` when shell lifecycle events can reach the run's event stream, or `None` outside a run."""
-    return event_ctx(ctx, 'Shell')
+    """`ctx` when shell lifecycle events can reach the run's event stream, or `None` outside a run.
+
+    Best-effort: a bare `ShellToolset` (no capability stamp) skips silently rather than raising,
+    so the run-scoped tools work without `capabilities=[Shell()]`.
+    """
+    try:
+        gated = event_ctx(ctx, 'Shell')
+    except UserError:
+        return None
+    if gated is None:
+        return None
+    # A direct tool call on a bare `RunContext` (tests) passes the gate above but has no stream
+    # to emit into; treat that like outside-a-run rather than failing the tool call.
+    if gated._event_stream_buffer is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    return gated
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

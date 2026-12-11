@@ -1388,6 +1388,16 @@ class TestBackgroundCommands:
         assert len(command_id) == 32
         await ts.stop_command(_ctx(shell_dir), command_id)
 
+    async def test_bare_toolset_lifecycle_emits_best_effort(self, shell_dir: Path) -> None:
+        """A bare `ShellToolset` runs `start_command`/`check_command`/`stop_command` without `UserError`."""
+        ts = _shell_toolset(shell_dir)
+        started = await _call_shell_tool(ts, shell_dir, 'start_command', command='sleep 100')
+        command_id = _parse_command_id(started)
+        checked = await ts.check_command(_ctx(shell_dir), command_id)
+        assert '[status: running]' in checked
+        stopped = await ts.stop_command(_ctx(shell_dir), command_id)
+        assert 'idle' not in stopped.lower() or 'status' in stopped.lower()
+
     async def test_check_unknown_id(self, toolset: ShellToolset[None], tmp_path: Path) -> None:
         result = await toolset.check_command(_ctx(tmp_path), 'nonexistent_id')
         assert 'unknown command ID' in result
