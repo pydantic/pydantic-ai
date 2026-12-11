@@ -281,6 +281,11 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert ran == []
         assert 'denied' in output.getvalue().lower()
         assert 'too risky' in output.getvalue()
+        # A denied call never reaches the gate's pre-execution delete; its row is removed only by the
+        # post-turn clear, so pin that here too — a surviving row would re-ask a call already denied.
+        store = resumed.session.pending_deferred_store
+        assert store is not None
+        assert await store.get(conversation_id) is None
 
 
 async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
