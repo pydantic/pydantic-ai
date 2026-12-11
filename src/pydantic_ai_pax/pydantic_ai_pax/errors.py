@@ -1,5 +1,6 @@
 """Actionable terminal messages without changing exceptions delivered to plugins."""
 
+import re
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -14,6 +15,14 @@ def _shorten(text: str) -> str:
     return single[: _DETAIL - 3] + '...' if len(single) > _DETAIL else single
 
 
+_HEADER_VALUE = re.compile(r"Illegal header value (?:b)?(['\"]).*\1")
+
+
+def _scrub_header_value(text: str) -> str:
+    """Replace a rejected header value: the transports echo the offending value back verbatim."""
+    return _HEADER_VALUE.sub("Illegal header value '[redacted]'", text)
+
+
 def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseException]) -> str:
     """Format a connection error with its model, phase and innermost OS/transport cause.
 
@@ -24,7 +33,7 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     message = str(error)
     normalized = ' '.join(message.split())
     causes = [
-        text
+        _scrub_header_value(text)
         for current in chain[1:]
         if (
             isinstance(current, OSError)

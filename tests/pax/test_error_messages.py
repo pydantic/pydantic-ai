@@ -280,3 +280,19 @@ async def test_connection_error_preserves_turn_end_exception(tmp_path: Path) -> 
     assert isinstance(ended.error, ModelConnectionError)
     assert str(ended.error) == 'Connection error.'
     assert isinstance(ended.error.__cause__, APIConnectionError)
+
+
+@pytest.mark.parametrize('echoed', ["b'Bearer malformedVALUE9f3a2b'", '"Bearer malformedVALUE9f3a2b"'])
+def test_connection_error_redacts_header_value_in_transport_cause(echoed: str) -> None:
+    error = connection_error(OSError(f'Illegal header value {echoed}'))
+    rendered = error_message(error)
+    assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
+    assert 'malformedVALUE9f3a2b' not in rendered
+
+
+def test_connection_error_redacts_header_value_before_shortening() -> None:
+    secret = 'Bearer SI_SECRET_TOKEN_' + 'A' * 400
+    error = connection_error(OSError(f"Illegal header value b'{secret}'"))
+    rendered = error_message(error)
+    assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
+    assert 'SI_SECRET_TOKEN' not in rendered
