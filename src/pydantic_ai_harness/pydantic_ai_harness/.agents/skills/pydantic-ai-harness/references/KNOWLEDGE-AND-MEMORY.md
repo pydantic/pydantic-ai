@@ -252,6 +252,14 @@ own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHi
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
+To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
+`LogfireHistorySource(client, service_name=...)`, where `client` is a `logfire.query_client.AsyncLogfireQueryClient`.
+`service_name` is required; `agent_name` and `conversation_ids` (an allowlist; empty searches nothing) narrow every
+query further, and the model never chooses the scope. A Logfire read token reads its whole project, so the token's
+project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
+traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. Optional:
+`lookback=timedelta(days=30)`, `max_runs=20` (whole conversations read and ranked per search).
+
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
   `HarnessDeprecationWarning` once per instance. There is no per-run store resolver or tenant

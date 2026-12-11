@@ -43,6 +43,7 @@ __all__ = ['LogfireHistorySource', 'LogfireQueryClient']
 DEFAULT_LOOKBACK = timedelta(days=30)
 DEFAULT_MAX_RUNS = 20
 MIN_SELECTING_TERM_LENGTH = 3
+MAX_LISTED_RUNS = 10_000
 
 
 class LogfireQueryClient(Protocol):
@@ -134,14 +135,14 @@ def otel_to_messages(otel_messages: object) -> list[ModelMessage]:
 
     The format keeps the text, tool calls, tool results and thinking of each message, not every field of the original
     parts, so the result is for reading and searching, not for continuing a run. Parts the format holds by reference
-    (images, files) become a short text placeholder.
+    (images, files) become a short text placeholder. Every stored entry yields one message, an empty one if it holds no
+    parts, so a message's position matches its position in the stored history.
     """
     messages: list[ModelMessage] = []
-    for message in _dicts(otel_messages):
+    for entry in _list(otel_messages):
+        message = cast(dict[str, object], entry) if isinstance(entry, dict) else {}
         role = message.get('role')
         parts = _dicts(message.get('parts'))
-        if not parts:
-            continue
         if role == 'assistant':
             messages.append(ModelResponse(parts=[_response_part(part) for part in parts]))
         else:
@@ -214,6 +215,7 @@ class LogfireHistorySource:
         self._lookback = lookback
         self._max_runs = max_runs
         conditions = [
+            # Run spans of instrumentation version 3 and later; version 2 named them 'agent run'.
             "span_name LIKE 'invoke_agent%'",
             f'service_name = {_literal(service_name)}',
             "attributes->>'pydantic_ai.all_messages' IS NOT NULL",
@@ -276,11 +278,11 @@ class LogfireHistorySource:
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
 
     async def list_runs(self) -> list[RunRecord]:
-        """Return the runs in scope, oldest first, identified by their span id."""
+        """Return the newest `MAX_LISTED_RUNS` runs in scope, oldest first, identified by their span id."""
         sql = (
             "SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
-            f'FROM records WHERE {self._scope} ORDER BY start_timestamp'
+            f'FROM records WHERE {self._scope} ORDER BY start_timestamp DESC'
         )
         return [
             RunRecord(
@@ -289,7 +291,7 @@ class LogfireHistorySource:
                 agent_name=_str_or_none(row.get('agent_name')),
                 started_at=datetime.fromisoformat(str(row['start_timestamp'])),
             )
-            for row in await self._query(sql, 10_000)
+            for row in reversed(await self._query(sql, MAX_LISTED_RUNS))
         ]
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
@@ -302,7 +304,6 @@ class LogfireHistorySource:
         rows = await self._query(sql, 1)
         if not rows:
             return []
-        # Slice the stored entries, not the rebuilt messages: an entry with no parts rebuilds to nothing.
         new_index = int(str(rows[0].get('new_index') or 0))
         return otel_to_messages(_list(_json(rows[0].get('messages')))[new_index:])
 

@@ -174,6 +174,9 @@ class TestTraceMessages:
             ModelRequest(
                 parts=[ToolReturnPart(tool_name='ship', content='ok', tool_call_id='c1', timestamp=IsDatetime())]
             ),
+            ModelResponse(parts=[], timestamp=IsDatetime()),
+            ModelRequest(parts=[]),
+            ModelRequest(parts=[]),
         ]
 
     async def test_rebuilds_native_tool_calls_and_results(self) -> None:
@@ -340,6 +343,17 @@ class TestLogfireHistorySource:
             ('s1', 'c1', 'a', datetime(2026, 12, 11, 10, tzinfo=UTC))
         ]
 
+    async def test_list_runs_keeps_the_newest_when_capped(self) -> None:
+        newest_first: list[dict[str, object]] = [
+            {'span_id': f's{i}', 'start_timestamp': f'2026-12-11T1{i}:00:00Z'} for i in (2, 1)
+        ]
+        client = FakeClient(newest_first)
+        runs = await LogfireHistorySource(client, service_name='svc').list_runs()
+        ((sql, limit),) = client.calls
+        assert sql.endswith('ORDER BY start_timestamp DESC')
+        assert limit == 10_000
+        assert [r.run_id for r in runs] == ['s1', 's2']
+
     async def test_run_history_returns_the_runs_own_messages(self) -> None:
         client = FakeClient([{'messages': [_user('old'), _user('new')], 'new_index': '1'}])
         history = await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
@@ -376,11 +390,15 @@ class TestLogfireHistorySource:
         matches = await source.search('freight', conversation_id=None, run_id=None, limit=3, context_lines=0)
         assert matches == []
 
-    async def test_run_history_slices_before_dropping_empty_entries(self) -> None:
+    async def test_empty_entries_keep_message_positions(self) -> None:
         empty: dict[str, object] = {'role': 'user', 'parts': []}
-        client = FakeClient([{'messages': [empty, _user('first own'), _user('second own')], 'new_index': 1}])
-        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
-        assert history == [
+        client = FakeClient([{'messages': [empty, _user('first own'), empty, _user('second own')], 'new_index': 1}])
+        source = LogfireHistorySource(client, service_name='svc')
+        assert await source.run_history(run_id='s1') == [
             ModelRequest(parts=[UserPromptPart(content='first own', timestamp=IsDatetime())]),
+            ModelRequest(parts=[]),
             ModelRequest(parts=[UserPromptPart(content='second own', timestamp=IsDatetime())]),
         ]
+        client.rows = [_run('span-1', 'c1', [empty, _user('alpha'), empty, _user('beta')])]
+        matches = await source.search('beta', conversation_id=None, run_id=None, limit=1, context_lines=0)
+        assert [m.first_index for m in matches] == [3]
