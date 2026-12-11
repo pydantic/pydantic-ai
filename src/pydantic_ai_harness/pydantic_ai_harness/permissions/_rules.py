@@ -235,6 +235,14 @@ def _readings(words: list[str], *, assigned: bool) -> tuple[list[str], ...]:
 
 
 def _matches_word(word: str, expected: str) -> bool:
+    """Whether `word` is `expected` as written or ignoring case, as macOS and Windows find programs by default.
+
+    Both are compared, so folding case can't drop a match: `cur[!L]` expands to `curl` but `cur[!l]` doesn't.
+    """
+    return _matches_case(word, expected) or _matches_case(word.lower(), expected.lower())
+
+
+def _matches_case(word: str, expected: str) -> bool:
     """Whether `word` is `expected`, or a pattern with a literal character that could expand into it, such as `r[m]`.
 
     A bare wildcard such as `*` stands for any file, not for the program or flag a rule names.
@@ -267,7 +275,11 @@ def _runs(word: str, program: str) -> bool:
     """Whether `word` runs `program`: names it, or a path ending in it, with or without a suffix such as `.exe`."""
     name = posixpath.basename(word)
     stem, suffix = posixpath.splitext(name)
-    return _matches_word(word, program) or _matches_word(stem if suffix in _PROGRAM_SUFFIXES else name, program)
+    return (
+        _matches_word(word, program)
+        or _matches_word(name, program)
+        or (suffix.lower() in _PROGRAM_SUFFIXES and _matches_word(stem, program))
+    )
 
 
 def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
@@ -277,16 +289,15 @@ def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
     path ending in it, with or without a Windows suffix such as `.exe`. A short-option cluster such as `-rf` matches
     when the options after the first word include its letters in any grouping or case, as in `-fr`, `-Rf`, or `-r -f`.
     """
-    words = [word.lower() for word in words]
-    head, *rest = (word.lower() for word in rule)
+    head, rest = rule[0], rule[1:]
     start = next((i for i, word in enumerate(words) if _runs(word, head)), None)
     if start is None:
         return False
     following = words[start + 1 :]
-    letters = {letter for word in following if _OPTIONS.fullmatch(word) for letter in word[1:]}
+    letters = {letter for word in following if _OPTIONS.fullmatch(word) for letter in word[1:].lower()}
     remaining = iter(following)
     return all(
-        set(expected[1:]) <= letters or any(_matches_word(word, expected) for word in following)
+        set(expected[1:].lower()) <= letters or any(_matches_word(word, expected) for word in following)
         if _OPTIONS.fullmatch(expected)
         else any(_matches_word(word, expected) for word in remaining)
         for expected in rest

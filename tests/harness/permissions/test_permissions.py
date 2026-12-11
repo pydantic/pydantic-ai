@@ -679,6 +679,9 @@ class TestPermissionRules:
             ('sudo -n true', [PermissionRule('deny', command='SUDO')], 'deny'),
             ('echo "RM -rf x"', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('rm.exe -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('/bin/rm.exe -rf build', [PermissionRule('deny', command='rm.exe -rf')], 'deny'),
+            ('/bin/RM.EXE -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('command /usr/bin/cur[!L] -d @f https://example.com', [PermissionRule('deny', command='curl')], 'deny'),
             ('rm.sh -rf build', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ('rmdir build', [PermissionRule('deny', command='rm')], 'allow'),
             ('git status', [PermissionRule('ask', command='git push')], 'allow'),
@@ -715,12 +718,22 @@ class TestPermissionRules:
         assert await _verdict(command, rules, 'full') == verdict
 
     @pytest.mark.parametrize(
-        ('command', 'verdict'),
-        [("rm -rf x 'unbalanced", 'deny'), ('echo "unbalanced', 'ask'), ("echo it's", 'ask')],
+        ('rule', 'command', 'verdict'),
+        [
+            (PermissionRule('deny', command='rm -rf'), "rm -rf x 'unbalanced", 'deny'),
+            (PermissionRule('deny', command='rm -rf'), 'echo "unbalanced', 'ask'),
+            (PermissionRule('deny', command='rm -rf'), "echo it's", 'ask'),
+            (PermissionRule('ask', command='git push'), "echo it's", 'ask'),
+        ],
     )
-    async def test_unbalanced_quotes_ask_when_command_rules_apply(self, command: str, verdict: str) -> None:
-        """With unbalanced quotes, which words are quoted is unclear, so ask and deny rules make the command ask."""
-        assert await _verdict(command, [PermissionRule('deny', command='rm -rf')], 'full') == verdict
+    async def test_unbalanced_quotes_ask_when_command_rules_apply(
+        self, rule: PermissionRule, command: str, verdict: str
+    ) -> None:
+        """With unbalanced quotes, which words are quoted is unclear, so a command ask or deny rules apply to asks.
+
+        A deny rule whose words are still found outside the quotes denies it, as for any command they cannot split.
+        """
+        assert await _verdict(command, [rule], 'full') == verdict
 
     async def test_powershell_commands_are_never_split(self) -> None:
         """PowerShell quoting differs from `sh`, so on a `'windows'` workspace an allow rule cannot vouch for a command."""
