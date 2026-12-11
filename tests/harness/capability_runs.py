@@ -30,8 +30,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness._message_text import is_parent_message
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.sub_agents import ParentMessagePart
 
 from .. import capability_cases as core
 from ..append_only import OneCallPerResponse, build_calls, discover_capabilities, drain_events
@@ -138,7 +138,7 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     prompt = next(
         i
         for i, request in enumerate(requests)
-        if any(isinstance(p, UserPromptPart) or is_parent_message(p) for p in request.parts)
+        if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
     )
     return [
         seen_part(part, with_content=with_content)
