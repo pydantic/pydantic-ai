@@ -273,7 +273,11 @@ def _refuse_override_if_group(base_agent: object, plugins: Sequence[AgentCapabil
     Evaluated before any turn state is saved. A stock agent binds its plugins into `self.agent`
     and runs with no run-level capabilities, so an override never appends beside the group there.
     """
-    if isinstance(base_agent, StockAgent) or not _would_flatten_group(plugins) or not _group_supplies(plugins[0]):
+    if (
+        isinstance(base_agent, StockAgent)
+        or not _would_flatten_group(plugins)
+        or not _group_supplies(cast('AbstractCapability[DepsT]', plugins[0]))
+    ):
         return
     raise UserError(
         "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
@@ -665,9 +669,14 @@ class SelectionFallback(ModelFallback[DepsT]):
     """
 
     selection: frozenset[str]
-    _reselect: object
+    _reselect: object = field(repr=False, compare=False)
     """Fresh per `__init__`, shared with the per-run `for_run` copies core makes (`replace_no_init` copies
     subclass fields). The session fallback's token keys its one-turn suppression."""
+
+    @property
+    def reselect_token(self) -> object:
+        return self._reselect
+
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: tuple[int, str | None] | None = field(repr=False)
@@ -1850,6 +1859,7 @@ class Session(Generic[DepsT, OutputT]):
             or any(new is not old for new, old in zip(self.plugins, self._bound_plugins))
         ):
             instructions = Capability[DepsT](instructions=self._user_instructions)
+            assert isinstance(self._base_agent, StockAgent)
             self.agent = self._base_agent.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
             self._bound_plugins = tuple(self.plugins)
             self._bound_model = agent_model
@@ -2306,7 +2316,7 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self._bound_fallback is None or not any(m in self._bound_fallback.selection for m in active_models):
             return None
-        return self._bound_fallback._reselect
+        return self._bound_fallback.reselect_token
 
     async def _run_prompt_turn(
         self,

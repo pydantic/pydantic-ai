@@ -316,7 +316,8 @@ Custom reasoning.effort="low" overrides configured effort for openai-codex:gpt-6
 
 
 def test_effort_control_matches_supported_models() -> None:
-    # No VCR test applies: `effort_control` reads model profiles and makes no request.
+    # Pins `effort_control`'s exact key/choice tuples (incl. the reversed GLM order), which the
+    # parametrized `/effort` test above only checks sorted. No VCR test applies: it reads profiles.
     assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
     assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
     assert effort_control(model='vllm:glm-5.3') == (

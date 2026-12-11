@@ -2204,7 +2204,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         if override.active:
             # The override run carries turn_settings/turn_defaults; the session keeps its own model's, so
-            # compaction and other between-turn work see the session model's saved settings (see F1).
+            # compaction and other between-turn work see the session model's saved settings.
             try:
                 self.session.model_settings = self.context.live_model_overrides(session_model)
             except ValidationError as exc:

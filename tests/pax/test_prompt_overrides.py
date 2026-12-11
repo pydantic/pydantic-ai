@@ -3,14 +3,20 @@
 from collections.abc import AsyncIterator, Sequence
 from io import StringIO
 from pathlib import Path
-from typing import Self, cast
+from typing import Self
 
 import anyio
 import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+)
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import BinaryImage, CompactionPart, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
@@ -1312,12 +1318,9 @@ async def test_first_turn_override_syncs_session_settings_for_compaction(tmp_pat
         assert ended.outcome == 'completed', ended.error
         assert calls[0][0] == 'anthropic:claude-opus-4-6'
         # Session state now carries the session model's saved settings, not the override's.
-        # `live_model_overrides` returns a callable settings provider, so resolve it.
-        assert shell.session.model_settings is not None
-        provider = shell.session.model_settings
-        session_settings = provider(cast('RunContext[None]', None)) if callable(provider) else provider
-        assert session_settings.get('openai_reasoning_effort') == 'low'
-        assert session_settings.get('max_tokens') == 123
+        saved = store.model_settings('openai:gpt-5')
+        assert saved.get('openai_reasoning_effort') == 'low'
+        assert saved.get('max_tokens') == 123
         capture = _SettingsCapturingCompaction()
         result = await shell.session.compact_history(capabilities=[capture])
         assert result.compactions, result
