@@ -347,7 +347,7 @@ class TestSubAgentsTaskControl:
         assert 'slow result' in task_texts(result.all_messages())[-1]
         assert (
             'sub_agents task backgrounded',
-            {'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.reason': 'auto'},
+            {**_OWNED, 'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.reason': 'auto'},
         ) in (decisions(exporter))
         # The task settled after its tool call returned the receipt, so its outcome is a decision, not on that span.
         [tool_span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool delegate_task']
@@ -355,7 +355,12 @@ class TestSubAgentsTaskControl:
         # A durable unit doesn't return the model that served the task.
         served = {} if durable else {'pydantic_ai.sub_agents.model': 'function:function:respond:stream'}
         assert [attributes for name, attributes in decisions(exporter) if name == 'sub_agents task settled'] == [
-            {'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.outcome': 'ok', **served}
+            {
+                **_OWNED,
+                'pydantic_ai.sub_agents.agent_name': 'researcher',
+                'pydantic_ai.sub_agents.outcome': 'ok',
+                **served,
+            }
         ]
 
     async def test_a_listener_failing_on_auto_backgrounding_aborts_the_run(self) -> None:
@@ -2292,16 +2297,21 @@ def traced(include_content: bool, *processors: SpanProcessor) -> tuple[Instrumen
     return InstrumentationSettings(tracer_provider=provider, include_content=include_content), exporter
 
 
+_OWNED = {'pydantic_ai.capability.id': 'sub_agents', 'pydantic_ai.capability.namespace': 'sub_agents'}
+"""The attributes core adds to every span `SubAgents` records."""
+_STANDALONE = {'pydantic_ai.capability.namespace': 'sub_agents'}
+"""What a directly registered `SubAgentToolset`'s spans carry: its stand-in has the namespace but no capability ID."""
+
+
+_PER_RUN_IDS = frozenset({'pydantic_ai.sub_agents.task_id', 'gen_ai.tool.call.id'})
+
+
 def decisions(exporter: InMemorySpanExporter) -> list[tuple[str, dict[str, object]]]:
-    """`SubAgents`' decisions, with their own attributes but the task ID, which every test makes anew."""
+    """`SubAgents`' decisions, with all their attributes but the task and tool call IDs, which every test makes anew."""
     return [
         (
             span.name,
-            {
-                key: value
-                for key, value in (span.attributes or {}).items()
-                if key.startswith('pydantic_ai.sub_agents.') and key != 'pydantic_ai.sub_agents.task_id'
-            },
+            {key: value for key, value in (span.attributes or {}).items() if key not in _PER_RUN_IDS},
         )
         for span in exporter.get_finished_spans()
         if span.name.startswith('sub_agents ')
@@ -2658,6 +2668,7 @@ class TestTaskControlTelemetry:
             (
                 'sub_agents vetoed',
                 {
+                    **_OWNED,
                     'pydantic_ai.sub_agents.agent_name': 'researcher',
                     'pydantic_ai.sub_agents.event': 'sub_agents.task_assigned',
                     **reason,
@@ -2665,11 +2676,16 @@ class TestTaskControlTelemetry:
             ),
             (
                 'sub_agents task backgrounded',
-                {'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.reason': 'requested'},
+                {
+                    **_OWNED,
+                    'pydantic_ai.sub_agents.agent_name': 'researcher',
+                    'pydantic_ai.sub_agents.reason': 'requested',
+                },
             ),
             (
                 'sub_agents task settled',
                 {
+                    **_OWNED,
                     'pydantic_ai.sub_agents.agent_name': 'researcher',
                     'pydantic_ai.sub_agents.outcome': 'ok',
                     'pydantic_ai.sub_agents.model': 'function:function:respond:stream',
@@ -2745,11 +2761,16 @@ class TestTaskControlTelemetry:
         assert decisions(exporter) == [
             (
                 'sub_agents task backgrounded',
-                {'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.reason': 'requested'},
+                {
+                    **_STANDALONE,
+                    'pydantic_ai.sub_agents.agent_name': 'researcher',
+                    'pydantic_ai.sub_agents.reason': 'requested',
+                },
             ),
             (
                 'sub_agents task settled',
                 {
+                    **_STANDALONE,
                     'pydantic_ai.sub_agents.agent_name': 'researcher',
                     'pydantic_ai.sub_agents.outcome': 'ok',
                     'pydantic_ai.sub_agents.model': 'test:test',
@@ -2794,7 +2815,7 @@ class TestTaskControlTelemetry:
             else {}
         )
         assert decisions(exporter) == [
-            ('sub_agents question answered', {'pydantic_ai.sub_agents.agent_name': 'researcher', **content})
+            ('sub_agents question answered', {**_OWNED, 'pydantic_ai.sub_agents.agent_name': 'researcher', **content})
         ]
 
     async def test_a_vetoed_listener_answer_leaves_the_question_to_the_model(self) -> None:
@@ -2831,17 +2852,23 @@ class TestTaskControlTelemetry:
             (
                 'sub_agents vetoed',
                 {
+                    **_OWNED,
                     'pydantic_ai.sub_agents.agent_name': 'researcher',
                     'pydantic_ai.sub_agents.event': 'sub_agents.task_answer',
                 },
             ),
             (
                 'sub_agents task backgrounded',
-                {'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.reason': 'question'},
+                {
+                    **_OWNED,
+                    'pydantic_ai.sub_agents.agent_name': 'researcher',
+                    'pydantic_ai.sub_agents.reason': 'question',
+                },
             ),
             (
                 'sub_agents task settled',
                 {
+                    **_OWNED,
                     'pydantic_ai.sub_agents.agent_name': 'researcher',
                     'pydantic_ai.sub_agents.outcome': 'ok',
                     'pydantic_ai.sub_agents.model': 'function:function:respond:stream',
@@ -2866,6 +2893,7 @@ class TestTaskControlTelemetry:
         with anyio.fail_after(WAIT):
             await parent.run('Go.')
         refused = {
+            **_OWNED,
             'pydantic_ai.sub_agents.agent_name': 'researcher',
             'pydantic_ai.sub_agents.running_tasks': 1,
             'pydantic_ai.sub_agents.max_running_tasks': 1,
@@ -2890,7 +2918,7 @@ class TestTaskControlTelemetry:
             await parent.run('Go.')
         name = {'pydantic_ai.sub_agents.agent_name': 'poet'} if include_content else {}
         assert decisions(exporter) == [
-            ('sub_agents vetoed', {'pydantic_ai.sub_agents.event': 'sub_agents.agent_created', **name})
+            ('sub_agents vetoed', {**_OWNED, 'pydantic_ai.sub_agents.event': 'sub_agents.agent_created', **name})
         ]
 
     @pytest.mark.parametrize('include_content', [False, True])
@@ -2922,7 +2950,12 @@ class TestTaskControlTelemetry:
         with anyio.fail_after(WAIT):
             await parent.run('Go.')
         name = {'pydantic_ai.sub_agents.agent_name': 'poet'} if include_content else {}
-        refused = {**name, 'pydantic_ai.sub_agents.running_tasks': 1, 'pydantic_ai.sub_agents.max_running_tasks': 1}
+        refused = {
+            **_OWNED,
+            **name,
+            'pydantic_ai.sub_agents.running_tasks': 1,
+            'pydantic_ai.sub_agents.max_running_tasks': 1,
+        }
         assert ('sub_agents task refused', refused) in decisions(exporter)
         if not include_content:
             # The model wrote both, so without content no span carries them, the created agent's run included.
@@ -2966,10 +2999,14 @@ class TestTaskControlTelemetry:
                 await owner.wait_children(None)
 
         assert decisions(exporter) == [
-            ('sub_agents task backgrounded', {'pydantic_ai.sub_agents.reason': 'requested'}),
+            ('sub_agents task backgrounded', {**_OWNED, 'pydantic_ai.sub_agents.reason': 'requested'}),
             (
                 'sub_agents task settled',
-                {'pydantic_ai.sub_agents.outcome': 'ok', 'pydantic_ai.sub_agents.model': 'function:function::streamed'},
+                {
+                    **_OWNED,
+                    'pydantic_ai.sub_agents.outcome': 'ok',
+                    'pydantic_ai.sub_agents.model': 'function:function::streamed',
+                },
             ),
         ]
 
@@ -3004,9 +3041,13 @@ class TestTaskControlTelemetry:
         assert decisions(exporter) == [
             (
                 'sub_agents task not accepted',
-                {'pydantic_ai.sub_agents.agent_name': 'remote', 'pydantic_ai.sub_agents.accept_timeout': 0.01},
+                {
+                    **_OWNED,
+                    'pydantic_ai.sub_agents.agent_name': 'remote',
+                    'pydantic_ai.sub_agents.accept_timeout': 0.01,
+                },
             ),
-            ('sub_agents remote task stopped', {'pydantic_ai.sub_agents.agent_name': 'remote'}),
+            ('sub_agents remote task stopped', {**_OWNED, 'pydantic_ai.sub_agents.agent_name': 'remote'}),
         ]
 
 
