@@ -35,7 +35,8 @@ REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED'
         ),
         pytest.param('HTTPS://Proxy.Example:443/v1/', 'HTTPS://Proxy.Example:443/v1/', id='no-credential'),
         pytest.param(REDACTED_URL, REDACTED_URL, id='already-redacted'),
-        pytest.param('https://[broken/v1', 'https://[broken/v1', id='malformed'),
+        pytest.param('https://user:s3cret@[broken/v1', 'REDACTED', id='malformed'),
+        pytest.param('https://proxy.example/@scope/v1', 'https://proxy.example/@scope/v1', id='at-sign-in-path'),
     ],
 )
 def test_recorded_provider_url(url: str, recorded: str):
@@ -77,6 +78,12 @@ async def test_run_with_credential_in_base_url(allow_model_requests: None):
     stored = ModelMessagesTypeAdapter.validate_json(history)[-1]
     assert isinstance(stored, ModelResponse)
     assert model.accepts_server_state(stored)
-    # History stored before URLs were redacted still matches the provider that created it.
+    # History stored before URLs were redacted loads redacted, and still matches the provider that created it.
+    raw_history = history.replace(REDACTED_URL.encode(), CREDENTIAL_URL.encode())
+    loaded = ModelMessagesTypeAdapter.validate_json(raw_history)
+    assert b's3cret' not in ModelMessagesTypeAdapter.dump_json(loaded)
+    assert isinstance(loaded[-1], ModelResponse)
+    assert loaded[-1].provider_url == REDACTED_URL
+    assert model.accepts_server_state(loaded[-1])
     assert provider.shares_server_state_with(CREDENTIAL_URL)
     assert not provider.shares_server_state_with('https://other.example/v1/?key=abc')

@@ -1629,10 +1629,13 @@ def redact_url(url: str) -> str:
 
     A URL with neither is returned unchanged.
     """
+    # This runs for every response, so most URLs are passed over without being parsed.
+    if '@' not in url and '?' not in url:
+        return url
     try:
         parts = urlsplit(url)
-    except ValueError:  # a malformed stored URL, such as an unclosed IPv6 bracket
-        return url
+    except ValueError:  # a malformed stored URL, such as an unclosed IPv6 bracket, with parts we can't tell apart
+        return 'REDACTED'
     if '@' not in parts.netloc and not parts.query:
         return url
     params: list[str] = []
