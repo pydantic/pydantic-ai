@@ -2664,18 +2664,18 @@ jobs:
       - run: uv sync --group dev --group coverage
       - run: uv run --no-sync coverage combine
       # Only the `pydantic-ai-pax` cells ran for a change confined to it, so they can only vouch
-      # for its own tests; a `pydantic-ai-harness`-only change ran the harness and Pax suites,
-      # which vouch for those and the harness source. The rest of the workspace is covered on the
-      # full path. (`pydantic-ai-pax`'s source is not measured: see `[tool.coverage.run]`.)
+      # for its source and tests; a `pydantic-ai-harness`-only change ran the harness and Pax suites,
+      # which vouch for those and the harness and Pax source. The rest of the workspace is covered on
+      # the full path.
       - name: coverage report
         env:
           CLAI2_ONLY: ${{ needs.classify.outputs.clai2_only }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
         run: |
           if [ "$CLAI2_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='tests/pax/*'
+            uv run --no-sync coverage report --include='src/pydantic_ai_pax/*,tests/pax/*'
           elif [ "$HARNESS_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='src/pydantic_ai_harness/*,tests/harness/*,tests/pax/*'
+            uv run --no-sync coverage report --include='src/pydantic_ai_harness/*,src/pydantic_ai_pax/*,tests/harness/*,tests/pax/*'
           else
             uv run --no-sync coverage report
           fi

@@ -751,3 +751,11 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     re_enabled_instructions = await prompt_acp(store)
     assert 'Global ACP rule.' in re_enabled_instructions
     assert 'Untrusted repo rule.' not in re_enabled_instructions
+
+
+async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:
+    """The SDK passes defaults rather than `None` over the wire, so the adapter is initialized directly."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
+    assert not response.auth_methods
