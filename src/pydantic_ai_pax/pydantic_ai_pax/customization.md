@@ -761,20 +761,19 @@ class MyService(Plugin):
 ```
 
 `/model add` then lists my-service:fast and my-service:smart, and any
-my-service:NAME works with /model add or /set model. resolve gets NAME
+my-service:NAME works with /model add or /set model. resolve receives NAME
 without the prefix and runs in a worker thread before every run with that
 model, so it may read the keyring; raise UserError with setup instructions
-on failure. The prefix starts with a lowercase letter,
-then lowercase letters, digits, and hyphens. A prefix Pydantic AI or
+when it cannot build the model. The prefix starts with a lowercase letter,
+followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
-`/effort` shows the active model's configured reasoning effort and supported values.
+`/effort` shows the configured effort and supported values.
 `/effort high` saves it for that model; `/effort reset`
-removes the native effort override. Custom parameters stay unchanged: remove any
+removes the effort override. Custom parameters stay: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. `/effort` and `/fast` run mid-turn and apply to the active
-model's next request. `$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` overrides that turn only ([reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-accounts)).
+control say so. `/effort` and `/fast` run mid-turn and apply to the next request. `$MODEL+EFFORT` or `+EFFORT` overrides that turn only (reference.md, Models and accounts).
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

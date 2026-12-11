@@ -2300,10 +2300,10 @@ class Session(Generic[DepsT, OutputT]):
                     model_settings=model_settings,
                 )
         finally:
-            # The one teardown owner: `_running` clears only here, together with the models settle,
-            # so a second prompt cannot enter its models while this turn's stack is still closing.
+            # The teardown owner: `_running` clears only here, together with the models settle, so a
+            # second prompt cannot enter its models while this turn's stack is still closing. Held
+            # steering was already named for close in `_execute_prompt_turn`'s finally.
             self._accepting_steering = False
-            self.unread_steering = self._unread_steering()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
@@ -2385,7 +2385,9 @@ class Session(Generic[DepsT, OutputT]):
                         await self._save_turn(outcome='failed')
                     raise
         finally:
-            self._pending_steering.clear()
+            # Name held steering for close while pending and the last run context are still
+            # readable; `prompt`'s teardown clears them after this.
+            self.unread_steering = self._unread_steering()
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
