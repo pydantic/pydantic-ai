@@ -7,15 +7,7 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import (
-    CompactionPart,
-    ModelMessage,
-    ModelRequest,
-    ModelRequestPart,
-    ModelResponse,
-    TextPart,
-    UserPromptPart,
-)
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import FallbackCompaction, SummarizingCompaction, compact_now, pin
@@ -122,7 +114,7 @@ async def test_pins_survive_and_compacted_history_persists() -> None:
     assert _pinned_layout(next_result.all_messages(), pinned) == ['summary', 'pin', 'next', 'response']
 
 
-def _pinned_layout(messages: list[ModelMessage], pinned: ModelRequestPart) -> list[str]:
+def _pinned_layout(messages: list[ModelMessage], pinned: UserPromptPart) -> list[str]:
     """What each message is: the summary, the pin alone, a prompt, or a response."""
     layout: list[str] = []
     for message in messages:

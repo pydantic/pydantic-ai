@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, overload
 
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
@@ -51,6 +51,12 @@ class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned',
     """
 
 
+@overload
+def pin(content: str, *, source: Literal['user'] = 'user') -> UserPromptPart: ...
+@overload
+def pin(content: str, *, source: Literal['tool', 'model']) -> PinnedPart: ...
+@overload
+def pin(content: str, *, source: PinSource) -> UserPromptPart | PinnedPart: ...
 def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedPart:
     """Mark *content* so every shipped compaction strategy preserves it.
 
@@ -61,6 +67,7 @@ def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedP
     """
     if source == 'user':
         return UserPromptPart(content=[TextContent(content, metadata=_PIN_METADATA)])
+    # A pin doesn't know which tool wrote it, so `''` stands for an unnamed tool, which renders as "a tool".
     part_source = ToolResultSource(tool_name='') if source == 'tool' else ModelSource('model')
     return PinnedPart(content=content, source=part_source)
 
