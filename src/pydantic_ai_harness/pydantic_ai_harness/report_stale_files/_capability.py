@@ -18,7 +18,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.file_system import FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._content import bytes_hash
 
@@ -127,7 +126,7 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse durable execution, whose replays and workers don't share this process's records."""
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             raise UserError(
                 '`ReportStaleFiles` cannot run under durable execution: its records of the files the model read are '
                 'in process memory, which a replay or another worker does not have.'

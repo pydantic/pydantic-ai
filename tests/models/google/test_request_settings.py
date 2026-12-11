@@ -11,11 +11,13 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelHTTPError
 
 from ...conftest import RequestCapture, try_import
 
 with try_import() as imports_successful:
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
+    from pydantic_ai.models.google_decisions import GoogleDecisionsModel
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
@@ -52,6 +54,27 @@ async def test_google_request_settings(allow_model_requests: None, request_captu
     )
     assert headers['x-extra'] == 'value'
     assert headers['content-type'] == 'application/json'
+
+
+@pytest.mark.parametrize('decisions', [False, True])
+@pytest.mark.parametrize('timeout,sent', [(0, 0.001), (0.0005, 0.001), (0.001, 0.001), (1.5, 1.5)])
+async def test_google_timeout_sent_to_httpx(
+    allow_model_requests: None, request_capture: RequestCapture, decisions: bool, timeout: float, sent: float
+):
+    """The SDK takes whole milliseconds and reads `0` as no timeout, so a shorter one is sent as 1 ms.
+
+    The 1 ms and 1.5 s cases check that those are sent unchanged.
+    """
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(400, json={}))
+    client = request_capture.http_client(timeout=600, transport=transport)
+    model_class = GoogleDecisionsModel if decisions else GoogleModel
+    model = model_class('gemini-3-flash-preview', provider=GoogleProvider(api_key='key', http_client=client))
+    agent = Agent(model, instructions='Is this a greeting?', output_type=bool)
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run('Hello', model_settings={'timeout': timeout})
+
+    assert request_capture.extensions[0]['timeout'] == {'connect': sent, 'read': sent, 'write': sent, 'pool': sent}
 
 
 async def test_google_gemini_api_service_tier(allow_model_requests: None, request_capture: RequestCapture):
