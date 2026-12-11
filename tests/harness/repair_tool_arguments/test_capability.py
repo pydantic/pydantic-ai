@@ -509,11 +509,23 @@ class TestRepairToolArguments:
         assert names.count('repair_tool_arguments') == spans
 
     @pytest.mark.parametrize('union', ['anyOf', 'oneOf'])
-    @pytest.mark.parametrize('with_string_branch', [False, True])
-    async def test_unions_decode_only_when_no_branch_takes_a_string(self, union: str, with_string_branch: bool) -> None:
-        branches: list[dict[str, object]] = [{'type': 'null'}, {'$ref': '#/$defs/Group'}]
-        if with_string_branch:
-            branches.append({'type': 'string'})
+    @pytest.mark.parametrize(
+        'string_branch',
+        [
+            pytest.param(None, id='no-string-branch'),
+            pytest.param({'type': 'string'}, id='string'),
+            pytest.param({'type': ['string', 'null']}, id='several-types'),
+            pytest.param({}, id='untyped'),
+            pytest.param(True, id='true-schema'),
+        ],
+    )
+    async def test_unions_decode_only_when_no_branch_takes_a_string(
+        self, union: str, string_branch: dict[str, object] | bool | None
+    ) -> None:
+        """A branch that could take the string, typed `string`, with several types, untyped or `true`, leaves it as sent."""
+        branches: list[dict[str, object] | bool] = [{'type': 'null'}, {'$ref': '#/$defs/Group'}]
+        if string_branch is not None:
+            branches.append(string_branch)
         schema = {
             'type': 'object',
             'properties': {'group': {union: branches}},
@@ -536,7 +548,7 @@ class TestRepairToolArguments:
             tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
         )
         await agent.run('Go')
-        assert received == [{'group': '{"name": "x"}' if with_string_branch else {'name': 'x'}}]
+        assert received == [{'group': {'name': 'x'} if string_branch is None else '{"name": "x"}'}]
 
     async def test_a_union_decodes_only_its_one_object_branch(self) -> None:
         """A union with one object branch decodes a string for it; with two, the branch can't be told, so it's left."""
