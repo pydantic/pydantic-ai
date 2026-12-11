@@ -464,7 +464,8 @@ def douwebot_approval(
     marker head, or `original_commit_id` when the parent is unavailable or unmarked.
 
     An optional inline finding on a verified approval stops blocking once its review thread
-    is resolved, given by the thread root ids in `resolved`. Every other finding blocks.
+    is resolved, given by the thread root ids in `resolved`. The body findings of a review a maintainer
+    dismissed (`DISMISSED`) are set aside. Every other finding blocks.
     """
     verdict = Verdict()
     own_reviews: list[Review] = []
