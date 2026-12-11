@@ -43,7 +43,7 @@ class BackgroundShellJob(Protocol):
         ...
 
     @property
-    def tool_name(self) -> ShellLaunchTool:
+    def launch_tool(self) -> ShellLaunchTool:
         """The tool that launched the job (`'shell'` or `'start_command'`)."""
         ...
 
@@ -83,7 +83,7 @@ class _ShellJobHandle:
     job_id: str
     command: str
     pid: int
-    tool_name: ShellLaunchTool
+    launch_tool: ShellLaunchTool
     tool_call_id: str | None = None
     conversation_id: str | None = None
     output_path: str
@@ -103,7 +103,7 @@ def make_background_shell_job(
     job_id: str,
     command: str,
     pid: int,
-    tool_name: ShellLaunchTool,
+    launch_tool: ShellLaunchTool,
     tool_call_id: str | None = None,
     conversation_id: str | None = None,
     output_path: str,
@@ -116,7 +116,7 @@ def make_background_shell_job(
         job_id=job_id,
         command=command,
         pid=pid,
-        tool_name=tool_name,
+        launch_tool=launch_tool,
         tool_call_id=tool_call_id,
         conversation_id=conversation_id,
         output_path=output_path,

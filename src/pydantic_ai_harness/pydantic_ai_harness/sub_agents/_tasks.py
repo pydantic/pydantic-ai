@@ -46,7 +46,7 @@ from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._report_delivery import (
     DeliveryTracker,
     EnqueuePriority,
-    enqueue_while_open as enqueue_while_open,
+    enqueue_while_open as _enqueue_while_open,
     unregister_from_stack,
 )
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
@@ -1510,30 +1510,23 @@ def run_owned(owner: DelegationTasks) -> bool:
     return entry is not None and entry[1] is owner
 
 
+@dataclass(kw_only=True)
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports."""
 
-    def __init__(
-        self,
-        owner: DelegationTasks,
-        *,
-        conversation_id: str,
-        task_id: str | None = None,
-        priority: EnqueuePriority = 'when_idle',
-    ) -> None:
-        self.priority: EnqueuePriority = priority
-        self.owner = owner
-        self.conversation_id = conversation_id
-        self.task_id = task_id
-        self.id = 'delegation_reports'
+    owner: DelegationTasks
+    conversation_id: str
+    task_id: str | None = None
+    priority: EnqueuePriority = 'when_idle'
+    id: str | None = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         with self.owner.receiving(
             conversation_id=self.conversation_id,
             parent_id=self.task_id,
-            enqueue=lambda part: enqueue_while_open(ctx, part, priority=self.priority),
+            enqueue=lambda part: _enqueue_while_open(ctx, part, priority=self.priority),
             # Like a report, steering a run that has read its last queued messages is dropped.
-            steer=lambda text: enqueue_while_open(ctx, UserPromptPart(text), priority='asap'),
+            steer=lambda text: _enqueue_while_open(ctx, UserPromptPart(text), priority='asap'),
         ):
             return await handler()
 

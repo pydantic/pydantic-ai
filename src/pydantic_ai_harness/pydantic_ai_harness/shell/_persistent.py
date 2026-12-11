@@ -280,7 +280,7 @@ async def run_persistent_command(
                     job_id=job_name,
                     command=command,
                     pid=job.pid,
-                    tool_name='shell',
+                    launch_tool='shell',
                     tool_call_id=ctx.tool_call_id,
                     conversation_id=ctx.conversation_id,
                     output_path=job.output_path,

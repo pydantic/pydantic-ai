@@ -19,7 +19,6 @@ from typing import Any, NoReturn
 import anyio
 
 from pydantic_ai import RunContext
-from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -655,7 +654,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                         job_id=job_name,
                         command=command,
                         pid=job.pid,
-                        tool_name='start_command',
+                        launch_tool='start_command',
                         tool_call_id=ctx.tool_call_id,
                         conversation_id=ctx.conversation_id,
                         output_path=job.output_path,
@@ -745,12 +744,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
 def _emit_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT] | None:
     """`ctx` when shell lifecycle events can reach the run's event stream, or `None` outside a run."""
-    events = event_ctx(ctx, 'Shell')
-    if events is None or (
-        not isinstance(events, DurableRunContext) and events._event_stream_buffer is None  # pyright: ignore[reportPrivateUsage]
-    ):
-        return None
-    return events
+    return event_ctx(ctx, 'Shell')
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

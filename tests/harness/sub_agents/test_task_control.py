@@ -1220,7 +1220,7 @@ class TestSubAgentsTaskControl:
             scripted(call('delegate_task', agent_name='researcher', task='Ask.', background=True), text('Started.')),
             capabilities=[
                 controlled(researcher(asker)),
-                DelegationReports(owner, conversation_id='session'),
+                DelegationReports(owner=owner, conversation_id='session'),
                 AskAfterTheLastRead(),
             ],
         )
@@ -1234,7 +1234,7 @@ class TestSubAgentsTaskControl:
 
         following = Agent(
             scripted(text('Hello.'), answer, text('Answered.')),
-            capabilities=[controlled(researcher(asker)), DelegationReports(owner, conversation_id='session')],
+            capabilities=[controlled(researcher(asker)), DelegationReports(owner=owner, conversation_id='session')],
         )
         with anyio.fail_after(WAIT):
             async with owner.opened():

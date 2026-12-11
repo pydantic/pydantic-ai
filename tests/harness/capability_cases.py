@@ -559,6 +559,13 @@ def _check_shell_job_reports(merged: ShellJobReports) -> None:
         raise AssertionError(f'{lasted!r} != {expected!r}')
 
 
+def _check_delegation_reports(merged: DelegationReports) -> None:
+    conversation = merged.conversation_id
+    expected = 'c2'
+    if conversation != expected:
+        raise AssertionError(f'{conversation!r} != {expected!r}')
+
+
 CASES: dict[str, CapabilityCase] = {
     # -- One per agent: a default `id`, and `combine` says what two of them mean. --
     'Skills': CapabilityCase(
@@ -1017,8 +1024,15 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
     ),
     'DelegationReports': CapabilityCase(
-        Anonymous('one per task owner and conversation; each delivers only its own reports, so several coexist'),
-        build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+        Combines(
+            'two for one conversation are one delivery surface stated twice; the last owner and conversation win',
+            lambda: (
+                DelegationReports(owner=DelegationTasks(directory=Path('a')), conversation_id='c1'),
+                DelegationReports(owner=DelegationTasks(directory=Path('b')), conversation_id='c2'),
+            ),
+            _check_delegation_reports,
+        ),
+        build=lambda tmp_path: DelegationReports(owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
     ),
     'ShellJobReports': CapabilityCase(
         Combines(

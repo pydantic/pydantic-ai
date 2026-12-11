@@ -2065,7 +2065,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.delegations is not None:
             capabilities.append(
                 DelegationReports(
-                    self.delegations,
+                    owner=self.delegations,
                     conversation_id=self.summary.id,
                     priority='asap' if text is None else 'when_idle',
                 )

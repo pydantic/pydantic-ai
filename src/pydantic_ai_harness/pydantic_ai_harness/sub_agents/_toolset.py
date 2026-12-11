@@ -1658,7 +1658,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             *([deny] if deny is not None else []),
         ]
         if owner is not None and record is not None:
-            capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))
+            capabilities.append(DelegationReports(owner=owner, conversation_id=record.conversation_id, task_id=record.id))
             capabilities.extend(owner.persistence_capabilities())
         capabilities.append(serving_model)
         capabilities.extend(extra_capabilities)

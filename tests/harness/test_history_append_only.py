@@ -13,10 +13,9 @@ from __future__ import annotations
 import asyncio
 import shlex
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -80,7 +79,7 @@ from ..capability_cases import Unbuildable
 from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
 
 
-def _run_look_up(topic: str) -> tuple[str, dict[str, Any]]:
+def _run_look_up(topic: str) -> tuple[str, dict[str, object]]:
     return 'run_code', {'code': f'await look_up(topic={topic!r})'}
 
 
@@ -98,7 +97,7 @@ def _tides(port: str) -> str:
     return f'High tide at noon in {port}.'
 
 
-def _deferred_forecast_and_tides() -> AbstractCapability[Any]:
+def _deferred_forecast_and_tides() -> AbstractCapability[object]:
     return Toolset(
         FunctionToolset(
             [Tool(_forecast, name='forecast', defer_loading=True), Tool(_tides, name='tides', defer_loading=True)]
@@ -106,21 +105,21 @@ def _deferred_forecast_and_tides() -> AbstractCapability[Any]:
     )
 
 
-def _forecasting() -> AbstractCapability[Any]:
+def _forecasting() -> AbstractCapability[object]:
     return Capability(
         id='forecasting', description='Weather forecasts.', tools=[Tool(_forecast, name='forecast')], defer_loading=True
     )
 
 
-def _open_forecasting(ctx: RunContext[Any]) -> str:
+def _open_forecasting(ctx: RunContext[object]) -> str:
     """Open the forecasting capability."""
     ctx.load_capability('forecasting')
     return 'Opened.'
 
 
 def _summarized_load(
-    load: tuple[str, dict[str, Any]], *extra: AbstractCapability[Any]
-) -> Callable[[Path], tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]]:
+    load: tuple[str, dict[str, object]], *extra: AbstractCapability[object]
+) -> Callable[[Path], tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]]:
     """Load `forecasting` and call `forecast` in the first run; the continued run compacts, then calls it again.
 
     A load the summary replaced is recorded again right after it as a `CapabilityLoadDeltaPart` and the reveal of its
@@ -150,7 +149,7 @@ def _summarized_load(
 
     def conversation(
         tmp_path: Path,
-    ) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+    ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
         compaction = SummarizingCompaction(TestModel(), keep_messages=2)
         return (
             [CompactionThreshold(tokens=_SECOND_RUN_TOKENS), compaction, _forecasting(), *extra],
@@ -168,18 +167,18 @@ _SEARCHED_SECOND_RUN_TOKENS = 25
 """The same for the Tool Search conversation, whose turns are shorter."""
 
 
-def _tidal() -> AbstractCapability[Any]:
+def _tidal() -> AbstractCapability[object]:
     return Capability(id='tidal', description='Tide times.', tools=[Tool(_tides, name='tides')], defer_loading=True)
 
 
-def _run_code(code: str) -> tuple[str, dict[str, Any]]:
+def _run_code(code: str) -> tuple[str, dict[str, object]]:
     return 'run_code', {'code': code}
 
 
 def _code_mode_discoveries(
-    tides_discovery: tuple[str, dict[str, Any]],
-    tides_call: tuple[str, dict[str, Any]],
-    forecast_discovery: tuple[str, dict[str, Any]] = ('search_tools', {'queries': ['forecast']}),
+    tides_discovery: tuple[str, Mapping[str, object]],
+    tides_call: tuple[str, Mapping[str, object]],
+    forecast_discovery: tuple[str, Mapping[str, object]] = ('search_tools', {'queries': ['forecast']}),
 ) -> Scenario:
     """Reveal `forecast` and call it from code in the first run, then reveal and call `tides` in the continued one.
 
@@ -187,11 +186,11 @@ def _code_mode_discoveries(
     """
     return Scenario(
         turns=(
-            Turn(calls=(forecast_discovery,)),
+            Turn(calls=((forecast_discovery[0], dict(forecast_discovery[1])),)),
             Turn(calls=(_run_code("await forecast(city='Paris')"),)),
             Turn(text='Sunny in Paris.'),
-            Turn(calls=(tides_discovery,)),
-            Turn(calls=(tides_call,)),
+            Turn(calls=((tides_discovery[0], dict(tides_discovery[1])),)),
+            Turn(calls=((tides_call[0], dict(tides_call[1])),)),
             Turn(text='High tide at noon.'),
         ),
         serialize_history=True,
@@ -539,7 +538,7 @@ _REPORT = 'The logs show one error.'
 
 def _delegation_reports(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A background delegation that settles between the runs, and its report delivered in the second.
 
     The parent delegates in the background and answers; the child finishes; the second run, continued from
@@ -589,9 +588,9 @@ def _delegation_reports(
         around=owning,
         between_runs=settle,
     )
-    capabilities: list[AbstractCapability[Any]] = [
+    capabilities: list[AbstractCapability[object]] = [
         SubAgents(agents=[SubAgent(child)], agent_folders=None),
-        DelegationReports(owner, conversation_id='parent'),
+        DelegationReports(owner=owner, conversation_id='parent'),
     ]
     return capabilities, scenario, delivered_once
 
@@ -601,7 +600,7 @@ _PEER_NOTE = 'The deploy finished.'
 
 def _peer_message(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A peer message that arrives between the runs enters the second run's history once, as peer data."""
     network = InMemoryPeerNetwork()
     inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
@@ -653,7 +652,7 @@ def _stale_files(
 
 def _shell_job_reports(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A background shell job that finishes between runs enters the second run's history once as `ShellJobFinishedPart`."""
     gate = tmp_path / 'gate'
     woken = anyio.Event()
@@ -666,8 +665,8 @@ def _shell_job_reports(
         conversation_id=lambda: 'parent',
         can_wake=lambda: True,
         wake=wake,
-        poll_min=0.01,
     )
+    watcher._poll_min = 0.01  # pyright: ignore[reportPrivateUsage]
     script = f'import os, time; exec("while not os.path.exists({str(gate)!r}): time.sleep(0.01)")'
     cmd = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
 
@@ -689,7 +688,7 @@ def _shell_job_reports(
             if isinstance(part, ShellJobFinishedPart)
         ]
         assert len(parts) == 1, f'expected one shell job notice in history, found {len(parts)}'
-        assert parts[0].tool_name == 'start_command'
+        assert parts[0].launch_tool == 'start_command'
         assert parts[0].exit_code == 0
 
     scenario = Scenario(
@@ -704,7 +703,7 @@ def _shell_job_reports(
         around=watching,
         between_runs=settle,
     )
-    capabilities: list[AbstractCapability[Any]] = [
+    capabilities: list[AbstractCapability[object]] = [
         LocalWorkspace(tmp_path),
         Shell(denied_commands=[]),
         ShellJobReports(watcher=watcher, conversation_id='parent'),

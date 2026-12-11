@@ -220,7 +220,7 @@ class _FakeJob:
     job_id: str = 'a' * 32
     command: str = 'echo hi'
     pid: int = 1234
-    tool_name: ShellLaunchTool = 'shell'
+    launch_tool: ShellLaunchTool = 'shell'
     tool_call_id: str | None = 'call_1'
     conversation_id: str | None = 'conv-1'
     output_path: str = '/tmp/output.log'
@@ -247,7 +247,7 @@ def _fake_job(
     return _FakeJob(
         job_id=job_id,
         pid=pid,
-        tool_name=tool_name,
+        launch_tool=tool_name,
         tool_call_id=tool_call_id,
         conversation_id=conversation_id,
         output_path=output_path,
@@ -338,7 +338,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
 
     notices = _job_notices(shell.session.messages)
     assert len(notices) == 1
-    assert notices[0].tool_name == 'shell'
+    assert notices[0].launch_tool == 'shell'
     assert notices[0].tool_call_id == 'call_bg_1'
     assert notices[0].exit_code == 0
     assert notices[0].output_path == launched_output_path
@@ -419,7 +419,7 @@ async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check
 
     notices = _job_notices(shell.session.messages)
     assert len(notices) == 1
-    assert notices[0].tool_name == 'start_command'
+    assert notices[0].launch_tool == 'start_command'
     assert notices[0].tool_call_id == 'call_start_1'
     assert notices[0].exit_code == 7
     assert 'check_command' in notices[0].content
@@ -1231,7 +1231,7 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
-    shell.shell_jobs.liveness_check_interval = 0.05
+    shell.shell_jobs._liveness_check_interval = 0.05  # pyright: ignore[reportPrivateUsage]
     await shell.loader.load_all()
 
     async def drive() -> None:

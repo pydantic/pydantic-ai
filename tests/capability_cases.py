@@ -929,7 +929,6 @@ DECLARES_CALLS = Contract(
         'ToolSearch': Exempt(
             f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
         ),
-        'ShellJobReports': Exempt('registers no tools; its hook settles jobs, which the shell suites cover'),
         **dict.fromkeys(
             (
                 'AskUser',

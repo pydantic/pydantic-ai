@@ -14,14 +14,12 @@ from pydantic_ai_harness.shell._events import (
 from pydantic_ai_harness.shell._persistent import MAX_FOREGROUND_WAIT
 from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, ShellToolset
 from pydantic_ai_harness.shell._watcher import (
-    LIVENESS_CHECK_INTERVAL,
     ShellJobFinishedPart,
     ShellJobReports,
     ShellJobWatcher,
 )
 
 __all__ = [
-    'LIVENESS_CHECK_INTERVAL',
     'LLM_API_KEY_ENV_PATTERNS',
     'MAX_FOREGROUND_WAIT',
     'RUN_SCOPED_TOOL_NAMES',

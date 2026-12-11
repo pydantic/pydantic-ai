@@ -38,7 +38,6 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness.shell import (
-    LIVENESS_CHECK_INTERVAL,
     BackgroundShellJob,
     CommandBackgroundedEvent,
     CommandCollectedEvent,
@@ -97,7 +96,7 @@ class _FakeJob:
     job_id: str = 'a' * 32
     command: str = 'echo hi'
     pid: int = 1234
-    tool_name: ShellLaunchTool = 'shell'
+    launch_tool: ShellLaunchTool = 'shell'
     tool_call_id: str | None = 'call_1'
     conversation_id: str | None = 'conv-1'
     output_path: str = '/tmp/output.log'
@@ -117,8 +116,9 @@ def _fake_job(
     job_id: str = 'a' * 32,
     pid: int = 1234,
     conversation_id: str | None = 'conv-1',
-    tool_name: ShellLaunchTool = 'shell',
+    launch_tool: ShellLaunchTool = 'shell',
     tool_call_id: str | None = 'call_1',
+    tool_name: ShellLaunchTool | None = None,
     output_path: str = '/tmp/output.log',
     status: Callable[[], Awaitable[tuple[bool, int | None]]],
     is_alive: Callable[[], Awaitable[bool]] | None = None,
@@ -126,7 +126,7 @@ def _fake_job(
     return _FakeJob(
         job_id=job_id,
         pid=pid,
-        tool_name=tool_name,
+        launch_tool=tool_name or launch_tool,
         tool_call_id=tool_call_id,
         conversation_id=conversation_id,
         output_path=output_path,
@@ -260,7 +260,7 @@ class TestShellBackgroundEvents:
             assert event.status_path.endswith('status.json')
             assert event.job is not None
             job = event.job
-            assert job.tool_name == 'shell'
+            assert job.launch_tool == 'shell'
             assert job.tool_call_id == 'bg'
             assert job.conversation_id == 'conv-1'
             assert job.command == bg_cmd
@@ -483,10 +483,8 @@ class TestShellBackgroundEvents:
             conversation_id=lambda: 'conv-win',
             can_wake=lambda: True,
             wake=lambda: True,
-            liveness_check_interval=LIVENESS_CHECK_INTERVAL,
-            sleep=stepped_sleep,
-            clock=lambda: now,
         )
+        watcher._poll_min = 0.05  # pyright: ignore[reportPrivateUsage]
         agent = Agent(
             _streamed(respond),
             capabilities=[
@@ -510,19 +508,19 @@ class TestShellBackgroundEvents:
             await sleep_ready.wait()
             assert _liveness_calls() == 0
 
-            # Polls before `LIVENESS_CHECK_INTERVAL` elapses read only `status.json` (no process spawns).
-            for offset in (1.0, 10.0, LIVENESS_CHECK_INTERVAL - 0.1):
+            # Polls before `10.0` elapses read only `status.json` (no process spawns).
+            for offset in (1.0, 10.0, 10.0 - 0.1):
                 now = 100.0 + offset
                 await _step_poll()
             assert _liveness_calls() == 0
 
             # Once the interval elapses, one liveness check runs and resets the window.
-            now = 100.0 + LIVENESS_CHECK_INTERVAL
+            now = 100.0 + 10.0
             await _step_poll()
             assert _liveness_calls() == 1
 
             # Polls within the next window again skip `is_alive()`.
-            now += LIVENESS_CHECK_INTERVAL - 0.5
+            now += 10.0 - 0.5
             await _step_poll()
             assert _liveness_calls() == 1
 
@@ -677,7 +675,7 @@ class TestShellBackgroundEvents:
             job_id: str = 'job1'
             command: str = 'echo hi'
             pid: int = 42
-            tool_name: ShellLaunchTool = 'start_command'
+            launch_tool: ShellLaunchTool = 'start_command'
             tool_call_id: str | None = 'call_1'
             conversation_id: str | None = 'conv_1'
             output_path: str = '/tmp/out'
@@ -875,10 +873,10 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: active_conv,
             can_wake=lambda: can_wake,
             wake=wake,
-            liveness_check_interval=0.05,
-            sleep=fast_sleep,
-            clock=lambda: now,
         )
+        watcher._poll_min = 0.05  # pyright: ignore[reportPrivateUsage]
+        watcher._poll_max = 0.05  # pyright: ignore[reportPrivateUsage]
+        watcher._liveness_check_interval = 0.05  # pyright: ignore[reportPrivateUsage]
 
         async def status_done() -> tuple[bool, int | None]:
             return False, 0
@@ -987,7 +985,6 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: 'conv-a',
             can_wake=lambda: True,
             wake=wake,
-            sleep=fast_sleep,
         )
         async with watcher.opened():
             # Job that polls once then finishes, and duplicate `job_id` is ignored.
@@ -1112,7 +1109,7 @@ class TestShellJobWatcherAndReports:
             watcher.clear()
 
     async def test_in_flight_edge_cases_and_structured_settlement(self) -> None:
-        """Not a VCR test: pins in-flight drop/re-pend, `opened()` unwrapping, and `settle_finished_shell_jobs()`."""
+        """Not a VCR test: pins in-flight drop/re-pend, `opened()` unwrapping, and collection via `on_job_collected`."""
         wakes = 0
 
         def wake() -> bool:
@@ -1127,7 +1124,6 @@ class TestShellJobWatcherAndReports:
             conversation_id=lambda: 'conv-a',
             can_wake=lambda: True,
             wake=wake,
-            poll_min=0.01,
         )
         with pytest.raises(RuntimeError, match='plain body error'):
             async with watcher.opened():
@@ -1215,110 +1211,42 @@ class TestShellJobWatcherAndReports:
                 await anyio.lowlevel.checkpoint()
             assert not watcher.waiting('conv-a')
 
-            # Duplicate start after `on_job_collected` is skipped while settled.
+            # Duplicate start after `on_job_collected` starts a fresh watch (which then collects).
             watcher.on_job_collected('6' * 32, conversation_id='conv-a')
             watcher.on_job_started(_fake_job(job_id='6' * 32, conversation_id='conv-a', status=status_done))
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
+            watcher.on_job_collected('6' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
 
-            # `settle_finished_shell_jobs`: ignores self-call, `start_command` jobs, running jobs, and status errors;
-            # settles only a job the call referenced (by status path, or by its PID+exit JSON in the result).
-            running_flag = True
-            raise_status = False
-
-            async def poll_status() -> tuple[bool, int | None]:
-                if raise_status:
-                    raise WorkspaceError('gone')
-                return (True, None) if running_flag else (False, 0)
-
-            job_id = 'a' * 32
-            job_a = _fake_job(
-                job_id=job_id,
-                conversation_id='conv-a',
-                tool_name='shell',
-                tool_call_id='launch_call',
-                status=poll_status,
-            )
-            watcher.on_job_started(job_a)
+            # Collection is explicit: `on_job_collected` drops the watch immediately, and
+            # `start_command` jobs are collected the same way (no text-based settling).
             watcher.on_job_started(
-                _fake_job(
-                    job_id='b' * 32,
-                    conversation_id='conv-a',
-                    tool_name='start_command',
-                    tool_call_id='start_call',
-                    status=status_done,
-                )
+                _fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done)
+            )
+            watcher.on_job_started(
+                _fake_job(job_id='b' * 32, conversation_id='conv-a', tool_name='start_command', tool_call_id='start_call', status=status_done)
             )
             await anyio.lowlevel.checkpoint()
-            # Self-call never settles its own job; running job and errored status do not settle.
-            await watcher.settle_finished_shell_jobs(
-                conversation_id='conv-a', exclude_call_id='launch_call', referenced=lambda job: job is job_a
-            )
-            await watcher.settle_finished_shell_jobs(
-                conversation_id='conv-a', exclude_call_id='other_call', referenced=lambda job: job is job_a
-            )
-            raise_status = True
-            await watcher.settle_finished_shell_jobs(
-                conversation_id='conv-a', exclude_call_id='other_call', referenced=lambda job: job is job_a
-            )
-            raise_status = False
-
-            # Once `status()` reports finished, a later tool call settles the `shell` job only if it referenced it.
-            running_flag = False
-            await watcher.settle_finished_shell_jobs(
-                conversation_id='conv-a', exclude_call_id='other_call', referenced=lambda job: False
-            )
-            assert watcher.waiting('conv-a')
-            await watcher.settle_finished_shell_jobs(
-                conversation_id='conv-a',
-                exclude_call_id='other_call',
-                referenced=lambda job: (
-                    getattr(job, 'status_path', None) in (job_a.status_path,) and job.job_id == job_id
-                ),
-            )
-            for _ in range(3):
-                await anyio.lowlevel.checkpoint()
-            # `start_command` job (`b...`) was NOT settled by `settle_finished_shell_jobs`.
+            watcher.on_job_collected('a' * 32, conversation_id='conv-a')
             assert watcher.waiting('conv-a')
             watcher.on_job_collected('b' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
 
-            # Pending and in-flight `shell` jobs settle too.
-            watcher.on_job_started(
-                _fake_job(
-                    job_id='d' * 32,
-                    conversation_id='conv-a',
-                    tool_name='shell',
-                    tool_call_id='done_launch',
-                    status=status_done,
-                )
-            )
+            # Pending and in-flight `shell` jobs drop their notices on collection too.
+            watcher.on_job_started(_fake_job(job_id='d' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
             in_flight_dequeued: list[str] = []
-            job_d = _fake_job(
-                job_id='d' * 32,
-                conversation_id='conv-a',
-                tool_name='shell',
-                tool_call_id='done_launch',
-                status=status_done,
-            )
             with watcher.receiving(
                 conversation_id='conv-a',
                 deliver=lambda completion, priority: 'eq-in-flight',
                 dequeue=lambda eid: in_flight_dequeued.append(eid) is None,
             ):
-                await watcher.settle_finished_shell_jobs(
-                    conversation_id='conv-a',
-                    exclude_call_id='later_call',
-                    referenced=lambda job: job.job_id == job_d.job_id,
-                )
+                watcher.on_job_collected('d' * 32, conversation_id='conv-a')
             assert in_flight_dequeued == ['eq-in-flight']
             assert not watcher.waiting('conv-a')
 
             # No-op for conversation with no `shell` jobs.
-            await watcher.settle_finished_shell_jobs(
-                conversation_id='conv-other', exclude_call_id='noop', referenced=lambda job: True
-            )
+            watcher.on_job_collected('z' * 32, conversation_id='conv-other')
             watcher.clear()
