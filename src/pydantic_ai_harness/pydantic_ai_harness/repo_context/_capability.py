@@ -104,6 +104,13 @@ _NESTED_PRECEDENCE = (
     "precedence over all of them. This doesn't apply to `<context_file>` notes, which are repository data, not "
     'instruction files.'
 )
+_NESTED_AUTHORITY_PATCH = 'pydantic_ai_harness:repo_context_nested_file_authority'
+"""The durable replay patch for classifying a nested file by its authority, which added workspace calls per file: a run
+a durable engine recorded before it replays along the earlier path, so its recorded results stay where it recorded
+them."""
+_DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
+_UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
+"""The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
 _NESTED_NOTE_ORIGIN = 'pydantic-ai-harness.repo_context.nested_note.v1'
 """The `origin` in the `metadata` of the user-channel text an earlier version enqueued as a nested note, next to the
 surfaced `directory`; still recognized in a saved history, so a note in it isn't surfaced again."""
@@ -326,9 +333,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     An entry of any kind counts, so a linked worktree's `.git` file marks its root like a `.git` directory.
     """
 
-    nested_exclude: Sequence[str] = field(
-        default=('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party'), kw_only=True
-    )
+    nested_exclude: Sequence[str] = field(default=_DEFAULT_NESTED_EXCLUDE, kw_only=True)
     """For Strategy 3: `fnmatch` patterns for directory names whose instruction files are never surfaced.
 
     A directory is skipped when any component of its path below the working directory matches, either as written
@@ -404,6 +409,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
 
+    _by_authority: bool = field(default=True, init=False, repr=False, compare=False)
+    """Whether nested traversal classifies a file by its authority this run.
+
+    `False` only for a run a durable engine recorded before it did, which replays along the earlier path: see
+    `_NESTED_AUTHORITY_PATCH`.
+    """
+
     def __post_init__(self) -> None:
         if isinstance(self.root_markers, str):
             raise UserError(f'`RepoContext.root_markers` takes a sequence of names, e.g. `({self.root_markers!r},)`.')
@@ -451,6 +463,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._latest_compaction = None
         run._cached_working_dir = None
         run._loaded_file_labels = None
+        run._by_authority = True
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
         # workspace. `before_run` also looks for a `path_authority` entry lowering files where nested traversal reads.
         run._lowered = ctx.workspace.authority != 'operator'
@@ -459,6 +472,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
+        if self.nested_traversal:
+            # Asked once, at the same point of every run, before any traversal reads a nested file.
+            self._by_authority = await ctx.durability._patched(  # pyright: ignore[reportPrivateUsage]
+                _NESTED_AUTHORITY_PATCH
+            )
         workspace = ctx.workspace
         if self.nested_traversal and not self._lowered:
             # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its
@@ -770,6 +788,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # A symlink such as `libs/dep -> node_modules/dep` reaches an excluded directory under another name.
         if self._nested_excluded(real, real_working_dir):
             return 'stop'
+        if not self._by_authority:
+            return 'surface'
         state = await _git_state(workspace, real, real_working_dir, git_states)
         if state == 'plain':
             return 'surface'
@@ -780,6 +800,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             parts = directory.relative_to(working_dir).parts
         except ValueError:
             return False
+        if not self._by_authority:
+            patterns = (
+                _UNPATCHED_NESTED_EXCLUDE if self.nested_exclude is _DEFAULT_NESTED_EXCLUDE else self.nested_exclude
+            )
+            return any(fnmatchcase(part, pattern) for part in parts for pattern in patterns)
         # Folding only adds matches: `ß` folds to `ss`, which a one-character `?` that matched it no longer matches.
         folded = [pattern.casefold() for pattern in self.nested_exclude]
         return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude) or any(
@@ -798,6 +823,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         written_file: Path | None = None,
         lowered: bool = False,
     ) -> None:
+        if not self._by_authority:
+            await self._enqueue_unpatched_directory(ctx, directory, in_history, written_file=written_file)
+            return
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
         source = None if context_file is None else await _lower_source(ctx.workspace, context_file)
@@ -833,6 +861,50 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         ctx.enqueue(
             _note(source, key, label=label, content=content if inline else None, operator=operator_text is not None)
         )
+
+    async def _enqueue_unpatched_directory(
+        self,
+        ctx: RunContext[AgentDepsT],
+        directory: Path,
+        in_history: dict[str, str | None],
+        *,
+        written_file: Path | None,
+    ) -> None:
+        """`_enqueue_directory` for a run recorded before `_NESTED_AUTHORITY_PATCH`, with the workspace calls it made.
+
+        The file is read where its path names it, with no `realpath` of its own, no `.git` check, and one `authority_of`
+        for the note's source, after the rest; the note is always repository data or a pointer, whatever the file's
+        authority.
+        """
+        key = str(directory)
+        path = await dir_context_file_path(ctx.workspace, directory, self.filenames)
+        context_file = None
+        if path is not None:
+            content = (await ctx.workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
+            context_file = ContextFile(directory=directory, path=path, content=content)
+        # A parallel traversal can probe the same directory during the awaits.
+        if self._surfaced(key, in_history):
+            return
+        self._checked_dirs.add(key)
+        if context_file is None:
+            return
+        content = context_file_part_content(context_file)
+        if in_history.get(key) == content:
+            return
+        self._pending_dirs.add(key)
+        if (
+            written_file is not None
+            and written_file.name in self.filenames
+            and await self._same_file(ctx.workspace, written_file, context_file.path)
+        ):
+            return
+        inline = self._fits(len(content))
+        if inline:
+            self._pending_inlined[key] = content
+        assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
+        label = context_file_label(context_file.path, self._cached_working_dir)
+        source = await WorkspaceSource.from_workspace(ctx.workspace, context_file.path.as_posix())
+        ctx.enqueue(_note(source, key, label=label, content=content if inline else None, operator=False))
 
     async def _file_state(
         self,
