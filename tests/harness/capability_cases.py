@@ -1202,6 +1202,9 @@ CASES: dict[str, CapabilityCase] = {
             'than merging'
         )
     ),
+    '_CoderClearToolResults': CapabilityCase(
+        Anonymous('Coder-local clearing; it answers an unscoped compaction request last, so a second copy is harmless')
+    ),
     '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
     '_SetToolStrict': CapabilityCase(
         Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
