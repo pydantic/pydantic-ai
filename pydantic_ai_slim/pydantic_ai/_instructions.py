@@ -388,6 +388,17 @@ def instruction_window_start(messages: Sequence[ModelMessage]) -> int:
     return max((index for index, message in enumerate(messages) if _opens_instruction_window(message)), default=0)
 
 
+def _window_instruction_changes(messages: Sequence[ModelMessage]) -> Iterator[InstructionDeltaPart]:
+    """The instruction changes `Model.prepare_messages` renders: the ones in the current window after its opening part."""
+    start = instruction_window_start(messages)
+    for index in range(start, len(messages)):
+        message = messages[index]
+        opened_at = window_boundary_index(message) if index == start else -1
+        for part in message.parts[opened_at + 1 :]:
+            if isinstance(part, InstructionDeltaPart):
+                yield part
+
+
 def superseded_instructions(
     messages: Sequence[ModelMessage], prefix: Sequence[InstructionPart] | None
 ) -> dict[str, InstructionSupersession]:
@@ -400,14 +411,10 @@ def superseded_instructions(
     ids = {str(part.id) for part in prefix or () if part.on_change == 'append' and part.id is not None}
     if not ids:
         return {}
-    start = instruction_window_start(messages)
     superseded: dict[str, InstructionSupersession] = {}
-    for index in range(start, len(messages)):
-        message = messages[index]
-        opened_at = window_boundary_index(message) if index == start else -1
-        for part in message.parts[opened_at + 1 :]:
-            if isinstance(part, InstructionDeltaPart) and part.id is not None and (key := str(part.id)) in ids:
-                superseded.setdefault(key, 'withdrawn' if part.content is None else 'replaced')
+    for part in _window_instruction_changes(messages):
+        if part.id is not None and (key := str(part.id)) in ids:
+            superseded.setdefault(key, 'withdrawn' if part.content is None else 'replaced')
     return superseded
 
 

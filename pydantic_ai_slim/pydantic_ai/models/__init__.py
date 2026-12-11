@@ -5132,8 +5132,7 @@ def _project_instruction_state(
         if parts != list(message.parts) or instructions != message.instructions:
             message = replace(message, parts=parts, instructions=instructions)
         projected.append(message)
-    if mark_superseded:
-        _mark_superseded_statements(projected, statements, inline_system=inline_system)
+    _mark_superseded_statements(projected, statements, inline_system=inline_system, mark_superseded=mark_superseded)
     return projected
 
 
@@ -5148,12 +5147,14 @@ class _RenderedStatement:
 
 
 def _mark_superseded_statements(
-    projected: list[ModelMessage], statements: list[_RenderedStatement], *, inline_system: bool
+    projected: list[ModelMessage], statements: list[_RenderedStatement], *, inline_system: bool, mark_superseded: bool
 ) -> None:
-    """End each rendered statement that a later one of the same block withdraws or replaces with a note saying so.
+    """With `mark_superseded`, end each rendered statement that a later one of the same block withdraws or replaces with a note saying so.
 
     A withdrawal has no text to mark, so it's left as it is; the statement before it is marked withdrawn.
     """
+    if not mark_superseded:
+        return
     later: dict[InstructionId, InstructionDeltaPart] = {}
     for statement in reversed(statements):
         change = statement.change
