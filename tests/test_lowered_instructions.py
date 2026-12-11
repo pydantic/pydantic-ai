@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, _agent_graph
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -986,15 +986,29 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
     original = RunContext.active_capability_ids
     assert original.fget is not None
     fget = original.fget
+    original_get = _agent_graph._get_lowered_instructions  # pyright: ignore[reportPrivateUsage]
     reads: list[None] = []
+    gate_calls: list[None] = []
+    in_gate = False
 
     def counting(self: RunContext[Any]) -> set[str]:
-        reads.append(None)
+        if in_gate:
+            reads.append(None)
         return fget(self)
 
-    monkeypatch.setattr(RunContext, 'active_capability_ids', property(counting))
+    async def tracking(*args: Any, **kwargs: Any) -> Any:
+        nonlocal in_gate
+        in_gate = True
+        gate_calls.append(None)
+        try:
+            return await original_get(*args, **kwargs)
+        finally:
+            in_gate = False
 
-    async def reads_with(members: int) -> int:
+    monkeypatch.setattr(RunContext, 'active_capability_ids', property(counting))
+    monkeypatch.setattr(_agent_graph, '_get_lowered_instructions', tracking)
+
+    async def reads_per_request(members: int) -> tuple[int, int]:
         children = [Capability[None](id=f'member_{i}', instructions=f'Note {i}.') for i in range(members)]
         group = CombinedCapability(children, id='group', description='A group.', defer_loading=True)
         agent = Agent(
@@ -1003,8 +1017,12 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
             capabilities=[group.with_authority('none')],
         )
         reads.clear()
+        gate_calls.clear()
         await agent.run('Hi')
-        return len(reads)
+        return len(gate_calls), len(reads)
 
-    # Read at all, and as often for one member as for eight: other callers read it too, so the count isn't 1.
-    assert 0 < await reads_with(1) == await reads_with(8)
+    # Only the reads made while resolving the lowered instructions count: other callers read the set too.
+    for members in (1, 8):
+        requests, gate_reads = await reads_per_request(members)
+        assert requests > 0
+        assert gate_reads == requests
