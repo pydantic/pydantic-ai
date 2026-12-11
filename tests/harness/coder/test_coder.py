@@ -188,7 +188,7 @@ def test_coder_members_and_parameters() -> None:
         'RepoContext',
         'SubAgents',
         'FallbackWindowThreshold',
-        'ClearToolResults',
+        '_CoderClearToolResults',
         '_BoundToolOutputs',
         'RepairToolArguments',
         '_ReportExhaustedRetries',
