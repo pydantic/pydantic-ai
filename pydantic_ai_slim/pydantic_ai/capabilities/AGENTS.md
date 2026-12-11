@@ -82,7 +82,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 - Capabilities passed to a run join the agent's. One with the same `id` as an agent capability replaces it whole and is never merged with it, so a narrower run-level restriction isn't widened. (#7248)
 - `Agent.override(capabilities=...)` replaces the whole set. Items taken unchanged from the agent aren't bound again; new ones are, and keep their authority. (#12551)
 - Within one layer, same-`id` capabilities of one class are resolved as [Guidelines](#guidelines) describes: merged, or refused when the class declares no default `id`. The run's own are merged before `for_run`, as the agent's are at construction. One `id` on two classes is always refused. (#7248, #16888)
-- Combining never raises authority, whatever `combine` returns. (#16888)
+- Combining never raises authority, whatever `combine` returns. (#16888) A duplicate in a later layer replaces the earlier one rather than combining with it, so it keeps its own authority. Like all authority framing, this is best-effort hardening, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
 - An `id` derived from configuration must not carry a secret, because it names durable operations and shows in telemetry. Two derived ids that collide are refused, and the user picks an explicit `id`. (#10807)
 - An attribute a class sets without declaring it as a field can't be merged, so the merge refuses it instead of dropping it. (#7248)
 
@@ -96,7 +96,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Configuration has to reach what runs
 
-- A restriction set on a capability, such as `allowed_domains`, must be carried by the tool that actually runs, native or local. One that can't be is a `UserError`, never dropped. (#15684)
+- A restriction set on a capability, such as `allowed_domains`, must be carried by the tool that actually runs, native or local. One that can't be is a `UserError`, never dropped, as `WebFetch`, `WebSearch`, `XSearch` and `MCP` do. (#15684)
 - Every parameter a spec can set appears in the spec schema, and every published form loads. A parameter left out on purpose is listed as a known exception in the conformance test. (#13982)
 - A capability that can't run durably says so in `durable_unsupported_reason()`. Core checks the whole tree in one place, before anything binds, wherever a capability enters a durable run. (#15976)
 - What `get_wrapper_toolset()` adds must be recordable by a durable engine; the rule is under [Guidelines](#guidelines). (#16077)
@@ -104,14 +104,14 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Authority
 
-- `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457)
-- Instructions below `'operator'` never join the instructions sent as the system prompt. They are stated in the history as framed data. The rules for that text belong to [Trust tiers map to channels](../../../agent_docs/message-history-and-caching.md#trust-tiers-map-to-channels-and-nothing-is-ever-promoted). (#14457)
+- `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
+- Instructions below `'operator'` never join the instructions sent as the system prompt. They are stated in the history as framed data. That framing is best effort: the model still reads the text. The rules for that text belong to [Trust tiers map to channels](../../../agent_docs/message-history-and-caching.md#trust-tiers-map-to-channels-and-nothing-is-ever-promoted). (#14457)
 
 ### Deferred capabilities, and restarting from any point
 
 - **What is loaded is read from the history**, never from memory in the process. On a restart from any point, the catalog, the loaded capabilities, and the instructions, tools and authority a capability contributes come out as they were in the original run at that point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
 - A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
-- A capability-owned tool can be called only once its capability is loaded, and a deferred tool only once it has been revealed. (#7271)
+- Deferral is meant to keep a capability's tools from the model until the capability is loaded, and a deferred tool until it's revealed. (#7271) It manages context, not access: #16731 tracks known gaps, and a tool the application must keep from a run belongs in its toolsets' filtering or approval, not in deferral.
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
 - Before the load, a deferred capability's `prepare_tools` runs on its own tools only, and its other hooks don't run. (#16829)
 - A deferred group loads as one. A deferred capability inside another, a deferred one without an explicit `id`, and a deferred one that supplies the workspace are refused. (#10321)
