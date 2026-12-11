@@ -47,8 +47,8 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness._warn import warn_default_changed
+from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
-    SUMMARY_PREFIX,
     HistorySource,
     SearchableHistorySource,
     message_hash,

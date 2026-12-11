@@ -420,22 +420,6 @@ class TestSnapshotHistorySource:
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [repeated, repeated, reply]
 
-    async def test_summary_skip_stays_in_sync_with_compaction(self) -> None:
-        # Drift guard: the source hand-copies the prefix `SummarizingCompaction` emits. If
-        # that prefix ever changes, an artifact built with the real (current) prefix would no
-        # longer be recognized and would pollute the corpus. Building the artifact from the
-        # compaction module's own constant makes this test fail the moment the two drift
-        # apart. The cross-capability import is deliberately test-only; the source keeps a
-        # local literal to avoid runtime coupling.
-
-        store = InMemoryStepStore()
-        artifact = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}older summarized context')])
-        original = _user('KEEPME original detail')
-        await _seed_run(store, 'r1', [artifact, original])
-
-        history = await SnapshotHistorySource(store).run_history(run_id='r1')
-        assert history == [original]
-
     async def test_user_authored_summary_lookalike_stays_in_the_corpus(self) -> None:
         # The artifact marker is compaction's full literal, blank line included. A
         # developer's own system prompt that merely opens with the same sentence is
