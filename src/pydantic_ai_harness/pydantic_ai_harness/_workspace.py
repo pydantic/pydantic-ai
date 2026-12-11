@@ -33,6 +33,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
+from pydantic_ai.workspaces._authority_paths import authority_layer
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'
@@ -360,11 +361,11 @@ async def _temp_metadata_dir(workspace: Workspace, real_root: str, name: str, er
     return result.stdout
 
 
-def with_authority(
-    backend: WorkspaceBackend | None, authority: Authority, path_authority: Mapping[str, Authority] | None
+def authority_workspace(
+    backend: WorkspaceBackend | None, authority: Authority | Mapping[str, Authority]
 ) -> WorkspaceBackend | None:
-    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` or `path_authority` asks for one."""
-    if backend is None or (authority == 'operator' and not path_authority):
+    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` asks for one."""
+    if backend is None or authority_layer(authority) == ('operator', {}):
         return backend
     workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-    return AuthorityWorkspace(workspace, authority=authority, path_authority=path_authority)
+    return AuthorityWorkspace(workspace, authority=authority)

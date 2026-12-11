@@ -113,7 +113,7 @@ def test_authority_wraps_the_runs_workspace(
 ) -> None:
     # Modal's own `__init__` takes both fields, and `get_workspace` builds no sandbox, so this needs no run.
     # A `path_authority` alone, with the default `'operator'`, still wraps.
-    sandbox = ModalSandbox[object](image='python:3.13-slim', authority=authority, path_authority=path_authority)
+    sandbox = ModalSandbox[object](image='python:3.13-slim', authority={'.': authority, **path_authority})
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     workspace = sandbox.get_workspace(ctx, ref=None)
     assert isinstance(workspace, AuthorityWorkspace)
@@ -122,7 +122,7 @@ def test_authority_wraps_the_runs_workspace(
 
 def test_a_home_relative_path_authority_fails_at_construction() -> None:
     with pytest.raises(UserError, match='`~` is not expanded'):
-        ModalSandbox[object](path_authority={'~/.config/app': 'operator'})
+        ModalSandbox[object](authority={'~/.config/app': 'operator'})
 
 
 def test_root_package_exports_the_capability_and_backend() -> None:

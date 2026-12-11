@@ -7,8 +7,8 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import with_authority
-from pydantic_ai_harness._workspace_provider import check_path_authority, reject_defer_loading
+from pydantic_ai_harness._workspace import authority_workspace
+from pydantic_ai_harness._workspace_provider import reject_defer_loading, workspace_authority
 from pydantic_ai_harness.ssh_workspace._backend import SSHWorkspaceBackend
 
 
@@ -49,19 +49,23 @@ class SSHWorkspace(AbstractCapability[AgentDepsT]):
     id: str | None = 'ssh_workspace'
     """Fixed, so a later `SSHWorkspace` replaces an earlier one whole; pass distinct ids to keep both."""
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
     """The [authority][pydantic_ai.messages.Authority] of the remote host's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are remote host paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are remote host paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
 
     def __post_init__(self) -> None:
         reject_defer_loading('SSHWorkspace', self.defer_loading)
-        check_path_authority(self.path_authority)
+        self.authority = workspace_authority('SSHWorkspace', self.authority, self.path_authority)
+        self.path_authority = None
         # Surface an invalid destination, `env` or platform where the capability is written, not on the first run.
         self._configured()
 
@@ -86,8 +90,8 @@ class SSHWorkspace(AbstractCapability[AgentDepsT]):
         return capabilities[-1]
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
-        return with_authority(self._run_backend(ctx, ref=ref), self.authority, self.path_authority)
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
+        return authority_workspace(self._run_backend(ctx, ref=ref), self.authority)
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         backend = self._configured()

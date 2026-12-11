@@ -10,13 +10,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import with_authority
+from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_env,
     check_integer,
-    check_path_authority,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
 from pydantic_ai_harness.bedrock_agentcore_sandbox._backend import (
     DEFAULT_CODE_INTERPRETER,
@@ -73,15 +73,18 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
     The agent's commands can read them.
     """
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
     """The [authority][pydantic_ai.messages.Authority] of the session's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are session paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are session paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
 
     def __post_init__(self) -> None:
         reject_defer_loading('BedrockAgentCoreSandbox', self.defer_loading)
@@ -89,7 +92,8 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
         if self.session_timeout > MAX_SESSION_TIMEOUT:
             raise UserError(f'session_timeout must be at most {MAX_SESSION_TIMEOUT}, got {self.session_timeout!r}.')
         check_working_dir(self.working_dir)
-        check_path_authority(self.path_authority)
+        self.authority = workspace_authority('BedrockAgentCoreSandbox', self.authority, self.path_authority)
+        self.path_authority = None
         try:
             check_env(self.env)
         except (TypeError, ValueError) as error:
@@ -106,9 +110,9 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
         await stop_session(ref, region_name=self.region_name)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
         del ctx
-        return with_authority(self._run_backend(ref), self.authority, self.path_authority)
+        return authority_workspace(self._run_backend(ref), self.authority)
 
     def _run_backend(self, ref: WorkspaceRef | None) -> BedrockAgentCoreSandboxBackend | None:
         """Build the backend for this run. No I/O here: it starts or attaches on first use."""
