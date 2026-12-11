@@ -1250,10 +1250,11 @@ class Session(Generic[DepsT, OutputT]):
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
         self.turn_override: TurnOverride[DepsT] | None = None
-        self._override_active = False
         """The next turn's override handoff, set by `SessionRuntime` before a turn and cleared after it.
 
         `prompt` reads all of it once at turn start. See `TurnOverride`."""
+        self._override_active = False
+        # Whether the current turn runs on an override model, so the session model's defaults stay off it.
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
@@ -1818,8 +1819,12 @@ class Session(Generic[DepsT, OutputT]):
     def _run_settings(
         self, models: Sequence[str], *, model_settings: AgentModelSettings[DepsT] | None = None
     ) -> AgentModelSettings[DepsT] | None:
-        """`model_settings` for requests on this turn's model only: any of `models`, else the agent's own."""
-        settings = self.model_settings if model_settings is None else model_settings
+        """`model_settings` for requests on this turn's model only: any of `models`, else the agent's own.
+
+        With no turn `model_settings`, the session model's apply only when this turn runs on the session
+        model (`_override_active` is off); an override turn without its own gets none, never the session's.
+        """
+        settings = self.model_settings if model_settings is None and not self._override_active else model_settings
         own = self.agent.model
         names = set(models) or ({own if isinstance(own, str) else own.model_name} if own is not None else set())
         if settings is None or not names:
@@ -1924,7 +1929,7 @@ class Session(Generic[DepsT, OutputT]):
     def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
         capabilities: list[AgentCapability[DepsT]] = []
-        # `model_defaults` here is the turn's (an override model's own), or the session's for the session model only: another model's run must not get the session model's defaults (and `model_settings` likewise, via `_run_settings`).
+        # `model_defaults` here is the turn's (an override model's own), or the session's for the session model only: another model's run must not get the session model's defaults (and `model_settings` likewise, via `_run_settings`); `_override_active` covers both a `turn_override` and an explicit `prompt(model=...)`.
         defaults = model_defaults if model_defaults is not None or self._override_active else self.model_defaults
         if defaults is not None:
             capabilities.append(ModelDefaults[DepsT](defaults))
@@ -2248,9 +2253,9 @@ class Session(Generic[DepsT, OutputT]):
         """Execute the complete native agent loop, including tool calls.
 
         `model` runs this one turn on another model; it must be a model name, not a chain/pool/group. The
-        turn's settings come from `self.turn_override` when the shell set it (an override model's own), else
-        the session model's (`model_settings`/`model_defaults`, scoped to the session model by `_run_settings`
-        and `_per_run_capabilities`: another model's turn never gets them).
+        turn's settings come from `self.turn_override` when the shell set it (an override model's own); with
+        an explicit `model=` and no override they stay unset, so the session model's `model_settings`/
+        `model_defaults` never reach another model's turn (`_run_settings`, `_per_run_capabilities`).
         """
         if self._running:
             # A second prompt must not tear down the running turn: close only this call's models, directly.
@@ -2258,7 +2263,7 @@ class Session(Generic[DepsT, OutputT]):
                 await _close_turn_models(self.turn_override.resolved_models.values())
             raise RuntimeError('A conversation can only run one prompt at a time')
         override = self.turn_override
-        override_active = override is not None and override.model is not None
+        override_active = (override is not None and override.model is not None) or model is not None
         model_settings = override.model_settings if override is not None else None
         model_defaults = override.model_defaults if override is not None else None
         resolved_models = override.resolved_models if override is not None else None
@@ -2368,6 +2373,7 @@ class Session(Generic[DepsT, OutputT]):
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
+            self._override_active = False
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()

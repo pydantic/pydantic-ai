@@ -33,7 +33,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -1540,6 +1540,19 @@ async def test_mask_code_spans_leaves_unclosed_inline_run_live() -> None:
     assert fenced.model == 'openai:gpt-5'
 
 
+class _SettingsCapturingRun(AbstractCapability[None]):
+    """Records the settings each model request would send with."""
+
+    def __init__(self) -> None:
+        self.seen_settings: list[ModelSettings | None] = []
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.seen_settings.append(request_context.model_settings)
+        return request_context
+
+
 class _SettingsCapturingCompaction(AbstractCapability[None]):
     """Records the settings the compaction run would send with, and yields a one-request summary history."""
 
@@ -1550,6 +1563,28 @@ class _SettingsCapturingCompaction(AbstractCapability[None]):
         self.seen_settings.append(request.conversation_request.settings)
         part = CompactionPart(content='summary')
         return CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='capture')
+
+
+async def test_prompt_model_arg_never_gets_session_model_settings(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes answer locally; the claim is which settings the run sends with.
+    # An embedder's `prompt(model=other)` (no `turn_override`) must not receive the session model's
+    # settings, while a plain `prompt` on the session model still does.
+    capture = _SettingsCapturingRun()
+    session = Session(
+        Agent(TestModel(custom_output_text='answer'), deps_type=type(None)),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[capture],
+    )
+    session.model_settings = ModelSettings(max_tokens=7, temperature=0.2)
+    session.model = 'openai:gpt-5'
+    session.resolve_model = lambda name: TestModel(custom_output_text='answer')
+    await session.prompt('hi', model='anthropic:claude-opus-4-6')
+    assert capture.seen_settings and all(
+        seen is None or ('max_tokens' not in seen and 'temperature' not in seen) for seen in capture.seen_settings
+    ), capture.seen_settings
+    await session.prompt('again')
+    assert any(seen and seen.get('max_tokens') == 7 for seen in capture.seen_settings), capture.seen_settings
 
 
 async def test_first_turn_override_syncs_session_settings_for_compaction(tmp_path: Path) -> None:
