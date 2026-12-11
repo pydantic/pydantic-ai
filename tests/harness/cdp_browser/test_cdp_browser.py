@@ -1136,6 +1136,28 @@ class TestWebSocketGuard:
         assert reply == b'\x05\x02'
         assert echo_server.connections == []
 
+    @pytest.mark.parametrize(
+        'kinds', [egress_module.DEFAULT_RESOLVED_KINDS, frozenset({'navigation'})], ids=['default', 'no-data']
+    )
+    async def test_a_name_the_domain_lists_refuse_is_not_looked_up(
+        self,
+        chrome: FakeChrome,
+        echo_server: EchoServer,
+        monkeypatch: pytest.MonkeyPatch,
+        kinds: frozenset[egress_module.RequestKind],
+    ):
+        lookups: list[str] = []
+
+        async def record(host: str) -> tuple[str, ...]:
+            lookups.append(host)
+            return ('127.0.0.1',)
+
+        monkeypatch.setattr(egress_module, 'getaddrinfo', record)
+        policy = EgressPolicy(blocked_domains=['evil.example'], resolved_kinds=kinds)
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(proxy_port(chrome), name('evil.example', echo_server.port))
+        assert (reply, lookups, echo_server.connections) == (b'\x05\x02', [], [])
+
     async def test_a_name_connects_to_the_addresses_the_policy_checked(
         self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
     ):
