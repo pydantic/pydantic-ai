@@ -13,9 +13,8 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.meta import _is_muse_model  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import (
-    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
-    _GPT_6_3_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _GPT_6_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     OpenAIJsonSchemaTransformer,
     OpenAIModelProfile,
     # Keep the provider-specific specialization private; the provider only selects it.
@@ -170,7 +169,7 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # differently.
                 # https://developers.openai.com/api/docs/guides/latest-model
                 openai_responses_stable_instructions_as_input=model_name.startswith(
-                    (*_GPT_6_2_MODEL_PREFIXES, *_GPT_6_3_MODEL_PREFIXES)
+                    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES
                 ),
                 # GPT-5.6 and later, the models with explicit cache breakpoints, accept `reasoning.effort='max'`
                 # (verified live). Set here rather than in `openai_model_profile` because `max` is unverified on
