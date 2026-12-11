@@ -696,9 +696,7 @@ def test_rejected_refuseless_key_warns_in_the_job_log(
     fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
     douwebot_opencode_run.main()
     out = capsys.readouterr().out
-    assert (
-        '::warning::Refuseless rejected its key, so the run moved to OpenCode Go. Check the `REFUSELESS_API_KEY` secret.'
-    ) in out
+    assert ('::warning::Refuseless rejected its key, so the run moved to OpenCode Go.') in out
     assert 'bad key' not in out
 
 
@@ -938,7 +936,9 @@ def test_zen_free_auth_refusal_hands_the_run_on(
     assert review_on(review_env, json.dumps(chain)) == REFUSELESS
     assert_runs_on(invoked[0], ZEN_HY4)
     assert_runs_on(invoked[1], REFUSELESS)
-    assert 'opencode/hy4-flash-free refused the run before its first step; retrying' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert 'opencode/hy4-flash-free refused the run before its first step; retrying' in out
+    assert '::warning::' not in out
 
 
 @pytest.mark.parametrize(

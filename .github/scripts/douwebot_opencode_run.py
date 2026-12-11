@@ -935,11 +935,8 @@ def run_with_fallback(
             if (handover := _handover(attempts[-1], restart_errors)) is None:
                 raise
             print(f'{handover} on {successor.model} on {successor.plan}.')
-            if attempts[-1].error_type == 'provider.auth':
-                print(
-                    f'::warning::{provider.plan} rejected its key, so the run moved to {successor.plan}. '
-                    f'Check the `{provider.secret_variable}` secret.'
-                )
+            if attempts[-1].error_type == 'provider.auth' and provider.secret_variable:
+                print(f'::warning::{provider.plan} rejected its key, so the run moved to {successor.plan}.')
     return run_on(chain[-1], lambda result: None)
 
 
