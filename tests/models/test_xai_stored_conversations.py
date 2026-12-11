@@ -183,6 +183,7 @@ async def test_xai_seeded_conversation_starts_over_when_continuing_from_its_unsi
     first = await agent.run('continue', model_settings=XaiModelSettings(xai_previous_response_id='seed-id'))
     *_, unsigned = first.all_messages()
     assert isinstance(unsigned, ModelResponse) and unsigned.history_digest is None
+    assert unsigned.provider_response_id is not None
     await agent.run(
         'again',
         message_history=first.all_messages(),
