@@ -146,6 +146,7 @@ from ._state_parts import (
     StateKey,
     StateStatement,
     capability_statements,
+    drop_state_a_hook_ended,
     record_enqueued_state,
     record_state,
     record_state_after_compaction,
@@ -4508,7 +4509,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # request produced by the before-chain. The lifecycle also continues with this original
         # object, retaining read-only dispatch fields such as `streaming`.
         original_request_context.model = processed_context.model
-        original_request_context.messages = list(processed_context.messages)
+        # A rewrite key's latest statement a hook left out takes the earlier ones it replaced with it, so pruning
+        # history can't send the model a value that was withdrawn or replaced since.
+        original_request_context.messages = drop_state_a_hook_ended(
+            list(processed_context.messages), ctx.state.message_history
+        )
         original_request_context.model_settings = processed_context.model_settings
         original_request_context.model_request_parameters = processed_context.model_request_parameters
         original_request_context.model_id = processed_context.model_id

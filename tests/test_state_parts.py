@@ -1356,6 +1356,40 @@ async def test_a_latest_statement_a_hook_leaves_out_of_the_request_is_not_stated
         assert [part.text for part in records(result.all_messages())] == ['first value', latest]
 
 
+@dataclass
+class _KeepFirstAndLatestRequests(AbstractCapability[Any]):
+    """Prunes what's sent to the first and the latest requests, leaving the history as it is."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = [request_context.messages[0], request_context.messages[-1]]
+        return request_context
+
+
+async def test_a_rewrite_withdrawal_a_hook_prunes_from_the_request_does_not_revive_the_value_it_withdrew():
+    received = Received()
+    deps = Deps('the old value')
+    first = await state_agent(received, key='doc', on_change='rewrite').run('One', deps=deps)
+    deps.state = None
+    second = await state_agent(received, key='doc', on_change='rewrite').run(
+        'Two', deps=deps, message_history=first.all_messages()
+    )
+    stored = second.all_messages()
+    assert [part.text for part in records(stored)] == ['the old value', None]
+
+    third = await state_agent(received, _KeepFirstAndLatestRequests(), key='doc', on_change='rewrite').run(
+        'Three', deps=deps, message_history=stored
+    )
+
+    # The hook left the withdrawal out, so the value it withdrew is left out with it: the model isn't sent it again.
+    assert received.texts() == ['One', 'Three']
+    assert b'the old value' not in ModelMessagesTypeAdapter.dump_json(received.messages[-1])
+    # The history is as it was, with the withdrawal.
+    assert third.all_messages()[: len(stored)] == stored
+    assert [part.text for part in records(third.all_messages())] == ['the old value', None]
+
+
 def _redacted(messages: list[ModelMessage], how: Literal['redact', 'remove']) -> list[ModelMessage]:
     """`messages` with each statement whose text has a secret in it replaced by a redacted one, or removed."""
     redacted: list[ModelMessage] = []

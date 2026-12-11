@@ -556,6 +556,46 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     return projected
 
 
+def drop_state_a_hook_ended(messages: list[ModelMessage], history: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """`messages` without the statements of each `on_change='rewrite'` key whose latest statement in `history` they lack.
+
+    A `before_model_request` hook that leaves a rewrite key's latest statement out of the request, such as one that
+    keeps only the first and the latest requests, would otherwise leave an earlier statement that one replaced as the
+    one the model is sent: a value withdrawn since would come back. The key's earlier statements, matched by
+    `record_id`, are left out with it, from copies of the requests holding them; `history` stays as it is. Nothing is
+    added: the hook has the last word on what the model is sent.
+    """
+    stored = _statement_parts(history)
+    if not stored:
+        return messages
+    sent = {part.record_id for part in _statement_parts(messages)}
+    last, _ = _latest(stored)
+    ended_keys = {key for key, part in last.items() if part.on_change == 'rewrite' and part.record_id not in sent}
+    ended = {part.record_id for part in stored if state_key(part) in ended_keys}
+    return [
+        replace(message, parts=[part for part in message.parts if not _is_statement(part, ended)])
+        if isinstance(message, ModelRequest) and any(_is_statement(part, ended) for part in message.parts)
+        else message
+        for message in messages
+    ]
+
+
+def _statement_parts(messages: Sequence[ModelMessage]) -> list[StatePart]:
+    """Every statement in `messages`, those of a `StatePart` kind this process hasn't imported included."""
+    return [
+        part
+        for message in _revive_unknown_state(list(messages))
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+
+
+def _is_statement(part: ModelRequestPart, record_ids: Collection[str]) -> bool:
+    """Whether `part` is a statement, of a kind this process imported or not, with one of `record_ids`."""
+    return isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id in record_ids
+
+
 def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` without the statements of `on_change='rewrite'` keys that `project_state` leaves out.
 
