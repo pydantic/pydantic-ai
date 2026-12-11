@@ -440,7 +440,11 @@ async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_u
 
 
 def test_attributed_to_in_a_durable_operations_unit():
-    """A capability's own durable operation names its capability, so its unit's context is refused as belonging to it."""
+    """A capability's own durable operation names its capability, so its unit's context is refused as belonging to it.
+
+    A unit test: the unit's context is built as the engine restores it, and the refusal is what's checked, which no
+    provider response could show.
+    """
     ctx = DurableRunContext[object](deps=None, _capability=TraceBeforeRun(id='ops'))
     with pytest.raises(UserError, match='already belongs to capability'):
         ctx.attributed_to(TraceBeforeRun(id='prep'))
