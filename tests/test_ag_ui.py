@@ -5672,7 +5672,11 @@ async def test_adapter_run_stream_native_capabilities_kwarg_merged_into_run() ->
 def _approval_gated_agent(*, defer_loading: Literal[True, 'require_approval']) -> Agent[None, str]:
     """An agent whose `refunds` capability is nested in a wrapper, so the check has to walk into it."""
     refunds = Capability[None](id='refunds', description='Refunds.', defer_loading=defer_loading)
-    return Agent(TestModel(call_tools=[]), capabilities=[PrefixTools[None](wrapped=refunds, prefix='pay')])
+    return Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        capabilities=[PrefixTools[None](wrapped=refunds, prefix='pay')],
+    )
 
 
 async def test_adapter_client_held_history_refuses_a_capability_whose_load_needs_approval() -> None:
