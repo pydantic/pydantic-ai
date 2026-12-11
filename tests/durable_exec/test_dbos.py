@@ -10509,12 +10509,13 @@ async def replay_patch_workflow() -> str:
 async def test_dbos_replay_patch_hook_recovers_with_the_answer_the_workflow_recorded(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
 ) -> None:
-    """A workflow recorded before the patch recovers with `_patched` `False`; one started with it records and recovers `True`.
+    """A workflow recorded before the patch recovers with `_patched` `False`; one started with it recovers `True`.
 
     The crashed run doesn't ask when it stands for the code before the patch, so the probe on recovery finds the
     run's first model request where it looks, as it would in that code's workflow. The tool asks in a step, whose
-    recorded result recovery reuses without running it again, so it gets `True` and records no marker. Not a VCR test: it pins the steps DBOS
-    records and recovers; the model is a `FunctionModel`.
+    recorded result recovery reuses without running it again, so it gets `True` and records no marker.
+
+    Not a VCR test: it pins the steps DBOS records and recovers; the model is a `FunctionModel`.
     """
     workflow_id = f'replay-patch-{uuid.uuid4()}'
 

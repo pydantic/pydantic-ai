@@ -294,8 +294,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
 
     async def _patched(self, patch_id: str) -> bool:
-        # A workflow recorded before the patch has another step where the probe looks, so it recovers without the
-        # marker, as it was recorded. The workflow's runs share the answer, as with Temporal's `workflow.patched`.
+        # `RunDurability._patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the
+        # marker would take: in a workflow recorded before the patch another step is there, so it answers `False`
+        # and records nothing. The workflow's runs share the answer, as with Temporal's `workflow.patched`.
         return await patch_taken(patch_id)
 
     @property

@@ -11442,7 +11442,7 @@ class ReplayPatchWorkflow:
 async def test_replay_patch_hook_replays_the_answer_the_history_recorded(
     client: Client, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
 ) -> None:
-    """A history recorded before the patch replays with `_patched` `False`; one started with it records and replays `True`.
+    """A history recorded before the patch replays with `_patched` `False`; one started with it replays `True`.
 
     The recording run doesn't ask when it stands for the code before the patch, so its history holds no marker, as
     that code's would. The tool asks in its activity, where nothing replays the code, so it gets `True` and records no
