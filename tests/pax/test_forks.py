@@ -542,7 +542,7 @@ class Script:
 
 
 def test_shell_keeps_preset_write_diffs(tmp_path: Path) -> None:
-    """A shell whose session already carries a recorder keeps that instance."""
+    """A runtime whose session already carries a recorder keeps that instance."""
     preset = WriteDiffs()
     agent: Agent[None, str] = Agent(FunctionModel(stream_function=Model().respond))
     session = Session(agent, deps=None, workspace=tmp_path)

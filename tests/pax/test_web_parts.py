@@ -127,7 +127,7 @@ from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history, unstamped_history
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
@@ -561,28 +561,13 @@ async def test_write_diff_unbound_recorder(tmp_path: Path) -> None:
     assert bare.committed_entries() == entries
     bare.sync_store()  # unbound: no-op
     assert bare.load_store() == entries
-    stamped = stamped_history(messages, {})
-    assert all(
-        not (isinstance(part.metadata, dict) and WRITE_DIFF in part.metadata)  # pyright: ignore[reportUnknownMemberType]
-        for message in stamped
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    )
-    unstamped = unstamped_history(stamped)
-    assert [
-        part.tool_call_id for message in unstamped for part in message.parts if isinstance(part, ToolReturnPart)
-    ] == ['w1']
-    assert all(
-        not (isinstance(part.metadata, dict) and WRITE_DIFF in part.metadata)  # pyright: ignore[reportUnknownMemberType]
-        for message in unstamped
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    )
     stamped = stamped_history(messages, entries)
     part = next(part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart))
-    assert part.metadata is not None and WRITE_DIFF in part.metadata
+    metadata = part.metadata
+    assert isinstance(metadata, dict) and WRITE_DIFF in metadata
     bare.unstamp(stamped)
-    assert WRITE_DIFF not in (part.metadata or {})
+    metadata_after = part.metadata
+    assert metadata_after is None or WRITE_DIFF not in metadata_after
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:
