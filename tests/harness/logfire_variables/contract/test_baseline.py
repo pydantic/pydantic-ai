@@ -11,7 +11,7 @@ from pydantic_ai_harness.logfire._contract import AgentConfig, Block, Instructio
 
 
 def published(baseline: AgentConfig) -> str:
-    """Exactly the bytes `AgentControl.report_baseline` carries on the config-hint span.
+    """Exactly the bytes `AgentControl` puts in the config-hint span's `agent_control.baseline` attribute.
 
     Nothing writes a variable any more, so this is what the hint's `agent_control.baseline` holds and
     what Logfire stores as the code default when someone promotes it -- not what an SDK wrote there.

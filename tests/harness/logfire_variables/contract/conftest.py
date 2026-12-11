@@ -1,4 +1,9 @@
-"""Fixtures for the Agent Control contract suite: the cross-language vectors in `spec/`."""
+"""Fixtures for the Agent Control contract suite: the cross-language vectors in `spec/`.
+
+The modules in this directory are unit tests rather than VCR tests: they pin the pure parse, apply and
+baseline functions the adapter delegates to (`AgentConfig`, `apply_instructions`, `apply_settings`,
+`apply_tool_definitions`, `build_baseline`), which build no provider request a cassette could record.
+"""
 
 from __future__ import annotations
 
