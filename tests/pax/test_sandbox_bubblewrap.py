@@ -28,6 +28,7 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness import SSHWorkspace
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
@@ -409,6 +410,40 @@ async def test_a_shell_line_runs_unwrapped_where_the_agents_commands_do(
 
     assert 'Shell command and output saved for the next prompt' in output.getvalue()
     assert (folder / 'ran').exists() and not bwrap_log.exists()
+
+
+@pytest.mark.parametrize('bubblewrap_on', [False, True])
+async def test_a_shell_line_never_runs_here_when_the_agents_workspace_is_elsewhere(
+    folder: Path, tmp_path: Path, bubblewrap_on: bool
+) -> None:
+    """An `--agent` whose workspace is not on this machine gets its `!` lines refused, not run in the launch folder."""
+    agent = Agent(
+        TestModel(), deps_type=type(None), capabilities=[SSHWorkspace('build@remote.example', working_dir='/srv/app')]
+    )
+    shell, output = bang_shell(load(folder, {'bubblewrap': bubblewrap_on}), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "This conversation's commands run in the agent's SSHWorkspace, which `!` lines cannot reach. Nothing ran."
+    ) in output.getvalue()
+    assert saved_prompts(shell) == []
+    assert not (folder / 'ran').exists()
+
+
+async def test_a_shell_line_runs_here_in_the_agents_own_local_workspace(folder: Path, tmp_path: Path) -> None:
+    """An `--agent` whose `LocalWorkspace` is on this machine keeps running its `!` lines here."""
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[LocalWorkspace(folder)])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
 
 
 @pytest.mark.parametrize(

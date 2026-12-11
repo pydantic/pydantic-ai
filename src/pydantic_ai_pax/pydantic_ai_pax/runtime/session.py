@@ -422,6 +422,24 @@ def shell_line_workspace(
     return None
 
 
+def unreachable_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> AbstractCapability[DepsT] | None:
+    """The capability supplying a run's workspace over `messages` that a `!command` line cannot run in, if any.
+
+    That's the leaf, loaded up front, a run takes its workspace from, unless it's a `LocalWorkspace` on this
+    machine or a `ConversationWorkspace`, which says where its lines run (`shell_line_workspace`): an agent's
+    `SSHWorkspace` or sandbox, say. A capability function's workspace is known only once the run starts, so it
+    does not count.
+    """
+    for leaf in registered_capabilities(plugins):
+        if leaf.defer_loading or not _overrides_get_workspace(leaf, include_dynamic=False, messages=messages):
+            continue
+        supplier = _workspace_leaf(leaf)
+        return None if isinstance(supplier, LocalWorkspace | ConversationWorkspace) else supplier
+    return None
+
+
 def wrapped_shell_line_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     folder: Path,
