@@ -309,6 +309,18 @@ def test_mcp_capability_forwards_validate_args():
 
 
 @pytestmark_mcp
+@pytest.mark.parametrize('own_validate_args', [False, True])
+def test_mcp_capability_leaves_a_pre_built_toolset_its_own_validate_args(own_validate_args: bool):
+    """A pre-built `MCPToolset` passed as `local=` keeps its own `validate_args`: the capability's isn't forwarded to it."""
+    prebuilt: MCPToolset[Any] = MCPToolset(trusting_server([]), validate_args=own_validate_args)
+
+    toolset = MCP(local=prebuilt, validate_args=not own_validate_args).get_toolset()
+
+    assert toolset is prebuilt
+    assert prebuilt.validate_args is own_validate_args
+
+
+@pytestmark_mcp
 @pytest.mark.parametrize(
     'location',
     [
