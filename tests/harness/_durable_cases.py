@@ -50,6 +50,7 @@ from ..capability_cases import (
 )
 from ._contracts import CASES
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
+from .computer_use.display_fakes import ScreenBackend
 
 PROMPT = 'go'
 """The prompt a case's run starts with, which tells its requests apart from a nested run's."""
@@ -179,6 +180,8 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
+    # An action on the fake screen is what recovery must not perform again.
+    monkeypatch.setattr(ScreenBackend, 'act', _counted('display.act', ScreenBackend.act))
     # Each response's spend is accrued to the store once; recovery must not accrue it again.
     monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 

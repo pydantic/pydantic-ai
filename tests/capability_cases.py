@@ -958,7 +958,6 @@ DECLARES_CALLS = Contract(
         **dict.fromkeys(
             (
                 'AskUser',
-                'ComputerUse',
                 'Peers',
                 'Permissions',
                 'Pixeltable',

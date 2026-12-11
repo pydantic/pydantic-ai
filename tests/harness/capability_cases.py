@@ -903,6 +903,26 @@ CASES: dict[str, CapabilityCase] = {
         ),
         # The fake screen never changes, so settling after an action would only wait out its interval.
         build=lambda _: [ScreenProvider().capability(), ComputerUse(settle_seconds=0)],
+        calls=Calls(
+            (('computer', {'actions': [{'type': 'click', 'x': 3, 'y': 4}]}),),
+            lambda _: [ScreenProvider().capability(), ComputerUse(settle_seconds=0)],
+            # The screen is a provider workspace, which DBOS creates under a replay-stable token, from workflow code.
+            durable_steps=DurableSteps(
+                dbos=(
+                    'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
+                    'ComputerUse_agent.workspace_create_token',
+                    'capability__workspace.call',
+                    'capability__computer_use.display_size',
+                    'capability__computer_use.call',
+                ),
+                temporal=(
+                    'capability__workspace__call',
+                    'capability__computer_use__display_size',
+                    'capability__computer_use__call',
+                ),
+                requests=('display.act',),
+            ),
+        ),
     ),
     'SystemReminders': CapabilityCase(
         Combines(
