@@ -92,7 +92,7 @@ class Recorded(AbstractCapability[None]):
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.authorities = {
-            capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+            capability_id: capability._effective_authority
             for capability_id, capability in ctx.capabilities.items()
             if capability_id.startswith('mcp_')
         }
