@@ -601,7 +601,9 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     assert isinstance(done, ModelResponse) and done.parts == [TextPart('Done')]
     note, listing = closing.parts
     child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
-    assert context(note)[1].endswith('has none. The list follows.')
+    assert context(note)[1].split("Claude Code's sub-agents")[1] == (
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+    )
     assert context(listing) == (
         'sub_agents',
         'These reported:\n'
@@ -780,8 +782,8 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
         assert cut.outcome == 'cancelled'
     assert sorted(tasks) == sorted(present)
     note, listing = claude_code_sessions.messages(path)[-1].parts[:2]
-    assert context(note)[1].endswith(
-        "is its task's output; one that stopped before it reported has none. The list follows."
+    assert context(note)[1].split("Claude Code's sub-agents")[1] == (
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
     )
     assert context(listing)[1] == '\n'.join(
         [
