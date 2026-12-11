@@ -520,7 +520,7 @@ GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its
 
 ### Helmcode {#helmcode}
 
-[Helmcode](https://helmcode.com/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://helmcode.com/docs/authentication) at `https://api.helmcode.com/v1`. Pass your Helmcode API key (`HELMCODE_API_KEY` in their documentation) as `api_key`:
+[Helmcode](https://helmcode.com/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://helmcode.com/docs/models) at `https://api.helmcode.com/v1`. Pass your Helmcode API key (`HELMCODE_API_KEY` in their documentation) as `api_key`:
 
 ```python
 from pydantic_ai import Agent
@@ -537,9 +537,9 @@ agent = Agent(model)
 ...
 ```
 
-Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a value Helmcode [lists for the model](https://helmcode.com/docs/models). `GET https://api.helmcode.com/v1/models` lists the current model IDs and needs your API key.
+Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a value Helmcode [lists for the model](https://helmcode.com/docs/models). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.helmcode.com/v1/models` lists the current model IDs and needs your API key.
 
-Helmcode [does not stream the Responses API](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
+Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
