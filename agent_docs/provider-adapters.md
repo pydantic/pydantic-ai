@@ -56,7 +56,6 @@ Use these in the order the first rule below gives. Record the source in the code
 
 [`tests/AGENTS.md`](../tests/AGENTS.md), "VCR Workflow" and "Asserting what goes out on the wire", holds the rules. The ones a reviewer of this area meets most:
 
-- A cassette is valid only when its own test recorded it with `--record-mode=rewrite`. A copied or hand-edited cassette tests the code against a request the code never sent.
 - Replay matches a request by method and URL. It does not compare bodies, so a test that asserts nothing about the outgoing body stays green when the body changes. Assert the outgoing field through the `request_capture` fixture, or make the body part of the match.
 - `single_request_body` and `get_first_post_body` in `tests/cassette_utils.py` read the request the cassette holds. They show the recorded body for review. They do not catch a change in what the code sends now.
 - Headers that start with `anthropic-` or `cf-`, and most that start with `x-`, are stripped from recordings (`tests/cassette_hooks.py::filter_headers`), so an `anthropic-beta` header is visible only to a test that captures the live request.
@@ -242,7 +241,7 @@ Tests: `tests/models/test_finish_reason_maps.py` covers the five finish-reason m
 
 Code: `models/wrapper.py`, `models/instrumented.py`, `models/concurrency.py`, `models/fallback.py`, `_fallback.py`.
 
-- `WrapperModel` forwards by explicit override, plus `__getattr__` for names the base `Model` does not define.
+- Forwarding a new `Model` member through the wrappers, and what `FallbackModel` answers, are under "Model classes that pass requests on" in [`models/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/models/AGENTS.md).
 - `FallbackModel` answers identity questions with its first candidate (`canonical_system`, `accepts_stateless_artifacts`, `base_url`) and lets each candidate prepare its own request. It does not implement `count_tokens`, `compact_messages` or the batch methods.
 - A streamed request falls back only until the first event: `FallbackModel` waits for a candidate's first stream event before it hands the stream over (#10386). A response handler in `fallback_on` applies to non-streamed requests only.
 - Tests: `tests/models/test_fallback.py`, `tests/test_capability_model_fallback.py`, `tests/models/test_instrumented.py`, `tests/test_instrumentation_content_redaction.py`.
@@ -260,17 +259,15 @@ Code: `models/batch.py`, `models/_batch_codec.py`, `models/_batch_model.py`, `mo
 
 Code: `embeddings/`. User docs: [Embeddings](../docs/embeddings.md).
 
-- `EmbeddingModel` subclasses call `prepare_embed` first, and raise provider errors as the model error categories (#10804).
+- Directory rules: [`embeddings/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/embeddings/AGENTS.md).
 - An input limit per request is a provider fact like any other: `BedrockEmbeddingModel` splits Cohere inputs above the API's per-request text count (#15901).
-- The `Supported by:` lists in `embeddings/settings.py` are maintained by hand.
 - Tests: `tests/test_embeddings.py`, `tests/test_embeddings_error_categories.py`, cassettes in `tests/cassettes/test_embeddings/`.
 
 ### Image generation
 
 Code: `images/`. User docs: [Image Generation](../docs/image-generation.md).
 
-- An image-only model is listed in `KnownImageGenerationModelName` and has no profile. Do not add it to `KnownModelName`.
-- Size and aspect-ratio rules per model family are tables in `images/_<provider>_geometry.py`, verified against the provider's documentation, or by probing where it publishes no exact shapes. The support matrix in `docs/image-generation.md` is maintained by hand: update it with the table.
+- Directory rules: [`images/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/images/AGENTS.md).
 - A reference image URL that the adapter downloads goes through `_download_item` under the per-request download total (#15525). Google forwards Files API and `gs://` URLs, and xAI sends URLs unless `force_download` is set.
 - Tests: `tests/test_images.py`, cassettes in `tests/cassettes/test_images/`.
 
