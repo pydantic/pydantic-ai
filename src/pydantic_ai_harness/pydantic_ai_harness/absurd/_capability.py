@@ -16,6 +16,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 from weakref import WeakKeyDictionary
 
@@ -45,10 +46,12 @@ excluded because it emits tool events in completion order, which can differ on r
 _default_run_counts: WeakKeyDictionary[AsyncTaskContext, Counter[str]] = WeakKeyDictionary()
 """Agent runs that drew a default `run_id`, per agent name, in each attempt of a task."""
 
-_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Future[bool]]] = WeakKeyDictionary()
+_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Task[bool] | bool]] = WeakKeyDictionary()
 """Each replay patch's answer, per patch ID, in each attempt of a task, shared by the agent runs in it.
 
-Held while it's being recorded too, so a run that asks meanwhile waits for it rather than recording a second marker.
+While it's being recorded, the recording task stands in for it, so a run that asks meanwhile waits for it rather than
+recording a second marker. The task keeps the context it runs in, and with it the attempt's task context, alive, so
+it's replaced by its answer once done, or dropped if it failed, so a later ask records again.
 """
 
 
@@ -82,6 +85,15 @@ async def _record_patch_answer(task: AsyncTaskContext, patch_id: str) -> bool:
         return not _has_unreached_checkpoints(task)
 
     return await task.step(f'pydantic_ai:patch:{patch_id}', decide)
+
+
+def _settle_patch_answer(
+    answers: dict[str, asyncio.Task[bool] | bool], patch_id: str, recording: asyncio.Task[bool]
+) -> None:
+    if recording.cancelled() or recording.exception() is not None:
+        del answers[patch_id]
+    else:
+        answers[patch_id] = recording.result()
 
 
 @dataclass(init=False)
@@ -181,8 +193,12 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         # Only asked in the durable context, which guarantees a task.
         assert task is not None
         answers = _patch_answers.setdefault(task, {})
-        if (answer := answers.get(patch_id)) is None:
+        answer = answers.get(patch_id)
+        if isinstance(answer, bool):
+            return answer
+        if answer is None:
             answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(task, patch_id))
+            answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))
         return await asyncio.shield(answer)
 
     def get_default_conversation_id(self, run_id: str) -> str | None:

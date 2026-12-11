@@ -8,7 +8,9 @@ disambiguation and checkpoint storage are Absurd's own.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, AsyncIterator
+import gc
+import weakref
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -22,6 +24,7 @@ pytest.importorskip('fastmcp')
 import absurd_sdk
 from absurd_sdk import (
     AsyncAbsurd,
+    AsyncTaskContext,
     JsonValue,
     RetryStrategy,
     SuspendTask,
@@ -1664,4 +1667,38 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
         )
 
     assert answers == [True, True]
+    assert list(await checkpoints(absurd, ctx.task_id)) == ['pydantic_ai:patch:tests:replay_patch']
+
+
+async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
+    """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
+
+    async def ask_in_an_attempt() -> weakref.ref[AsyncTaskContext]:
+        async with running_task_context(absurd, 'patched') as ctx:
+            assert await AbsurdDurability()._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+            return weakref.ref(ctx)
+
+    attempt = await ask_in_an_attempt()
+    await asyncio.sleep(0)
+    gc.collect()
+    assert attempt() is None
+
+
+async def test_replay_patch_records_again_after_a_failed_recording(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording that failed isn't kept as the answer: the next ask in the attempt records it."""
+    durability = AbsurdDurability()
+    async with running_task_context(absurd, 'patched') as ctx:
+        step = ctx.step
+
+        async def unavailable(name: str, fn: Callable[[], Awaitable[JsonValue]]) -> JsonValue:
+            raise ConnectionError('database unavailable')
+
+        monkeypatch.setattr(ctx, 'step', unavailable)
+        with pytest.raises(ConnectionError, match='database unavailable'):
+            await durability._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(ctx, 'step', step)
+        assert await durability._patched('tests:replay_patch')  # pyright: ignore[reportPrivateUsage]
+
     assert list(await checkpoints(absurd, ctx.task_id)) == ['pydantic_ai:patch:tests:replay_patch']
