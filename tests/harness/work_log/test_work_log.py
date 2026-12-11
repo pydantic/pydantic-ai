@@ -1469,6 +1469,20 @@ class TestWorkLogStores:
             os.umask(old_umask)
         assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
 
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_creates_entry_files_owner_only(self, tmp_path: Path) -> None:
+        old_umask = os.umask(0o022)
+        try:
+            store = WorkspaceWorkLogStore()
+            workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+            await store.append(workspace, 'log', _record('k1'))
+            await store.append(workspace, 'log', _record('k2'))
+        finally:
+            os.umask(old_umask)
+        files = sorted((tmp_path / '.pydantic-ai-harness' / 'work-log').rglob('*.json'))
+        assert len(files) == 2
+        assert {oct(file.stat().st_mode & 0o777) for file in files} == {'0o600'}
+
     @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX ownership check')
     async def test_workspace_store_refuses_a_local_directory_another_user_owns(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

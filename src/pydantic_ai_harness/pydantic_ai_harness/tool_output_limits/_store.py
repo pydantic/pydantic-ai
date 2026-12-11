@@ -96,7 +96,7 @@ class WorkspaceOverflowStore:
     `read_tool_result`, or, as they are inside the working directory, with `FileSystem`'s
     `read_file`, which replaces `read_tool_result` when it is on the agent.
 
-    With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file written `0600`;
+    With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600` (a file already at the key keeps its mode);
     a directory owned by another user raises `PermissionError`.
 
     Files are not pruned: they go away with the sandbox, or when the directory is deleted for a
@@ -134,9 +134,9 @@ class WorkspaceOverflowStore:
         """
         workspace = self._target(workspace)
         path = posixpath.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
-        await restrict_metadata_dir(workspace)
-        await workspace.write_bytes(await _confine(workspace, path, key), data)
+        target = await _confine(workspace, path, key)
         await restrict_metadata_dir(workspace, file=(SPILL_DIR, *_segments(key)))
+        await workspace.write_bytes(target, data)
         return path
 
     async def read(self, workspace: Workspace, handle: str) -> bytes:
