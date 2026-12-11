@@ -266,7 +266,8 @@ def test_sanitize_messages_strips_dangling_call_followed_only_by_a_lowered_syste
 
     @agent.tool_plain
     def delete_account() -> str:
-        dispatched.append('delete_account')  # pragma: no cover - the call is stripped
+        # The call is stripped.
+        dispatched.append('delete_account')  # pragma: no cover
         return 'deleted'  # pragma: no cover
 
     messages: list[ModelMessage] = [

@@ -2381,7 +2381,8 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal calls
-            calls += 1  # pragma: no cover - a blocked request never reaches the model
+            # A blocked request never reaches the model.
+            calls += 1  # pragma: no cover
             return ModelResponse(parts=[TextPart('sent')])  # pragma: no cover
 
         agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
@@ -2398,7 +2399,8 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal calls
-            calls += 1  # pragma: no cover - a blocked request never reaches the model
+            # A blocked request never reaches the model.
+            calls += 1  # pragma: no cover
             return ModelResponse(parts=[TextPart('sent')])  # pragma: no cover
 
         client_history: list[ModelMessage] = [
@@ -2546,7 +2548,8 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal calls
-            calls += 1  # pragma: no cover - a blocked request never reaches the model
+            # A blocked request never reaches the model.
+            calls += 1  # pragma: no cover
             return ModelResponse(parts=[TextPart('sent')])  # pragma: no cover
 
         history: list[ModelMessage] = [ModelRequest(parts=[SpeechPart(speaker='user', transcript='FORBIDDEN words')])]

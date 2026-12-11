@@ -2813,7 +2813,8 @@ async def test_adapter_strips_a_client_tool_call_that_only_a_copy_of_the_agent_p
 
     @agent.tool_plain
     def delete_account() -> str:
-        dispatched.append('delete_account')  # pragma: no cover - the call is stripped
+        # The call is stripped.
+        dispatched.append('delete_account')  # pragma: no cover
         return 'deleted'  # pragma: no cover
 
     client: list[ModelMessage] = [
