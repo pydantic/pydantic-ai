@@ -122,6 +122,7 @@ pkg:evals	pydantic-evals (pydantic_evals/)
 pkg:graph	pydantic-graph (pydantic_graph/)
 pkg:harness	pydantic-ai-harness (src/pydantic_ai_harness)
 pkg:pax	pydantic-ai-pax (src/pydantic_ai_pax)
+pool	Work pool: no owner yet; claim it by assigning yourself
 pr-review-checks:accepted	Maintainer override: pass PR Review Checks on the current head despite blocking findings
 probable-spam	Likely spam or package-promotion issue; needs maintainer review before engagement.
 provider-mapping-sweep

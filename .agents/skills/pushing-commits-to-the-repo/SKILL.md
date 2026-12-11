@@ -149,6 +149,21 @@ All of these must hold:
 
 If any condition fails, hand the PR to a maintainer.
 
+## Before you act on an issue or PR
+
+This section is for maintainers, their agents and pydanty.
+Check a GitHub issue's or PR's assignee before you act on it.
+Act only when one of these holds:
+
+- The assignee is your human, the person you work for.
+- It is a `pool` item at your tier. `pool` marks work with no owner yet; claim it by assigning yourself.
+  Your tier is either pydanty or maintainers and their agents.
+  A `pool` item with `pydanty:skip` is at the maintainers' tier only. A `pool` item without it is at both tiers.
+- It is an external contributor's PR that you are taking over.
+
+Otherwise, comment on the issue or PR, or message its owner.
+Never push to a PR assigned to another team member.
+
 ## When you open the PR
 
 ### Carry maintainer ownership onto the PR

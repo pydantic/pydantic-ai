@@ -72,13 +72,21 @@ EOF
 
 5. **Report** the issue URL. **Do not expand the current PR** — that's the whole point.
 
+## Create-time checks
+
+Every issue that a maintainer, or an agent working for one, files needs all three:
+
+- The `area:` labels that the PR skill's [label rules](../pushing-commits-to-the-repo/SKILL.md#keep-labels-current-with-the-title-and-body) give its subject.
+- A milestone, or a sentence in the body that says why it has none.
+- An assignee, or the `pool` label.
+
 ## Maintainer routing mechanics
 
 For issues filed on a maintainer's behalf, honor their chosen route; otherwise ask which route they want.
 Combine this choice with draft approval when both are needed. This routing also applies to non-follow-up issues.
 Confirm labels against the [checked-in catalog](../pushing-commits-to-the-repo/labels.tsv) before using them; a missing label fails the command.
 
-- **General queue:** create without `--assignee` or `pydanty:skip`, then run
+- **General queue:** create with `--label pool` and without `--assignee` or `pydanty:skip`, then run
   `gh issue edit <issue-number> --add-label pydanty:triage-issue`.
   This explicitly requests Pydanty triage, which team-authored issues otherwise skip.
 - **Immediate work:** create with `--assignee <maintainer-login> --label pydanty:skip`.
