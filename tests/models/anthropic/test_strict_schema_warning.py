@@ -392,6 +392,25 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
     assert len(getattr(anthropic_models, '__warningregistry__', {})) == before
 
 
+def test_warning_follows_the_warning_filters():
+    """The `error` filter raises the warning every time, and `pytest.warns` sees it again after a warning once.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup_filtered', True)])
+    model = _model()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        for _ in range(2):
+            with pytest.raises(UserWarning, match="Tool 'lookup_filtered'"):
+                model.customize_request_parameters(parameters)
+
+    for _ in range(2):
+        with pytest.warns(UserWarning, match="Tool 'lookup_filtered'"):
+            model.customize_request_parameters(parameters)
+
+
 def test_dict_field_raises_only_its_own_warning():
     """A `dict` field is reported by the transformer's dict warning, not again as a removed `additionalProperties`.
 

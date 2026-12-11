@@ -379,10 +379,10 @@ __all__ = (
     'web_search_tool_result_content_ta',
 )
 
-_WARNED_LOSSY_STRICT_TOOLS: set[int] = set()
-"""Hashes of the tools `AnthropicModel` warned about losing strict-schema keywords, so each warns once."""
+_LOSSY_STRICT_TOOL_WARNING_REGISTRY: dict[str | tuple[str, type[Warning], int], int] = {}
+"""The warning registry of `AnthropicModel`'s strict-schema warning, which `warnings` keeps for its "once" filters."""
 
-_WARNED_LOSSY_STRICT_TOOLS_LIMIT = 256
+_LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT = 256
 
 _CACHE_SETTINGS_KEYS = (
     'anthropic_cache',
@@ -1543,19 +1543,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
     @staticmethod
     def _warn_lossy_strict_tool(tool_name: str, removed_keywords: tuple[str, ...]) -> None:
-        """Warn once that `transform_schema()` removed `removed_keywords` from the strict tool `tool_name`.
+        """Warn that `transform_schema()` removed `removed_keywords` from the strict tool `tool_name`.
 
-        The tool name and the keywords can come from a client-submitted tool, so the warning isn't left to
-        `warnings.warn`: its registry keeps every distinct message for the life of the process. A bounded set of
-        hashes (never the client's strings) warns once per tool and keywords instead, and the control characters in a
-        keyword are escaped.
+        The tool name and the keywords can come from a client-submitted tool. `warnings.warn` would keep every
+        distinct message in its module's registry for the life of the process, so the warning goes through a registry
+        of its own, which is cleared when it holds too many. The control characters in a keyword are escaped.
         """
-        warned = hash((tool_name, removed_keywords))
-        if warned in _WARNED_LOSSY_STRICT_TOOLS:
-            return
-        if len(_WARNED_LOSSY_STRICT_TOOLS) >= _WARNED_LOSSY_STRICT_TOOLS_LIMIT:
-            _WARNED_LOSSY_STRICT_TOOLS.clear()
-        _WARNED_LOSSY_STRICT_TOOLS.add(warned)
+        if len(_LOSSY_STRICT_TOOL_WARNING_REGISTRY) > _LOSSY_STRICT_TOOL_WARNING_REGISTRY_LIMIT:
+            _LOSSY_STRICT_TOOL_WARNING_REGISTRY.clear()
         keywords = ', '.join(f'`{keyword.encode("unicode_escape").decode("ascii")}`' for keyword in removed_keywords)
         warnings.warn_explicit(
             f'Tool {tool_name!r}: the schema keywords {keywords} were removed or moved into the description by '
@@ -1564,7 +1559,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             filename=__file__,
             lineno=0,
             module=__name__,
-            registry={},
+            registry=_LOSSY_STRICT_TOOL_WARNING_REGISTRY,
         )
 
     def prepare_request(
