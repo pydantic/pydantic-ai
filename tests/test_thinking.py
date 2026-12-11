@@ -208,13 +208,10 @@ _THINKING_SETTINGS: dict[str, ModelSettings] = {
 """Every unified `thinking` value, `'unset'` included: iterating `ThinkingEffort` catches a level a mapping skips."""
 
 
-def _reject_request(request: httpx2.Request) -> httpx2.Response:
-    """For a test that only reads the request, so that no response has to be built."""
-    return httpx2.Response(400, json={'error': {'message': 'no'}})
-
-
 def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
-    return capture.http_client(transport=httpx2.MockTransport(_reject_request))
+    """For a test that only reads the request, so that no response has to be built."""
+    reject = httpx2.MockTransport(lambda _: httpx2.Response(400, json={'error': {'message': 'no'}}))
+    return capture.http_client(transport=reject)
 
 
 async def _sent(capture: RequestCapture, model: Model, settings: ModelSettings) -> dict[str, JsonValue]:
@@ -525,26 +522,26 @@ async def test_cerebras_reasoning_effort_overrides(allow_model_requests: None, r
     ] == snapshot([{'reasoning_effort': 'high'}, {'reasoning_effort': 'none'}, {'reasoning_effort': 'none'}])
 
 
-async def _two_direct_requests(capture: RequestCapture) -> list[dict[str, JsonValue]]:
-    """`direct.model_request`, as `Agent.run` hands the model a copy that hides an in-place pop of its settings."""
+@_SKIP_WITHOUT_OPENAI
+async def test_cerebras_model_settings_survive_repeated_requests(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """The model's own `cerebras_*` settings reach every request, not only the first.
+
+    Through `direct.model_request`, which hands the model its own settings dict, so an in-place pop shows on the
+    second request. `Agent.run` hands it a copy, which hides that.
+    """
     model = CerebrasModel(
         'zai-glm-4.7',
-        provider=CerebrasProvider(api_key='key', http_client=_rejecting_client(capture)),
+        provider=CerebrasProvider(api_key='key', http_client=_rejecting_client(request_capture)),
         settings=CerebrasModelSettings(cerebras_clear_thinking=True, cerebras_disable_reasoning=True),
     )
     for _ in range(2):
         with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
             with pytest.raises(ModelHTTPError):
                 await model_request(model, [ModelRequest.user_text_prompt('hi')])
-    return [{k: b.get(k) for k in ('clear_thinking', 'reasoning_effort')} for b in capture.bodies()]
-
-
-@_SKIP_WITHOUT_OPENAI
-async def test_cerebras_model_settings_survive_repeated_requests(
-    allow_model_requests: None, request_capture: RequestCapture
-):
-    """The model's own `cerebras_*` settings reach every request, not only the first."""
-    assert await _two_direct_requests(request_capture) == snapshot(
+    sent = [{k: b.get(k) for k in ('clear_thinking', 'reasoning_effort')} for b in request_capture.bodies()]
+    assert sent == snapshot(
         [{'clear_thinking': True, 'reasoning_effort': 'none'}, {'clear_thinking': True, 'reasoning_effort': 'none'}]
     )
 
@@ -643,9 +640,8 @@ async def test_chat_thinking_summary_body_fields(allow_model_requests: None, req
     sent: dict[str, object] = {}
     for label, (model, settings) in cases.items():
         body = await _sent(request_capture, model, settings)
-        sent[label] = {
-            k: body[k] for k in ('include_reasoning', 'top_k', 'reasoning_format', 'clear_thinking') if k in body
-        }
+        # Everything but the conversation, so that a field no row expects fails too.
+        sent[label] = {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
     assert sent == snapshot(
         {
             'vllm false': {'include_reasoning': False},
