@@ -131,10 +131,12 @@ this agent applies cannot drift apart. Import [`AgentConfig`][pydantic_ai_harnes
 from `pydantic_ai_harness.logfire` when you want to publish a value from code rather than from the UI.
 
 A tool's implementation and the shape of its arguments stay code-owned: Logfire edits what the model
-is *told* about a tool, never what it *does*. A renamed tool still routes to the same function, and
-`ctx.tool_name` is still the original name. Policies keyed on a tool's name that run before the
-call reaches its toolset -- `ToolGuardrail(tools=[...])`, name-filtered hooks, `prepare_tools` that
-hides tools by name -- see the advertised name, so they stop matching a renamed tool. Logfire
+is *told* about a tool, never what it *does*. **Only the model sees a renamed tool's new name.** The
+model's calls are mapped back to the name in your code before anything acts on them, so the tool runs
+as before, `ctx.tool_name` is the original name, and everything keyed on a tool's name --
+`ToolGuardrail(tools=[...])`, approval, name-filtered hooks, `prepare_tools` that hides tools by name,
+your event stream handler, the message history you store -- keeps matching it. A rename published in
+Logfire can't take a tool out from under a guardrail. Logfire
 shows which toolset each tool came from, and a change can be narrowed to that toolset's tool of a
 given name -- so two services sharing one config, each with its own `search`, can be told apart.
 

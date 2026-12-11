@@ -20,7 +20,7 @@ import json
 import os
 import threading
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
@@ -34,14 +34,27 @@ from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability, Instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     CapabilityInstructionSource,
     InstructionPart,
     ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    ModelResponsePart,
+    ModelResponseRejectedEvent,
+    PartEndEvent,
+    PartStartEvent,
+    ToolAvailabilityDeltaPart,
+    ToolCallPart,
+    ToolReturnPart,
+    ToolSearchMatch,
+    ToolSearchReturnPart,
     ToolsetInstructionSource,
     UserContent,
 )
 from pydantic_ai.models import Model, ModelRequestContext, infer_model
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness.logfire._contract import (
@@ -79,15 +92,12 @@ if TYPE_CHECKING:
 _AGENT_CONTROL_ID = 'agent_control'
 """The capability ID an `AgentControl` carries, so two of them read as one managed config."""
 
-# Where a renamed tool records the code-side name it routes back to, on its own definition's
-# `metadata`, so `call_tool` reads it off the very tool the model was handed. Recomputing the mapping
-# from a fresh listing instead answers about whatever occupies that advertised name *now*: a dynamic
-# toolset that put a different tool behind it in between supplies its code-side name, and the call
-# then runs the tool the model chose while a name-based policy -- `ApprovalRequiredToolset` above all
-# -- is handed the other one's name and authorizes that instead. It is why the contract's `routes`
-# mapping is not what this adapter routes on. The key is removed again on the way through, so nothing
-# downstream sees it.
-_ROUTES_TO_METADATA_KEY = '__agent_control_routes_to__'
+# Where a renamed tool records the name the model is shown, on its own definition's `metadata`, so the
+# request reads it off the very tool it is about to advertise. Recomputing the mapping from a fresh
+# listing instead answers about whatever occupies that code-side name *now*: a dynamic toolset that put
+# a different tool there in between would have the model shown one tool's managed name for another.
+# The key is removed again before the request is sent; see `_AgentControlOverrides.prepare_model_request`.
+_MODEL_NAME_METADATA_KEY = '__agent_control_model_name__'
 
 # Drop warnings already emitted in this process, keyed by the message itself. See `_warn_dropped`.
 _warned_drops: set[str] = set()
@@ -479,16 +489,18 @@ IssuePlanner = Callable[[Section, Sequence[ApplyIssue]], None]
 def _advertised_tool(
     tool: ToolsetTool[AgentDepsT], applied: ToolDef, *, code_name: str, toolset: AbstractToolset[AgentDepsT]
 ) -> ToolsetTool[AgentDepsT]:
-    """The tool as the model will be shown it, remembering the name a call routes back to.
+    """The tool with its managed description and parameter descriptions, and the name the model is to be shown.
 
-    Only the LLM-facing fields move: a renamed tool keeps its implementation, its argument validation,
-    and the parameter names and types it was defined with.
+    The tool keeps its code-side name here: everything between this listing and the model --
+    `prepare_tools`, approval and other name-keyed policies, `ctx.tool_name`, the run's history -- sees
+    that name, and only the request sent to the model carries the managed one. A renamed tool records
+    the managed name in its `metadata` for that request to read. Its implementation, argument
+    validation, and the parameter names and types it was defined with are untouched.
     """
     tool_def: ToolDefinition = tool.tool_def
     changes: dict[str, Any] = {}
     if applied.name != code_name:
-        changes['name'] = applied.name
-        changes['metadata'] = {**(tool_def.metadata or {}), _ROUTES_TO_METADATA_KEY: code_name}
+        changes['metadata'] = {**(tool_def.metadata or {}), _MODEL_NAME_METADATA_KEY: applied.name}
     if applied.description != tool_def.description:
         changes['description'] = applied.description
     if applied.parameters_json_schema is not tool_def.parameters_json_schema:
@@ -499,9 +511,88 @@ def _advertised_tool(
     return replace(tool, toolset=toolset, tool_def=replace(tool_def, **changes))
 
 
+def _model_facing_tool(tool: ToolDefinition, model_name: str) -> ToolDefinition:
+    """A renamed tool's definition as the model is shown it: the managed name, without the key that carried it."""
+    metadata = {key: value for key, value in (tool.metadata or {}).items() if key != _MODEL_NAME_METADATA_KEY}
+    return replace(tool, name=model_name, metadata=metadata or None)
+
+
+def _renamed_match(match: ToolSearchMatch, names: dict[str, str]) -> ToolSearchMatch:
+    renamed = match.copy()
+    renamed['name'] = names.get(match['name'], match['name'])
+    return renamed
+
+
+def _renamed_request_part(part: ModelRequestPart, names: dict[str, str]) -> ModelRequestPart:
+    """`part` with every tool name it carries mapped through `names`; `part` itself when it carries none.
+
+    The parts the model reads a tool name from: a tool's result, a tool search's matches, and a record
+    that tools joined the conversation, which is what tells the model -- and Pydantic AI, which reads
+    its reveals back off the request -- that a tool exists.
+    """
+    if isinstance(part, ToolReturnPart) and part.tool_name in names:
+        part = replace(part, tool_name=names[part.tool_name])
+    if isinstance(part, ToolSearchReturnPart):
+        content = part.content.copy()
+        content['discovered_tools'] = [_renamed_match(match, names) for match in part.discovered_tools]
+        return replace(part, content=content)
+    if isinstance(part, ToolAvailabilityDeltaPart):
+        return replace(part, tools_added=[names.get(name, name) for name in part.tools_added])
+    return part
+
+
+def _renamed_response_part(part: ModelResponsePart, names: dict[str, str]) -> ModelResponsePart:
+    """`part` with its tool name mapped through `names`, when it is a call to a function tool `names` covers."""
+    if isinstance(part, ToolCallPart) and part.tool_name in names:
+        return replace(part, tool_name=names[part.tool_name])
+    return part
+
+
+def _renamed_request(request: ModelRequest, names: dict[str, str]) -> ModelRequest:
+    parts = [_renamed_request_part(part, names) for part in request.parts]
+    return request if all(new is old for new, old in zip(parts, request.parts)) else replace(request, parts=parts)
+
+
+def _renamed_response(response: ModelResponse, names: dict[str, str]) -> ModelResponse:
+    parts = [_renamed_response_part(part, names) for part in response.parts]
+    return response if all(new is old for new, old in zip(parts, response.parts)) else replace(response, parts=parts)
+
+
+def _renamed_messages(messages: Sequence[ModelMessage], names: dict[str, str]) -> list[ModelMessage]:
+    """The messages with their tool names mapped through `names`, as copies: the history keeps its own."""
+    return [
+        _renamed_request(message, names) if isinstance(message, ModelRequest) else _renamed_response(message, names)
+        for message in messages
+    ]
+
+
+def _renamed_tool_choice(tool_choice: ToolChoice, names: dict[str, str]) -> ToolChoice:
+    """A `tool_choice` naming function tools, with those names mapped through `names`."""
+    if isinstance(tool_choice, list):
+        return [names.get(name, name) for name in tool_choice]
+    if isinstance(tool_choice, ToolOrOutput):
+        return ToolOrOutput(function_tools=[names.get(name, name) for name in tool_choice.function_tools])
+    return tool_choice
+
+
+def _renamed_event(event: AgentStreamEvent, names: dict[str, str]) -> AgentStreamEvent:
+    """A streamed event with the model's name for a tool it called mapped back to the code-side name.
+
+    A tool name the provider streams in pieces arrives in its `PartDeltaEvent`s as it was sent, since no
+    one piece of it is a name; the part's `PartEndEvent`, and the response the run keeps, carry the
+    code-side name.
+    """
+    if isinstance(event, PartStartEvent | PartEndEvent):
+        part = _renamed_response_part(event.part, names)
+        return event if part is event.part else replace(event, part=part)
+    if isinstance(event, ModelResponseRejectedEvent):
+        return replace(event, response=_renamed_response(event.response, names))
+    return event
+
+
 @dataclass
 class _ToolDefinitionOverridesToolset(WrapperToolset[AgentDepsT]):
-    """Overlay advertised definitions while routing calls to their code-side tool names."""
+    """Overlay managed tool definitions, keeping every tool under its code-side name."""
 
     get_config: ConfigProvider = field(repr=False, compare=False)
     observe_code_tools: ToolsObserver = field(repr=False, compare=False)
@@ -510,12 +601,13 @@ class _ToolDefinitionOverridesToolset(WrapperToolset[AgentDepsT]):
     def _effective_tools(
         self, config: AgentConfig, tools: dict[str, ToolsetTool[AgentDepsT]]
     ) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Advertise what the managed config says, keyed by the name the model will call.
+        """Apply what the managed config says to the tools this listing advertises.
 
         Which override wins, what a colliding rename costs, and which patch reached nothing are all
         the contract's to decide; this hands it the tools this listing advertises and applies what
         comes back. Pydantic AI advertises every tool into one flat namespace, which is the
-        `collision_scope='global'` the contract defaults to.
+        `collision_scope='global'` the contract defaults to, so the names the model is shown are as
+        unique as the code-side names they stand for.
 
         Planned on every listing, because tool availability is dynamic -- a toolset can advertise
         different tools from one step to the next -- and a report from any one listing is a report
@@ -534,34 +626,21 @@ class _ToolDefinitionOverridesToolset(WrapperToolset[AgentDepsT]):
             ],
             config,
         )
-        advertised = {
-            applied_def.name: _advertised_tool(tool, applied_def, code_name=code_name, toolset=self)
+        overlaid = {
+            code_name: _advertised_tool(tool, applied_def, code_name=code_name, toolset=self)
             for (code_name, tool), applied_def in zip(tools.items(), applied.tools)
         }
         self.plan_issues('tool_definitions', applied.issues)
-        return advertised
+        return overlaid
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Return tools with managed definitions and collision-safe advertised names."""
+        """Return tools with managed definitions, still keyed by their code-side names."""
         tools = await super().get_tools(ctx)
         self.observe_code_tools(list(tools.values()))
         config = self.get_config()
         if config is None or not config.tool_definitions:
             return tools
         return self._effective_tools(config, tools)
-
-    async def call_tool(
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
-    ) -> Any:
-        """Translate a renamed model call back to its original implementation and context name."""
-        metadata = tool.tool_def.metadata or {}
-        original_name = metadata.get(_ROUTES_TO_METADATA_KEY)
-        if isinstance(original_name, str) and original_name != name:
-            ctx = replace(ctx, tool_name=original_name)
-            routed_metadata = {key: value for key, value in metadata.items() if key != _ROUTES_TO_METADATA_KEY}
-            tool = replace(tool, tool_def=replace(tool.tool_def, name=original_name, metadata=routed_metadata or None))
-            return await super().call_tool(original_name, tool_args, ctx, tool)
-        return await super().call_tool(name, tool_args, ctx, tool)
 
 
 @dataclass
@@ -612,8 +691,11 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     resolution is reused for the rest of the run so the selected model and applied config cannot
     diverge. A managed model this deployment cannot use is reported under `on_unmatched`.
 
-    Tool overrides change only the definitions shown to the model. Renames route back to the original
-    implementation, collisions retain the original name, and an override the contract can't validate
+    Tool overrides change only the definitions shown to the model. Only the model sees a renamed
+    tool's managed name: its calls are mapped back to the code-side name before anything acts on them,
+    so `ctx.tool_name`, name-keyed policies such as approval, other capabilities' hooks, streamed
+    events, and the run's message history all keep the name the code gave the tool. Collisions retain
+    the original name, and an override the contract can't validate
     is dropped with a warning while its siblings still apply. An override names its tool by code-side
     `name`, narrowed to one toolset's tool of that name when it sets `toolset` too. Parameter names,
     types, requiredness, validation, and implementation stay code-owned.
@@ -772,6 +854,14 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     baseline.
     """
     _code_tools: ContextVar[list[ToolsetTool[Any]] | None] = field(init=False, repr=False)
+    _code_names: dict[str | None, dict[str, str]] = field(
+        init=False, default_factory=dict[str | None, dict[str, str]], repr=False, compare=False
+    )
+    """Per run, by `run_id`: the code-side name of each tool its latest model request showed under another name.
+
+    Keyed by run rather than held in a context variable, because the run's event stream can be consumed
+    from a task other than the one that made the request, and it has to map the model's names back too.
+    """
     _planned_issues: ContextVar[Mapping[Section, tuple[ApplyIssue, ...]]] = field(init=False, repr=False)
     """What the sections planned for the request being assembled, until it is reported.
 
@@ -1011,6 +1101,7 @@ class AgentControl(AbstractCapability[AgentDepsT]):
                 return await handler()
         finally:
             self._resolved.reset(token)
+            self._code_names.pop(ctx.run_id, None)
             # Issues belong to the request that planned them. A run that failed between planning
             # a section and reporting it leaves some here, and the next run plans its own.
             self._planned_issues.set({})
@@ -1335,3 +1426,82 @@ class _AgentControlOverrides(AbstractCapability[AgentDepsT]):
         request_context = control._apply_instructions(ctx, request_context)  # pyright: ignore[reportPrivateUsage]
         control._report_planned()  # pyright: ignore[reportPrivateUsage]
         return request_context
+
+    async def prepare_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Show the model each renamed tool under its managed name, and nothing else under any other.
+
+        Everything up to here -- other capabilities' hooks, `prepare_tools`, name-keyed policies such as
+        approval, and the history the run keeps -- uses the code-side name, so a rename cannot slip a
+        tool past a policy written against its name. Only this attempt's request is rewritten: the
+        advertised definitions, the `tool_choice` naming them, and copies of the history's parts that
+        name a tool, so the model reads one consistent name for each tool across the whole conversation.
+        `after_model_request` maps the response back before the run acts on it.
+
+        This hook rather than `before_model_request`, because Pydantic AI records which tools joined the
+        conversation, and reads which ones a search revealed, from the request `before_model_request`
+        leaves: done there, the run's own history would record the managed names. Innermost, so every
+        other capability's `prepare_model_request` sees the code-side names too; each attempt starts again
+        from the request `before_model_request` left, so a retried or fallen-back attempt is renamed once.
+        """
+        parameters = request_context.model_request_parameters
+        renames: dict[str, str] = {}
+        for tool in parameters.function_tools:
+            model_name = (tool.metadata or {}).get(_MODEL_NAME_METADATA_KEY)
+            if isinstance(model_name, str):
+                renames[tool.name] = model_name
+        self.control._code_names[ctx.run_id] = {model: code for code, model in renames.items()}  # pyright: ignore[reportPrivateUsage]
+        if not renames:
+            return request_context
+        request_context.model_request_parameters = replace(
+            parameters,
+            function_tools=[
+                _model_facing_tool(tool, renames[tool.name]) if tool.name in renames else tool
+                for tool in parameters.function_tools
+            ],
+            revealed_tool_names={renames.get(name, name) for name in parameters.revealed_tool_names},
+            introduced_tool_names={renames.get(name, name) for name in parameters.introduced_tool_names},
+        )
+        request_context.messages = _renamed_messages(request_context.messages, renames)
+        settings = request_context.model_settings
+        if settings is not None and 'tool_choice' in settings:
+            tool_choice = settings['tool_choice']
+            settings = settings.copy()
+            settings['tool_choice'] = _renamed_tool_choice(tool_choice, renames)
+            request_context.model_settings = settings
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        """Map the model's names for the tools it called back to the code-side names, before anything acts on them.
+
+        Innermost, so this runs first: other capabilities' `after_model_request`, tool execution, and
+        the history the response is stored in all see the code-side name.
+        """
+        names = self.control._code_names.get(ctx.run_id)  # pyright: ignore[reportPrivateUsage]
+        return _renamed_response(response, names) if names else response
+
+    async def wrap_run_event_stream(
+        self, ctx: RunContext[AgentDepsT], *, stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterable[AgentStreamEvent]:
+        """Map the model's tool names back in the events of a response being streamed.
+
+        A streamed response reaches the stream's consumer -- an `event_stream_handler`, a UI adapter --
+        as it arrives, before `after_model_request` sees the whole of it. Innermost, so every other
+        capability's stream wrapper sees the code-side names too.
+        """
+        async for event in stream:
+            names = self.control._code_names.get(ctx.run_id)  # pyright: ignore[reportPrivateUsage]
+            yield _renamed_event(event, names) if names else event
+
+    @property
+    def has_wrap_run_event_stream(self) -> bool:
+        """`False`: the event stream wrapper only translates events, so it gives no run a reason to stream.
+
+        A capability that reports wrapping the event stream turns streaming on for every run, so a run
+        that streams nothing has events to show it. There is nothing to translate in a run nobody is
+        watching, and an agent whose model cannot stream must keep working.
+        """
+        return False

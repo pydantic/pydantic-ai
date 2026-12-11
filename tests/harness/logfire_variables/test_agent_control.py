@@ -1303,9 +1303,10 @@ async def test_a_setting_the_baseline_leaves_out_is_still_sent(capfire: CaptureL
 async def test_rename_routes_to_the_tool_the_model_was_handed(capfire: CaptureLogfire) -> None:
     """A dynamic toolset may put a different tool behind an advertised name between listing and call.
 
-    Routing reads the code-side name off the tool the model was handed, so the name every downstream
-    consumer sees -- a name-based `ApprovalRequiredToolset` above all -- is the name of the tool that
-    actually runs. Recomputing it from a fresh listing would authorize one tool and run the other.
+    The managed name is read off the tool definition the request carries, and the model's call is
+    mapped back through that same request, so the name every downstream consumer sees -- a name-based
+    `ApprovalRequiredToolset` above all -- is the name of the tool that actually runs. Recomputing it
+    from a fresh listing would authorize one tool and run the other.
     """
     listings = 0
 

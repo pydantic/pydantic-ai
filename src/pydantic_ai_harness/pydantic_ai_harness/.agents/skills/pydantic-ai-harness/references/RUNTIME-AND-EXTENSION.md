@@ -548,7 +548,8 @@ Instructions are addressed by block id. Static agent text is `agent`; named part
 (`agent:refunds`); toolset and capability blocks use `toolset:<id>` and `capability:<id>`. Dynamic
 instruction functions are reported without their rendered text and cannot be edited. A tool override
 changes only what the model sees and calls; the implementation and parameter structure remain in
-code. The resolved configuration is fixed for the run and falls back to the code-defined agent when
+code. A renamed tool keeps its code-side name everywhere but the request sent to the model, so
+`ctx.tool_name`, name-keyed policies and hooks, streamed events, and stored history still match it. The resolved configuration is fixed for the run and falls back to the code-defined agent when
 Logfire is unavailable or no value is published.
 
 ## ManagedPrompt

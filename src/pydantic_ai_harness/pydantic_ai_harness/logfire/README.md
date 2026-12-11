@@ -612,16 +612,23 @@ reach it.
 - **Tool definitions are overlays, never code:** the tool itself -- its implementation and its
   parameter schema structure -- stays exactly as written in code. Only the LLM-facing spec (name,
   description, parameter description strings) is remotely patchable, so a remote value can never
-  drift from the validator the tool actually runs against.
-- **Renames round-trip:** `new_name` changes the name the model is shown; a call to the renamed
-  tool routes back to the original implementation, and `ctx.tool_name` inside the tool is the
-  original name. The routing is read off the very tool the model was handed, so a dynamic toolset
-  that put a different tool behind that name in the meantime cannot make a name-based policy
-  authorize one tool and run another. A rename that collides with a name another tool already
-  advertises is dropped (other patches still apply) rather than breaking the run. Policies keyed on
-  a tool's name that run before the call reaches its toolset (`ToolGuardrail(tools=[...])`,
-  name-filtered hooks, `prepare_tools` hiding by name) see the advertised name, so they stop matching
-  a renamed tool.
+  drift from the validator the tool actually runs against. Managed descriptions are applied where the
+  agent lists its tools, so everything after that sees them; a managed name is applied only to the
+  request sent to the model (below).
+- **Only the model sees a renamed tool's managed name:** `new_name` changes the name the model is
+  shown, in the tool definitions, in a `tool_choice` naming the tool, and in the conversation history
+  sent with each request. The model's calls are mapped back to the code-side name before anything acts
+  on them, so the tool runs under the name its code gave it: `ctx.tool_name`, approval and other
+  policies keyed on a tool's name (`ToolGuardrail(tools=[...])`, name-filtered hooks, `prepare_tools`
+  hiding by name), other capabilities' hooks, streamed events and the run's message history all see
+  the code-side name, so a rename published in Logfire cannot take a tool out from under a guardrail.
+  The managed name is read off the very tool definition the request carries, so a dynamic toolset
+  that put a different tool behind a name in the meantime cannot have the model shown one tool's name
+  for another. A rename that collides with a name another tool already advertises is dropped (other
+  patches still apply) rather than breaking the run. Two places can still show the managed name: a
+  tool name a provider streams in pieces arrives in the `PartDeltaEvent`s as sent (the part's
+  `PartEndEvent` carries the code-side name), and under durable execution an `event_stream_handler`
+  receives model events from inside the model-request activity, before any capability sees them.
 - **`on_unmatched` decides what a published entry that reaches nothing costs:** an override naming a
   tool no toolset advertises (the drift case: the tool was removed or renamed in code), an instruction
   entry whose `id` no block carries -- or only a per-request block carries -- a `parameters` key the
