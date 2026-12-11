@@ -30,7 +30,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo
-from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition
 from pydantic_ai_harness.ask_user import (
     AskUser,
@@ -240,28 +239,6 @@ async def _crash_while_waiting_question(
         shell.send_input('/exit')
     await shell.close('exit')
     return conversation_id
-
-
-def _two_command_agent(ran: list[str]) -> Agent[None, str]:
-    """An agent emitting two approval-gated shell calls in one model response."""
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
-        if returned:
-            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
-        return ModelResponse(
-            parts=[
-                ToolCallPart('run_command', {'command': 'first doomed'}, tool_call_id='cmd-1'),
-                ToolCallPart('run_command', {'command': 'second doomed'}, tool_call_id='cmd-2'),
-            ]
-        )
-
-    def run_command(command: str) -> str:
-        ran.append(command)
-        return f'ran {command}'
-
-    tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
-    return Agent(streamed(respond), deps_type=type(None), tools=[tool])
 
 
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
@@ -528,13 +505,23 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     assert 'Pending approvals:' not in previews[0]
     # Same preview with the saved summary still `running` (a crash left it running) but the row settled:
     # there the `cancelled` guard, not the outcome check, is what suppresses the pending counts.
+    # `settle` never touches the saved outcome, so write `running` into the snapshot metadata explicitly;
+    # without it both previews read the same summary and the guard is never what suppresses the counts.
     running_store = probe.session.pending_deferred_store
     assert running_store is not None
     assert await running_store.settle(conversation_id) is True
+    with closing(sqlite3.connect(db_dir / 'sessions.db')) as conn:
+        row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (conversation_id,)).fetchone()
+        assert row is not None
+        meta = json.loads(row[0])
+        meta['outcome'] = 'running'
+        conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
+        conn.commit()
     previews.clear()
     assert await probe.sessions.command([]) == ''
     assert len(previews) == 1
     assert 'Pending approvals:' not in previews[0]
+    assert 'State: running.' in previews[0]
     await probe.close('exit')
 
     cancelled_resume, _ = _shell(workspace, db_dir, _removing_agent(ran), plugins=())
@@ -686,7 +673,7 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
         workspace,
         tmp_path / 'del_after',
         _removing_agent(ran),
-        plugins=(approval_handler(lambda held: PermissionDecision(approved=True)),),
+        plugins=(approval_handler(approve),),
     )
     settled_row_id = await _crash_while_waiting_approval(
         workspace, tmp_path / 'del_before', tmp_path / 'del_after', _removing_agent(ran)
@@ -1141,7 +1128,7 @@ async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_p
         resumed.send_input('/exit')
     await resumed.close('exit')
 
-    assert len(seen_model) == 1 and not isinstance(seen_model[0], TestModel)
+    assert seen_model == [resumed.agent.model]
     assert seen_answers == [{'Env': ['prod']}]
     assert 'prod' in output.getvalue()
 
@@ -1541,6 +1528,8 @@ async def test_resumed_answer_crash_snapshot_has_no_row(tmp_path: Path, approved
     async def decide(held: PermissionRequest) -> PermissionDecision:
         return PermissionDecision(approved=approved, reason=None if approved else 'too risky')
 
+    crash_dir = tmp_path / 'resumed_crash'
+    crash_dir.mkdir()
     resumed, _ = _shell(workspace, tmp_path / 'resumed_after', agent, plugins=(approval_handler(decide),))
     await resumed.sessions.resume(conversation_id)
     async with anyio.create_task_group() as tg:
@@ -1548,14 +1537,23 @@ async def test_resumed_answer_crash_snapshot_has_no_row(tmp_path: Path, approved
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await answered.wait()
         # Snapshot the db as a crash would leave it: the pre-run delete already removed the row.
-        _snapshot_database(tmp_path / 'resumed_after' / 'sessions.db', tmp_path / 'resumed_after' / 'crash.db')
+        _snapshot_database(tmp_path / 'resumed_after' / 'sessions.db', crash_dir / 'sessions.db')
         resumed.interrupts.cancel(exit_on_repeat=False)
         resumed.send_input('/exit')
     await resumed.close('exit')
     assert ran == ([COMMAND] if approved else [])
-    store = resumed.session.pending_deferred_store
-    assert store is not None
-    assert await store.get(conversation_id) is None
+    # The crash snapshot itself holds no checkpoint row, so resuming from it cannot re-ask the call.
+    crashed, crash_output = _shell(workspace, crash_dir, _removing_agent(ran))
+    crash_store = crashed.session.pending_deferred_store
+    assert crash_store is not None
+    assert await crash_store.get(conversation_id) is None
+    ran_at_crash = list(ran)
+    crashed.send_input(f'/resume {conversation_id}')
+    crashed.send_input('/exit')
+    assert await crashed.run() == 'exit'
+    await crashed.close('exit')
+    assert ran == ran_at_crash
+    assert 'Pending approval will be re-asked.' not in crash_output.getvalue()
 
 
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])

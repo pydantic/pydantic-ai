@@ -1657,6 +1657,11 @@ class Session(Generic[DepsT, OutputT]):
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
+            # The flag is per-conversation: drop the switched-away conversation's flag so a stale
+            # `True` cannot make this conversation retry (or delete) the wrong conversation's row.
+            # `_load_pending_deferred` (via `_restore_messages`) then sets it from this row alone.
+            self._pending_checkpoint = False
+            self._checkpoint_ids = frozenset()
             messages, warning, pending = await self._restore_messages(saved.summary, saved.messages, forking=forking)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
@@ -1683,7 +1688,8 @@ class Session(Generic[DepsT, OutputT]):
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self._pending_deferred = None if pending is None else pending.requests
-            # `_restore_turn` already flagged a cancelled row for cleanup; don't clobber that here.
+            # `_load_pending_deferred` already flagged this conversation's row (live or cancelled);
+            # a live restored pause also sets it, so the flag reflects only this conversation.
             self._pending_checkpoint = self._pending_checkpoint or (pending is not None and forking is None)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
