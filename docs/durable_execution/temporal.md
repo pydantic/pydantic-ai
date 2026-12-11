@@ -588,9 +588,9 @@ the whole chain automatically, so do not reuse it for an unrelated workflow.
 
 This is effectively a durable [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] across the workflow boundary: the same [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, in order, ending with the [`AgentRunResultEvent`][pydantic_ai.run.AgentRunResultEvent] that carries the run's result — except the events crossed into another process to get here. The `async for` therefore ends on its own when the run does; you don't need a separate signal to know when to stop. When the worker runs a later Pydantic AI version than the consumer, a consumer on v2.77 or later skips the event kinds it doesn't know yet, with a warning to upgrade, instead of failing the stream.
 
-A model can stream a [`ThinkingPartDelta`][pydantic_ai.messages.ThinkingPartDelta] whose `provider_details` is a function that updates the part's details, rather than the details themselves. A function can't cross the workflow boundary, so that delta is published with `provider_details` set to `None`, and the part's final `provider_details` reach the consumer on its [`PartEndEvent`][pydantic_ai.messages.PartEndEvent].
-
 Leaving the `async with` block is what makes that work. A Workflow Stream is served by the workflow itself, so once the workflow returns, its stream can no longer be read and anything a subscriber hadn't polled yet is gone. The block holds the workflow open until a subscriber acknowledges the terminal event — automatically, from inside `stream_agent_events()`. Nobody watching is not an error: the wait is bounded by `drain_timeout` (30 seconds by default), and the workflow's result stays authoritative either way.
+
+A model can stream a [`ThinkingPartDelta`][pydantic_ai.messages.ThinkingPartDelta] whose `provider_details` is a function that updates the part's details, rather than the details themselves. A function can't cross the workflow boundary, so that delta is published with `provider_details` set to `None`, and the part's final `provider_details` reach the consumer on its [`PartEndEvent`][pydantic_ai.messages.PartEndEvent].
 
 ##### Driving a UI protocol
 
