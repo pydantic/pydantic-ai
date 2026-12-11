@@ -104,6 +104,62 @@ Requesting semantic detection without the ML extra, combining `defense` with a
 conflicting option, or using an invalid `blocked_message` placeholder raises a
 `UserError` when the capability is constructed.
 
+## Pattern or semantic detection
+
+### What pattern detection checks
+
+Pattern detection, the default, looks for known injection wording, such as
+"ignore all previous instructions", in the strings it treats as text fields.
+With the defaults of `stackone-defender` 0.7, which this package requires, those
+are:
+
+- strings under `name`, `description`, `content`, `title`, `notes`, `summary`,
+  `bio`, `body`, `text`, `message`, `comment` or `subject`, or under a field name
+  ending in `_name`, `_description`, `_content`, `_body`, `_notes`, `_summary`,
+  `_bio`, `_text`, `_message` or `_title`
+- bare string results and strings in `ToolReturn.content`, which the capability
+  passes as `content`
+
+Inside a mapping, a string is checked only when it is the direct value of one of
+those fields, so a list of strings under a recognized field, such as
+`{'body': ['...']}`, is not checked.
+
+The tool's name can replace that field list. StackOne's defaults include field
+lists for its connectors, matched by tool name prefix, and a tool whose name
+starts with one of these prefixes has only that connector's fields checked:
+
+| Tool name starts with | Fields checked |
+|---|---|
+| `email_`, `gmail_` | `subject`, `body`, `snippet`, `content` |
+| `documents_` | `name`, `description`, `content`, `title` |
+| `crm_` | `name`, `description`, `notes`, `content` |
+| `hris_` | `name`, `notes`, `bio`, `description` |
+| `ats_` | `name`, `notes`, `description`, `summary` |
+| `github_` | `name`, `description`, `body`, `content`, `message`, `title` |
+
+So an `email_read` tool that returns its text under `text`, or a `documents_get`
+tool that returns it under `body`, is not pattern-checked. To set your own fields
+or remove the per-tool lists, supply a `defense` built with
+`create_prompt_defense(config={'risky_fields': {...}})`. A supplied defense uses
+StackOne's own traversal defaults, which sample arrays longer than 1,000 items;
+add `'traversal': {'skip_large_arrays': False}` to scan them in full, as the
+built-in defense does.
+
+### When to turn on semantic detection
+
+Pattern detection matches wording, so it can miss an injected instruction that
+is reworded, translated, or phrased as an ordinary request.
+`semantic_detection=True` adds a local classifier that scores the text in the
+result whatever its field name or tool name, and catches more of these, though
+not all: an injected request can read the same as a legitimate one. Turn it on
+when tools return text that people outside your control wrote, such as emails,
+tickets, documents, or web pages, and in particular when that text arrives under
+fields the lists above don't cover.
+
+The classifier costs a model load at run start, inference time on each result,
+and more benign text flagged: ordinary text that tells the reader to ignore or
+override something can score as high risk.
+
 ## Observing detections
 
 ```python
