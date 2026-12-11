@@ -16,7 +16,7 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, ToolReturn, UserPromptPart
 from pydantic_ai.models.function import (
     AgentInfo,
     BuiltinToolCallsReturns,
@@ -84,6 +84,7 @@ COMPARED: dict[str, Compared] = {
     'name': Compared('the tool the card names'),
     'args': Compared('the arguments the card shows'),
     'state': Compared("the card's outcome"),
+    'exit_code': Compared("a `shell` command's exit code, saved in its return metadata"),
     'diffs': Compared(
         "by each file's changed lines: a saved edit does not say where in the file it was, so a reload gives each"
         ' replacement an unnumbered hunk of its own'
@@ -94,10 +95,6 @@ COMPARED: dict[str, Compared] = {
 }
 KNOWN_LIVE_ONLY: dict[str, LiveOnly] = {
     'output': LiveOnly("a shell command's printout as it ran; the saved result holds what the model got back"),
-    'exit_code': LiveOnly(
-        "a `shell` command's exit code; the saved history keeps it only inside the result's text, which another tool"
-        ' named `shell` can imitate'
-    ),
     'calls': LiveOnly("the tools a `run_code` cell called from its sandbox; the saved history holds the cell's result"),
     'diffs': LiveOnly(
         'the saved history holds no file content from before a write, so a reload cannot rebuild its diff',
@@ -164,6 +161,7 @@ async def turns(
         calls: list[tuple[str, JsonValue]] = [
             ('lookup', {'query': 'x'}),
             ('broken', {}),
+            ('run_tests', {}),
             *[('edit_file', {'path': path, **args}) for path, args in EDITS.items()],
             ('write_file', {'path': 'new.py', 'content': 'new\n'}),
             ('shell', {'command': 'echo hi'}),
@@ -259,6 +257,11 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     def broken() -> str:
         """A tool that asks the model to try again."""
         raise ModelRetry('try again')
+
+    @agent.tool_plain
+    def run_tests() -> ToolReturn[str]:
+        """A non-shell tool that reports an exit code in metadata."""
+        return ToolReturn('1 failed', metadata={'exit_code': 2})
 
     web_ = make_web(agent)
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'

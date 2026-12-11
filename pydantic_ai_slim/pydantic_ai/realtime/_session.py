@@ -77,6 +77,8 @@ from ..messages import (
     CapabilityEvent,
     CapabilityPart,
     CustomEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -216,6 +218,8 @@ RealtimeEvent = TypeAliasType(
     | FunctionToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | EnqueuedMessagesEvent
     | CustomEvent
     | CapabilityEvent
@@ -242,7 +246,9 @@ other shared message parts, including [`TextPart`][pydantic_ai.messages.TextPart
 [`FunctionToolCallEvent`][pydantic_ai.messages.FunctionToolCallEvent] /
 [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent], deferred calls and their resolution
 as [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] /
-[`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], enqueued-message delivery
+[`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], a wait for a token handler's answer as
+[`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] /
+[`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent], enqueued-message delivery
 as [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent], events emitted with
 [`RunContext.emit`][pydantic_ai.tools.RunContext.emit] as the
 [`CustomEvent`][pydantic_ai.messages.CustomEvent] or
@@ -1049,6 +1055,7 @@ class RealtimeSession:
             run_id=run_id,
             responses_are_requests=self._responses_are_requests,
             answers_tool_calls_per_response=connection._answers_tool_calls_per_response,  # pyright: ignore[reportPrivateUsage]
+            tools_answered_alone=connection._tools_answered_alone,  # pyright: ignore[reportPrivateUsage]
             speech_spans_tool_calls=connection._speech_spans_tool_calls,  # pyright: ignore[reportPrivateUsage]
             tracks_tool_rounds=connection._prunes_tool_calls,  # pyright: ignore[reportPrivateUsage]
             input_transcription_enabled=connection.input_transcription_enabled,
@@ -2875,7 +2882,10 @@ class RealtimeSession:
                 await prerequisite.wait()
             await slot.take(tool_manager)
 
+        answered_by: dict[str, str] = {}
+
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
+            answered_by.update(results.answered_by)
             self._queue_put(DeferredToolResultsEvent(results))
             await slot.take_back_if_approved(tool_manager, results)
 
@@ -2948,6 +2958,7 @@ class RealtimeSession:
             # every concurrent call.
             self._tool_calls_in_flight -= int(reserved_budget)
 
+        result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
         if isinstance(user_content, str):
             wire_content.append(user_content)
