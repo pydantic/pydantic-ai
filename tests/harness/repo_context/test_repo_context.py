@@ -17,6 +17,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -38,7 +39,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import AuthorityWorkspace, FileEntry, LocalWorkspaceBackend, Workspace, WrapperWorkspace
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.file_system import FileSystem
@@ -3656,3 +3657,264 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert 'DB_SECRET=1' not in all_text
         assert any('SAME DIR INSTRUCTION' in part for part in data_parts)
         assert any('AUTHORIZED TARGET' in part for part in data_parts)
+
+
+class _CallLog(WrapperWorkspace):
+    """Records the workspace calls a durable engine would journal, with paths relative to `root`."""
+
+    def __init__(self, wrapped: Workspace, root: Path) -> None:
+        super().__init__(wrapped)
+        self.root = root
+        self.calls: list[tuple[str, str]] = []
+
+    def _log(self, name: str, path: str) -> None:
+        self.calls.append((name, path.replace(str(self.root), '.')))
+
+    async def realpath(self, path: str) -> str:
+        self._log('realpath', path)
+        return await self.wrapped.realpath(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        self._log('stat', path)
+        return await self.wrapped.stat(path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        self._log('read_bytes', path)
+        return await self.wrapped.read_bytes(path)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self._log('write_bytes', path)
+        await self.wrapped.write_bytes(path, data)
+
+
+class TestDurableReplayPatch:
+    """A run a durable engine recorded before nested files were classified by authority replays with the calls it made."""
+
+    _STEPS = (
+        ('read_file', '{"path":"src/pkg/app.py"}'),
+        ('read_file', '{"path":"vendor/lib/x.py"}'),
+        ('read_file', '{"path":"clone/y.py"}'),
+        ('write_file', '{"path":"other/new.py","content":"n"}'),
+    )
+
+    async def _run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, patched: bool
+    ) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return patched
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        root = tmp_path.resolve()
+        for path, text in (
+            ('AGENTS.md', 'Root.'),
+            ('src/AGENTS.md', 'Src.'),
+            ('src/pkg/AGENTS.md', 'Pkg.'),
+            ('src/pkg/app.py', 'a'),
+            ('vendor/lib/AGENTS.md', 'Vendor.'),
+            ('vendor/lib/x.py', 'x'),
+            ('other/AGENTS.md', 'Other.'),
+            ('clone/AGENTS.md', 'Clone.'),
+            ('clone/y.py', 'y'),
+        ):
+            _write(root / path, text)
+        (root / 'clone' / '.git').mkdir()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if (returns := _tool_returns(messages)) < len(self._STEPS):
+                name, args = self._STEPS[returns]
+                yield {0: DeltaToolCall(name=name, json_args=args, tool_call_id=f'call-{returns}')}
+            else:
+                yield 'done'
+
+        workspace = _CallLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        result = await Agent(FunctionModel(stream_function=stream), capabilities=[FileSystem(), RepoContext()]).run(
+            'go', workspace=workspace
+        )
+        notes = [
+            (type(part).__name__, part.path)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart | ContextFileInstructionPart)
+        ]
+        return asked, workspace.calls, notes
+
+    async def test_run_recorded_before_the_patch_makes_the_earlier_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked, calls, notes = await self._run(tmp_path, monkeypatch, patched=False)
+        assert asked == ['pydantic_ai_harness:repo_context_nested_file_authority']
+        # The sequence v2.81.0 makes for the same run: each nested file is read where its path names it, with one
+        # `realpath` for its authority, no `realpath` of its own and no `.git` check; `vendor` isn't excluded, and a
+        # written file that isn't an instruction file isn't compared with one.
+        assert calls == snapshot(
+            [
+                ('realpath', '.'),
+                ('stat', './AGENTS.md'),
+                ('realpath', './AGENTS.md'),
+                ('realpath', '.'),
+                ('realpath', './AGENTS.md'),
+                ('read_bytes', './AGENTS.md'),
+                ('stat', './AGENTS.md'),
+                ('realpath', './AGENTS.md'),
+                ('realpath', '.'),
+                ('realpath', '.'),
+                ('realpath', './src/pkg/app.py'),
+                ('stat', './src/pkg/app.py'),
+                ('read_bytes', './src/pkg/app.py'),
+                ('realpath', '.'),
+                ('realpath', './src'),
+                ('stat', './src/AGENTS.md'),
+                ('realpath', './src/AGENTS.md'),
+                ('realpath', './src'),
+                ('read_bytes', './src/AGENTS.md'),
+                ('realpath', './src/AGENTS.md'),
+                ('realpath', './src/pkg'),
+                ('stat', './src/pkg/AGENTS.md'),
+                ('realpath', './src/pkg/AGENTS.md'),
+                ('realpath', './src/pkg'),
+                ('read_bytes', './src/pkg/AGENTS.md'),
+                ('realpath', './src/pkg/AGENTS.md'),
+                ('realpath', './vendor/lib/x.py'),
+                ('stat', './vendor/lib/x.py'),
+                ('read_bytes', './vendor/lib/x.py'),
+                ('realpath', '.'),
+                ('realpath', './vendor'),
+                ('stat', './vendor/AGENTS.md'),
+                ('stat', './vendor/CLAUDE.md'),
+                ('realpath', './vendor/lib'),
+                ('stat', './vendor/lib/AGENTS.md'),
+                ('realpath', './vendor/lib/AGENTS.md'),
+                ('realpath', './vendor/lib'),
+                ('read_bytes', './vendor/lib/AGENTS.md'),
+                ('realpath', './vendor/lib/AGENTS.md'),
+                ('realpath', './clone/y.py'),
+                ('stat', './clone/y.py'),
+                ('read_bytes', './clone/y.py'),
+                ('realpath', '.'),
+                ('realpath', './clone'),
+                ('stat', './clone/AGENTS.md'),
+                ('realpath', './clone/AGENTS.md'),
+                ('realpath', './clone'),
+                ('read_bytes', './clone/AGENTS.md'),
+                ('realpath', './clone/AGENTS.md'),
+                ('realpath', './other/new.py'),
+                ('stat', './other/new.py'),
+                ('stat', './other'),
+                ('realpath', './other/new.py'),
+                ('read_bytes', './other/new.py'),
+                ('write_bytes', './other/new.py'),
+                ('realpath', '.'),
+                ('realpath', './other'),
+                ('stat', './other/AGENTS.md'),
+                ('realpath', './other/AGENTS.md'),
+                ('realpath', './other'),
+                ('read_bytes', './other/AGENTS.md'),
+                ('realpath', './other/AGENTS.md'),
+            ]
+        )
+        # And every nested file is repository data, as v2.81.0 sends it, whatever its authority.
+        assert notes == snapshot(
+            [
+                ('ContextFilePart', 'src/AGENTS.md'),
+                ('ContextFilePart', 'src/pkg/AGENTS.md'),
+                ('ContextFilePart', 'vendor/lib/AGENTS.md'),
+                ('ContextFilePart', 'clone/AGENTS.md'),
+                ('ContextFilePart', 'other/AGENTS.md'),
+            ]
+        )
+
+    async def test_patched_run_classifies_nested_files_by_authority(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked, _, notes = await self._run(tmp_path, monkeypatch, patched=True)
+        assert asked == ['pydantic_ai_harness:repo_context_nested_file_authority']
+        assert notes == snapshot(
+            [
+                ('ContextFileInstructionPart', 'src/AGENTS.md'),
+                ('ContextFileInstructionPart', 'src/pkg/AGENTS.md'),
+                ('ContextFilePart', 'clone/AGENTS.md'),
+                ('ContextFileInstructionPart', 'other/AGENTS.md'),
+            ]
+        )
+
+    async def test_run_recorded_before_the_patch_keeps_the_earlier_dedup_and_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        _write(tmp_path / 'src' / 'AGENTS.md', 'Src.')
+        _write(tmp_path / 'src' / 'pkg' / 'AGENTS.md', 'Pkg.')
+        _write(tmp_path / 'src' / 'pkg' / 'a.py', 'a')
+        _write(tmp_path / 'src' / 'pkg' / 'b.py', 'b')
+        _write(tmp_path / 'other' / 'AGENTS.md', 'Other.')
+
+        def agent(*calls: tuple[str, str]) -> Agent[None, str]:
+            async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+                if _tool_returns(messages[-1:]):
+                    yield 'done'
+                else:
+                    yield {
+                        index: DeltaToolCall(name=name, json_args=args, tool_call_id=f'call-{index}')
+                        for index, (name, args) in enumerate(calls)
+                    }
+
+            # The budget fits `src/AGENTS.md`'s four characters, so `src/pkg/AGENTS.md` is a pointer.
+            return Agent(
+                FunctionModel(stream_function=stream),
+                capabilities=[FileSystem(), RepoContext(autoload_instructions=False, nested_max_chars=4)],
+            )
+
+        def notes(messages: list[ModelMessage]) -> list[str]:
+            return [
+                part.content if isinstance(part, ContextFilePathPart) else part.path
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ContextFilePart | ContextFilePathPart | ContextFileInstructionPart)
+            ]
+
+        workspace = LocalWorkspaceBackend(working_dir=tmp_path)
+        # Two reads in one directory at once surface its files once; writing an instruction file surfaces none.
+        first = await agent(
+            ('read_file', '{"path":"src/pkg/a.py"}'),
+            ('read_file', '{"path":"src/pkg/b.py"}'),
+            ('write_file', '{"path":"other/AGENTS.md","content":"Other."}'),
+        ).run('go', workspace=workspace)
+        assert notes(first.new_messages()) == snapshot(['src/AGENTS.md', 'src/pkg/AGENTS.md'])
+        # A later run doesn't repeat a note its history holds with the file's text.
+        second = await agent(('read_file', '{"path":"src/pkg/a.py"}')).run(
+            'go', workspace=workspace, message_history=first.all_messages()
+        )
+        assert notes(second.new_messages()) == []
+
+    async def test_run_recorded_before_the_patch_rechecks_a_directory_after_reading_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A parallel traversal can surface the same directory while this one reads its file."""
+        _write(tmp_path / 'sub' / 'AGENTS.md', 'Sub.')
+        reading, release = anyio.Event(), anyio.Event()
+
+        class FirstReadWaits(WrapperWorkspace):
+            async def read_bytes(self, path: str) -> bytes:
+                if not reading.is_set():
+                    reading.set()
+                    await release.wait()
+                return await self.wrapped.read_bytes(path)
+
+        ctx = _run_context(FirstReadWaits(Workspace(LocalWorkspaceBackend(working_dir=tmp_path))))
+        enqueued: list[object] = []
+        monkeypatch.setattr(RunContext, 'enqueue', lambda self, *content, **_: enqueued.extend(content))
+        capability = await RepoContext[object](autoload_instructions=False).for_run(ctx)
+        capability._by_authority = False  # pyright: ignore[reportPrivateUsage]
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(capability._enqueue_context, ctx, tmp_path / 'sub')  # pyright: ignore[reportPrivateUsage]
+            await reading.wait()
+            await capability._enqueue_context(ctx, tmp_path / 'sub')  # pyright: ignore[reportPrivateUsage]
+            release.set()
+        assert [type(part).__name__ for part in enqueued] == ['ContextFilePart']
