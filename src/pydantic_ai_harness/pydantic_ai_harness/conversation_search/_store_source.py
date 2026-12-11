@@ -61,7 +61,7 @@ class ConversationStoreHistorySource:
         conversation_scope: str | None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
     ) -> None:
-        """Search the conversations of one owner in `store`.
+        """Search the conversations in `store` that belong to one owner, or to every owner.
 
         Args:
             store: The store to read.

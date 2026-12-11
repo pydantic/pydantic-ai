@@ -458,7 +458,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if max_scanned_messages < 1:
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         searchable = isinstance(source, SearchableHistorySource)
-        if isinstance(source, SearchableHistorySource):
+        if searchable:
             _reject_scan_options(source, max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages

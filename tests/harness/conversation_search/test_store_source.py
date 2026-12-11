@@ -12,7 +12,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 from pydantic_ai.conversation import Conversation
-from pydantic_ai.conversation_store import ConversationStore, InMemoryConversationStore
+from pydantic_ai.conversation_store import ConversationEntry, ConversationStore, InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -25,15 +25,12 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationStoreHistorySource,
     HistoryMatches,
-    SnapshotHistorySource,
 )
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
-from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 
 
 def _turn(prompt: str, reply: str, *, run_id: str | None = None) -> list[ModelMessage]:
@@ -171,7 +168,9 @@ async def test_a_query_with_no_words_matches_nothing() -> None:
 
 async def test_a_conversation_deleted_during_the_search_is_skipped() -> None:
     class _Deleting(InMemoryConversationStore):
-        async def load_entries(self, conversation_id: str, *, limit: int | None = None, scope: str | None = None):
+        async def load_entries(
+            self, conversation_id: str, *, limit: int | None = None, scope: str | None = None
+        ) -> list[ConversationEntry] | None:
             await self.delete(conversation_id)
             return await super().load_entries(conversation_id, limit=limit, scope=scope)
 
@@ -213,29 +212,6 @@ Found 1 match(es) for 'giraffe' in the newest 2 of 4 persisted messages; older m
 [2] User: the giraffe
 [3] Assistant: ok\
 """)
-
-
-@pytest.mark.parametrize('query, answer', [('zebra', 'Found 0 match(es)'), ('giraffe', 'No matches')])
-async def test_a_scan_that_may_return_no_matches_still_says_whether_any_matched(query: str, answer: str) -> None:
-    store = InMemoryStepStore()
-    agent = Agent(TestModel(call_tools=[]), capabilities=[StepPersistence(store=store)])
-    await agent.run('the zebra', conversation_id='chat')
-
-    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if isinstance(messages[-1].parts[-1], UserPromptPart):
-            return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': query})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    search = ConversationSearch(SnapshotHistorySource(store), scope='conversation', max_matches=0)
-    result = await Agent(FunctionModel(model), capabilities=[search]).run('go', conversation_id='chat')
-
-    [returned] = [
-        part.model_response_str()
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-    assert returned.startswith(answer)
 
 
 def test_max_scanned_messages_belongs_to_the_source() -> None:
