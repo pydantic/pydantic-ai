@@ -126,6 +126,7 @@ __all__ = (
     'try_import',
     'SNAPSHOT_BYTES_COLLAPSE_THRESHOLD',
     'strip_logfire_metrics',
+    'approval_decision_events',
     'remove_schema_descriptions',
     'message',
     'message_part',
@@ -182,6 +183,8 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.util.types import AttributeValue
     from pluggy import Result
 
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -273,6 +276,19 @@ def remove_schema_descriptions(schema: JsonSchemaValue) -> JsonSchemaValue:
     if isinstance(schema, list):
         return [remove_schema_descriptions(v) for v in schema]
     return schema
+
+
+def approval_decision_events(
+    spans: Sequence[ReadableSpan], operation_name: str
+) -> list[tuple[str, dict[str, AttributeValue]]]:
+    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`."""
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ]
 
 
 def strip_logfire_metrics(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
