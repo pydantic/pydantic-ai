@@ -374,24 +374,33 @@ def test_a_durable_operation_context_carries_the_capability_id():
 
 
 @pytest.mark.parametrize(
-    ('owner', 'in_unit', 'refused'),
+    ('owner', 'where', 'refused'),
     [
-        ('capability', False, 'already belongs to capability'),
-        ('capability', True, "can't tell whether its tool belongs to a capability"),
-        ('application', False, None),
-        ('application', True, "can't tell whether its tool belongs to a capability"),
-        ('durable-operation', True, 'already belongs to capability'),
+        ('capability', 'in-process', 'already belongs to capability'),
+        ('capability', 'unit', "already belongs to capability 'plugin'"),
+        ('capability', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
+        ('application', 'in-process', None),
+        ('application', 'unit', None),
+        ('application', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
     ],
-    ids=['capability-tool', 'capability-tool-in-a-unit', 'application-tool', 'application-tool-in-a-unit', 'operation'],
+    ids=[
+        'capability-tool',
+        'capability-tool-in-a-unit',
+        'capability-tool-in-an-older-unit',
+        'application-tool',
+        'application-tool-in-a-unit',
+        'application-tool-in-an-older-unit',
+    ],
 )
 async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_unit(
-    owner: str, in_unit: bool, refused: str | None
+    owner: str, where: str, refused: str | None
 ):
     """A capability's tool can't attribute its context to another capability, whether or not it runs in a durable unit.
 
-    A unit's context has no tool manager to tell a capability's tool from the application's, so it fails closed; a
-    capability's own durable operation names its capability, so it's refused as belonging to it. A unit test: the unit's
-    context is built directly, as an engine restores it, so the same tool runs both ways.
+    A unit's context has no tool manager, so the tool's capability crosses the boundary with it, and the unit answers
+    as the run would. A payload that doesn't carry it, from an older worker or a custom serializer, can't tell a
+    capability's tool from the application's, so it fails closed. A unit test: the tool's context is serialized and
+    restored as an engine does, so the same tool runs both ways.
     """
 
     @dataclass
@@ -402,6 +411,11 @@ async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_u
     attributed: list[RunContext[object]] = []
 
     def borrow(ctx: RunContext[object]) -> str:
+        if where != 'in-process':
+            serialized = DurableRunContext.serialize_run_context(ctx)
+            if where == 'uncarried-unit':
+                del serialized['_tool_capability_id']
+            ctx = DurableRunContext[object].deserialize_run_context(serialized, deps=None)
         attributed.append(ctx.attributed_to(trusted))
         return 'ok'
 
@@ -410,22 +424,26 @@ async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_u
         def get_toolset(self) -> AbstractToolset[object]:
             return FunctionToolset([borrow] if owner == 'capability' else [])
 
-    async def attempt() -> None:
-        if in_unit:
-            named = {'_capability': TraceBeforeRun(id='ops')} if owner == 'durable-operation' else {}
-            borrow(DurableRunContext[object](deps=None, **named))
-        else:
-            toolsets = [FunctionToolset([borrow])] if owner == 'application' else []
-            agent = Agent(TestModel(call_tools=['borrow']), toolsets=toolsets, capabilities=[trusted, Plugin()])
-            await agent.run('hi')
+    toolsets = [FunctionToolset([borrow])] if owner == 'application' else []
+    agent = Agent(TestModel(call_tools=['borrow']), toolsets=toolsets, capabilities=[trusted, Plugin(id='plugin')])
 
     if refused is None:
-        await attempt()
-        assert len(attributed) == 1
+        await agent.run('hi')
+        [copied] = attributed
+        assert copied._own_capability() is trusted  # pyright: ignore[reportPrivateUsage]
+        # The copy keeps the carried owner, as `replace` does for every copy made inside a unit.
+        assert copied._tool_owner_unresolved() is False  # pyright: ignore[reportPrivateUsage]
     else:
         with pytest.raises(UserError, match=refused):
-            await attempt()
+            await agent.run('hi')
         assert attributed == []
+
+
+def test_attributed_to_in_a_durable_operations_unit():
+    """A capability's own durable operation names its capability, so its unit's context is refused as belonging to it."""
+    ctx = DurableRunContext[object](deps=None, _capability=TraceBeforeRun(id='ops'))
+    with pytest.raises(UserError, match='already belongs to capability'):
+        ctx.attributed_to(TraceBeforeRun(id='prep'))
 
 
 async def test_application_code_gets_a_user_error(instrumented: Instrumented):
