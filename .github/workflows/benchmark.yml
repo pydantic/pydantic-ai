@@ -77,6 +77,8 @@ jobs:
               # Root fixtures reset event-loop/instrumentation/cache state, share test timeouts and ports, track HTTP/test costs and check cache prefixes and span schemas.
               tests/_inline_snapshot.py|tests/_ports.py|tests/_timeouts.py|tests/cassette_hooks.py|tests/cassette_utils.py|tests/function_model_prefix.py) return 0 ;;
               tests/manifests.py|tests/span_schema.py) return 0 ;;
+              # `function_model_prefix.py` imports `ReplayModel` from the harness tests' package.
+              tests/harness/__init__.py|tests/harness/_replay_model.py) return 0 ;;
               # Other suites, cassettes and binary assets are not collected or requested by the workloads.
               tests/*) return 1 ;;
               pydantic_ai_slim/pydantic_ai/*)
@@ -101,7 +103,7 @@ jobs:
                   images/result.py|images/settings.py|images/test.py|images/wrapper.py) return 0 ;;
                   # Model instances bypass string dispatch; the remaining adapters/integrations stay unloaded.
                   workspaces/conformance.py) return 1 ;;
-                  __main__.py|_mcp.py|_mcp_apps.py|_mcp_compat.py|_model_errors.py|_ssrf.py|_thinking_part.py) return 1 ;;
+                  __main__.py|_mcp.py|_mcp_apps.py|_mcp_compat.py|_model_errors.py|_thinking_part.py) return 1 ;;
                   direct.py|mcp.py|prices.py|retries.py) return 1 ;;
                   _cli/*|common_tools/*|ext/*|durable_exec/*|embeddings/*|images/*) return 1 ;;
                   models/*|profiles/*|providers/*|realtime/*|ui/*) return 1 ;;

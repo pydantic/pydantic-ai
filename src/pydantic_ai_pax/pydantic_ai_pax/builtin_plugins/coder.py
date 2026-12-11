@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from collections.abc import Sequence
+import warnings
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import Generic, Self
+from typing import Generic
 
 import anyio
 from pydantic import (
@@ -18,17 +19,16 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
-    TypeAdapter,
     ValidationInfo,
     field_validator,
     model_serializer,
 )
+from rich.console import RenderableType
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
-    CapabilityOrdering,
     CombinedCapability,
     WrapperCapability,
 )
@@ -37,18 +37,14 @@ from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.compaction import (
-    FallbackCompaction,
-    RelevanceCompaction,
-    SummarizingCompaction,
-    TieredCompaction,
-)
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
-from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
+from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
@@ -56,19 +52,26 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    DepsT,
+    Plugin,
+    PluginHost,
+    SessionStart,
+    TaskProgress,
+    TurnStart,
+)
+from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
-from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-_JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+DEFAULT_SKILL_FOLDERS = ('~/.agents/skills', '~/.claude/skills', '.agents/skills', '.claude/skills')
+"""Personal skills before project ones, `.agents` before `.claude`: the first skill with a name wins.
 
-DEFAULT_SKILL_FOLDERS = ('.agents/skills', '.claude/skills', '~/.agents/skills', '~/.claude/skills')
-"""Project skills before personal ones, `.agents` before `.claude`: the first skill with a name wins."""
+A repository, possibly untrusted, cannot shadow a skill of your own, as in Claude Code."""
 
 SKILL_FOLDERS_FEATURE = 'coder-skill-folders'
 """Builds without it would reject a saved `skill_folders`, so they drop the setting instead."""
@@ -90,6 +93,15 @@ REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 
 SESSION_RECALL_FEATURE = 'coder-session-recall'
 """Builds without session recall ignore its saved opt-out."""
+
+CACHE_NOTICES_FEATURE = 'coder-cache-notices'
+"""Builds without prompt-cache notices ignore its saved preference."""
+
+REPORT_STALE_FILES_FEATURE = 'coder-report-stale-files'
+"""Builds without stale-file notices ignore their saved opt-in."""
+
+CACHE_NOTICES_CAPABILITY_ID = 'pax_cache_notices'
+"""Shared capability id so sub-agents inheriting `Coder` replace the parent monitor rather than running twice."""
 
 
 class DelegateModel(BaseModel):
@@ -198,6 +210,14 @@ class CoderSettings(BaseModel):
             'in this repository is.'
         ),
     )
+    cache_notices: bool = Field(
+        default=True,
+        description='Show a muted notice in the footer and transcript when a request misses the prompt cache.',
+    )
+    report_stale_files: bool = Field(
+        default=False,
+        description='Tell the model when a file it read or wrote has since changed or been deleted, as by your edits.',
+    )
 
     @field_validator('agent_folders', 'skill_folders')
     @classmethod
@@ -266,16 +286,17 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
-class CoderSource(Generic[DepsT]):
+class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
     """File access and delegation settings, saved through the same validated model."""
 
     title = 'Coder settings'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
+        super().__init__(host, CoderSettings, title=self.title)
         self.host = host
 
     def rows(self) -> tuple[FieldRow, ...]:
-        settings = self.host.settings(CoderSettings)
+        settings = self.settings
         folders, disabled = settings.agent_folders, settings.disabled_skills
         return (
             FieldRow(
@@ -350,39 +371,34 @@ class CoderSource(Generic[DepsT]):
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
+            FieldRow(
+                key='cache_notices',
+                label='Cache notices',
+                description=CoderSettings.model_fields['cache_notices'].description or '',
+                default='true',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
+            FieldRow(
+                key='report_stale_files',
+                label='Stale file notices',
+                description=CoderSettings.model_fields['report_stale_files'].description or '',
+                default='false',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
         )
 
-    def current(self, row: FieldRow) -> str:
-        settings = self.host.settings(CoderSettings)
-        values: dict[str, JsonValue] = {
-            'unrestricted_filesystem': settings.unrestricted_filesystem,
-            'sub_agents': settings.sub_agents,
-            'review_agent': settings.review_agent,
-            'require_verification': settings.require_verification,
-            'session_recall': settings.session_recall,
-            'agent_folders': list[JsonValue](settings.agent_folders),
-            'skill_folders': list[JsonValue](settings.skill_folders),
-            'disabled_skills': list[JsonValue](settings.disabled_skills),
-            'delegate_models': {
-                key: option.model_dump(mode='json', exclude_unset=True)
-                for key, option in settings.delegate_models.items()
-            },
-        }
-        return json.dumps(values[row.key])
-
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
-        data: dict[str, JsonValue] = self.host.settings(CoderSettings).model_dump(mode='json')
+        data: dict[str, JsonValue] = self.settings.model_dump(mode='json')
         data[key] = value
         return CoderSettings.model_validate(data)
 
-    def _updated(self, row: FieldRow, raw: str) -> CoderSettings:
-        return self._with(row.key, _JSON.validate_json(raw))
-
     def agent_folders(self) -> list[str]:
-        return self.host.settings(CoderSettings).agent_folders
+        return self.settings.agent_folders
 
     def sub_agents_enabled(self) -> bool:
-        return self.host.settings(CoderSettings).sub_agents
+        return self.settings.sub_agents
 
     def expand_folder(self, value: str) -> list[str]:
         """The locations one entry searches, in the order the Coder plugin passes them on."""
@@ -390,36 +406,23 @@ class CoderSource(Generic[DepsT]):
 
     def save_agent_folders(self, folders: list[str]) -> None:
         """Persist the folder list, keeping every other Coder preference."""
-        self.host.save_settings(self._with('agent_folders', list[JsonValue](folders)))
+        self.save(self._with('agent_folders', list[JsonValue](folders)))
 
     def disabled_skills(self) -> list[str]:
-        return self.host.settings(CoderSettings).disabled_skills
+        return self.settings.disabled_skills
 
     def save_disabled_skills(self, names: list[str]) -> None:
         """Persist the skills that are off, keeping every other Coder preference."""
-        self.host.save_settings(self._with('disabled_skills', list[JsonValue](names)))
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._updated(row, text)
-        except ValueError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        self.host.save_settings(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        data: dict[str, JsonValue] = self.host.settings(CoderSettings).model_dump(mode='json')
-        data.pop(row.key, None)
-        self.host.save_settings(CoderSettings.model_validate(data))
-        return f'Reset {row.label}.'
+        self.save(self._with('disabled_skills', list[JsonValue](names)))
 
 
 @dataclass
 class _ProjectSkills(WrapperCapability[DepsT]):
-    """Harness `Skills` that read the project directory when the run has no workspace.
+    """Harness `Skills` that read the run's directory and its repository, or the project directory without a workspace.
+
+    A run in another directory on this machine, such as an ACP session's folder, reads the skill folders there and
+    in its parents up to its own git root in place of the project directory's. A workspace elsewhere, whose paths
+    are not this machine's, keeps the project directory's folders.
 
     Core attaches the run's workspace before `for_run`, even one a capability function supplies, so
     `Skills` reads its catalog from the workspace the run works in. A run with none at all, such as an
@@ -435,51 +438,61 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     project: LocalWorkspaceBackend = field(kw_only=True)
     """The session's directory (`PluginHost.workspace`), where the commands' skills are read."""
 
+    skills: Skills[DepsT] | None = field(kw_only=True)
+    """`coder`'s `Skills` for the project directory, which the group holds; `None`, and an empty group, where they
+    failed to load."""
+
+    skills_in: Callable[[Path], Awaitable[Skills[DepsT] | None]] = field(kw_only=True)
+    """The model's `Skills` for a directory: `skills` in the project directory, its own elsewhere."""
+
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         if not ctx.workspace.attached:
             ctx = replace(ctx, workspace=Workspace(self.project))
-        return await super().for_run(ctx)
-
-
-@dataclass
-class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
-    """Order `WrapUpAtLimits` after history compaction so summary requests count before it decides.
-
-    The `WrapUpAtLimits` sits in a group rather than a subclass, so core still sees a plain
-    `WrapUpAtLimits` and combines it with another `WrapUpAtLimits` bound on the agent instead of
-    rejecting a class-crossing `id`.
-    """
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(
-            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
-        )
+        # Combined with another `Skills`, the group serves that one's libraries too, so it is kept as it is.
+        held = self.wrapped.capabilities if isinstance(self.wrapped, CombinedCapability) else [self.wrapped]
+        alone = len(held) == (self.skills is not None) and all(capability is self.skills for capability in held)
+        if not alone or not isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+            return await super().for_run(ctx)
+        skills = await self.skills_in(Path(await ctx.workspace.working_dir()))
+        if skills is self.skills or skills is None:
+            return await super().for_run(ctx)
+        try:
+            return await WrapperCapability[DepsT].for_run(replace(self, wrapped=CombinedCapability([skills])), ctx)
+        except (UserError, ValueError, OSError) as exc:
+            # As at load: a folder that fails there leaves skills out of this run, not the file and shell tools.
+            warnings.warn(terminal_text(f'Skills are off: {exc}', keep=''), UserWarning)
+            return CombinedCapability([])
 
 
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[DepsT]) -> Self:
-        # Tags the setting, so a build that cannot read it uses the default instead of failing to load `coder`.
-        requires = {
-            'task_control': [TASK_CONTROL_FEATURE],
-            'skill_folders': [SKILL_FOLDERS_FEATURE],
-            'disabled_skills': [DISABLED_SKILLS_FEATURE],
-            'delegate_models': [DELEGATE_MODELS_FEATURE],
-            'review_agent': [REVIEW_AGENT_FEATURE],
-            'require_verification': [REQUIRE_VERIFICATION_FEATURE],
-            'session_recall': [SESSION_RECALL_FEATURE],
-        }
-        return cls(host, host.settings(CoderSettings, requires=requires))
+    # Tags each setting, so a build that cannot read it uses the default instead of failing to load `coder`.
+    requires = {
+        'task_control': [TASK_CONTROL_FEATURE],
+        'skill_folders': [SKILL_FOLDERS_FEATURE],
+        'disabled_skills': [DISABLED_SKILLS_FEATURE],
+        'delegate_models': [DELEGATE_MODELS_FEATURE],
+        'review_agent': [REVIEW_AGENT_FEATURE],
+        'require_verification': [REQUIRE_VERIFICATION_FEATURE],
+        'session_recall': [SESSION_RECALL_FEATURE],
+        'cache_notices': [CACHE_NOTICES_FEATURE],
+        'report_stale_files': [REPORT_STALE_FILES_FEATURE],
+    }
 
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
         super().__init__(host, settings)
         self._skills: Skills[DepsT] | None = None
+        self._skills_repository: tuple[Path, ...] = ()
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
         self._saved_models: tuple[str, ...] = ()
+        self._cache_monitor: WarnOnCacheBusts[DepsT] | None = (
+            WarnOnCacheBusts[DepsT](warn=False, id=CACHE_NOTICES_CAPABILITY_ID) if settings.cache_notices else None
+        )
+        self._cache_notice: str = ''
+        self._conversation_id: str = host.conversation.conversation_id
 
     async def prepare(self) -> None:
         """Read the saved models and the skill folders once, for the delegate menu, the `/skill-name` commands, and load notices.
@@ -488,37 +501,61 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         its command arrives when the plugin loads again.
         """
         self._saved_models = await self._offered_models()
-        directory = self.host.workspace
-        # The session's directory itself stays relative, resolved by the workspace as before.
-        _, *parents = await anyio.to_thread.run_sync(repository_directories, directory)
-        libraries = self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
         # Without a local workspace (Windows), the folders cannot be read here or by the run.
-        if not libraries or not supports_local_workspace():
+        if not self.settings.skill_folders or not supports_local_workspace():
             return
-        # The model's skills leave out the ones turned off. The setting is the same in every project, so a
-        # name this project lacks is skipped. The commands and the settings menu read every skill.
-        skills = Skills[DepsT](
+        directory = self.host.workspace
+        self._skills_repository = await self._repository(directory)
+        libraries = await self._skill_libraries(self._skills_repository)
+        self._skill_workspace = LocalWorkspaceBackend(directory)
+        listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
+        try:
+            catalog = await listed.load(self._skill_workspace)
+        except (UserError, ValueError, OSError) as exc:
+            # A misconfigured or unreadable folder would otherwise fail every turn, so runs here leave skills
+            # out and the file and shell tools still load.
+            self._skill_notices = (f'Skills are off: {exc}',)
+            return
+        self._skills = self._model_skills(libraries)
+        self._skill_definitions = catalog.skills
+        # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
+        # the skill folders, so naming them at every launch would be a warning nobody can act on.
+        self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
+
+    @staticmethod
+    async def _repository(directory: Path) -> tuple[Path, ...]:
+        """`directory`, resolved, then its parents up to the git root."""
+        return tuple(await anyio.to_thread.run_sync(repository_directories, directory))
+
+    async def _skill_libraries(self, directories: Sequence[Path]) -> list[str]:
+        """`skill_folders` for a directory and its parents up to the git root; the directory itself stays relative."""
+        _, *parents = directories
+        return self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
+
+    def _model_skills(self, libraries: Sequence[str]) -> Skills[DepsT]:
+        """The model's skills, without the ones turned off.
+
+        The setting is the same in every project, so a name this project lacks is skipped. The commands and the
+        settings menu read every skill.
+        """
+        return Skills[DepsT](
             libraries,
             exclude=self.settings.disabled_skills,
             missing_directories='skip',
             duplicate_names='keep_first',
             unknown_names='skip',
         )
-        listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
-        workspace = LocalWorkspaceBackend(directory)
-        try:
-            catalog = await listed.load(workspace)
-        except (UserError, ValueError, OSError) as exc:
-            # A misconfigured or unreadable folder would otherwise fail every turn, or the whole plugin, so
-            # skills are left out and the file and shell tools still load.
-            self._skill_notices = (f'Skills are off: {exc}',)
-            return
-        self._skills = skills
-        self._skill_workspace = workspace
-        self._skill_definitions = catalog.skills
-        # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
-        # the skill folders, so naming them at every launch would be a warning nobody can act on.
-        self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
+
+    async def _skills_in(self, directory: Path) -> Skills[DepsT] | None:
+        """The model's `Skills` for a run in `directory`: the project directory's, or another's, such as an ACP session's.
+
+        The git root is found again each run, as launching Pax there would. The run's workspace gives each skill
+        file its authority, as for the session's own folder.
+        """
+        directories = await self._repository(directory)
+        if directories == self._skills_repository:
+            return self._skills
+        return self._model_skills(await self._skill_libraries(directories))
 
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
@@ -541,8 +578,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
     def _sub_agents(self) -> bool | SubAgents[DepsT]:
         settings = self.settings
-        if not settings.sub_agents or not (settings.delegate_models or self._saved_models or settings.review_agent):
-            return settings.sub_agents
+        if not settings.sub_agents:
+            return False
+        has_options = bool(settings.delegate_models or self._saved_models or settings.review_agent)
+        if not has_options and self._cache_monitor is None:
+            return True
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(
@@ -561,11 +601,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 ],
             )
             agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
+        models: dict[str, ModelOption] = {}
         if settings.delegate_models:
             # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
-            models: dict[str, ModelOption] = {
+            models = {
                 key: ModelOption(
                     option.model,
                     description=option.description,
@@ -573,8 +614,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 )
                 for key, option in settings.delegate_models.items()
             }
-        else:
+        elif self._saved_models:
             models = {name: ModelOption(name) for name in self._saved_models}
+        shared: list[AgentCapability[DepsT]] = (
+            [SessionModels[DepsT](self._resolve_delegate_model), ModelDefaults[DepsT](self.host.model_settings)]
+            if has_options
+            else []
+        )
+        if self._cache_monitor is not None:
+            shared.append(self._cache_monitor)
         return SubAgents[DepsT](
             agents=agents,
             models=models,
@@ -582,10 +630,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             agent_folders=settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if settings.task_control else None,
             workspace_resolver=review_workspace if settings.review_agent else None,
-            shared_capabilities=[
-                SessionModels[DepsT](self._resolve_delegate_model),
-                ModelDefaults[DepsT](self.host.model_settings),
-            ],
+            shared_capabilities=shared,
         )
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
@@ -600,17 +645,23 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if sub_agents is True and settings.task_control else None,
             detect_loops=False,
-            wrap_up_at_limits=False,
         )
-        capabilities: list[AgentCapability[DepsT]] = [
-            coder,
-            _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
-        ]
+        capabilities: list[AgentCapability[DepsT]] = [coder]
+        if self._cache_monitor is not None:
+            capabilities.append(self._cache_monitor)
         if settings.require_verification:
             capabilities.append(RequireVerification[DepsT]())
-        if self._skills is not None and self._skill_workspace is not None:
+        if settings.report_stale_files:
+            # One instance for the plugin's life, so a conversation's records outlast each run.
+            capabilities.append(ReportStaleFiles[DepsT]())
+        if self._skill_workspace is not None:
             capabilities.append(
-                _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
+                _ProjectSkills[DepsT](
+                    CombinedCapability([] if self._skills is None else [self._skills]),
+                    project=self._skill_workspace,
+                    skills=self._skills,
+                    skills_in=self._skills_in,
+                )
             )
         if settings.session_recall:
             capabilities.extend(
@@ -650,9 +701,36 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self.host.submit_prompt(skill.render(args[0] if args else ''))
         return ''
 
+    def get_status_segments(self) -> Sequence[StatusSegment]:
+        return (self._cache_notice_segment,) if self.settings.cache_notices else ()
+
+    def _cache_notice_segment(self) -> str:
+        return self._cache_notice
+
+    def render(self, event: AgentStreamEvent) -> RenderableType | None:
+        if not self.settings.cache_notices or not isinstance(event, CacheBustDetectedEvent):
+            return None
+        self._cache_notice = cache_footer_label(event)
+        return cache_notice_row(event)
+
+    def render_task(self, event: TaskProgress) -> RenderableType | None:
+        if not self.settings.cache_notices or not isinstance(event.event, CacheBustDetectedEvent):
+            return None
+        self._cache_notice = cache_footer_label(event.event, sub_agent=True)
+        return cache_notice_row(event.event, sub_agent=f'{event.task.agent} [{event.task.id[:8]}]')
+
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
-            self.host.console.print(terminal_text(notice), style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(terminal_text(notice))
+
+    async def on_turn_start(self, event: TurnStart) -> None:
+        if not event.automated:
+            self._cache_notice = ''
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        if event.conversation_id != self._conversation_id:
+            self._conversation_id = event.conversation_id
+            self._cache_notice = ''
 
     def settings_menu(self) -> SettingsMenu:
         source = CoderSource(self.host)

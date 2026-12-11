@@ -7,7 +7,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.models.custom_params import custom_effort_override
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.ui.menus.field_menu import FieldRow
+    from pydantic_ai_pax.plugins.menus import FieldRow
     from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 
 

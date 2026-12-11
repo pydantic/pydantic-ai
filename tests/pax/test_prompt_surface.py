@@ -1,7 +1,9 @@
 """The live panel paints frames from the transcript, on the alternate screen, and prints the session on close."""
 
 import asyncio
+import gc
 import io
+import weakref
 from collections.abc import Callable
 
 import pytest
@@ -26,7 +28,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
     open_in_browser,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
-from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT
+from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT, TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -528,6 +530,41 @@ def test_scroll_before_open_and_during_a_hold_does_not_paint() -> None:
         assert screen.terminal.getvalue()[start:] == ''
 
 
+def test_a_surface_replaced_by_a_reload_is_not_kept_by_its_markdown_parts() -> None:
+    transcript = TranscriptBuffer()
+    old = PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript)
+
+    def render(*, source: str, width: int) -> str:
+        return source
+
+    part = old.markdown(render=render, width=40)
+    part.extend('kept')
+    part.write('kept\n')
+    # Blocks from before the fix held the surface's callback.
+    vars(part)['_changed'] = old.changed
+    PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript).paint(ROWS)
+    TranscriptBuffer.rebind(transcript)
+    released = weakref.ref(old)
+    del old
+    gc.collect()
+    assert released() is None
+    assert transcript.frame(width=20, height=10).rows[0] == 'kept'
+
+
+def test_a_surface_that_never_paints_leaves_markdown_repaints_with_the_painted_one() -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    PromptSurface(output=io.StringIO(), size=lambda: (80, 24), transcript=screen.surface.transcript)
+
+    def render(*, source: str, width: int) -> str:
+        raise NotImplementedError
+
+    block = screen.surface.markdown(render=render, width=80)
+    screen.now += FRAME_INTERVAL
+    block.write('streamed\n')
+    assert screen.lines()[0] == 'streamed', 'a reload that failed before painting keeps the old surface repainting'
+
+
 def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts() -> None:
     from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 
@@ -541,9 +578,9 @@ def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts()
         assert (source, width) == ('', 4)
         return ''
 
-    buffer.markdown(render=render, width=1, changed=lambda: None)
+    buffer.markdown(render=render, width=1)
     buffer.write('abcdefghijklmnopqrstuvwxyz\n')
-    buffer.markdown(render=render, width=1, changed=lambda: None)
+    buffer.markdown(render=render, width=1)
     assert view.window(width=4, height=3) == ['uvwx', 'yz', '']
     view.scroll(3)
     assert view.window(width=4, height=3) == ['ijkl', 'mnop', 'qrst']
@@ -1037,6 +1074,26 @@ def test_a_click_before_the_next_paint_reads_rows_that_have_since_shrunk() -> No
     assert screen.opened == ['https://x.dev'], 'the click opens the URL the frame still shows'
 
 
+def test_a_click_before_the_next_paint_uses_the_wraps_of_the_painted_rows() -> None:
+    """A part that ends between a paint and a click may wrap its rows differently than the frame shows."""
+    url = 'https://a.dev/xxxxxx'
+
+    def render(*, source: str, width: int) -> str:
+        return f'{url}evil.dev/steal\n'
+
+    screen = Screen(width=len(url), height=12)
+    screen.surface.paint(ROWS)
+    block = screen.surface.markdown(render=render, width=40, streaming=True)
+    block.extend('source')
+    screen.now += FRAME_INTERVAL
+    block.write(f'{url}\nevil.dev/steal\n')
+    assert screen.lines()[:2] == [url, 'evil.dev/steal']
+    assert screen.surface.transcript_key('mouse', press(3, 1)) is None
+    block.end()
+    assert screen.surface.transcript_key('mouse', release(3, 1)) is None
+    assert screen.opened == [url]
+
+
 def test_opening_a_url_does_not_wait_for_the_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.prompt_surface.open_browser', opened.append)
@@ -1285,3 +1342,7 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
     screen.surface.release(turn_running=True)
     assert screen.terminal.alternate
     assert screen.lines()[0] == 'streamed'
+
+
+def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
+    assert TranscriptView(TranscriptBuffer()).joins() == (False,)

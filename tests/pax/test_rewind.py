@@ -119,9 +119,10 @@ def test_empty_and_unsupported_menu_cancels(monkeypatch: pytest.MonkeyPatch, mes
 
 async def test_compacted_prompts_are_disabled_but_new_turns_can_rewind(monkeypatch: pytest.MonkeyPatch) -> None:
     transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='answer and later instruction'))
-    plugin = make_plugin(transcript, protected_tokens=0)
+    plugin = make_plugin(transcript, protected_tokens=1)  # Keeps the last turn verbatim.
     await plugin.commands.execute_async('/compact')
-    assert len(transcript.messages) == 3
+    summary, kept_prompt, _ = transcript.messages
+    assert isinstance(summary.parts[0], CompactionPart) and isinstance(kept_prompt.parts[0], UserPromptPart)
     menu = build_rewind_menu(transcript.messages)
     assert menu.highlighted is not None and menu.highlighted.disabled
     monkeypatch.setattr('sys.stdout', StringIO())
@@ -146,7 +147,7 @@ async def test_prompts_a_compaction_kept_stay_disabled_after_its_request_is_merg
     for text in ('first', 'second', 'third'):
         await session.prompt(text)
     compacted = await compact_now(
-        SummarizingCompaction(max_messages=1, keep_messages=4, preserve_first_user_message=False),
+        SummarizingCompaction(keep_messages=4),
         session.messages,
         model=TestModel(custom_output_text='summary of the first turns'),
     )
@@ -363,7 +364,7 @@ async def test_fork_points_respect_compaction_guard() -> None:
         await session.prompt(text)
 
     compacted = await compact_now(
-        SummarizingCompaction(max_messages=1, keep_messages=4, preserve_first_user_message=False),
+        SummarizingCompaction(keep_messages=4),
         session.messages,
         model=TestModel(custom_output_text='summary of turn 1'),
     )
