@@ -792,7 +792,16 @@ def _records_id(
     include_content: bool,
 ) -> bool:
     """Whether a trace may record the id a capability is registered under; see `recorded_capability_ids`."""
-    capability = capabilities[capability_id]
+    return _may_record_id(capabilities[capability_id], capability_id, url_ids, include_content=include_content)
+
+
+def _may_record_id(
+    capability: AbstractCapability[Any], capability_id: str, url_ids: Set[str], *, include_content: bool
+) -> bool:
+    """Whether a trace may record `capability_id` for `capability`.
+
+    Never a URL-derived id; otherwise with content, or without it when the capability chose an id that isn't content.
+    """
     return capability_id not in url_ids and (
         include_content or (capability.id is not None and not capability._id_is_content())  # pyright: ignore[reportPrivateUsage]
     )
@@ -914,10 +923,8 @@ class _CapabilityRecorder:
         """The record of a configured capability that holds others, before its members are added to it."""
         if (own_id := self.ids_by_capability.get(id(owner))) is not None:
             return self.leaf(own_id, type(owner))
-        recorded = (
-            owner.id is not None
-            and owner.id not in self.url_ids
-            and (self.include_content or not owner._id_is_content())  # pyright: ignore[reportPrivateUsage]
+        recorded = owner.id is not None and _may_record_id(
+            owner, owner.id, self.url_ids, include_content=self.include_content
         )
         owner_id = owner.id if recorded else None
         return {
