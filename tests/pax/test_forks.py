@@ -584,6 +584,12 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
         project=ProjectSettings(),
         headless=True,
     )
+    await listener.on_event(
+        None,  # pyright: ignore[reportArgumentType]
+        event=FileChangeRequestedEvent(
+            path='a.py', root_dir=str(tmp_path), operation='write', diff='', truncated=False
+        ),
+    )
     listener.child = await shell.fork_session(None, [])
     shell.session.plugins = shell.run_plugins()
     result = await shell.session.prompt('overwrite a.py')

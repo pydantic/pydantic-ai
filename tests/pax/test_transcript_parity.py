@@ -289,6 +289,7 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         '`history_entries` drifted, or add the field to `KNOWN_LIVE_ONLY` with why a reload cannot show it'
     )
     # Equal transcripts prove nothing if both lost the diffs: each edit must show its changed lines live.
+    live.append(Item(id='', kind='tool', name='write_file', diffs=[Diff(path='same.py', diff='')]))
     edited: dict[str, list[str]] = {}
     for entry in live:
         if (

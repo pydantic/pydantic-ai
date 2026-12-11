@@ -1376,11 +1376,8 @@ class Session(Generic[DepsT, OutputT]):
         Full-history forks copy every row; callers pass a subset through `write_diffs.commit`, so passing
         the copied messages here prunes absent calls before copying. Clear passes an empty list.
         """
-        if self.write_diffs is None:
-            return
         database = self._conversation_database()
-        if database is None:
-            return
+        assert database is not None
         source = SqliteWriteDiffs(database=database, conversation_id=source_id)
         entries = source.load()
         keep = {
@@ -1393,6 +1390,7 @@ class Session(Generic[DepsT, OutputT]):
         subset = {tool_call_id: entry for tool_call_id, entry in entries.items() if tool_call_id in keep}
         target = SqliteWriteDiffs(database=database, conversation_id=target_id)
         target.replace(subset)
+        assert self.write_diffs is not None
         self.write_diffs.seed_committed(subset)
         self.write_diffs.bind_store(target)
 
@@ -1602,17 +1600,13 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = replace(self.summary, title=title)
             await self._publish()
 
-    def _adopt_history(
-        self, messages: Sequence[ModelMessage], *, clean: list[ModelMessage] | None = None
-    ) -> list[ModelMessage]:
+    def _adopt_history(self, messages: Sequence[ModelMessage]) -> list[ModelMessage]:
         """Adopt `messages` as retained history, unstamping write diffs in place.
 
         In place (no deep copy) so part identity the web image cache relies on survives compaction.
-        Returns the adopted list; `clean` overrides it when a saved copy was unstamped separately.
         """
-        adopted = list(messages) if clean is None else clean
-        if clean is None:
-            unstamp_history(adopted)
+        adopted = list(messages)
+        unstamp_history(adopted)
         return adopted
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -1791,12 +1785,6 @@ class Session(Generic[DepsT, OutputT]):
             messages = interrupted_history(messages)
         return messages, warning
 
-    async def _copy_write_diffs_for_fork(self, source_id: str, target_id: str, copied: list[ModelMessage]) -> None:
-        """Copy the source conversation's write-diff rows for `copied` into the fork, off the event loop."""
-        if self.write_diffs is None:
-            return
-        await to_thread.run_sync(lambda: self._rebind_write_diff_store_to(source_id, target_id, copied=copied))
-
     async def _restore(
         self,
         conversation_id: str,
@@ -1840,7 +1828,10 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
-                await self._copy_write_diffs_for_fork(saved.summary.id, summary.id, messages)
+                if self.write_diffs is not None:
+                    await to_thread.run_sync(
+                        lambda: self._rebind_write_diff_store_to(saved.summary.id, summary.id, copied=messages)
+                    )
                 notice = (
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'

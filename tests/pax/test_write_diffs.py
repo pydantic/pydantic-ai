@@ -214,6 +214,34 @@ async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: 
     assert kept_after is None
 
 
+async def test_commit_drops_pending_write_absent_from_messages(tmp_path: Path) -> None:
+    """A pending write with no return part in `messages` is dropped, not committed."""
+    (tmp_path / 'gone.py').write_text('b\n', encoding='utf-8')
+
+    async def probe(msgs: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield (
+            'done'
+            if any(isinstance(part, ToolReturnPart) for message in msgs for part in message.parts)
+            else DeltaToolCalls(
+                {
+                    0: DeltaToolCall(
+                        name='write_file',
+                        json_args=json.dumps({'path': 'gone.py', 'content': 'z\n'}),
+                        tool_call_id='w1',
+                    )
+                }
+            )
+        )
+
+    bare = WriteDiffs()
+    agent = Agent(
+        FunctionModel(stream_function=probe), deps_type=type(None), capabilities=[FileSystem(root_dir=tmp_path), bare]
+    )
+    await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    bare.commit([])
+    assert bare.committed_entries() == {}
+
+
 async def test_empty_side_store_entries_leave_history_unstamped() -> None:
     """An empty side-store entry set stamps nothing, and an unbound recorder loads its empty cache."""
     apply_saved_write_diffs([], {})

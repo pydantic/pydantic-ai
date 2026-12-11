@@ -777,14 +777,11 @@ class WebService:
         busy = continuable and await to_thread.run_sync(busy_elsewhere, saved.summary)
         messages = saved.messages
         # Display-only rebuild from the side store; fetched history itself stays unstamped.
-        store = getattr(self.catalog, 'store', None)
-        database = getattr(store, 'database', None)
-        if database is not None:
-            entries = await to_thread.run_sync(
-                lambda: SqliteWriteDiffs(database=database, conversation_id=saved.summary.id).load()
-            )
-            if entries:
-                messages = stamped_history(messages, entries)
+        entries = await to_thread.run_sync(
+            lambda: SqliteWriteDiffs(database=self.catalog.store.database, conversation_id=saved.summary.id).load()
+        )
+        if entries:
+            messages = stamped_history(messages, entries)
         return Transcript(
             id=saved.summary.id,
             title=saved.summary.title,
