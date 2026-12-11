@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import anyio.to_thread
 
@@ -39,6 +39,10 @@ from pydantic_ai_harness.conversation_search._source import HistoryMatch
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord
 
+if TYPE_CHECKING:
+    import logfire
+    from logfire.query_client import AsyncLogfireQueryClient
+
 __all__ = ['LogfireHistorySource']
 
 DEFAULT_LOOKBACK = timedelta(days=30)
@@ -59,14 +63,45 @@ class _AsyncQueryClient(Protocol):
         min_timestamp: datetime,
         max_timestamp: datetime | None = None,
         limit: int | None = None,
+        environment: str | list[str] | None = None,
     ) -> Mapping[str, object]: ...  # pragma: no cover
+
+
+def _instance(instance: logfire.Logfire | None) -> logfire.Logfire:
+    import logfire
+
+    return instance or logfire.DEFAULT_LOGFIRE_INSTANCE
+
+
+def _configured_service(instance: logfire.Logfire | None) -> str:
+    return _instance(instance).config.service_name or ''
+
+
+def _configured_environment(instance: logfire.Logfire | None) -> str | None:
+    return _instance(instance).config.environment or None
+
+
+def _client_from_logfire(instance: logfire.Logfire | None) -> AsyncLogfireQueryClient:
+    """A query client authenticated with the project API key the Logfire instance was configured with."""
+    from logfire.query_client import AsyncLogfireQueryClient
+
+    config = _instance(instance).config
+    api_key = config.api_key
+    if not api_key:
+        raise UserError(
+            '`LogfireHistorySource` needs a Logfire project API key to search: set `LOGFIRE_API_KEY` or pass '
+            '`logfire.configure(api_key=...)`, using a key of the project the agent sends to, with the '
+            '`project:read_otlp` scope (and `project:write_otlp` to send with it too). A write token can only send. '
+            'Or pass your own `client`.'
+        )
+    return AsyncLogfireQueryClient(read_token=api_key, base_url=config.advanced.generate_base_url(api_key))
 
 
 def _valid_run_id(run_id: str | None) -> bool:
     """Whether `run_id` can be a span id.
 
-    The Logfire query API takes no bound parameters, so the model-supplied run id is checked here before it is quoted
-    into the SQL; anything else matches no run.
+    The Logfire query client takes no bound parameters, so the model-supplied run id is checked here before it is
+    quoted into the SQL; anything else matches no run.
     """
     return run_id is None or _SPAN_ID.fullmatch(run_id) is not None
 
@@ -176,20 +211,24 @@ class LogfireHistorySource:
     stored or indexed locally:
 
     ```python
-    from logfire.query_client import AsyncLogfireQueryClient
+    import logfire
 
     from pydantic_ai_harness.conversation_search import ConversationSearch, LogfireHistorySource
 
-    client = AsyncLogfireQueryClient(read_token=...)
-    search = ConversationSearch(LogfireHistorySource(client, service_name='support-agent'), scope='all')
+    logfire.configure(service_name='support-agent')  # with LOGFIRE_API_KEY set
+    search = ConversationSearch(LogfireHistorySource(), scope='all')
     ```
 
-    Scope is fixed by the application, never by the model: every query is restricted to `service_name`, and to
-    `agent_name` and `conversation_ids` when given. To recall earlier conversations ("what did we decide last week"),
+    By default it uses the configuration the instrumentation uses: the Logfire instance's project API key, service
+    name and deployment environment. The key needs the `project:read_otlp` scope and must belong to the project the
+    agent sends to.
+
+    Scope is fixed by the application, never by the model: every query is restricted to the service and, by default,
+    the instance's environment, and to `agent_name` and `conversation_ids` when given. To recall earlier conversations ("what did we decide last week"),
     use `ConversationSearch(..., scope='all')`, with `conversation_ids` as the allowlist when users must not see each
     other's conversations; `scope='conversation'` only searches the calling run's own conversation.
 
-    A Logfire read token can read the whole project, so the token, not this source, is the security boundary: use it
+    A Logfire API key or read token can read the whole project, so the key, not this source, is the security boundary: use it
     for your own agents, or one tenant per project. Don't point it at a project that holds other users' or tenants'
     traces, or private work you wouldn't show the model.
 
@@ -204,9 +243,11 @@ class LogfireHistorySource:
 
     def __init__(
         self,
-        client: _AsyncQueryClient,
+        client: _AsyncQueryClient | None = None,
         *,
-        service_name: str,
+        logfire_instance: logfire.Logfire | None = None,
+        service_name: str | None = None,
+        environment: str | Sequence[str] | None = None,
         agent_name: str | None = None,
         conversation_ids: Collection[str] | None = None,
         lookback: timedelta = DEFAULT_LOOKBACK,
@@ -216,26 +257,34 @@ class LogfireHistorySource:
 
         Args:
             client: A Logfire query client, such as `logfire.query_client.AsyncLogfireQueryClient(read_token=...)`.
-            service_name: Only runs from this service (`service_name` in Logfire) are searched.
+                By default the source queries with the project API key the Logfire instance was configured with
+                (`LOGFIRE_API_KEY` or `logfire.configure(api_key=...)`), built at the first query so
+                `logfire.configure()` can run after the agent is created.
+            logfire_instance: The Logfire instance whose configuration supplies the API key, service and environment.
+                Defaults to the one `logfire.configure()` sets up.
+            service_name: Only runs from this service (`service_name` in Logfire) are searched. Defaults to the
+                Logfire instance's service name.
+            environment: Only runs from this deployment environment, or these environments, are searched. Defaults to
+                the Logfire instance's environment; when it has none, every environment is searched.
             agent_name: Only runs of this agent (`gen_ai.agent.name`) are searched, when given.
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
             lookback: How far back to search.
             max_runs: The most runs read per search, one per conversation, those holding the most query words first.
                 Each is a whole conversation's history, so this bounds the work and memory a search takes.
         """
-        if not service_name:
-            raise UserError('`LogfireHistorySource` needs a `service_name`, so a search never spans every service.')
         if max_runs < 1:
             raise UserError('`max_runs` must be positive.')
         self._client = client
+        self._logfire_instance = logfire_instance
+        self._environment = environment
+        if service_name is None and client is not None and logfire_instance is None:
+            service_name = ''
+        self._service_name = service_name
+        if service_name is not None:
+            self._check_service(service_name)
         self._lookback = lookback
         self._max_runs = max_runs
-        conditions = [
-            # Run spans of instrumentation version 3 and later; version 2 named them 'agent run'.
-            "span_name LIKE 'invoke_agent%'",
-            f'service_name = {_literal(service_name)}',
-            "attributes->>'pydantic_ai.all_messages' IS NOT NULL",
-        ]
+        conditions: list[str] = []
         if agent_name is not None:
             conditions.append(f"attributes->>'gen_ai.agent.name' = {_literal(agent_name)}")
         if conversation_ids is not None:
@@ -243,12 +292,53 @@ class LogfireHistorySource:
             conditions.append(
                 f"attributes->>'gen_ai.conversation.id' IN ({', '.join(map(_literal, ids))})" if ids else 'FALSE'
             )
-        self._scope = ' AND '.join(conditions)
+        self._narrowing = conditions
+
+    @staticmethod
+    def _check_service(service_name: str) -> None:
+        if not service_name:
+            raise UserError(
+                '`LogfireHistorySource` needs a `service_name`, so a search never spans every service: pass one, or '
+                'set it with `logfire.configure(service_name=...)`.'
+            )
+
+    @property
+    def _scope(self) -> str:
+        """The conditions every query carries. The service comes from Logfire's configuration when not given."""
+        service_name = self._service_name
+        if service_name is None:
+            service_name = _configured_service(self._logfire_instance)
+            self._check_service(service_name)
+        conditions = [
+            # Run spans of instrumentation version 3 and later; version 2 named them 'agent run'.
+            "span_name LIKE 'invoke_agent%'",
+            f'service_name = {_literal(service_name)}',
+            "attributes->>'pydantic_ai.all_messages' IS NOT NULL",
+            *self._narrowing,
+        ]
+        return ' AND '.join(conditions)
 
     async def _query(self, sql: str, limit: int) -> list[dict[str, object]]:
-        now = datetime.now(UTC)
-        result = await self._client.query_json_rows(sql, min_timestamp=now - self._lookback, limit=limit)
+        min_timestamp = datetime.now(UTC) - self._lookback
+        environment = self._environments()
+        if self._client is not None:
+            result = await self._client.query_json_rows(
+                sql, min_timestamp=min_timestamp, limit=limit, environment=environment
+            )
+        else:
+            async with _client_from_logfire(self._logfire_instance) as client:
+                result = await client.query_json_rows(
+                    sql, min_timestamp=min_timestamp, limit=limit, environment=environment
+                )
         return _dicts(result.get('rows'))
+
+    def _environments(self) -> list[str] | None:
+        if self._environment is None:
+            if self._client is not None and self._logfire_instance is None:
+                return None
+            configured = _configured_environment(self._logfire_instance)
+            return [configured] if configured else None
+        return [self._environment] if isinstance(self._environment, str) else list(self._environment)
 
     def _where(self, conversation_id: str | None, run_id: str | None) -> str:
         where = self._scope

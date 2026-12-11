@@ -122,26 +122,27 @@ agent = Agent(
 
 ### Logfire traces
 
-An instrumented agent already sends each run's message history to [Logfire](https://logfire.pydantic.dev): the agent run span carries it in `pydantic_ai.all_messages`, with the conversation in `gen_ai.conversation.id`. [`LogfireHistorySource`][pydantic_ai_harness.conversation_search.LogfireHistorySource] searches those spans through the Logfire query API, so the agent can search its own past runs with nothing stored or indexed locally:
+An instrumented agent already sends each run's message history to [Logfire](https://logfire.pydantic.dev): the agent run span carries it in `pydantic_ai.all_messages`, with the conversation in `gen_ai.conversation.id`. [`LogfireHistorySource`][pydantic_ai_harness.conversation_search.LogfireHistorySource] searches those spans through the Logfire query API, with the same Logfire configuration the instrumentation uses, so the agent can search its own past runs with nothing stored or indexed locally:
 
 ```python {test="skip - queries Logfire"}
-from logfire.query_client import AsyncLogfireQueryClient
+import logfire
 
 from pydantic_ai import Agent
 from pydantic_ai_harness import ConversationSearch
 from pydantic_ai_harness.conversation_search import LogfireHistorySource
 
-client = AsyncLogfireQueryClient(read_token='...')
+logfire.configure(service_name='support-agent')  # LOGFIRE_API_KEY: a project API key that can send and query
+logfire.instrument_pydantic_ai()
+
 agent = Agent(
     '{{ openai:medium }}',
-    capabilities=[
-        ConversationSearch(LogfireHistorySource(client, service_name='support-agent'), scope='all'),
-    ],
+    capabilities=[ConversationSearch(LogfireHistorySource(), scope='all')],
 )
 ```
 
-- **Scope.** Every query is restricted to `service_name`, and to `agent_name` and `conversation_ids` when you pass them; the model never chooses the scope. `scope='all'` is what lets an agent recall earlier conversations ("what did we decide last week?") across everything the source allows. Where one service serves several users who must not see each other's conversations, pass that user's `conversation_ids` as the allowlist when you build the agent; an empty `conversation_ids` searches nothing. `scope='conversation'` searches only the calling run's own conversation, which is what you want when earlier conversations are not the agent's to recall.
-- **Read tokens are project-wide.** A Logfire read token can read every trace in its project, so the token, not the source, is the security boundary. Use it for your own agents, or with one project per tenant, and keep traces you would not show the model, such as other users' conversations, in another project.
+- **Same configuration as instrumentation.** By default the source uses what `logfire.configure()` set up for the agent's traces: its project API key (`LOGFIRE_API_KEY`), service name and deployment environment, read at the first search, so `configure()` can run after the agent is built. The key needs the `project:read_otlp` scope to search, and `project:write_otlp` if it also sends the traces; a write token can only send. It must belong to the project the agent sends to, or searches come back empty. Pass `logfire_instance=` for another `Logfire` instance, or your own `client` (an `AsyncLogfireQueryClient` with a read token) together with `service_name`.
+- **Scope.** Every query is restricted to the service and, by default, to the deployment environment the instance reports, so a production agent does not read staging runs; pass `environment=[...]` to widen it. `agent_name` and `conversation_ids` narrow further when you pass them; the model never chooses the scope. Two agents in one service read each other's runs unless you pass `agent_name`. `scope='all'` is what lets an agent recall earlier conversations ("what did we decide last week?") across everything the source allows. Where one service serves several users who must not see each other's conversations, pass that user's `conversation_ids` as the allowlist when you build the agent; an empty `conversation_ids` searches nothing. `scope='conversation'` searches only the calling run's own conversation, which is what you want when earlier conversations are not the agent's to recall.
+- **Keys are project-wide.** A Logfire API key or read token can read every trace in its project, so the key, not the source, is the security boundary. Use it for your own agents, or with one project per tenant, and keep traces you would not show the model, such as other users' conversations, in another project.
 - **Ranking.** Logfire selects the runs whose stored history holds the query's words (words under three characters only count toward the ranking), and reads one run per conversation, since a later run carries the earlier runs' messages again. Conversations holding more of the query's distinct words come first, the newest on a tie, so a common word cannot push out an older conversation that holds the rare ones. Up to `max_runs` (default 20) are read, and their messages are ranked with BM25 like the other sources. Every message that reached Logfire is searchable; `max_scanned_messages` does not apply.
 - **What a match holds.** Messages are rebuilt from the trace format, which keeps text, tool calls and results, and thinking, not every field of the original parts; images and files appear as a placeholder. Thinking is kept but not searched, as in the other sources. A match's `run_id` is the run's span id. History is only there for as long as the project keeps its data (`lookback`, default 30 days).
 - **Needs message content in the traces.** With `InstrumentationSettings(include_content=False)` the run spans keep the message structure but no text, so a search matches little beyond tool names. Use `StepPersistence` with `SqliteIndexedHistorySource` instead. The source reads the run spans of instrumentation version 3 and later (the default); it finds nothing from an agent on the deprecated `InstrumentationSettings(version=2)`.

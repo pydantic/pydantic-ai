@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import logfire
 import pytest
 
 from pydantic_ai.exceptions import UserError
@@ -45,6 +46,7 @@ class FakeClient:
     def __init__(self, rows: list[dict[str, object]] | None = None) -> None:
         self.rows: list[dict[str, object]] = rows or []
         self.calls: list[tuple[str, int | None]] = []
+        self.environments: list[str | list[str] | None] = []
 
     async def query_json_rows(
         self,
@@ -53,9 +55,11 @@ class FakeClient:
         min_timestamp: datetime,
         max_timestamp: datetime | None = None,
         limit: int | None = None,
+        environment: str | list[str] | None = None,
     ) -> Mapping[str, object]:
         assert min_timestamp.tzinfo is not None
         self.calls.append((sql, limit))
+        self.environments.append(environment)
         return {'columns': [], 'rows': self.rows}
 
 
@@ -88,6 +92,7 @@ class LogfireLikeClient(FakeClient):
         min_timestamp: datetime,
         max_timestamp: datetime | None = None,
         limit: int | None = None,
+        environment: str | list[str] | None = None,
     ) -> Mapping[str, object]:
         await super().query_json_rows(sql, min_timestamp=min_timestamp, limit=limit)
         terms = _selecting_terms(sql)
@@ -412,3 +417,78 @@ class TestLogfireHistorySource:
         client.rows = [_run('span-1', 'c1', [empty, _user('alpha'), empty, _user('beta')])]
         matches = await source.search('beta', conversation_id=None, run_id=None, limit=1, context_lines=0)
         assert [m.first_index for m in matches] == [3]
+
+
+class OwnedClient(FakeClient):
+    """Stands in for `AsyncLogfireQueryClient` when the source builds its own client from Logfire's configuration."""
+
+    made: list[OwnedClient] = []
+
+    def __init__(self, read_token: str, base_url: str | None = None) -> None:
+        super().__init__([{**_run(SPAN, 'c1', [_user('alpha')]), 'start_timestamp': '2026-12-11T10:00:00Z'}])
+        self.read_token = read_token
+        self.base_url = base_url
+        self.closed = False
+        OwnedClient.made.append(self)
+
+    async def __aenter__(self) -> OwnedClient:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed = True
+
+
+class TestFromLogfireConfiguration:
+    @pytest.fixture(autouse=True)
+    def owned_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import logfire.query_client
+
+        OwnedClient.made = []
+        monkeypatch.setattr(logfire.query_client, 'AsyncLogfireQueryClient', OwnedClient)
+
+    def _instance(self, **kwargs: str) -> logfire.Logfire:
+        return logfire.configure(local=True, send_to_logfire=False, console=False, **kwargs)
+
+    async def test_uses_the_instance_key_service_and_environment(self) -> None:
+        instance = self._instance(service_name='support', environment='prod', api_key='pylf_v1_eu_key')
+        source = LogfireHistorySource(logfire_instance=instance)
+        matches = await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert [m.run_id for m in matches] == [SPAN]
+        (client,) = OwnedClient.made
+        assert client.read_token == 'pylf_v1_eu_key'
+        assert client.base_url == 'https://logfire-eu.pydantic.dev'
+        assert client.closed
+        assert client.environments == [['prod']]
+        assert "service_name = 'support'" in client.calls[0][0]
+
+    async def test_an_explicit_environment_widens_the_search(self) -> None:
+        instance = self._instance(service_name='support', environment='prod', api_key='pylf_v1_us_key')
+        source = LogfireHistorySource(logfire_instance=instance, environment=['prod', 'staging'])
+        await source.list_runs()
+        assert OwnedClient.made[0].environments == [['prod', 'staging']]
+
+    async def test_no_environment_searches_every_environment(self) -> None:
+        source = LogfireHistorySource(logfire_instance=self._instance(service_name='s', api_key='pylf_v1_us_key'))
+        await source.list_runs()
+        assert OwnedClient.made[0].environments == [None]
+
+    async def test_without_an_api_key_says_what_to_set(self) -> None:
+        source = LogfireHistorySource(logfire_instance=self._instance(service_name='support'))
+        with pytest.raises(UserError, match=r'LOGFIRE_API_KEY.*project:read_otlp.*write token can only send'):
+            await source.list_runs()
+
+    async def test_needs_a_service_name_from_somewhere(self) -> None:
+        source = LogfireHistorySource(logfire_instance=self._instance(api_key='pylf_v1_us_key'))
+        with pytest.raises(UserError, match='service_name'):
+            await source.list_runs()
+        with pytest.raises(UserError, match='service_name'):
+            LogfireHistorySource(FakeClient(), service_name='')
+
+    async def test_a_given_client_keeps_its_own_scope(self) -> None:
+        client = FakeClient()
+        instance = self._instance(service_name='support', environment='prod')
+        await LogfireHistorySource(client, logfire_instance=instance).list_runs()
+        assert client.environments == [['prod']]
+        assert "service_name = 'support'" in client.calls[0][0]
+        await LogfireHistorySource(client, service_name='svc', environment='dev').list_runs()
+        assert client.environments[-1] == ['dev']

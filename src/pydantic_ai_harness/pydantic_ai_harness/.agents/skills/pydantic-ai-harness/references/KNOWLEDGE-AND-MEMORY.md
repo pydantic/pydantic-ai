@@ -253,10 +253,13 @@ a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` w
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
 To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
-`LogfireHistorySource(client, service_name=...)`, where `client` is a `logfire.query_client.AsyncLogfireQueryClient`.
-`service_name` is required; `agent_name` and `conversation_ids` (an allowlist; empty searches nothing) narrow every
-query further, and the model never chooses the scope. A Logfire read token reads its whole project, so the token's
-project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
+`LogfireHistorySource()`. With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
+the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
+write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
+environment (pass `environment=[...]` to widen). Or pass `client` (an `AsyncLogfireQueryClient` with a read token) and
+`service_name`. `agent_name` and `conversation_ids` (an allowlist; empty searches nothing) narrow every query further;
+two agents in one service read each other's runs without `agent_name`; the model never chooses the scope. A Logfire
+key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
 traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
 span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
 `StepPersistence` with `SqliteIndexedHistorySource` for agents that compact within a run. Optional:
