@@ -98,8 +98,9 @@ separately.
   discovery, dynamic client registration, PKCE, and a browser sign-in through a
   loopback callback, behind a waiting screen that Esc cancels. On Windows, the
   sign-in stops when any browser Python's `webbrowser` could try is a program
-  named without a drive or folder, as `BROWSER` can name one, and its file is in the
-  folder Pax runs in: move it out, or start Pax from another folder. Connecting
+  named without a folder, such as `firefox` or `C:firefox`, as `BROWSER` can
+  name one, and its file is in the folder Pax runs in: move it out, or start Pax
+  from another folder. Connecting
   never opens the browser. A server that is not signed in shows as `error` with
   `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on
   without it. The access and refresh tokens and the registered client are saved
@@ -693,7 +694,7 @@ Each entry takes:
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
   it, so a value starting with `-` is not read as an option. On Windows, a
-  list's program without a drive or folder, such as `ruff`, is looked for only in
+  list's program named without a folder, such as `ruff` or `C:ruff`, is looked for only in
   absolute `PATH` directories other than Pax's working directory, as
   `ruff.exe` unless it names an extension. A string command runs through
   `cmd.exe` there, which looks for its program in the session's folder before
