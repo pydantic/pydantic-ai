@@ -101,8 +101,8 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'models/__init__.py', '_request_parts_without_load_deltas', SYSTEM_PART): (
         "the framework's fixed note for an unload from application code (`capability_unload_notes`): fixed wording "
-        'and an id that must look like a capability id and be unchanged by `neutralize_tags`, never free text, '
-        "since a UI client's history can carry the record"
+        'and an id that must look like a capability id and be unchanged by `neutralize_tags`, never free text; '
+        "`sanitize_messages` resets `unloaded` on client load-delta parts, so client history can't trigger it"
     ),
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_PART): (
         "system voice only when `_retry_feedback_speaks_for_the_harness`: `'no_output'` feedback whose content is one "
