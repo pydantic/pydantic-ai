@@ -5,7 +5,7 @@ import sys
 from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import IO, TypeVar, cast
 
 from anyio import CancelScope
 from pydantic_core import to_json
@@ -27,6 +27,7 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
 
@@ -150,13 +151,18 @@ async def run_headless(
                     answer = _answer(ended.result.output, output_format)
                     reason = 'exit'
                 except Exception as exc:  # noqa: BLE001 -- CLI boundary, stdout must remain answer-only.
-                    Console(stderr=True).print(error_message(exc), markup=False, highlight=False)
+                    Console(stderr=True).print(_tty_text(error_message(exc), sys.stderr), markup=False, highlight=False)
                     return 1
                 finally:
                     with CancelScope(shield=True):  # pragma: no branch -- this scope is never cancelled.
                         await shell.close(reason)
-    print(answer)
+    print(_tty_text(answer, sys.stdout))
     return 0
+
+
+def _tty_text(text: str, stream: IO[str]) -> str:
+    """Escape control characters only when `stream` is a terminal, keeping raw output for pipes."""
+    return terminal_text(text) if stream.isatty() else text
 
 
 def _answer(output: object, output_format: OutputFormat) -> str:

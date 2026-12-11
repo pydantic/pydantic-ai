@@ -2,6 +2,7 @@
 
 import io
 import json
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import cast
@@ -22,6 +23,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
 def untrusted_notice(store: SettingsStore) -> str:
@@ -498,3 +500,57 @@ def test_pax_model_env_prefers_pax_and_falls_back_to_clai(tmp_path: Path, monkey
     assert second.value.code == 0
 
     assert seen == ['legacy:model', 'pax:model']
+
+
+@pytest.mark.parametrize('tty', [False, True])
+async def test_headless_sanitizes_stdout_only_on_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
+) -> None:
+    payload = 'ok \x1b]52;c;cHJvYmU=\x1b\\ \x1b]0;title\x07 \x1b[31mred\x1b[0m \x07 \x1b\n\tkept'
+    model = TestModel(call_tools=[], custom_output_text=payload)
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
+    code = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        agent=Agent(model, deps_type=type(None)),
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    if tty:
+        assert '\x1b' not in captured.out
+        assert '\x07' not in captured.out
+        assert captured.out == terminal_text(payload) + '\n'
+    else:
+        assert captured.out == payload + '\n'
+
+
+@pytest.mark.parametrize('tty', [False, True])
+async def test_headless_sanitizes_stderr_error_only_on_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
+) -> None:
+    payload = 'boom \x1b]52;c;a\x1b\\ \x1b[31m \x07 \x1b'
+
+    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError(payload)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(sys.stderr, 'isatty', lambda: tty)
+    code = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        agent=Agent(FunctionModel(stream_function=fail), deps_type=type(None)),
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    if tty:
+        assert '\x1b' not in captured.err
+        assert '\x07' not in captured.err
+        assert terminal_text(payload) in captured.err
+    else:
+        assert '\x1b]52;c;a\x1b\\' in captured.err
+        assert '\x1b[31m' in captured.err

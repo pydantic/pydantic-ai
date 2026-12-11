@@ -39,11 +39,11 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
 )
-from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
+from pydantic_ai_pax.plugins import CommandEnd, Plugin, SessionEnd, SessionEndReason, TaskProgress, git as plugin_git
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
@@ -53,7 +53,9 @@ from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from tests.pax.test_tasks import task
 
 
@@ -119,6 +121,88 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert 'True' in lines
     usage = 'Usage: /set SETTING VALUE. Press Tab for suggestions.'
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
+
+
+class _CommandEndRecorder(Plugin):
+    events: ClassVar[list[CommandEnd]] = []
+
+    async def on_command_end(self, event: CommandEnd) -> None:
+        _CommandEndRecorder.events.append(event)
+
+
+async def test_command_results_and_errors_sanitize_terminal_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slash-command output and errors escape terminal controls before reaching `PromptSurface`, keeping raw `CommandEnd`."""
+    _CommandEndRecorder.events.clear()
+    recorder = PluginSettings(id='cmd-recorder', factory=f'{__name__}:_CommandEndRecorder')
+    process = ClaiProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
+    workspace = tmp_path / 'project'
+    workspace.mkdir()
+    terminal = io.StringIO()
+    surface = PromptSurface(output=terminal, size=lambda: (240, 24))
+    console = Console(file=surface, force_terminal=False, color_system=None, width=240)
+    runtime = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=console,
+        settings=Settings(model='test'),
+        store=None,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=workspace,
+        process=process,
+        signals=False,
+    )
+    await runtime.loader.load_all()
+
+    result_payload = (
+        'start \x1b]52;c;cHJvYmU=\x1b\\ \x1b]52;c;YmVs\x07 \x1b]0;title\x1b\\ '
+        '\x1b]9;notice\x1b\\ \x1b[31mred\x1b[0m \x07 \x1b\n\tkept'
+    )
+    error_payload = 'err \x1b]52;c;ZXJy\x1b\\ \x1b]0;bad\x1b\\ \x1b]9;warn\x1b\\ \x1b[31mfail\x1b[0m \x07 \x1b'
+    clone_stderr = 'fatal: \x1b]52;c;Y2xvbmU=\x1b\\ \x1b]9;clone\x07'
+
+    def broken(_: list[str]) -> str:
+        raise ValueError(error_payload)
+
+    async def fail_clone(url: str, destination: Path) -> tuple[int, bytes]:
+        return 1, clone_stderr.encode()
+
+    monkeypatch.setattr(plugin_git, 'clone_repository', fail_clone)
+    runtime.commands.register(Command(name='noisy', description='noisy', handler=lambda _: result_payload))
+    runtime.commands.register(Command(name='broken', description='broken', handler=broken))
+    runtime.commands.register(Command(name='quiet', description='quiet', handler=lambda _: '\r\n'))
+
+    runtime.send_input('/noisy')
+    runtime.send_input('/broken')
+    runtime.send_input('/quiet')
+    runtime.send_input('/plugins add https://example.com/org/demo.git')
+    runtime.send_input('/exit')
+
+    assert await runtime.run() == 'exit'
+    transcript = surface.transcript.printed(width=240)
+    assert terminal.getvalue() == ''
+    assert '\x1b' not in transcript
+    assert '\x07' not in transcript
+    assert terminal_text(result_payload.splitlines()[0]) in transcript
+    assert 'kept' in transcript
+    assert '\\x09' not in transcript
+    assert '\\x0a' not in transcript
+    assert terminal_text(error_payload) in transcript
+    assert terminal_text(f'Could not clone the plugin repository: {clone_stderr}') in transcript
+    assert '\\x0d' not in transcript
+
+    by_text = {event.text: event for event in _CommandEndRecorder.events}
+    assert by_text['/noisy'].output == result_payload
+    assert str(by_text['/broken'].error) == error_payload
+    assert by_text['/quiet'].output == ''
+    assert str(by_text['/plugins add https://example.com/org/demo.git'].error) == (
+        f'Could not clone the plugin repository: {clone_stderr}'
+    )
 
 
 async def test_exiting_the_codex_model_leaves_the_shared_provider_open(tmp_path: Path) -> None:
