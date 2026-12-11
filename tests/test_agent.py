@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewTy
 import anyio
 import pytest
 from dirty_equals import IsJson
+from jsonschema.validators import validator_for
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import ErrorDetails, to_json
@@ -4114,6 +4115,143 @@ def test_output_type_structured_dict_refuses_numbers_too_large_to_check():
     assert result.output == snapshot({'step': 2})
     assert len(retry_messages) == 1
     assert 'a number is too large to check against the schema' in retry_messages[0]
+
+
+@pytest.mark.parametrize(
+    'tags,valid',
+    [
+        pytest.param([{'a': 1}, {'a': 2}], True, id='unique-objects'),
+        pytest.param([{'a': 1}, {'a': 1}], False, id='duplicate-objects'),
+        pytest.param(
+            [{'a': {'x': 1, 'y': 2}}, {'a': {'y': 2, 'x': 1}}], False, id='nested-objects-in-another-key-order'
+        ),
+        pytest.param([{'a': 1}, {'a': 1, 'b': 2}], True, id='objects-with-different-keys'),
+        pytest.param([[1, 2], [2, 1]], True, id='arrays-in-another-order'),
+        pytest.param([[1], [1.0]], False, id='arrays-with-equal-numbers'),
+        pytest.param([1, 1.0], False, id='int-and-float'),
+        pytest.param([1, True], True, id='one-and-true'),
+        pytest.param([0, False], True, id='zero-and-false'),
+        pytest.param([True, 1.0], True, id='true-and-float'),
+        pytest.param([[1], [True]], True, id='nested-one-and-true'),
+        pytest.param([{'a': 1}, {'a': True}], True, id='object-values-one-and-true'),
+        pytest.param(['1', 1], True, id='string-and-number'),
+        pytest.param([None, None], False, id='duplicate-nulls'),
+        pytest.param('not an array', True, id='not-an-array'),
+    ],
+)
+def test_structured_dict_validate_checks_unique_items_like_jsonschema(tags: Any, valid: bool):
+    """`uniqueItems` treats the same items as equal as `jsonschema` does, though it no longer compares every pair.
+
+    It feeds output shaped to reach each equality rule, which no provider sends on demand, so this is a unit test.
+    """
+    schema = {'type': 'object', 'properties': {'tags': {'uniqueItems': True}}}
+    assert validator_for(schema)(schema).is_valid({'tags': tags}) is valid
+    agent = Agent(
+        TestModel(custom_output_args={'tags': tags}), output_type=StructuredDict(schema, validate=True), retries=0
+    )
+
+    if valid:
+        assert agent.run_sync('Tag').output == {'tags': tags}
+    else:
+        with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+            agent.run_sync('Tag')
+
+
+def test_structured_dict_validate_allows_duplicates_without_unique_items():
+    """`uniqueItems: false` accepts repeated items, as `jsonschema` does.
+
+    It feeds output with repeated items, which no provider sends on demand, so this is a unit test.
+    """
+    schema = {'type': 'object', 'properties': {'tags': {'uniqueItems': False}}}
+    agent = Agent(
+        TestModel(custom_output_args={'tags': [{'a': 1}, {'a': 1}]}), output_type=StructuredDict(schema, validate=True)
+    )
+
+    assert agent.run_sync('Tag').output == snapshot({'tags': [{'a': 1}, {'a': 1}]})
+
+
+def test_structured_dict_validate_checks_unique_objects_in_linear_time(monkeypatch: pytest.MonkeyPatch):
+    """`uniqueItems` on objects never reaches `jsonschema`'s pairwise comparison, so a long array is checked quickly.
+
+    With `jsonschema`'s `uniq` replaced by a function that fails the test, 20,000 objects, which would take
+    200 million comparisons pairwise, are still checked. It feeds deliberately large output, so this is a unit test.
+    """
+
+    def pairwise_uniq(container: Any) -> bool:  # pragma: no cover
+        raise AssertionError('`jsonschema` compared items pairwise')
+
+    for module in ('jsonschema._keywords', 'jsonschema._utils'):
+        monkeypatch.setattr(f'{module}.uniq', pairwise_uniq)
+
+    Rows = StructuredDict(
+        {'type': 'object', 'properties': {'rows': {'type': 'array', 'uniqueItems': True}}}, validate=True
+    )
+    rows = [{'id': index} for index in range(20_000)]
+    unique = Agent(TestModel(custom_output_args={'rows': rows}), output_type=Rows)
+    assert unique.run_sync('Rows').output == {'rows': rows}
+
+    duplicated = Agent(TestModel(custom_output_args={'rows': [*rows, {'id': 0}]}), output_type=Rows, retries=0)
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        duplicated.run_sync('Rows')
+
+
+def test_structured_dict_validate_lists_a_bounded_number_of_problems():
+    """Output with many schema errors gets a retry message listing only the first ones.
+
+    5,000 empty items under 64 `required` names have 320,000 errors, which used to all be collected. It feeds
+    deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    names = [f'field_{index}' for index in range(64)]
+    Rows = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'required': names}}},
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args: dict[str, Any] = {'rows': [{}] * 5_000}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'rows': []}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    result = Agent(FunctionModel(call_tool), output_type=Rows).run_sync('Rows')
+
+    assert result.output == snapshot({'rows': []})
+    [retry_message] = retry_messages
+    problems = json.loads(retry_message)['error'][0]['msg'].removeprefix('Output does not match the JSON schema: ')
+    assert problems.split('; ') == snapshot(
+        [
+            "at `rows.0`: 'field_0' is a required property",
+            "at `rows.0`: 'field_1' is a required property",
+            "at `rows.0`: 'field_2' is a required property",
+            "at `rows.0`: 'field_3' is a required property",
+            "at `rows.0`: 'field_4' is a required property",
+            "at `rows.0`: 'field_5' is a required property",
+            "at `rows.0`: 'field_6' is a required property",
+            "at `rows.0`: 'field_7' is a required property",
+            "at `rows.0`: 'field_8' is a required property",
+            "at `rows.0`: 'field_9' is a required property",
+            "at `rows.0`: 'field_10' is a required property",
+            "at `rows.0`: 'field_11' is a required property",
+            "at `rows.0`: 'field_12' is a required property",
+            "at `rows.0`: 'field_13' is a required property",
+            "at `rows.0`: 'field_14' is a required property",
+            "at `rows.0`: 'field_15' is a required property",
+            "at `rows.0`: 'field_16' is a required property",
+            "at `rows.0`: 'field_17' is a required property",
+            "at `rows.0`: 'field_18' is a required property",
+            "at `rows.0`: 'field_19' is a required property",
+            '(only the first 20 problems are listed)',
+        ]
+    )
 
 
 async def test_structured_dict_validate_streams_partial_output():
