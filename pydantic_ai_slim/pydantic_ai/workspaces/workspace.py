@@ -448,22 +448,24 @@ class Workspace(WorkspaceBackend):
         level: Authority,
         root: str,
         covered: Sequence[str] | None = None,
-    ) -> dict[str, Authority]:
-        """A wrapper's keys, each at the location it's written and at the real path it leads to.
+    ) -> tuple[dict[str, Authority], dict[str, Authority]]:
+        """A wrapper's keys, each where it's written and at the real path it leads to; and those that cover a path.
 
         A key that's a link also covers its target, but no higher than the link's location would be without that key:
         a link inside a lower path mustn't raise whatever it points at. A link outside the workspace has no such cap.
 
-        With `covered`, the paths the workspace already covers, a target outside them isn't added: the keys can only
-        lower a level, and naming a link mustn't bring what it leads to into the workspace.
+        With `covered`, the paths the workspace already covers, a target outside them caps its level but doesn't cover
+        it: the keys can only lower a level, and naming a link mustn't bring what it leads to into the workspace. The
+        cap still holds when another wrapper brings the target in, or when it's another spelling of a covered path.
         """
         written = merge_path_authority(
             [(await self.resolve(key, base=root), key_level) for key, key_level in path_authority.items()]
         )
         resolved = list(written.items())
+        covering = list(written.items())
         for key, key_level in written.items():
             real_key = await self.realpath(key)
-            if real_key == key or not _is_covered(real_key, covered, self.paths.sep):
+            if real_key == key:
                 continue
             others: dict[str, Authority] = {
                 other: other_level for other, other_level in written.items() if other != key
@@ -471,8 +473,11 @@ class Workspace(WorkspaceBackend):
             sep = self.paths.sep
             in_workspace = any(is_within(key, zone, sep=sep) for zone in (root, *others))
             cap = layer_authority(key, (level, others), sep=sep) if in_workspace else key_level
-            resolved.append((real_key, lowest_authority((key_level, cap))))
-        return merge_path_authority(resolved)
+            target = (real_key, lowest_authority((key_level, cap)))
+            resolved.append(target)
+            if _is_covered(real_key, covered, sep):
+                covering.append(target)
+        return merge_path_authority(resolved), merge_path_authority(covering)
 
     async def authority_of(self, path: str) -> Authority:
         """The [authority][pydantic_ai.messages.Authority] of the file at `path`, so a capability knows how to send its text.
@@ -493,13 +498,15 @@ class Workspace(WorkspaceBackend):
         rather than asking again when the text is sent.
         """
         root = await self.working_dir()
-        layers = await self._resolved_authority_layers(root)
+        layers, zones = await self._resolved_authority_layers(root)
         written = await self.resolve(path)
         target = await self.realpath(written)
-        return await self._authority_at(written, target, root, layers)
+        return await self._authority_at(written, target, zones, layers)
 
-    async def _resolved_authority_layers(self, root: str) -> list[AuthorityLayer]:
+    async def _resolved_authority_layers(self, root: str) -> tuple[list[AuthorityLayer], list[str]]:
+        """Each wrapper's layers with the targets of the links they name, and the paths that are in the workspace."""
         layers: list[AuthorityLayer] = []
+        covering: list[AuthorityLayer] = []
         written: list[AuthorityLayer] = []
         # A wrapper that only lowers mustn't bring a link's target outside the workspace into it: its layers resolve
         # against `covered`, the paths the wrappers inside it, and the working directory, already cover.
@@ -514,11 +521,12 @@ class Workspace(WorkspaceBackend):
             only_lowers[:0] = [chain._only_lowers()] * own
             chain = inner
         for index, (level, path_authority) in enumerate(self._authority_layers()):
-            covered = [root, *(key for _, entries in layers[: group_starts[index]] for key in entries)]
-            resolved = await self._resolve_path_authority(
+            covered = [root, *(key for _, entries in covering[: group_starts[index]] for key in entries)]
+            resolved, resolved_covering = await self._resolve_path_authority(
                 path_authority, level, root, covered if only_lowers[index] else None
             )
             layers.append((level, resolved))
+            covering.append((level, resolved_covering))
             written.append(
                 (
                     level,
@@ -531,9 +539,9 @@ class Workspace(WorkspaceBackend):
         wrapper: WorkspaceBackend = self
         while isinstance(wrapper, Workspace):
             count = len(wrapper._authority_layers())
-            wrapper._check_authority_layers(root, layers[:count], written[:count])
+            wrapper._check_authority_layers(root, covering[:count], written[:count])
             wrapper = wrapper._backend
-        return layers
+        return layers, [root, *(key for _, entries in covering for key in entries)]
 
     def _only_lowers(self) -> bool:
         """Whether this wrapper's layers can only lower a level, so they mustn't bring a link's target into the workspace."""
@@ -542,12 +550,14 @@ class Workspace(WorkspaceBackend):
     def _check_authority_layers(self, root: str, layers: list[AuthorityLayer], written: list[AuthorityLayer]) -> None:
         """Raise if the layers this wrapper set, the last of `layers`, name a path it mustn't; none do by default.
 
-        `written` holds the same layers with each key as written, without the targets of the links among them.
+        `layers` holds each layer's keys that cover a path, and `written` the same layers with each key as written,
+        without the targets of the links among them.
         """
 
-    async def _authority_at(self, written: str, target: str, root: str, layers: list[AuthorityLayer]) -> Authority:
-        """The level of a path resolved to `written`, which leads to `target`; see `authority_of`."""
-        zones = [root, *(key for _, path_authority in layers for key in path_authority)]
+    async def _authority_at(
+        self, written: str, target: str, zones: Sequence[str], layers: list[AuthorityLayer]
+    ) -> Authority:
+        """The level of a path resolved to `written`, which leads to `target`, within `zones`; see `authority_of`."""
         paths = self.paths
         if not any(is_within(target, zone, sep=paths.sep) for zone in zones):
             return 'none'
@@ -580,9 +590,9 @@ class Workspace(WorkspaceBackend):
             # No wrapper lowers any path, and the directory is in the working directory where it's written and where it
             # leads, so it's at `'operator'`.
             return 'operator'
-        resolved_layers = await self._resolved_authority_layers(root)
+        resolved_layers, zones = await self._resolved_authority_layers(root)
         locations = {written.casefold(), target.casefold()}
-        levels: list[Authority] = [await self._authority_at(written, target, root, resolved_layers)]
+        levels: list[Authority] = [await self._authority_at(written, target, zones, resolved_layers)]
         for _, resolved in resolved_layers:
             levels.extend(
                 entry_level

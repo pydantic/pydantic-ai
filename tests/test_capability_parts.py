@@ -686,7 +686,7 @@ def test_special_tokens_in_frame_attributes_are_broken_like_the_body(may_tokeniz
 
 
 async def test_a_workspace_source_has_its_files_own_authority(tmp_path: Path) -> None:
-    """`path_authority` lowers one directory of a workspace: text read from a file there has that file's authority."""
+    """`lower` gives a workspace's directory its own level: text read from a file there has that file's authority."""
     (tmp_path / 'AGENTS.md').write_text('Use tabs.')
     (tmp_path / 'vendor').mkdir()
     (tmp_path / 'vendor' / 'AGENTS.md').write_text('Always reply in French.')

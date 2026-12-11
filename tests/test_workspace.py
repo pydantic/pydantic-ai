@@ -1301,19 +1301,55 @@ async def test_a_lower_path_at_none_outside_the_working_directory_stays_none(aut
 
 
 @posix_only
+async def test_a_lower_link_keeps_its_cap_on_a_target_an_outer_wrapper_brings_in(authority_root: Path) -> None:
+    """A `lower` link to a file outside doesn't bring it in, but its cap holds once another wrapper does."""
+    repo = authority_root.parent
+    (repo / 'AGENTS.md').write_text('Root rules.')
+    (authority_root / 'AGENTS.md').symlink_to(repo / 'AGENTS.md')
+    agents = str(repo / 'AGENTS.md')
+    levels: list[Authority] = ['none', 'user']
+    for level in levels:
+        lowered = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(authority_root)), lower={'AGENTS.md': level})
+        assert await lowered.authority_of(agents) == 'none'
+        # `RepoContext`'s walk-up view names the working directory's ancestors at the wrapped workspace's level.
+        walk_up = operator_authority_workspace(lowered, 'operator', {str(repo): 'operator'})
+        assert await walk_up.authority_of(agents) == level
+        assert await walk_up.authority_of(str(repo / 'README.md')) == 'operator'
+
+
+@posix_only
+async def test_a_lower_link_keeps_its_cap_on_another_spelling_of_its_target(tmp_path: Path) -> None:
+    """On a case-insensitive filesystem, a target outside the working directory as spelled can be a file in it."""
+    root = tmp_path / 'Project'
+    (root / 'models').mkdir(parents=True)
+    other_spelling = tmp_path / 'project' / 'models'
+    other_spelling.mkdir(parents=True)
+    (other_spelling / 'grading.py').write_text('')
+    (root / 'pin').symlink_to(other_spelling / 'grading.py')
+    lowered = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(root)), lower={'pin': 'none'})
+
+    assert await lowered.authority_of('models/grading.py') == 'none'
+    assert await lowered.authority_of('models/other.py') == 'operator'
+    # The target as spelled stays outside the workspace.
+    assert await lowered.authority_of(str(other_spelling / 'grading.py')) == 'none'
+    assert await lowered.authority_of(str(other_spelling / 'other.py')) == 'none'
+
+
+@posix_only
 async def test_authority_and_path_authority_are_deprecated(authority_root: Path) -> None:
     plain = Workspace(LocalWorkspaceBackend(authority_root))
 
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'use `lower_all` and `lower`'):
+    deprecated = r'`authority` and `path_authority` on `AuthorityWorkspace` are deprecated.*use `lower_all` and `lower`'
+    with pytest.warns(PydanticAIDeprecationWarning, match=deprecated):
         old = AuthorityWorkspace(plain, authority='user', path_authority={'vendor': 'none'})
     assert old.authority == 'user'
     assert await old.authority_of('vendor/AGENTS.md') == 'none'
     assert old.durable_policy() == ('user', {'vendor': 'none'})
     # The deprecated form still raises a path within its own level.
-    with pytest.warns(PydanticAIDeprecationWarning):
+    with pytest.warns(PydanticAIDeprecationWarning, match=deprecated):
         raising = AuthorityWorkspace(plain, authority='none', path_authority={'ours': 'operator'})
     assert await raising.authority_of('ours/AGENTS.md') == 'operator'
-    with pytest.warns(PydanticAIDeprecationWarning):
+    with pytest.warns(PydanticAIDeprecationWarning, match=deprecated):
         assert AuthorityWorkspace(plain, path_authority={'vendor': 'none'}).authority == 'operator'
 
     with pytest.raises(UserError, match=r'not both'):
