@@ -846,7 +846,7 @@ Available sub-agents:
         await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert ("if any, are already in your context; don't search for them" in text) is said
+        assert ("are already in your context; don't search for them" in text) is said
         assert ("A subdirectory's instruction files are added to your context" in text) is said
 
     async def test_an_operator_run_that_loads_every_instruction_file_keeps_the_plain_sentence(
@@ -900,7 +900,7 @@ Available sub-agents:
         result = await agent.run('Delegate it', workspace=workspace)
         assert result.output == 'done'
         for prompt in ('Delegate it', 'Run it'):
-            assert "if any, are already in your context; don't search for them" not in seen[prompt]
+            assert "are already in your context; don't search for them" not in seen[prompt]
             assert "A subdirectory's instruction files are added to your context" not in seen[prompt]
 
     async def test_a_path_authority_zone_below_operator_qualifies_the_sentence_without_looking_anything_up(
