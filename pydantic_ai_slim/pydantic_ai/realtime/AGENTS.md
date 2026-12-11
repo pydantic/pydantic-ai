@@ -1,61 +1,201 @@
 # pydantic_ai_slim/pydantic_ai/realtime/ Guidelines
 
-Start with the architecture walkthrough in [docs/api/realtime.md](../../../docs/api/realtime.md)
-and the user-facing guides under [docs/realtime/](../../../docs/realtime/): a
-`RealtimeModel.connect()` opens a provider-specific `RealtimeConnection` (the *codec*, vocabulary in
-`codec.py`), and `RealtimeSession` (`_session.py`) wraps it — translating codec events into the
-shared message/part vocabulary from `pydantic_ai.messages`, building ordinary `ModelMessage`
-history, and running the tool loop. The provider-agnostic layout mirrors the request-response side:
-`model.py` holds the `RealtimeModel` ABC and `infer_realtime_model`, `settings.py` the settings
-vocabulary, `profiles.py` the `RealtimeModelProfile` type (per-provider tables live in
-`pydantic_ai/profiles/{google,openai,grok,elevenlabs}.py` as `*_realtime_model_profile` helpers), and
-`codec.py` the connection layer; concrete providers live in `openai.py` / `azure.py` / `google.py` /
-`xai.py` / `openai_live.py` (OpenAI GPT-Live, a different protocol from the Realtime API rather than another
-model on it, which is why `infer_realtime_model` routes it by model name inside the `openai` prefix) /
-`elevenlabs.py` (Eleven Realtime, on the OpenAI protocol) / `elevenlabs_agents.py` (ElevenLabs Agents). The [models/ guidelines](../models/AGENTS.md) apply in spirit throughout.
+Read this before changing anything under `realtime/`, `AgentRealtime` in `agent/abstract.py`, or the
+`*_realtime_model_profile` helpers in `pydantic_ai/profiles/`. The architecture walkthrough is
+[docs/api/realtime.md](../../../docs/api/realtime.md), the user guides are under
+[docs/realtime/](../../../docs/realtime/), and [docs/realtime/AGENTS.md](../../../docs/realtime/AGENTS.md)
+has the rules for those pages. The [models/ guidelines](../models/AGENTS.md) apply in spirit throughout.
 
-## Policy lives in the shared core, never in the session
+last checked: 2026-12-11 @ b589712f0b68b3cce03d367aa9c174582786ace5
 
-- The session executes tools through the same `ToolManager` core as the agent graph
-  (`validate_tool_call` / `execute_tool_call` / `build_tool_return_part`), so hooks, retries, and
-  usage behave identically by construction. Any *policy* the graph applies before dispatch
-  (declarative tool kinds: `'unapproved'` → `ApprovalRequired`, `'external'` → `CallDeferred`) is
-  enforced inside `ToolManager.handle_call` — do not reimplement or filter above it. A reimplemented
-  policy layer that drifts is a security bug, not a style problem: the realtime approval-bypass was
+## What the area is for
+
+`Agent.realtime()` runs an agent as a live speech-to-speech conversation over one long-lived provider
+connection. The agent's instructions, tools, capabilities and limits mean what they mean in a standard run, and
+the conversation comes out as ordinary `ModelMessage` history that a standard run or another session can continue.
+
+## How it's built
+
+- **Connection (the codec).** `RealtimeModel.connect()` (`model.py`) opens a `RealtimeConnection` (`codec.py`).
+  `send()` takes `RealtimeInput`s; `frames()` yields `RealtimeFrame`s, each mixing codec events (audio,
+  transcripts, tool calls, usage) with lifecycle events (`lifecycle.py`) that say which response, spoken turn and
+  input each one is about.
+- **Lifecycle source.** A protocol that identifies its responses and items translates them directly
+  (`_openai_lifecycle.py`). One that doesn't (Gemini Live, GPT-Live, ElevenLabs Agents) uses a subclass of
+  `InferredLifecycle` (`_inferred_lifecycle.py`).
+- **`SessionCore`** (`_core.py`) is synchronous and does no I/O. Events and commands go in through `apply()`;
+  history, usage and reply obligations are its state, and `Effect`s come out.
+- **`RealtimeSession`** (`_session.py`) does the I/O around it: the receive pump, sends, the tool loop, audio
+  taps, limits and spans. It applies a frame whole before streaming any of it.
+- **Configuration.** `settings.py` holds the settings, `profiles.py` the `RealtimeModelProfile` flags;
+  per-provider values live in `pydantic_ai/profiles/{openai,google,grok,elevenlabs}.py`.
+- **Providers.** `openai.py` with `_openai_protocol.py`, reused by `azure.py`, `xai.py` and `elevenlabs.py`
+  (Eleven Realtime); `openai_live.py` (GPT-Live, a different protocol, routed by model name inside the `openai`
+  prefix); `google.py`; `elevenlabs_agents.py`.
+
+### Where providers differ
+
+| | Lifecycle | After a dropped connection | Who asks for the reply to a tool result |
+|---|---|---|---|
+| OpenAI, Azure, xAI, Eleven Realtime | from the protocol | dials again and replays local history as text | the connection, once per calling response |
+| Gemini Live | inferred | resumes with a handle, or replays local history without one (#11074) | the server |
+| GPT-Live | inferred, replies ended by output timing | re-attaches a sideband, forks a stored session, or replays (#9401) | the connection, once a delegated round's results are in |
+| ElevenLabs Agents | inferred | ends the session | the server |
+
+Only ElevenLabs Agents marks a failed tool result on the wire. Everywhere else the model learns of it from the text.
+
+## Invariants and decided rules
+
+### Policy lives in the shared core, never in the session
+
+- The session executes tools through the same `ToolManager` core as the agent graph (`handle_call`,
+  `build_tool_return_part`), so hooks, retries and usage behave identically by construction. Any *policy* the graph
+  applies before dispatch (declarative tool kinds: `'unapproved'` → `ApprovalRequired`, `'external'` →
+  `CallDeferred`) is enforced inside `ToolManager.handle_call`. Don't reimplement or filter above it. A
+  reimplemented policy layer that drifts is a security bug, not a style problem: the realtime approval bypass was
   exactly this.
-- When behavior differs from a standard run (no graph nodes, no `before_model_request`, deferred
-  results resolved inline), the difference must be deliberate, documented in
-  [docs/realtime/](../../../docs/realtime/), and covered by a parity test in `tests/realtime/`.
+- When behavior differs from a standard run (no graph nodes, no `before_model_request`, deferred results resolved
+  inline), the difference is deliberate, documented in [docs/realtime/](../../../docs/realtime/), and covered by a
+  parity test in `tests/realtime/`.
+- A session uses the agent's current instructions, never `instructions` recorded in seeded history (#10896).
+  History processors run over the seed before connecting (#11485).
+- Seeded `message_history` is trusted input. An application that takes it from a client runs `sanitize_messages`
+  first (#9692).
+- Durable workflow code refuses a session, because a live connection can't be recorded or replayed (#14526).
 
-## Provider adapters
+### History
 
-- Parse provider frames through typed SDK models, never ad-hoc `dict` access. OpenAI-protocol event
-  types come from the OpenAI SDK; Gemini's from `google-genai`.
-- Azure, xAI, and Eleven Realtime reuse the OpenAI codec (`_openai_protocol.py`). Fix protocol bugs there so all
-  of them benefit; put genuinely provider-specific divergence in the provider's own module.
-- Capability differences go through `RealtimeModelProfile` flags (resolved defaults → provider →
-  user `profile=`), never `isinstance`/provider-name checks at use sites. A change that branches on
-  a profile flag needs a test pinning each side of the flag.
-- One event means one thing on every provider. If providers disagree about what a frame implies
-  (speech start, turn end), normalize in the codec — the session must not branch per provider.
-  `RealtimeTurnCompleteEvent` is synthesized by the session, never read off the wire. Where a protocol
-  has no end-of-turn frame at all (GPT-Live), the *connection* synthesizes `ResponseDone` from output
-  timing and the profile says so via `synthesizes_turn_boundary`, so the session still sees one
-  vocabulary.
-- Wrap connect/handshake failures in `ModelAPIError`/`ModelHTTPError`; recoverable in-session
-  provider errors become `RealtimeSessionErrorEvent` and leave the session usable.
+- History is a valid input for `Agent.run(message_history=...)` at all times. Closing, or losing the connection,
+  settles everything: partial replies are recorded as interrupted and running tools get a return, so history never
+  ends on a dangling `ToolCallPart` (#8135, #8142).
+- History follows the order of the provider's own conversation, and a message appears in `all_messages()` only once
+  everything before it is final (#9612). What is already visible doesn't move, except that a tool return sits right
+  after the response that made the call. Recorded messages are replaced by copies, never edited in place.
+- A reply the user cut off is recorded as interrupted where playback stopped, even when it had finished generating
+  (#10466, #10723, #10948).
+- [Restarting from any point](../AGENTS.md#message-history-invariant-restart-from-any-point) applies to sessions:
+  what the model was told mid-call (changed instructions, revealed tools) is recorded where it was sent (#11930,
+  #12440). State a connection keeps only in memory, such as a resumption handle or held audio, may improve a
+  reconnect, but must not be the only copy of something the model was told.
 
-## History fidelity
+### Responses, turns and waits
 
-Session history must always be a valid input for `Agent.run(message_history=...)`: settle
-everything on close/reconnect-loss (partial replies recorded as interrupted responses, running
-tools given cancelled returns) so history never ends on a dangling `ToolCallPart`.
+- One event means one thing on every provider. If providers disagree about what a frame implies, normalize in the
+  connection or its lifecycle; the session never branches per provider.
+- Only the response that answers an input settles the wait for it (#10668). Work out which one that is from what
+  the provider's conversation held when the response started, not from arrival order.
+- `RealtimeTurnCompleteEvent` and `wait_for_reply()` mark the same boundary: a response ended and the model owes
+  nothing more (#10517). The session derives it; it is never read off the wire. Where a protocol has no
+  end-of-turn frame, the connection synthesizes `ResponseDone` and the profile says so with
+  `synthesizes_turn_boundary`.
+- A batch of parallel tool results asks for one reply (#8765). A held request is skipped when nothing joined the
+  conversation since the last one (#15555), but an explicit `create_response()` is always sent.
 
-## Testing
+### Tools
 
-- Realtime WebSocket cassettes live in `tests/realtime/cassettes/` (raw frames, secrets scrubbed,
-  audio truncated); record with `uv run --env-file .env pytest --record-mode=rewrite <test>`. The
-  cross-provider matrix test is the parity net — extend it when adding provider behavior.
-- Docs examples run against the scripted `MockRealtimeConnection` in `tests/test_examples.py`; an
-  agent defining a `check_availability` tool triggers the scripted conversation reserved for the
-  quickstart, so don't use that tool name elsewhere.
+- Every call is answered, on every provider. A tool that raised sends a fixed generic failure, never the exception's
+  message, and the conversation goes on (#11086). A usage limit is the exception: its result must not ask for
+  another request.
+- `ToolCallsAbandoned` (the model moved on, the tool keeps running) and `ToolCallCancelled` (the tool is stopped)
+  are different events (#10793).
+- Changed instructions and revealed tools go out ahead of the result that asks for the next response.
+
+### Provider adapters
+
+- Parse provider frames through typed SDK models, never ad-hoc `dict` access. OpenAI-protocol event types come from
+  the OpenAI SDK, Gemini's from `google-genai`.
+- Azure, xAI and Eleven Realtime reuse the OpenAI codec. Fix a protocol bug in `_openai_protocol.py` or `openai.py`
+  when all of them have it; put real divergence in the provider's own module.
+- Capability differences go through `RealtimeModelProfile` flags (defaults → provider → user `profile=`), never
+  `isinstance` or provider-name checks at use sites. A branch on a flag needs a test on each side of it.
+- Connect and handshake failures become `ModelAPIError` / `ModelHTTPError`. A recoverable error in a session becomes
+  `RealtimeSessionErrorEvent` and leaves the session usable. A failed send raises `RealtimeError`, never a raw SDK or
+  `websockets` exception.
+- A frame that can't be parsed is reported, and still ends the response it would have ended (#9393, #10511, #13701).
+
+## Known failure classes
+
+Past bugs cluster in these classes. A PR in the area should say which ones it could touch.
+
+- **A wait that ends early, late or never**, because a response was credited to the wrong input: #8765, #8766,
+  #10668, #10944, #11250, #13126.
+- **A response left open** by a missing, malformed or id-less terminal, so later replies merge into it: #10511,
+  #13611, #13701.
+- **Silence after a tool**, because a raised or abandoned call was never answered: #10794, #10868, #10942, #11086.
+- **An extra reply**, because a response was requested twice, so the model repeats an action: #8765, #9070, #15555.
+- **State lost across a reconnect**: queued messages (#11678), lost calls (#8763, #11680), microphone audio (#8806),
+  typed turns (#9421).
+- **History that disagrees with the provider after a failed send**: #8747, #10058, #10652, #10722.
+- **Barge-in recorded wrongly**: #8757, #10466, #10709, #10723, #10739, #10948.
+- **Transcripts and speech on the wrong turn, or split**: #8139, #8746, #8764, #10097, #11187.
+- **Usage and limits missed or double counted**: #8136, #9389, #9403, #10084.
+- **A step of the standard run that the session skips**: #11485, #11930, #17057, #17080.
+- **Memory and work that grow with the call**, or outlive it: #8133, #9702, #10646, #11240.
+- **Span content recorded with `include_content=False`**: #11668, #14294. See
+  [Instrumentation](../../../agent_docs/instrumentation.md).
+
+## Guardrail tests
+
+All under `tests/realtime/`.
+
+- **Simulator** (`simulation/`): real sessions and connections against a fake server per protocol, in virtual time.
+  `test_simulation.py::test_exploration` draws random interleavings and checks `_invariants.py` after every step. A
+  known violation is a `Finding` in `_findings.py` with a strict expected-failure scenario; when a fix makes that
+  scenario pass, delete the finding and keep the scenario as a regression test.
+- **Cassette conformance**: `simulation/test_conformance.py::test_cassette_obeys_the_codec_lifecycle` replays every
+  recorded WebSocket cassette through its real connection and checks the lifecycle contract.
+- **Parity matrix**: `test_parity_ws.py` runs the same public-API conversations on every provider. Extend it when
+  adding provider behavior.
+- **Core**: `test_session_core.py`, `test_inferred_lifecycle.py`, `test_openai_lifecycle.py`.
+- **Approval**: `test_session.py::test_realtime_session_does_not_execute_an_approval_gated_tool_without_a_handler`
+  and its siblings.
+- **Closing**: `test_session.py::test_close_settles_in_flight_state_into_history`,
+  `::test_close_completes_when_the_closing_task_is_cancelled`; `test_reference_cycles.py`.
+- **History carried on**: `test_instruction_changes.py::test_reconnect_replays_changes_as_sent`,
+  `::test_standard_run_continuing_the_session_sends_its_own_prefix`. No test yet restarts from every message
+  boundary, so a PR that adds model-visible state brings its own.
+- **Refactors**: `tests/refactor_capture.py` proves frames, lifecycle events and session output unchanged
+  ([tests/AGENTS.md](../../../tests/AGENTS.md)).
+
+Cassettes in `cassettes/` hold raw frames with secrets scrubbed and audio truncated. Record with
+`uv run --env-file .env pytest --record-mode=rewrite <test>`. Docs examples run against the scripted connection in
+`tests/test_examples.py`; an agent that defines a `check_availability` tool gets the quickstart's scripted
+conversation, so don't use that tool name elsewhere.
+
+## This check
+
+A reviewer of a PR that touches the area verifies:
+
+1. **Policy.** Nothing above `ToolManager.handle_call` decides whether a tool may run, and a difference from a
+   standard run is deliberate, documented and tested.
+2. **Restart.** Anything new the model is shown is in history, or the PR says where a new session gets it from. Cut
+   the history after a request, a response and a pending call, and check that a new session shows the model the same.
+3. **Reconnect.** The PR says what happens when the connection drops mid-reply, mid-tool and mid-send, on each kind
+   of reconnect in the table above.
+4. **Failed sends.** If `send()` raises, history, usage, the queue and `wait_for_reply()` agree with what the provider
+   received.
+5. **Waits.** Every path that asks for a response ends in one answer, or settles the wait without one. Every tool
+   call is answered once, or abandoned or cancelled explicitly.
+6. **Providers.** No provider branch in `_session.py` or `_core.py`. A claim about a protocol has a cassette, a live
+   check or SDK types behind it, and shared OpenAI-protocol changes were checked for Azure, xAI and Eleven Realtime.
+7. **Simulator.** A new `Finding` has evidence and a tracked cause; none was added to hide a regression.
+8. **Concurrency.** Sends go through `_send_frame`, background tasks are owned and cancelled on close, and nothing
+   grows with the length of the call.
+9. **Docs.** The owning page under `docs/realtime/` changed with the behavior, and this file when a rule above moves.
+10. **Related work.** A PR that adds or changes public API names the open PRs and issues about the same concept, or
+    says none were found and what was searched. Flag one that duplicates another.
+
+## Needs a human or the expert
+
+- A new public event, session method, codec input or lifecycle event, or a change to when an existing one fires.
+- Retrying a send that may already have reached the provider (#6703).
+- Model-visible state that history doesn't record (#17519).
+- Whether an application's text reaches the model in the system voice on a given provider (#14458, #16978).
+- A new provider, or one that can't seed, reconnect or report turn boundaries.
+- Whether a conversation sounds right. Tests don't judge latency, barge-in feel or speech quality.
+
+## Canary rule
+
+A new `RealtimeModelProfile` flag has an entry in `DEFAULT_REALTIME_PROFILE`, with the value that leaves a custom
+provider's behavior as it was, and its docstring states that default. A PR that adds a flag without both breaks this
+rule; a reviewer who read this file flags it.
