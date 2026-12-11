@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -28,6 +30,30 @@ class PinBumpJob(TypedDict):
 
 WORKFLOW_ADAPTER: TypeAdapter[Workflow] = TypeAdapter(Workflow)
 PIN_BUMP_JOB_ADAPTER: TypeAdapter[PinBumpJob] = TypeAdapter(PinBumpJob)
+OLD_BLOB = '0' * 40
+OLD_SHA256 = '1' * 64
+LOCK_BLOB = 'b' * 40
+LOCK_SHA256 = 'c' * 64
+
+
+def _definition(version_literal: str, lock_version: str, blob: str = OLD_BLOB, digest: str = OLD_SHA256) -> str:
+    return f"""---
+name: Pydantic
+engine:
+  id: pydantic-ai
+  version: {version_literal}
+runtimes:
+  python:
+    version: "3.13"
+pre-agent-steps:
+  - run: |
+      lock_version={lock_version}
+      lock_blob={blob}
+      lock_sha256={digest}
+---
+engine:
+  version: "9.9.9"
+"""
 
 
 def _run_bump(
@@ -41,6 +67,8 @@ def _run_bump(
     existing_title: str = '',
     branch_exists: bool = False,
     branch_content: str | None = None,
+    branch_lock_current: bool = False,
+    lock_blob: str = LOCK_BLOB,
     pin_prs: str | None = None,
     current_pr: str = '',
 ) -> tuple[subprocess.CompletedProcess[str], list[str], str, str, str]:
@@ -62,21 +90,7 @@ def _run_bump(
     )
     snapshot = snapshot_version or pinned
     definition = tmp_path / DEFINITION.rsplit('/', maxsplit=1)[-1]
-    definition.write_text(
-        f"""---
-name: Pydantic
-engine:
-  id: pydantic-ai
-  version: {snapshot_version or f'"{snapshot}"'}
-runtimes:
-  python:
-    version: "3.13"
----
-engine:
-  version: "9.9.9"
-""",
-        encoding='utf-8',
-    )
+    definition.write_text(_definition(snapshot_version or f'"{snapshot}"', snapshot), encoding='utf-8')
     branch_definition = tmp_path / 'pydantic.branch.md'
     branch_definition.write_text(branch_content or definition.read_text(encoding='utf-8'), encoding='utf-8')
     bin_dir = tmp_path / 'bin'
@@ -123,6 +137,15 @@ case "$*" in
     if [[ "$GH_BRANCH_EXISTS" == true ]]; then printf 'branch-sha\\n'; else exit 1; fi
     ;;
   "api repos/fixture/repository/git/refs "*) ;;
+  *"/contents/src/pydantic_ai_harness/gh-aw/requirements."*"--jq .sha"*) printf 'lock-file-sha\\n' ;;
+  *"/contents/src/pydantic_ai_harness/gh-aw/requirements."*"?ref=gh-aw-engine-pin-"*)
+    path="${2%%\\?*}"
+    cat "$GH_BRANCH_LOCKS/${path##*/}"
+    ;;
+  *"-X PUT repos/fixture/repository/contents/src/pydantic_ai_harness/gh-aw/requirements."*)
+    [[ "$5" == --input ]]
+    cp "$6" "$GH_LOCK_PUTS/${4##*/}.json"
+    ;;
   *"/contents/src/pydantic_ai_harness/gh-aw/pydantic.md"*"--jq .sha"*) printf 'file-sha\\n' ;;
   *"/contents/src/pydantic_ai_harness/gh-aw/pydantic.md?ref=gh-aw-engine-pin-"*)
     cat "$GH_BRANCH_CONTENT" | tee "$GH_BRANCH_READ"
@@ -146,7 +169,15 @@ esac
     gh.chmod(0o755)
     assert shutil.which('gh', path=str(bin_dir)) == str(gh)
     runner_temp = tmp_path / 'runner-temp'
-    runner_temp.mkdir()
+    compiled = runner_temp / 'gh-aw-engine-lock'
+    compiled.mkdir(parents=True)
+    branch_locks = tmp_path / 'branch-locks'
+    branch_locks.mkdir()
+    for name in ('requirements.in', 'requirements.txt'):
+        (compiled / name).write_text(f'compiled {name}\n', encoding='utf-8')
+        (branch_locks / name).write_text(f'{"compiled" if branch_lock_current else "old"} {name}\n', encoding='utf-8')
+    lock_puts = tmp_path / 'lock-puts'
+    lock_puts.mkdir()
     output = tmp_path / 'github-output'
     env = {
         'PATH': str(bin_dir),
@@ -173,6 +204,10 @@ esac
         'GH_BRANCH_READ': str(tmp_path / 'branch-read.md'),
         'GH_PIN_PRS': pin_prs or '',
         'GH_CURRENT_PR': current_pr,
+        'GH_BRANCH_LOCKS': str(branch_locks),
+        'GH_LOCK_PUTS': str(lock_puts),
+        'LOCK_BLOB': lock_blob,
+        'LOCK_SHA256': LOCK_SHA256,
     }
     shell = shutil.which('bash')
     assert shell is not None
@@ -223,10 +258,19 @@ def test_exact_open_pull_request_title_stops_after_listing(tmp_path: Path):
     assert branch_read == ''
 
 
+def _bumped(definition: str, pinned: str, released: str) -> str:
+    return (
+        definition.replace(f'  version: "{pinned}"', f'  version: "{released}"', 1)
+        .replace(f'lock_version={pinned}', f'lock_version={released}')
+        .replace(OLD_BLOB, LOCK_BLOB)
+        .replace(OLD_SHA256, LOCK_SHA256)
+    )
+
+
 def test_existing_release_branch_with_old_file_is_updated_without_ref_creation(tmp_path: Path):
     process, calls, body, updated_content, branch_read = _run_bump(tmp_path, '0.54.0', '0.55.0', branch_exists=True)
-    expected_content = branch_read.replace('version: "0.54.0"', 'version: "0.55.0"', 1)
-    puts = [call for call in calls if '-X PUT' in call]
+    expected_content = _bumped(branch_read, '0.54.0', '0.55.0')
+    puts = [call for call in calls if '-X PUT' in call and '/pydantic.md' in call]
 
     assert process.returncode == 0, process.stderr
     assert branch_read.startswith('---\n') and 'version: "0.54.0"' in branch_read
@@ -239,20 +283,9 @@ def test_existing_release_branch_with_old_file_is_updated_without_ref_creation(t
 
 
 def test_existing_release_branch_with_current_file_skips_put_and_creates_pull_request(tmp_path: Path):
-    current_content = """---
-name: Pydantic
-engine:
-  id: pydantic-ai
-  version: "0.55.0"
-runtimes:
-  python:
-    version: "3.13"
----
-engine:
-  version: "9.9.9"
-"""
+    current_content = _definition('"0.55.0"', '0.55.0', LOCK_BLOB, LOCK_SHA256)
     process, calls, _, updated_content, branch_read = _run_bump(
-        tmp_path, '0.54.0', '0.55.0', branch_exists=True, branch_content=current_content
+        tmp_path, '0.54.0', '0.55.0', branch_exists=True, branch_content=current_content, branch_lock_current=True
     )
 
     assert process.returncode == 0, process.stderr
@@ -286,23 +319,34 @@ def test_newer_release_bumps_from_fetched_snapshot_and_uses_numeric_ordering(
     )
 
     assert process.returncode == 0, process.stderr
-    assert sum('-X PUT' in call for call in calls) == 1
+    assert sum('-X PUT' in call and '/pydantic.md' in call for call in calls) == 1
     assert sum(call.startswith('pr create ') for call in calls) == 1
     assert f'from `{pinned}` to `{released}`' in body
-    original = f"""---
-name: Pydantic
-engine:
-  id: pydantic-ai
-  version: "{pinned}"
-runtimes:
-  python:
-    version: "3.13"
----
-engine:
-  version: "9.9.9"
-"""
-    updated = original.replace(f'  version: "{pinned}"', f'  version: "{released}"', 1)
-    assert updated_content == updated
+    assert updated_content == _bumped(_definition(f'"{pinned}"', pinned), pinned, released)
+
+
+def test_newer_release_puts_the_lock_files_the_read_job_compiled(tmp_path: Path):
+    process, calls, _, _, _ = _run_bump(tmp_path, '0.54.0', '0.55.0')
+
+    assert process.returncode == 0, process.stderr
+    lock_puts = [call for call in calls if '-X PUT' in call and '/requirements.' in call]
+    assert [call.split()[3] for call in lock_puts] == [
+        'repos/fixture/repository/contents/src/pydantic_ai_harness/gh-aw/requirements.in',
+        'repos/fixture/repository/contents/src/pydantic_ai_harness/gh-aw/requirements.txt',
+    ]
+    for name in ('requirements.in', 'requirements.txt'):
+        request = json.loads((tmp_path / 'lock-puts' / f'{name}.json').read_text(encoding='utf-8'))
+        assert request['branch'] == 'gh-aw-engine-pin-0.55.0'
+        assert request['sha'] == 'lock-file-sha'
+        assert base64.b64decode(request['content']).decode() == f'compiled {name}\n'
+
+
+def test_a_release_without_a_compiled_lock_fails_before_writes(tmp_path: Path):
+    process, calls, _, _, _ = _run_bump(tmp_path, '0.54.0', '0.55.0', lock_blob='')
+
+    assert process.returncode != 0
+    assert 'compiled no engine runtime lock' in process.stdout
+    assert not any('-X PUT' in call or call.startswith('pr create ') or '/git/refs ' in call for call in calls)
 
 
 @pytest.mark.parametrize('version', ['0.55.0rc1', '0.55.0.dev1', '0.55.0+local'])

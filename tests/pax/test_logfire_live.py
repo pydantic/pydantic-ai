@@ -15,7 +15,6 @@ from pydantic_ai_pax.builtin_plugins import logfire as logfire_plugin
 from pydantic_ai_pax.builtin_plugins.logfire import NOT_SENDING
 from pydantic_ai_pax.builtin_plugins.logfire_live import live_view_url, project_url
 from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.plugins import LoadedPlugin, PanelView, PluginHost, SessionStart
 from tests.pax.test_logfire import Recorder, close, load_logfire, operation, recorder as recorder
 
@@ -87,7 +86,7 @@ async def test_the_live_view_follows_the_conversation(
     # Before the session starts there is no trace yet: the project's live view.
     assert await view(plugin) == PanelView(url=project)
     agent = Agent(TestModel(), deps_type=type(None))
-    await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=agent))
     try:
         started = (await view(plugin)).url
         assert started is not None and started.startswith(f'{project}?q=trace_id%3D%27')

@@ -57,13 +57,20 @@ def publication(
     result: ReviewResult, head: str, run_id: int, *, inline: bool = True, engine: ReviewEngine | None
 ) -> str:
     """Bind the formal review and all findings to this run and reviewed head."""
+    # The review gates read a finding as optional only by its `Optional:` prefix, and reviewers sometimes write `Optional,`.
+    comments = [
+        comment.model_copy(update={'body': 'Optional:' + comment.body.removeprefix('Optional,')})
+        if comment.body.startswith('Optional,')
+        else comment
+        for comment in result.comments
+    ]
     body = REVIEW_BODIES[result.verdict]
     if result.verdict == 'REQUEST_CHANGES' and not inline:
         body = 'Blocking findings are recorded below.'
     if result.discussion:
         body += '\n\n' + result.discussion
     if not inline:
-        for comment in result.comments:
+        for comment in comments:
             body += f'\n\n### `{comment.path}:{comment.line}` (`{comment.side}`)\n\n{comment.body}'
     if engine is not None:
         body += f'\n\n{REVIEW_ENGINES[engine]}'
@@ -73,7 +80,7 @@ def publication(
         'commit_id': head,
         'event': 'COMMENT' if result.verdict == 'INCOMPLETE' else result.verdict,
         'body': body,
-        'comments': [comment.model_dump() for comment in result.comments] if inline else [],
+        'comments': [comment.model_dump() for comment in comments] if inline else [],
     }
     return json.dumps(payload)
 

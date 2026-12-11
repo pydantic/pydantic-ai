@@ -86,7 +86,7 @@ The reviewing model returns only the literal `yes`, `no`, or `unsure`, not a fre
 
 ## Which calls are reviewed
 
-Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](../deferred-tools.md#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](guardrails.md) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](tool-call-judge.md) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too.
+Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](../deferred-tools.md#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](guardrails.md) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](tool-call-judge.md) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too. A call [`Permissions`](permissions.md#protected-paths) holds for one of its `protected_paths` or `protected_commands` is left for the person too, whatever the selector. In a run with such a `Permissions`, the reviewer marks the calls it approves with `{'approval_reviewer': {'approved': True}}` in their `tool_call_metadata`, so `Permissions` still asks a person about such a call that turns out to be protected when it resumes.
 
 `tools` narrows that further. It is a [`ToolSelector`][pydantic_ai.tools.ToolSelector], the same selector the other tool-scoped capabilities take:
 
@@ -97,7 +97,7 @@ Only calls that need approval reach the reviewer. A call needs approval when its
 | `{'risk': 'low'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for.
+Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises, the actions Gemini flags for a person under [`ComputerUse`](computer-use.md#safety), and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for. When the reviewer approves a flagged Gemini action, Gemini is told it was confirmed, although no person saw it, so leave `computer` out of `tools` to keep those for a person.
 
 ## What happens to the rest
 
@@ -195,7 +195,7 @@ The outer agent's conversation, instructions, and tool results are not forwarded
 
 Set `include_conversation=True` when the question needs the conversation that led to the call, such as "does this go beyond what the user asked for?". The reviewer then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results, clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out.
 
-Turning it on widens the reviewer's own prompt-injection surface, because the transcript includes third-party content, and a reviewer that is talked into answering `no` approves the call. The instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. That reduces the risk rather than removing it.
+Turning it on widens the reviewer's own prompt-injection surface, because the transcript includes third-party content, and a reviewer that is talked into answering `no` approves the call. The instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk rather than removing it.
 
 Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the reviewer to a provider you already trust with that data.
 

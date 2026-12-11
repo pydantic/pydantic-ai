@@ -263,8 +263,9 @@ class TestFakeServerFidelity:
 
 
 class TestEnqueueGuard:
-    """Discovery is checkpointed too, so a message enqueued while resolving tools or instructions
-    is dropped on replay just as silently as one enqueued from a tool call."""
+    """Discovery is checkpointed too, but unlike a tool call's checkpoint, which carries what the
+    call enqueued, its checkpoint doesn't, so a message enqueued while resolving tools or
+    instructions would be dropped on replay."""
 
     def test_enqueue_while_listing_tools_raises(self) -> None:
         class EnqueueingServer(FakeMCPToolset):

@@ -19,6 +19,8 @@ from typing import Protocol
 from anyio import to_thread
 
 from pydantic_ai.workspaces import SupportsCommands, Workspace, WorkspaceBackend
+from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.processes import git_executable
 
 _SEED_REFS = 'refs/clai-seed/'
 """Where `_bundle` names the commit it bundles, one ref per call, so concurrent snapshots of linked worktrees never share one."""
@@ -68,7 +70,7 @@ def github_clone_url(remote: str) -> str | None:
 
 def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
-        ['git', '-C', str(root), *args],
+        git_command(git_executable(), '-C', str(root), *args),
         capture_output=True,
         text=True,
         encoding='utf-8',
@@ -150,7 +152,7 @@ def _present(root: Path, commits: list[str]) -> list[str]:
     if not commits:
         return []
     result = subprocess.run(
-        ['git', '-C', str(root), 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+        git_command(git_executable(), '-C', str(root), 'cat-file', '--batch-check=%(objectname) %(objecttype)'),
         input='\n'.join(commits),
         capture_output=True,
         text=True,
@@ -172,7 +174,7 @@ def clone_script(snapshot: Snapshot) -> str:
         'git config --global url.https://github.com/.insteadOf git@github.com:',
         'git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/',
         # A proxy provider sets `GH_TOKEN` to a stand-in its proxy replaces, or replaces the whole header; any other
-        # leaves `GH_TOKEN` unset, and `/sandbox` writes the token to `GITHUB_TOKEN_FILE`.
+        # leaves `GH_TOKEN` unset, and `/workspace` writes the token to `GITHUB_TOKEN_FILE`.
         'git config --global credential.https://github.com.helper '
         + shlex.quote(
             '!f() { echo username=x-access-token; '

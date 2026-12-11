@@ -1206,6 +1206,14 @@ def test_bedrock_boolean_defs_preserved(definition: bool):
     assert schema == original
 
 
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_supports_native_output(model_name: str) -> None:
+    """Pin local profile resolution for both inference IDs, which share the recorded Converse path."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_json_schema_output') is True
+
+
 @pytest.mark.parametrize(
     ('model_name', 'video'),
     [

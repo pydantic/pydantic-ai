@@ -69,7 +69,7 @@ with try_import() as imports_successful:
         Choice as ChunkChoice,
         ChoiceDelta,
     )
-    from groq.types.chat.chat_completion_message import ChatCompletionMessage
+    from groq.types.chat.chat_completion_message import ChatCompletionMessage, ExecutedTool
     from groq.types.chat.chat_completion_message_tool_call import Function
     from groq.types.completion_usage import CompletionUsage
 
@@ -284,6 +284,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         args='{"response": [1, 2, 123]}',
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(unmeasured_requests=1),
@@ -307,6 +308,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -538,6 +540,59 @@ async def test_no_delta(allow_model_requests: None):
             ['hello ', 'hello world', 'hello world']
         )
         assert result.is_complete
+
+
+@pytest.mark.parametrize('returns', [False, True], ids=['call', 'return'])
+async def test_stream_releases_held_text_before_an_executed_tool(allow_model_requests: None, returns: bool):
+    """Groq can't be made to end a content chunk on a partial thinking tag just before an executed tool, so the chunks are synthesized."""
+    executed_tool = ExecutedTool(
+        arguments='{"query": "x"}', index=0, type='search', output='result' if returns else None
+    )
+    expected_tool_part = (
+        NativeToolReturnPart(
+            tool_name='web_search',
+            content='result',
+            tool_call_id=IsStr(),
+            timestamp=IsDatetime(),
+            provider_name='groq',
+        )
+        if returns
+        else NativeToolCallPart(tool_name='web_search', args={'query': 'x'}, tool_call_id=IsStr(), provider_name='groq')
+    )
+    stream = text_chunk('<thi'), chunk([ChoiceDelta(executed_tools=[executed_tool])]), chunk([])
+    mock_client = MockGroq.create_mock_stream(stream)
+    m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
+
+    async with m.request_stream([ModelRequest.user_text_prompt('')], None, ModelRequestParameters()) as response:
+        events = [event async for event in response]
+
+    assert [event.part for event in events if isinstance(event, PartStartEvent)] == [
+        TextPart(content='<thi'),
+        expected_tool_part,
+    ]
+
+
+async def test_stream_releases_held_text_before_a_failed_tool_call(allow_model_requests: None):
+    """Groq can't be made to end a content chunk on a partial thinking tag just before `tool_use_failed`, so the chunks are synthesized."""
+    error = {
+        'message': 'Tool call validation failed',
+        'type': 'invalid_request_error',
+        'code': 'tool_use_failed',
+        'failed_generation': '{"name": "get_weather", "arguments": {"city": "Paris"}}',
+    }
+    exception = APIError(
+        'Tool call validation failed', httpx.Request('POST', 'https://api.groq.com'), body={'error': error}
+    )
+    mock_client = MockGroq.create_mock_stream([text_chunk('<thi'), exception])
+    m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
+
+    async with m.request_stream([ModelRequest.user_text_prompt('')], None, ModelRequestParameters()) as response:
+        events = [event async for event in response]
+
+    assert [event.part for event in events if isinstance(event, PartStartEvent)] == [
+        TextPart(content='<thi'),
+        ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id=IsStr()),
+    ]
 
 
 async def test_extra_headers(allow_model_requests: None, groq_api_key: str):
@@ -5962,6 +6017,7 @@ The user wants me to fix the errors. They attempted to get plain "maybe" but sys
                         tool_name='final_result',
                         args='{"response":"yes"}',
                         tool_call_id='fc_beee8d84-e6d7-4980-bec6-298d3ec7a73f',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(
@@ -5992,6 +6048,7 @@ The user wants me to fix the errors. They attempted to get plain "maybe" but sys
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -6086,6 +6143,7 @@ We need to respond with just the string maybe, not JSON, and no tool call. So ju
                         tool_name='final_result',
                         args='{"response":"no"}',
                         tool_call_id='fc_299e8414-9e94-4d9c-bd06-c096f8919768',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(
@@ -6112,6 +6170,7 @@ We need to respond with just the string maybe, not JSON, and no tool call. So ju
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],

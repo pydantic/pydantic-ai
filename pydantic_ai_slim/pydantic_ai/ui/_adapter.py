@@ -4,6 +4,7 @@ import re
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
 from functools import cached_property
@@ -29,7 +30,7 @@ from typing_extensions import TypeVar
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._instrumentation import record_exception
-from pydantic_ai._utils import is_str_dict
+from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
@@ -59,10 +60,12 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolRetryCause,
+    ToolReturnPart,
     ToolUIVisibility,
     UserPromptPart,
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
     _drop_compaction_parts,  # pyright: ignore[reportPrivateUsage]
+    _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
 )
@@ -289,12 +292,15 @@ def compaction_payload(part: CompactionPart, *, canonical_system: str | None = N
     The payload is faithful — `provider_details` travels verbatim, provenance stamp included.
     Trust is enforced on the load side: client-submitted messages pass through
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which strips the stamp.
-    `canonical_system` is the response's, from `part_canonical_system`.
+    `canonical_system` is the response's, from `part_canonical_system`. `encrypted_content` travels in
+    `provider_details`, which mirrors it, and loads back into the field.
     """
+    # TODO(v3): add `encrypted_content` when `provider_details` stops mirroring it.
     return {
         key: value
         for key, value in {
             'content': part.content,
+            'kind': part.kind,
             'id': part.id,
             'provider_name': part.provider_name,
             'provider_details': part.provider_details,
@@ -395,7 +401,7 @@ def structured_content_from_payload(payload: object, text: str) -> StructuredCon
 
 def is_request_compaction_part(part: CompactionPart) -> bool:
     """Whether *part* can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
-    return part.provider_name is None and part.id is None and part.provider_details is None
+    return _is_request_compaction_part(part)
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
@@ -626,7 +632,9 @@ def _take_new_turn(
     Without the client's assistant ids, the two can't be told apart.
 
     Tool results in the new turn are kept only for calls the stored history's last response is still
-    waiting on. Copies of the results kept from the cut request are dropped without a warning, as an
+    waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
+    name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
+    sent. Copies of the results kept from the cut request are dropped without a warning, as an
     honest client resubmits them too, and other results with one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
@@ -654,15 +662,16 @@ def _take_new_turn(
             f'or reload the conversation from the server.'
         )
 
-    pending = {call.tool_call_id for call in pending_tool_calls(history)}
+    calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
+    pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
     kept: list[ModelMessage] = []
     dropped = 0
     for message in new_turn:
         assert isinstance(message, ModelRequest)
-        parts, message_dropped = _answering_parts(message, answerable, pending, resubmitted_results)
+        parts, message_dropped = _answering_parts(message, calls, answerable, pending, resubmitted_results)
         dropped += message_dropped
-        if len(parts) == len(message.parts):
+        if parts == message.parts:
             kept.append(message)
         elif parts:
             kept.append(replace(message, parts=parts))
@@ -700,11 +709,17 @@ def _cut_history(history: list[ModelMessage], cut_at: int) -> tuple[list[ModelMe
 
 
 def _answering_parts(
-    message: ModelRequest, answerable: set[str], pending: set[str], resubmitted_results: set[str]
+    message: ModelRequest,
+    calls: Mapping[str, ToolCallPart],
+    answerable: set[str],
+    pending: set[str],
+    resubmitted_results: set[str],
 ) -> tuple[list[ModelRequestPart], int]:
     """The parts of a new-turn `message` that `_take_new_turn` keeps, and how many tool results it drops with a warning.
 
-    Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`.
+    Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`. A kept
+    `ToolReturnPart` that doesn't match that call, found by its id in `calls`, is rebuilt from it, so it takes the
+    stored call's tool name.
     """
     parts: list[ModelRequestPart] = []
     dropped = 0
@@ -717,6 +732,14 @@ def _answering_parts(
                 continue
             answerable.discard(part.tool_call_id)
             pending.discard(part.tool_call_id)
+            call = calls[part.tool_call_id]
+            # TODO(v3): drop the `ToolReturnPart` check along with `RetryPromptPart`, which no built-in adapter loads.
+            if isinstance(part, ToolReturnPart) and (part.tool_name, part.tool_kind) != (
+                call.tool_name,
+                call.tool_kind,
+            ):
+                # `replace` would keep the class the client's part was loaded as.
+                part = copy_dataclass_fields(part, ToolReturnPart, tool_name=call.tool_name, tool_kind=call.tool_kind)
         parts.append(part)
     return parts, dropped
 
@@ -1005,7 +1028,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
       the server. Only a history an adapter run produced carries the UI message ids this matches on;
       for one persisted another way, a regenerate is always rejected and an edit is appended.
     - A client tool result is kept only if it answers a tool call that is still unanswered at the end
-      of `message_history`. Others are dropped with a warning.
+      of `message_history`. Others are dropped with a warning. A kept result is rebuilt from the stored
+      call it answers, so it takes that call's tool name, whatever tool the client's own messages name.
     - A tool approval or denial from the request has to answer a tool call that is still unanswered at
       the end of `message_history`. A request with one that doesn't, such as for a tool call the model
       didn't make or one that was already answered, is rejected with a protocol error event, and no tool
@@ -1122,6 +1146,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] filters
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
     user content and to those nested in tool return parts.
+
+    The same goes for a `FileUrl` that names a file some model passes on for its provider to resolve
+    with the application's credentials rather than fetching publicly: Gemini Files API URLs in any
+    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, and
+    any URL without a scheme. Ordinary public `http(s)` URLs are kept.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
@@ -1598,8 +1627,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 for event in self._conversation_saved_events(result.conversation.conversation_id, self._saved_run[1]):
                     yield event
             if on_complete is not None:
-                async for event in dispatch_callback(on_complete, result):
-                    yield event
+                async with aclosing(dispatch_callback(on_complete, result)) as events:
+                    async for event in events:
+                        yield event
 
         return announce
 
@@ -1667,6 +1697,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1816,6 +1847,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1916,6 +1948,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1991,6 +2024,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     **kwargs,
                 ),
             )
+            # Only a client-held history loads the client's messages on their own. The server-held paths load
+            # them against the stored history, where AG-UI fills in a tool result's call from it, so reading
+            # `messages` there would fail a valid request.
+            if adapter._client_holds_history:
+                adapter.messages
         except ValidationError as e:
             return validation_error_response(e)
 

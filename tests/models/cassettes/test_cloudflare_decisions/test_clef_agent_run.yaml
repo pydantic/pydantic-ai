@@ -1,0 +1,98 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clef
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "820"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clef
+        state: Checkout has failed for every customer since this morning's deploy.
+        questions:
+          urgent:
+            type: noul
+            instructions:
+              field: urgent
+              question: Does the request describe an urgent production incident?
+              goal: Triage a production incident.
+              background: Triage the support request.
+          route:
+            type: choice
+            criteria:
+              support: null
+              sales: null
+            instructions:
+              field: route
+              question: Which team should handle the request?
+              goal: Triage a production incident.
+              background: Triage the support request.
+          impact:
+            type: score
+            criteria:
+            - No service impact
+            - Some users affected
+            - All production users affected
+            instructions:
+              field: impact
+              question: Rate the incident impact.
+              goal: Triage a production incident.
+              background: Triage the support request.
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clef
+          answers:
+            urgent:
+              type: noul
+              noul: 0.9881
+            route:
+              type: choice
+              choice: support
+              probabilities:
+                support: 0.8421
+                sales: 0.1579
+              confidence: 0.4683
+            impact:
+              type: score
+              score: 1.9632
+              legend:
+                "0": No service impact
+                "1": Some users affected
+                "2": All production users affected
+              probabilities:
+                "0": 0.0102
+                "1": 0.0164
+                "2": 0.9734
+              confidence: 0.9219
+          usage:
+            input_tokens: 372
+            output_tokens: 0
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-01T16:36:04.889972+00:00

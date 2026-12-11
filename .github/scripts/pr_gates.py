@@ -150,15 +150,16 @@ FileT = TypeVar('FileT', bound=ChangedFile)
 
 
 class GhCli:
-    """`GitHub`, through `gh api` and the token in `GH_TOKEN`."""
+    """`GitHub`, through `gh api` and the token in `GH_TOKEN`, or the `token` a call passes."""
 
     def __init__(self, repo: str, number: int) -> None:
         self._repo = f'repos/{repo}'
         self._issue = f'repos/{repo}/issues/{number}'
         self._pull = f'repos/{repo}/pulls/{number}'
 
-    def _api(self, *args: str, input: str | None = None) -> str:
-        result = subprocess.run(['gh', 'api', *args], input=input, check=False, capture_output=True, text=True)
+    def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
+        env = None if token is None else {**os.environ, 'GH_TOKEN': token}
+        result = subprocess.run(['gh', 'api', *args], input=input, check=False, capture_output=True, text=True, env=env)
         if result.returncode != 0:
             raise GateError(f'`gh api {args[-1]}` failed: {result.stderr.strip()}')
         return result.stdout

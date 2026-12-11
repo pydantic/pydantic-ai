@@ -10,7 +10,7 @@ from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -19,9 +19,12 @@ from pydantic_ai import (
     Choices,
     RunContext,
 )
+from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -30,6 +33,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -234,6 +238,36 @@ def test_json_tool_arguments_cross_the_activity_input_as_json_strings(durable_wo
     with registered_agent(durable_worker, agent):
         assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
     assert seen == {'sum_nums': [1, 2], 'sum_batch': [3, 4]}
+
+
+def test_secret_tool_arguments_cross_the_activity_input_as_their_values(durable_worker: 'InMemoryWorker') -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret in the activity.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Creds(BaseModel):
+        token: SecretStr = Field(alias='apiToken')
+
+    seen: list[tuple[str, str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}}
+        return ModelResponse(parts=[ToolCallPart('login', args)] if len(messages) == 1 else [TextPart('done')])
+
+    agent = Agent(FunctionModel(model), name='secret-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == [('hunter2', 'swordfish')]
 
 
 def test_choice_action_output_and_partial_output(durable_worker: 'InMemoryWorker') -> None:
@@ -607,6 +641,21 @@ def test_mcp_discovery_instructions_and_calls(durable_worker: 'InMemoryWorker') 
     ]
 
 
+def test_mcp_app_tool_input_crosses_into_its_activity(durable_worker: 'InMemoryWorker') -> None:
+    with try_import() as mcp_imports:
+        from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
+    if not mcp_imports():
+        # Optional-extra probes can skip here; all-extras coverage does not.
+        pytest.skip('mcp not installed')  # pragma: lax no cover
+
+    agent = Agent(
+        mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[AzureDurableTaskDurability()]
+    )
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == "{'city': 'a'}"
+    assert 'mcp_app__mcp_server__app.call_tool' in durable_worker.activity_calls
+
+
 async def test_model_request_transport_carries_the_attempt() -> None:
     """The activity gets the attempt at the request step, which its stream events record as their origin's.
 
@@ -630,3 +679,57 @@ async def test_model_request_transport_carries_the_attempt() -> None:
     )
     async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
         assert transport.load(transport.dump(params), runtime=None).attempt == 3
+
+
+async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> None:
+    """The activity redacts a URL-derived MCP identity on the model unit's span, as in-process runs do."""
+    identity = 'mcp.example.test'
+    agent = Agent(TestModel(), name='telemetry-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    def parameters() -> ModelRequestParameters:
+        return ModelRequestParameters(
+            function_tools=[ToolDefinition(name='ping', capability_id=identity)],
+            _telemetry_mcp_url_ids={identity},
+            _telemetry_mcp_url_toolset_ids={identity},
+            _telemetry_mcp_url_tool_names={'ping'},
+        )
+
+    def assert_restored(restored: ModelRequestParameters) -> None:
+        assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
+        assert identity not in str(model_request_parameters_attributes(restored))
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        request_transport = transports.model_request(ModelResponse)
+        params = ModelRequestParams(
+            None,
+            messages=[ModelRequest.user_text_prompt('hi')],
+            model_settings=None,
+            model_request_parameters=parameters(),
+            run_context=ctx,
+            attempt=1,
+        )
+        assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
+
+        compact_transport = transports.compact_messages()
+        compact = ModelCompactMessagesParams(
+            None,
+            request_context=ModelRequestContext(
+                model=TestModel(),
+                messages=[ModelRequest.user_text_prompt('hi')],
+                model_settings=None,
+                model_request_parameters=parameters(),
+            ),
+            instructions=None,
+            run_context=ctx,
+        )
+        assert_restored(
+            compact_transport.load(
+                compact_transport.dump(compact), runtime=None
+            ).request_context.model_request_parameters
+        )

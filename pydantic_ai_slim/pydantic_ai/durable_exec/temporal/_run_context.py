@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, overload
 
-from opentelemetry.trace import NoOpTracer
 from typing_extensions import TypeVar
 
-from pydantic_ai._run_context import CapabilityEventT, CustomEventT
-from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
+from pydantic_ai._run_context import CapabilityEventT, CustomEventT, set_current_run_context
+from pydantic_ai.durable_exec._run_context import DurableRunContext, restore_tracer
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent
 from pydantic_ai.tools import RunContext
@@ -43,23 +43,23 @@ class TemporalRunContext(DurableRunContext[AgentDepsT]):
     async def emit(self, event: CapabilityEventT, /) -> CapabilityEventT: ...
 
     async def emit(self, event: CustomEvent | CapabilityEvent, /) -> CustomEvent | CapabilityEvent:
-        """Reject `emit` from inside a Temporal activity.
+        """Record the event in the activity's result, or reject it where nothing carries it back.
 
-        Tools and event stream handlers run inside activities where the run's event stream isn't
-        reachable, so events emitted there can't currently flow back into the stream; raising beats
-        silently dropping them. This covers a capability's own tools emitting a `CapabilityEvent`,
-        which run in activities like any other tool. Events emitted workflow-side (e.g. from
-        capability hooks) work as usual.
-
-        Lifting this needs a transport from the activity back to the workflow and a decision on what
-        a retried attempt's events mean; tracked in https://github.com/pydantic/pydantic-ai/issues/7971.
+        The run's event stream isn't reachable from inside an activity. A tool call's or a capability
+        operation's activity records the event in its result, including a `CapabilityEvent` from a
+        capability's own tool, and the workflow emits it when the activity completes, on replay too. Only
+        the attempt that completes counts. Other activities, such as an event stream handler's, don't carry
+        events, and an event dispatched immediately can't wait for the activity to complete, so those
+        raise: raising beats silently dropping them. Events emitted workflow-side (e.g. from capability hooks) work as
+        usual.
         """
+        if self._record_in_durable_unit(event, attributed=False):
+            return event
         raise UserError(
-            'Emitting events from a tool or event stream handler is not supported under Temporal yet, as '
-            'they run inside activities that cannot reach the run event stream. This includes a capability '
-            'emitting a `CapabilityEvent` from one of its own tools. Emit events from capability hooks, '
-            'which run in the workflow, instead. Tracked in '
-            'https://github.com/pydantic/pydantic-ai/issues/7971.'
+            'Emitting events inside a Temporal activity is only supported from a tool call or a capability '
+            'durable operation that `TemporalDurability` runs, whose result carries them to the workflow, and '
+            "not for an event that's dispatched immediately or from the deprecated `TemporalAgent`'s activities. "
+            'Emit events from capability hooks, which run in the workflow, instead.'
         )
 
     @classmethod
@@ -82,26 +82,22 @@ def deserialize_run_context(
     know about the agent.
     """
     ctx = run_context_type.restore(serialized, deps=deps, agent=agent, engine_spec=TEMPORAL_ENGINE_SPEC)
-    _restore_tracer(ctx, agent)
+    restore_tracer(ctx, agent)
     return ctx
 
 
-def _restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) -> None:
-    """Give `ctx.tracer` the tracer the worker's agent would trace a run with.
+@contextmanager
+def activity_run_context(
+    run_context_type: type[TemporalRunContext[Any]],
+    serialized: dict[str, Any],
+    *,
+    deps: Any,
+    agent: AbstractAgent[Any, Any] | None,
+) -> Generator[RunContext[Any]]:
+    """Deserialize the run context for an activity and install it as the ambient run context for the activity's body.
 
-    A run always has a tracer, a no-op one when it isn't instrumented, so tools open spans without checking
-    for one. The live tracer can't cross the activity boundary, so it's resolved here the way model units
-    resolve their instrumentation: from the worker's agent, which can't see an `Instrumentation` passed to a
-    single `run()`. A tracer the subclass already restored is left alone, and so is the content flag beside it.
-
-    The run's `trace_include_content` crosses the boundary, but the activity's spans go to this worker's
-    tracer, so they record content only if this worker's instrumentation allows it too, as model requests do.
+    So code the activity runs without a `RunContext` argument finds the run it belongs to, as it does in-process.
     """
-    if 'tracer' in ctx.__dict__:
-        return
-    settings = agent_instrumentation_settings(agent) if agent is not None else None
-    # Defaulted to `False` when the payload didn't carry it, so it is always there to narrow.
-    ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
-    ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
-    assert isinstance(ctx, DurableRunContext)
-    ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]
+    ctx = deserialize_run_context(run_context_type, serialized, deps=deps, agent=agent)
+    with set_current_run_context(ctx):
+        yield ctx

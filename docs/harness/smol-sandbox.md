@@ -39,7 +39,7 @@ flowchart TB
 pip/uv-add "pydantic-ai-harness[coder,smol,anthropic]"
 ```
 
-The `smol` extra installs [smolmachines](https://github.com/smol-machines/smol), which runs VMs on this machine. It needs one of:
+The `smol` extra installs [smolmachines](https://github.com/smol-machines/smol), which runs VMs on this machine. It needs CPython on one of:
 
 - macOS on Apple silicon.
 - Linux on x86_64 or aarch64 with glibc 2.34 or newer. The user running the agent needs read and write access to `/dev/kvm`.

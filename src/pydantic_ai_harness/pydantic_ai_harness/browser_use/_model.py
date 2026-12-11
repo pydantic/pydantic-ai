@@ -18,7 +18,6 @@ from typing import Any, TypeAlias, TypeVar, overload
 from pydantic import BaseModel
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -36,7 +35,7 @@ from pydantic_ai.models import KnownModelName, Model, infer_model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._models import host_instrumentation, is_request_response_model
 
 try:
     from browser_use.llm.base import BaseChatModel
@@ -154,7 +153,7 @@ class _HostBudget:
             raise
 
 
-_host_budget: ContextVar[_HostBudget | None] = ContextVar('browser_use_host_budget', default=None)
+_host_budget: ContextVar[_HostBudget | None] = ContextVar('pydantic_ai_harness.browser_use.host_budget', default=None)
 
 
 @contextmanager
@@ -281,27 +280,15 @@ class RunChatModel(PydanticAIChatModel):
                 f'{model.model_id!r} is not a request-response model. Pass `llm` to BrowserUse.'
             )
         super().__init__(model)
-        # Without a host `Instrumentation`, stay uninstrumented rather than fall back to global defaults.
-        self._agent.instrument = False
-
-        def select(capability: AbstractCapability[AgentDepsT]) -> None:
-            # The last `Instrumentation` in application order instruments the host run; a resolved
-            # capability function's one is visited inside its wrapper.
-            while isinstance(capability, WrapperCapability):
-                capability = capability.wrapped
-            if isinstance(capability, Instrumentation):
-                self._agent.instrument = capability.settings
-
-        if ctx.root_capability is not None:
-            ctx.root_capability.apply(select)
+        self._agent.instrument = host_instrumentation(ctx)
 
 
 def resolve_chat_model(llm: BaseChatModel | Model | KnownModelName | str | None) -> BaseChatModel | None:
     """A browser-use chat model from whatever the user configured.
 
     A browser-use `BaseChatModel` passes through; a Pydantic AI `Model` or a
-    model name string is wrapped in `PydanticAIChatModel`; `None` stays `None`
-    (browser-use's own default model selection).
+    model name string is wrapped in `PydanticAIChatModel`; `None` stays `None`, so the
+    caller picks the default.
     """
     if llm is None or isinstance(llm, BaseChatModel):
         return llm

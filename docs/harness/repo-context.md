@@ -5,7 +5,7 @@ description: "Load a repo's AGENTS.md and CLAUDE.md instruction files into a Pyd
 
 # Repo Context
 
-`RepoContext` discovers and loads a repo's accumulated coding-assistant context engineering (CE): the instruction files (`CLAUDE.md`/`AGENTS.md`) scattered across the tree and the assets under `.claude`/`.agents`/`.codex`/`.grok` (skills, sub-agents, hooks).
+Load a repository's coding-assistant instruction files (`AGENTS.md`/`CLAUDE.md`) and locate its skills, sub-agents, and hooks under `.claude`, `.agents`, `.codex`, and `.grok`. Add `RepoContext` when an agent works in a repo that already carries setup for tools like Claude Code or Codex.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/repo_context/)
 
@@ -35,13 +35,9 @@ flowchart TB
     classDef capability stroke:#E520E9,stroke-width:2px
 ```
 
-## The problem
+## Usage
 
-A repo accumulates CE for whatever coding assistant worked in it: instruction files (`CLAUDE.md`/`AGENTS.md`) scattered across the tree, and assets under `.claude`/`.agents`/`.codex`/`.grok` (skills, sub-agents, hooks). An agent that loads only the top-level instruction file misses the ancestor context and has no idea the rest of the setup exists, so it cannot honor all of it.
-
-## The solution
-
-`RepoContext` bundles three strategies, each independently toggleable. Construct it with `RepoContext(...)` in an `Agent`'s `capabilities`, with a workspace attached to the run:
+`RepoContext` bundles three independently toggleable strategies so an agent can pick up nested directory instructions and repo assets beyond the top-level instruction file, and, with `walk_up`, ancestor rules. Add it to an `Agent`'s `capabilities` alongside a workspace:
 
 ```python
 from pydantic_ai import Agent
@@ -57,7 +53,7 @@ result = agent.run_sync('Summarize the coding-assistant setup in this repo.')
 print(result.output)
 ```
 
-`RepoContext` reads from the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots` and `autoload_symlink_roots` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start.
+`RepoContext` reads from the run's [workspace](../workspace.md), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots`, `autoload_symlink_roots` and `extra_sources` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start. [Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
 
 ### 1. Instruction autoload (on by default)
 
@@ -102,9 +98,48 @@ their target-name labels (`CLAUDE.md -> AGENTS.md` is labeled `AGENTS.md`). File
 are still deduplicated by resolved target and content hash, and broken links and
 directories are skipped.
 
+#### Extra sources
+
+Pass `extra_sources` to load additional instruction files or directories at run start alongside the walk-up, such as user-global files (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`) or sibling repositories in a multi-repo workspace:
+
+```python
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.repo_context import ContextSource, RepoContext
+
+home = Path.home()
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[
+        LocalWorkspace(
+            '.',
+            authority='none',
+            path_authority={str(home / '.claude' / 'CLAUDE.md'): 'operator'},
+        ),
+        RepoContext(
+            walk_up='repo_root',
+            extra_sources=(
+                ContextSource(home / '.claude' / 'CLAUDE.md', label='~/.claude/CLAUDE.md'),
+                ContextSource('packages/app', position='after'),
+            ),
+        ),
+    ],
+)
+```
+
+Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, position='before' | 'after', label=None)`:
+
+- A file path loads that exact file under its resolved path. A file outside the working directory follows symlinks (for example dotfiles links); a file inside the working directory whose symlink leaves it is skipped unless its target is beneath `autoload_symlink_roots`.
+- A directory path loads the first of `filenames` in that directory (with no walk-up), using the same symlink rules as the walk-up, and Strategy 3 does not repeat that directory.
+- Missing paths are skipped, and files are deduped by resolved target and content hash across extra sources and the walk-up (at the same authority level).
+- Plain paths default to `position='before'`, framed so repository instructions below take precedence where they conflict (when workspace authority is `'operator'`); `position='after'` loads after the walk-up as additional workspace instructions that override earlier ones.
+- Pass `label` (such as `'~/.claude/CLAUDE.md'`) for a stable display label in `<context-file path="...">` and `loaded_files`; when omitted, paths outside the working directory and its ancestors use `extra:<parent>/<name>` so host usernames and directory layouts stay out of the prompt and cannot be mistaken for repository paths.
+
 ### 2. Asset inventory (off by default)
 
-Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's coding-assistant assets live -- the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each, the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it contains. It returns a structured `AgentContextInventory`; it locates assets and does not parse them.
+Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's coding-assistant assets live: the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each, the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it contains, plus `loaded_files` listing the display paths of instruction files autoloaded at run start. It returns a structured `AgentContextInventory`; it locates assets and does not parse them.
 
 Rename the tool with `inventory_tool_name`, or scope which roots it scans with `asset_roots`.
 Skill discovery goes at most eight directories deep.
@@ -141,33 +176,18 @@ agent = Agent(
 result = agent.run_sync('List the source directory.')
 ```
 
-`nested_inject='contents'` (default) enqueues the file body; `'pointer'`
-enqueues a one-line note pointing at the file. A
-[9-model benchmark](https://github.com/pydantic/pydantic-ai/issues/11683#issuecomment-6510271135)
-found the rule in a nested file followed in 99% of runs with `'contents'`, 95%
-with `'pointer'`, and 39% with nested traversal off. Pass
-`nested_traversal=False` to turn it off. `nested_max_chars` (32,000 by default)
-caps the characters of file bodies `'contents'` inlines per conversation,
-counting every inlined note still in the history the model sees, so earlier
-runs count and a compaction frees room: a file that would go past it is
-surfaced as a pointer instead, and `None` removes the cap. The note reaches
-message history before the next model request. A directory counts as surfaced while its note
-is still in the conversation: a later run of the same conversation doesn't
-repeat it, and once compaction summarizes the note away, the next traversal
-surfaces it again. The exception is a file edited since a note inlined it: a
-run's first traversal of the directory reads the file again and surfaces the
-new text as a first traversal would: a `ContextFilePart`, or a pointer under
-`nested_inject='pointer'` or when `nested_max_chars` leaves no room for it. A
-pointer isn't sent again, since following it
-reads the file as it is now, and a deleted file's note stays in history until
-compaction summarizes it away. The working directory's files are not surfaced again when
-the walk-up already loaded them. A note is a `ContextFilePathPart` (pointer) or
-a `ContextFilePart` (contents), [capability parts](../capabilities/custom.md#capability-parts) whose `directory`
-field names the surfaced directory, which is how `RepoContext` recognizes it.
-Same-directory instruction symlinks are named after their targets, and load
-only when the target is itself an instruction file, as in the walk-up. Where the
-backend resolves symlinks, external instruction symlinks are skipped, even when
-`autoload_symlink_roots` authorizes their targets for autoload.
+`nested_inject='contents'` (default) enqueues the file body; `'pointer'` enqueues a one-line note pointing at the file. `'contents'` gets nested rules followed most reliably; `'pointer'` spends less context, but the model has to choose to read the file. Pass `nested_traversal=False` to turn nested traversal off.
+
+`nested_max_chars` (32,000 by default) caps the total characters of file bodies `'contents'` inlines per conversation. It counts every inlined note still present in the history the model sees, so earlier runs count and compaction frees room. A file that would exceed the cap is surfaced as a pointer instead; `None` removes the cap.
+
+Notes reach message history before the next model request, as a `ContextFilePart` (contents) or `ContextFilePathPart` (pointer). Both are [capability parts](../capabilities/custom.md#capability-parts) whose `directory` field names the surfaced directory, which is how `RepoContext` tracks what is already in history:
+
+- **Deduplication and compaction:** a directory counts as surfaced while its note remains in the conversation, so later runs don't repeat it. Once compaction summarizes the note away, the next traversal surfaces it again.
+- **Edits and deletes:** if a file changes after a note inlined it, the next run's first traversal of that directory reads the file again and surfaces the new text (or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room). A pointer isn't re-sent because following it reads the current file. A deleted file's note stays in history until compaction drops it.
+
+The working directory's files are not surfaced again when the walk-up already loaded them.
+
+Same-directory instruction symlinks are labeled with their target's name and load only when the target is itself an instruction file, matching the walk-up. Where the backend resolves symlinks, external instruction symlinks are skipped even when `autoload_symlink_roots` authorizes their targets for autoload.
 
 `nested_exclude` skips directories whose instruction files are written for
 someone else: by default `node_modules`, `.venv`, `venv` and `site-packages`,
@@ -211,7 +231,7 @@ Walk-up files become part of the agent's instructions, so the model gives them t
 Whatever the workspace's [authority](../workspace.md#workspace-authority), the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A file above the working directory gets the level of the `path_authority` entry covering it, or else the workspace's own level, so a plain workspace loads its ancestors' files as before. Only files at `'operator'` go in the instructions:
 
 - The working directory's own file below `'operator'` is named in the instructions, by its configured name, and the model reads it with its file tools, so its contents reach it as tool output.
-- An ancestor's file below `'operator'`, which the file tools can't reach, is sent as a `ContextFilePart` with the run's first request: repository data on the user channel, with a note saying who wrote it. It's sent again when its text changed, and put back on the next request when a compaction drops it.
+- An ancestor's or extra source's file below `'operator'` is sent as a `ContextFilePart` with the run's first request: repository data on the user channel, with a note saying who wrote it. It's sent again when its text changed, and put back on the next request when a compaction drops it.
 - When the workspace or a `path_authority` entry puts any file in the working directory below `'operator'`, or the walk-up loads an instruction file below it, the instructions leave out the sentence on how nested instruction files relate ("the more deeply nested one takes precedence"), which would rank repository files over the operator's.
 
 Give the operator's own files above an untrusted checkout their level with `path_authority`, such as `LocalWorkspace('./checkout', authority='none', path_authority={'~/AGENTS.md': 'operator'})`.
@@ -231,7 +251,7 @@ A `'contents'` note is a `ContextFilePart` that sends the file in a `<context_fi
 
 An app that asks the user to accept a workspace's instruction files, skills or sub-agent definitions before trusting them can pin what was accepted. Record [`file_digest(workspace, path)`][pydantic_ai_harness.repo_context.file_digest] when the user accepts a file, and before each run pass the recorded digests to [`pin_accepted_files`][pydantic_ai_harness.repo_context.pin_accepted_files]. A file whose content no longer matches is capped at `changed` (`'none'` by default) through an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace], so [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] reports the lower level until the user accepts the new content and the app records its new digest. Showing the user what changed is up to the app, which holds the accepted content.
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level, on a ./project directory"}
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import file_digest, pin_accepted_files
 
@@ -258,20 +278,21 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 
 ## Configuration
 
-```python {test="skip"}
+```python {test="skip - signature listing with defaults, not a complete call"}
 RepoContext(
-    walk_up=None,                   # None | 'repo_root' | 'all' -- how far above the working directory to look
+    walk_up=None,                   # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
-    home_dir=None,                  # str | Path | None -- walk up to this workspace dir, inclusive
+    home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
+    extra_sources=(),               # extra files or directories (or ContextSource) for Strategy 1
     expose_inventory_tool=False,    # Strategy 2
     inventory_tool_name='inventory_agent_context',
     nested_traversal=True,          # Strategy 3
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages'),  # fnmatch patterns Strategy 3 skips
-    nested_max_chars=32_000,        # int | None -- cap on inlined nested contents per conversation
+    nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
     traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
     traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
@@ -282,7 +303,7 @@ RepoContext(
 
 ## Scope
 
-`RepoContext` locates and loads CE; it does not parse skill/sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
+`RepoContext` loads instruction files and locates assistant assets; it does not parse skill or sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
 
 ## Upgrading
 
@@ -292,6 +313,10 @@ Nested traversal no longer surfaces instruction files under `node_modules`, `.ve
 
 Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
+## Telemetry
+
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. These reads are not traced separately. Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+
 ## Further reading
 
 - [Pydantic AI capabilities](../capabilities/overview.md)
@@ -300,6 +325,8 @@ Nested traversal now sends a nested instruction file again when it changed since
 ## API reference
 
 ::: pydantic_ai_harness.repo_context.RepoContext
+
+::: pydantic_ai_harness.repo_context.ContextSource
 
 ::: pydantic_ai_harness.repo_context.AgentContextInventory
 

@@ -136,6 +136,7 @@ async def _reevaluate_request_parts(
                         dynamic_ref=part.dynamic_ref,
                         metadata=part.metadata,
                         context_id=runner.context_id,
+                        scope=part.scope,
                     )
 
         reevaluated_message_parts.append(part)

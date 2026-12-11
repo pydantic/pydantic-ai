@@ -44,6 +44,7 @@ from pydantic_ai.agent.abstract import (
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -60,7 +61,7 @@ from pydantic_ai.tools import (
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from .._runtime_toolsets import (
-    reject_durable_unsupported_capabilities,
+    realtime_in_container_error,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
@@ -70,8 +71,9 @@ from ._durability import serialization_user_error
 from ._model import TemporalModel, TemporalProviderFactory
 from ._run_context import (
     TemporalRunContext,
-    deserialize_run_context,
+    activity_run_context,
 )
+from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
     temporalize_toolset,
     toolset_temporal_activities,
@@ -114,7 +116,7 @@ class _EventStreamHandlerParams:
 # through activities: a hook would do provider I/O in the workflow and each tool activity would
 # create an environment of its own. `TemporalDurability` handles workspaces; the wrapper refuses them.
 _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
-    engine='Temporal', container_noun='workflow', capability='TemporalDurability'
+    spec=TEMPORAL_ENGINE_SPEC, capability='TemporalDurability'
 )
 
 
@@ -196,7 +198,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 The function takes the toolset, the activity name prefix, the toolset-specific activity config, the tool-specific activity configs and the run context type.
         """
         super().__init__(wrapped)
-        reject_durable_unsupported_capabilities(wrapped, wrapper='TemporalAgent')
+        reject_durable_unsupported([wrapped.root_capability], TEMPORAL_ENGINE_SPEC, wrapper='TemporalAgent')
 
         self._name = name
         self._event_stream_handler = event_stream_handler
@@ -231,17 +233,17 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             # and that only ends up calling `event_stream_handler` if it is set.
             assert self.event_stream_handler is not None
 
-            run_context = deserialize_run_context(
+            with activity_run_context(
                 self.run_context_type,
                 params.serialized_run_context,
                 deps=deps,
                 agent=self.wrapped,
-            )
+            ) as run_context:
 
-            async def streamed_response():
-                yield params.event
+                async def streamed_response():
+                    yield params.event
 
-            await self.event_stream_handler(run_context, streamed_response())
+                await self.event_stream_handler(run_context, streamed_response())
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         event_stream_handler_activity.__annotations__['deps'] = self.deps_type
@@ -511,6 +513,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
                 Inside workflows, only registered model instances, registered names, or provider strings are valid.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
@@ -742,6 +745,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -914,6 +918,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1105,6 +1110,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1334,6 +1340,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1412,12 +1419,9 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             yield run
 
     def _check_realtime_signaling(self) -> None:
+        # An activity is outside the workflow, so a session or signaling there runs as it would anywhere.
         if workflow.in_workflow():
-            raise UserError(
-                '`agent.realtime(...).answer_webrtc_offer()`, `.create_client_secret()` and `.hang_up()` cannot '
-                'be used inside a Temporal workflow, as they issue non-deterministic provider requests. Use '
-                'them outside a workflow instead.'
-            )
+            raise realtime_in_container_error(engine='Temporal', container_noun='workflow', unit_noun='activity')
 
     @asynccontextmanager
     async def _resolve_realtime_session(
@@ -1491,11 +1495,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         inside a Temporal workflow; calling it there raises a `UserError`. Outside a workflow it
         delegates to the wrapped agent unchanged.
         """
-        if workflow.in_workflow():
-            raise UserError(
-                '`agent.realtime(...).session()` cannot be used inside a Temporal workflow, as it runs a '
-                'long-lived, non-deterministic connection. Use it outside a workflow instead.'
-            )
+        self._check_realtime_signaling()
         async with super()._open_realtime_session(
             model,
             deps=deps,

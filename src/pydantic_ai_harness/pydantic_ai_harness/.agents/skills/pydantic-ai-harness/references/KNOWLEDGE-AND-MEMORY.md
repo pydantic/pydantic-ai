@@ -5,7 +5,7 @@ notebook the model writes and searches across runs), `ConversationSearch` (BM25 
 history `StepPersistence` already stored, including turns compaction dropped), `WorkLog` (a log
 of every tool call with its full result, and the model's replies, that the model searches and reads
 back), `Skills` (Agent Skills `SKILL.md` files loaded on demand), and `PydanticAIDocs` (fetch Pydantic AI docs pages on
-demand), and `CurrentTime` (today's date or hour in the instructions). `Skills` and the optional Pixeltable
+demand), and `AnnounceCurrentTime` (today's date or hour in the instructions). `Skills` and the optional Pixeltable
 integration require extras.
 
 | Need | Use |
@@ -15,7 +15,7 @@ integration require extras.
 | Full tool results compaction cleared or `ToolOutputLimits` reduced, including calls inside Code Mode | `WorkLog` (with `ResetCompaction`, see CONTEXT-MANAGEMENT.md) |
 | Specialized instructions the model pulls in only when relevant | `Skills` |
 | Agent that writes Pydantic AI code and needs current docs | `PydanticAIDocs` |
-| Answers that depend on today's date | `CurrentTime` |
+| Answers that depend on today's date | `AnnounceCurrentTime` |
 
 ## Memory
 
@@ -32,7 +32,7 @@ history (after the latest compaction boundary). History stays append-only: earli
 a later one for the same memory supersedes them, and a
 change made during a run (including `write_memory`) reaches the model with the next user prompt,
 not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
-it mid tool loop). It is only added before the model's first response in a run, so a deferred `Memory`
+it mid tool loop; harness strategies keep it as pinned content, provider-native compaction drops it). It is only added before the model's first response in a run, so a deferred `Memory`
 loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
 `pydantic_ai_harness.memory`, `<memory>` frame, `scope_hash` and `memory_id` fields); find them by type. List
 compaction before `Memory`.
@@ -89,6 +89,10 @@ Gotchas:
   on the host while the agent works in a sandbox, pass
   `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/app/memory'))` (a backend, not the
   `LocalWorkspace` capability). With a read-only run workspace, write/delete tools are hidden.
+- Put a rule that changes between runs of a conversation in its own `@agent.instructions` function, not in
+  `instructions=`, so its current version comes after `Memory`'s guidance; ahead of it, some models keep
+  following the earlier version. Give it `on_change='append'`, the recommended mode for operator state that
+  changes partway through a conversation.
 - Writes use optimistic compare-and-swap plus an idempotency id derived from run and tool call;
   a stale write returns a conflict to the model instead of overwriting. Custom stores must
   implement `MemoryStore` mutations atomically.
@@ -214,6 +218,7 @@ on the same store instance via `SnapshotHistorySource`.
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 
 from pydantic_ai_harness import (
     ConversationSearch,
@@ -229,14 +234,23 @@ agent = Agent(
     capabilities=[
         StepPersistence(store=store),
         ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        SlidingWindowCompaction(max_messages=80, keep_messages=40),
+        CompactionThreshold(fraction=0.8),
+        SlidingWindowCompaction(keep_messages=40),
     ],
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
+
+To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
+`search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
+own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+(FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
+`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
+scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
@@ -292,8 +306,11 @@ conversation ends), `FileWorkLogStore(directory)` (one JSONL file per conversati
 (`append`, `read`, `locate`).
 
 Gotchas:
-- Not logged: deferred or approval-gated calls until they run, argument-validation failures, the
-  work log's own tool calls, user prompts, and files (a placeholder names the media type).
+- Also logged: native (provider-run) tool calls with their results, and output tool calls with
+  the output the model wrote (never an output function's return value).
+- Not logged: approval-gated calls until they run, external results passed in `DeferredToolResults`,
+  argument-validation failures, the work log's own tool calls, user prompts, files (a placeholder
+  names the media type), and history the run is given that this log never recorded.
 - It can't be loaded from an agent spec (`get_serialization_name()` returns `None`); build it in Python.
 - A search with a `query` scores only the newest `max_scanned_entries` entries that pass the
   filters, and its `unsearched_entries` counts the older ones skipped. Queries over 1,000
@@ -431,7 +448,7 @@ local path, the first read of each topic in a run fetches it from GitHub (every 
 `cache=False`). `~` is not expanded. It never runs git, so keep a local checkout current yourself. Use `pydantic_ai_harness.pydantic_ai_docs`; the old `docs`
 module and `PyaiDocs` names are deprecated (keep `PyaiDocs` only to load old specs).
 
-## CurrentTime
+## AnnounceCurrentTime
 
 Adds one instruction stating the weekday and date (`precision='date'`, the default) or the hour
 (`precision='hour'`) in `timezone` (an IANA name or a `tzinfo`, default UTC; a name needs the system
@@ -443,9 +460,9 @@ cache holds; there is no finer precision than the hour.
 ```python
 from pydantic_ai import Agent
 
-from pydantic_ai_harness import CurrentTime
+from pydantic_ai_harness import AnnounceCurrentTime
 
-agent = Agent('test', capabilities=[CurrentTime(timezone='Europe/Amsterdam')])
+agent = Agent('test', capabilities=[AnnounceCurrentTime(timezone='Europe/Amsterdam')])
 ```
 
 ## See also
@@ -455,6 +472,6 @@ agent = Agent('test', capabilities=[CurrentTime(timezone='Europe/Amsterdam')])
 - https://pydantic.dev/docs/ai/harness/work-log/
 - https://pydantic.dev/docs/ai/harness/skills/
 - https://pydantic.dev/docs/ai/harness/pydantic-ai-docs/
-- https://pydantic.dev/docs/ai/harness/current-time/
+- https://pydantic.dev/docs/ai/harness/announce-current-time/
 - https://pydantic.dev/docs/ai/harness/step-persistence/
 - https://pydantic.dev/docs/ai/capabilities/on-demand/

@@ -8,19 +8,22 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any, ClassVar
 
+import anyio
 import pydantic
 import pytest
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai._event_registry import set_replay_isolation_guard
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CUSTOM_EVENT_TYPES,
     AgentStreamEvent,
     CustomEvent,
+    FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -33,6 +36,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.run import AgentRunResultEvent
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import iter_message_parts
 
 
@@ -670,6 +674,87 @@ def test_replay_isolation_canonicalizes_an_init_false_field():
         CUSTOM_EVENT_TYPES.pop('init_false', None)
 
 
+def test_class_first_registered_in_a_sandbox_keeps_no_module(monkeypatch: pytest.MonkeyPatch):
+    """A class first registered under a replay isolation guard doesn't leave its module to resolve annotations with.
+
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    module = ModuleType('sandbox_only_module')
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = textwrap.dedent("""
+        from __future__ import annotations
+        from dataclasses import dataclass
+        from typing import Any
+        from pydantic_ai.messages import CustomEvent
+
+        @dataclass(kw_only=True)
+        class SandboxOnlyEvent(CustomEvent, name='sandbox_only'):
+            payload: Any = None
+    """)
+    set_replay_isolation_guard(lambda: True)
+    try:
+        exec(source, module.__dict__)
+        monkeypatch.delitem(sys.modules, module.__name__)
+        with pytest.warns(UserWarning, match="SandboxOnlyEvent .* can't be built"):
+            pydantic.TypeAdapter(CustomEvent)
+    finally:
+        set_replay_isolation_guard(lambda: False)
+        CUSTOM_EVENT_TYPES.pop('sandbox_only', None)
+
+
+def test_host_build_does_not_borrow_a_recorded_module(monkeypatch: pytest.MonkeyPatch):
+    """Without a replay isolation guard, a class whose module left `sys.modules` degrades instead of borrowing it.
+
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    module = ModuleType('host_recorded_module')
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = textwrap.dedent("""
+        from __future__ import annotations
+        from dataclasses import dataclass
+        from typing import Any
+        from pydantic_ai.messages import CustomEvent
+
+        @dataclass(kw_only=True)
+        class HostRecordedEvent(CustomEvent, name='host_recorded'):
+            payload: Any = None
+    """)
+    try:
+        exec(source, module.__dict__)
+        monkeypatch.delitem(sys.modules, module.__name__)
+        with pytest.warns(UserWarning, match="HostRecordedEvent .* can't be built"):
+            pydantic.TypeAdapter(CustomEvent)
+    finally:
+        CUSTOM_EVENT_TYPES.pop('host_recorded', None)
+
+
+def test_base_from_a_module_stand_in_that_takes_no_weak_reference(monkeypatch: pytest.MonkeyPatch):
+    """A class registers when a base's `__module__` names a `sys.modules` entry that isn't a module.
+
+    Not a VCR test: it's about class registration, and makes no model request.
+    """
+
+    class StandIn:
+        # Leaves out `__weakref__`.
+        __slots__ = ('__dict__',)
+
+    monkeypatch.setitem(sys.modules, 'stand_in_module', StandIn())
+
+    class Mixin:
+        pass
+
+    Mixin.__module__ = 'stand_in_module'
+    try:
+
+        @dataclass(kw_only=True)
+        class MixedInEvent(CustomEvent, Mixin, name='mixed_in'):
+            done: int = 0
+
+        assert CUSTOM_EVENT_TYPES['mixed_in'] is MixedInEvent
+    finally:
+        CUSTOM_EVENT_TYPES.pop('mixed_in', None)
+
+
 async def test_event_delivered_while_tool_still_running():
     """An emitted event reaches stream consumers while the emitting tool is still executing.
 
@@ -718,6 +803,56 @@ async def test_event_delivered_while_tool_still_running_with_ordered_events():
     with Agent.parallel_tool_call_execution_mode('parallel_ordered_events'):
         await agent.run('go', event_stream_handler=handler)
     assert received.is_set()
+
+
+async def test_events_emitted_while_consumer_handles_a_sibling_result_are_delivered_in_order():
+    """Events a tool emits while the consumer handles a sibling's result reach it in order, while the tool still runs.
+
+    `fast` returns at once. `slow` emits its two events only while the handler is suspended on `fast`'s result, then
+    blocks until the handler has seen both, so holding them back until `slow` completes would hang instead of passing.
+    """
+
+    async def two_tools_then_text(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if not _tool_has_answered(messages):
+            yield {
+                0: DeltaToolCall(name='fast', json_args='{}', tool_call_id='call_fast'),
+                1: DeltaToolCall(name='slow', json_args='{}', tool_call_id='call_slow'),
+            }
+        else:
+            yield 'done'
+
+    fast_result_seen = anyio.Event()
+    slow_emitted = anyio.Event()
+    all_progress_seen = anyio.Event()
+    progress: list[str] = []
+    agent = Agent(FunctionModel(stream_function=two_tools_then_text), deps_type=type(None))
+
+    @agent.tool_plain
+    async def fast() -> str:
+        return 'fast'
+
+    @agent.tool
+    async def slow(ctx: RunContext[None]) -> str:
+        await fast_result_seen.wait()
+        await ctx.emit(ProgressEvent(payload='first'))
+        await ctx.emit(ProgressEvent(payload='second'))
+        slow_emitted.set()
+        await all_progress_seen.wait()
+        return 'slow'
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, FunctionToolResultEvent) and event.tool_call_id == 'call_fast':
+                fast_result_seen.set()
+                await slow_emitted.wait()
+            elif isinstance(event, ProgressEvent):
+                progress.append(event.payload)
+                if len(progress) == 2:
+                    all_progress_seen.set()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await agent.run('go', event_stream_handler=handler)
+    assert progress == ['first', 'second']
 
 
 async def test_typed_subclass_emitted_from_tool():
@@ -888,6 +1023,41 @@ async def test_emission_before_fatal_tool_error_is_delivered():
     with pytest.raises(RuntimeError, match='tool crashed'):
         await agent.run('go', event_stream_handler=handler)
     assert [event.payload for event in events if isinstance(event, ProgressEvent)] == ['before-crash']
+
+
+@pytest.mark.parametrize('error_hook', [False, True], ids=['opened-lazily', 'opened-before-handover'])
+async def test_emission_before_a_model_stream_fails_to_open_is_delivered(error_hook: bool):
+    """An event emitted in `before_model_request` reaches the consumer before the stream's failure to open.
+
+    Without an `on_model_request_error` hook the stream opens on the consumer's first pull. With one, it's opened
+    before it's handed over; when the hook re-raises, the consumer still gets the stream, which raises the failure
+    once iterated, after the buffered event.
+    """
+
+    async def fails_to_open(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('cannot open')
+        yield ''  # pragma: no cover
+
+    async def announce(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        await ctx.emit(StartingEvent(payload='before request'))
+        return request_context
+
+    async def reraise(
+        ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        raise error
+
+    hooks = Hooks[None](before_model_request=announce, model_request_error=reraise if error_hook else None)
+    agent = Agent(FunctionModel(stream_function=fails_to_open), deps_type=type(None), capabilities=[hooks])
+    events: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    with pytest.raises(RuntimeError, match='cannot open'):
+        await agent.run('go', event_stream_handler=handler)
+    assert events == snapshot([StartingEvent(payload='before request')])
 
 
 def test_unknown_event_name_with_payload_degrades():

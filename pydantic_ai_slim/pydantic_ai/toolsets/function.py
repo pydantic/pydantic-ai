@@ -28,6 +28,7 @@ from ..tools import (
     KindedToolDecorator,
     KindedToolPlainDecorator,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolFuncContext,
     ToolFuncEither,
@@ -121,7 +122,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
                 Applies to functions added to the toolset, unless overridden when adding a function.
                 A [`Tool`][pydantic_ai.tools.Tool] instance keeps the schema it was built with.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 Applies to all tools, including [`Tool`][pydantic_ai.tools.Tool] instances that leave it unset, unless overridden when adding a tool or function.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -207,6 +208,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -232,6 +234,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -257,6 +260,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -315,7 +319,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 If `None`, the default value is determined by the toolset.
             schema_generator: The JSON schema generator class to use for this tool.
                 If `None`, the default value is determined by the toolset.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 If `None`, the default value is determined by the toolset.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -329,6 +333,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -364,6 +370,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -395,6 +402,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -420,6 +428,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -445,6 +454,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -504,7 +514,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 If `None`, the default value is determined by the toolset.
             schema_generator: The JSON schema generator class to use for this tool.
                 If `None`, the default value is determined by the toolset.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 If `None`, the default value is determined by the toolset.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -518,6 +528,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -554,6 +566,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -680,6 +693,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         include_return_schema: bool | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
+        annotations: ToolAnnotations | None = None,
     ) -> Tool[AgentDepsT]:
         """Add a function as a tool to the toolset.
 
@@ -711,7 +725,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 If `None`, the default value is determined by the toolset.
             schema_generator: The JSON schema generator class to use for this tool.
                 If `None`, the default value is determined by the toolset.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 If `None`, the default value is determined by the toolset.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -739,6 +753,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
                 and returns: `'public'`, `'redacted'` or `'private'`.
                 If `None`, the default value is determined by the toolset.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
         """
         if docstring_format is None:
             docstring_format = self.docstring_format
@@ -777,6 +793,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             requires_approval=requires_approval,
             metadata=metadata,
             tool_kind=tool_kind,
+            annotations=annotations,
             timeout=timeout,
             durable=durable,
             ui_visibility=ui_visibility,

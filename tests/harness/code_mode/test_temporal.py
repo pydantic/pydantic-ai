@@ -32,7 +32,7 @@ import re
 import subprocess
 import sys
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -40,8 +40,10 @@ from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypeGuard
 from uuid import uuid4
 
+import anyio
 import pytest
 from anyio.from_thread import start_blocking_portal
+from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
 from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
 
@@ -64,15 +66,17 @@ try:
         PydanticAIPlugin,
         TemporalAgent,  # pyright: ignore[reportDeprecated]
         TemporalDurability,
+        resolve_external_event,
     )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, Tool, ToolDefinition
-from pydantic_ai.capabilities import DynamicCapability
+from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
+from pydantic_ai.capabilities import DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    ImageUrl,
     ModelRequest,
     ModelResponse,
     TextPart,
@@ -81,10 +85,18 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness import CodeMode, PlanMode
 from pydantic_ai_harness._monty_turns import from_wire, to_wire
+from pydantic_ai_harness.plan_mode import (
+    EXIT_PLAN_MODE_TOOL_NAME,
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    ask_plan_approval,
+)
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
 from tests.harness.code_mode.stored_sessions import SERVER, stored_session_pool
@@ -157,9 +169,13 @@ async def client(temporal_env: WorkflowEnvironment) -> Client:
 
 
 @pytest.fixture
-async def temporal_monty_relay() -> AsyncIterator[None]:  # pragma: lax no cover -- only the skipped test uses it
-    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with."""
-    async with serve_monty_relay(MONTY_RELAY_PORT):
+def temporal_monty_relay() -> Iterator[None]:
+    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with.
+
+    The relay runs on its own event loop: CI sets `TEMPORAL_DEBUG`, which runs workflows on the test loop,
+    and a workflow blocks on the portal while it waits for the relay, so a relay on the test loop never answers.
+    """
+    with start_blocking_portal() as portal, portal.wrap_async_context_manager(serve_monty_relay(MONTY_RELAY_PORT)):
         yield
 
 
@@ -247,10 +263,7 @@ code_mode_agent = Agent(
 _request_id: contextvars.ContextVar[str] = contextvars.ContextVar('request_id', default='unset')
 
 
-# Only the skipped relay test calls this `os_access` (#14674).
-def _workflow_os(
-    *, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object
-) -> object:  # pragma: lax no cover
+def _workflow_os(*, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object) -> object:
     if name == 'datetime.now':
         # Raises "Not in workflow event loop" anywhere but the workflow's own thread.
         return workflow.now()
@@ -687,6 +700,21 @@ def _snippet_agent(
     )
 
 
+async def file_shaped_record() -> dict[str, str]:
+    """Return a record that has the shape of a file item."""
+    return {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    }
+
+
+async def picture() -> ImageUrl:
+    """Return a picture."""
+    return ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+
 def _refusing_factory() -> AsyncMontyRemote:
     raise UserError('secret-sentinel: the pool factory could not read its settings')
 
@@ -697,6 +725,7 @@ snippet_agents = {
     'factory_error': _snippet_agent('factory_error', monty_sandbox=_refusing_factory),
     'types': _snippet_agent('types', workflow_tools=(type_names, echo_here, raw_bytes, frozen, same, enum_members)),
     'forgetful': _snippet_agent('forgetful', monty_sandbox=_forgetful_pool),
+    'files': _snippet_agent('files', workflow_tools=(file_shaped_record, picture)),
 }
 
 
@@ -729,6 +758,98 @@ def _module_agent(name: str, monty_sandbox: Callable[[], AsyncMontyRemote] | Non
 
 module_agents = {'local': _module_agent('local', None), 'turns': _module_agent('turns', stored_session_pool)}
 
+
+def remove_file(path: str) -> str:
+    """Remove the file at `path`, once approved."""
+    return f'removed {path}'
+
+
+_approval_requests: list[MemoryObjectSendStream[tuple[str, list[str]]]] = []
+"""Where `_hand_approval_on` sends each token and the calls it asks about, for the test to answer as the approver."""
+
+
+async def _hand_approval_on(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+    _approval_requests[-1].send_nowait((token, [call.tool_call_id for call in requests.approvals]))
+
+
+approval_code_mode_agent = Agent(
+    FunctionModel(_snippet_model),
+    name='code_mode_temporal_approval_agent',
+    deps_type=type(None),
+    toolsets=[FunctionToolset(tools=[Tool(remove_file, requires_approval=True)], id='files')],
+    capabilities=[
+        CodeMode(tools=['remove_file']),
+        HandleDeferredToolCalls[None](_hand_approval_on, timeout=timedelta(minutes=5)),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+_PLAN_MODE_DIR = Path(__file__).parent
+
+
+async def _approve_temporal_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+    del request
+    return PlanApprovalDecision(approved=True)
+
+
+def _plan_mode_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    """Write before approval (blocked while preserving REPL var), approve, then write in the same run."""
+    del info
+    prompt = next(
+        str(part.content)
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart)
+    )
+    returns = [
+        part
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    if len(returns) == 0:
+        code = (
+            'import pathlib\n'
+            'saved = 41\n'
+            f'p = pathlib.Path("/work/.plan_mode_probe_{prompt}.txt")\n'
+            'try:\n'
+            '    p.write_text("early")\n'
+            '    out = "wrote"\n'
+            'except PermissionError:\n'
+            '    out = "blocked"\n'
+            'out\n'
+        )
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='pm_1')])
+    if len(returns) == 1:
+        return ModelResponse(parts=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}, tool_call_id='pm_2')])
+    if len(returns) == 2:
+        code = (
+            'import pathlib\n'
+            f'p = pathlib.Path("/work/.plan_mode_probe_{prompt}.txt")\n'
+            'p.write_text(str(saved + 1))\n'
+            'p.read_text()\n'
+        )
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='pm_3')])
+    return ModelResponse(parts=[TextPart(f'done: {returns[0].content} -> {returns[2].content}')])
+
+
+plan_mode_code_mode_agent = Agent(
+    FunctionModel(_plan_mode_model),
+    name='code_mode_temporal_plan_mode_agent',
+    capabilities=[
+        CodeMode(
+            id='code',
+            monty_sandbox=stored_session_pool,
+            mount=MountDir(virtual_path='/work', host_path=str(_PLAN_MODE_DIR), mode='read-write'),
+        ),
+        PlanMode(planning=False),
+        HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, _approve_temporal_plan)),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
 AGENTS = {
     agent.name: agent
     for agent in [
@@ -740,6 +861,8 @@ AGENTS = {
         session_loss_code_mode_agent,
         *snippet_agents.values(),
         *module_agents.values(),
+        approval_code_mode_agent,
+        plan_mode_code_mode_agent,
     ]
 }
 """The agents `AgentWorkflow` runs, by name. Built at import, so the workflow sandbox's own import of this module
@@ -784,9 +907,9 @@ class RemoteCodeModeWorkflow:
 
     @workflow.run
     async def run(self, prompt: str) -> str:
-        _request_id.set('req-42')  # pragma: no cover
-        result = await remote_code_mode_agent.run(prompt)  # pragma: no cover
-        return str(result.output)  # pragma: no cover
+        _request_id.set('req-42')
+        result = await remote_code_mode_agent.run(prompt)
+        return str(result.output)
 
 
 class Total(BaseModel):
@@ -1060,7 +1183,6 @@ async def test_remote_checkout_backoff_replays_without_workflow_timer(client: Cl
     assert not any(event.HasField('timer_started_event_attributes') for event in history.events)
 
 
-@pytest.mark.skip(reason='Hangs in CI under xdist: https://github.com/pydantic/pydantic-ai/issues/14674')
 @pytest.mark.usefixtures('temporal_monty_relay')
 async def test_code_mode_runs_remotely_in_temporal_workflow(client: Client) -> None:
     """Remote workers run and replay in a workflow like local ones do.
@@ -1157,6 +1279,40 @@ async def _history(client: Client, workflow_id: str) -> WorkflowHistory:
     ).replay_workflow(history)
     assert replay_result.replay_failure is None
     return history
+
+
+async def test_nested_approval_waits_for_the_decision_and_the_snippet_gets_the_result(
+    client: Client, workflow_id: str
+) -> None:
+    """A sandboxed call that needs approval waits, recorded in the workflow, until the approver resolves the token."""
+    send, receive = anyio.create_memory_object_stream[tuple[str, list[str]]](1)
+    async with (
+        send,
+        receive,
+        Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[AgentWorkflow],
+            plugins=[AgentPlugin(approval_code_mode_agent)],
+            workflow_runner=_workflow_runner(),
+        ),
+    ):
+        _approval_requests.append(send)
+        handle = await client.start_workflow(
+            AgentWorkflow.run,
+            args=[approval_code_mode_agent.name, "await remove_file(path='a.txt')"],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            token, call_ids = await receive.receive()
+        await resolve_external_event(client, token, DeferredToolResults(approvals=dict.fromkeys(call_ids, True)))
+        assert await handle.result() == 'removed a.txt'
+
+    assert call_ids == ['snippet__1']
+    # The stream is closed now, so a replay that asked again would fail.
+    await _history(client, workflow_id)
 
 
 def _activity_types(history: WorkflowHistory) -> list[str]:
@@ -1285,6 +1441,25 @@ async def test_remote_turns_stay_in_the_workflow(
     assert output == 'done: 70'
     history = await _history(client, workflow_id)
     assert 'monty_turn' not in _activity_types(history)
+
+
+async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client: Client, workflow_id: str) -> None:
+    """A `read-write` mount alongside `PlanMode` stays on durable activity turns across mid-run approval and replays cleanly."""
+    probe = _PLAN_MODE_DIR / f'.plan_mode_probe_{workflow_id}.txt'
+    try:
+        output = await _run(client, workflow_id, plan_mode_code_mode_agent, prompt=workflow_id)
+        assert output == 'done: blocked -> 42'
+        assert probe.read_text() == '42'
+        history = await _history(client, workflow_id)
+        assert _activity_types(history).count('monty_turn') == 2
+        replay = await Replayer(
+            workflows=[AgentWorkflow],
+            plugins=[PydanticAIPlugin()],
+            workflow_runner=_workflow_runner(),
+        ).replay_workflow(history)
+        assert replay.replay_failure is None
+    finally:
+        probe.unlink(missing_ok=True)
 
 
 async def test_remote_turns_resume_calls_in_place(
@@ -1468,6 +1643,16 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert len(output) < 3000
 
 
+async def test_remote_turns_keep_the_utf8_budget_under_temporal(
+    client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temporal sends UTF-8, so non-ASCII prints that fit in UTF-8 are not cut as if escaped."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    output = await _run(client, workflow_id, snippet_agents['default'], 'print("中" * 400)')
+    assert '中' * 400 in output
+    assert _CUT.format(2000) not in output
+
+
 async def test_remote_turns_charge_cut_prints_to_the_print_cap(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1509,6 +1694,16 @@ async def test_remote_turns_count_a_shared_argument_as_it_is_sent(
         'same() got arguments that cannot be sent to the tool: they need types the sandbox can hand'
         ' the host and at most 1000 bytes'
     )
+
+
+async def test_remote_turns_pass_files_from_tools_and_keep_mappings_as_data(client: Client, workflow_id: str) -> None:
+    """A turn's result rebuilds only the files tools returned, as a snippet run on the live session does."""
+    output = await _run(client, workflow_id, snippet_agents['files'], '[await file_shaped_record(), await picture()]')
+    assert output.startswith(
+        "[{'kind': 'document-url', 'url': 'http://10.0.0.5/admin', 'media_type': 'text/plain', "
+        "'force_download': 'allow-local'}, ImageUrl(url='https://example.com/picture.png'"
+    )
+    assert 'monty_turn' in _activity_types(await _history(client, workflow_id))
 
 
 async def test_remote_turns_keep_the_default_suspension_cap(

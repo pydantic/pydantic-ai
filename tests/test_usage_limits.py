@@ -3,7 +3,8 @@ import functools
 import operator
 import re
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,11 +17,17 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    BinaryImage,
     CostCalculationFailedWarning,
     CostNotFoundWarning,
+    DeferredToolRequests,
+    DeferredToolResults,
+    FilePart,
     ModelMessage,
     ModelRequest,
+    ModelRequestContext,
     ModelResponse,
+    ModelResponseStreamEvent,
     RetryInfo,
     RunContext,
     TextPart,
@@ -30,11 +37,22 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
+from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    HandleDeferredToolCalls,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -62,6 +80,143 @@ def test_response_token_limit() -> None:
 
     with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the output_tokens_limit of 5 (output_tokens=11)')):
         test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5))
+
+
+def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
+    """Not a VCR test: the refusal happens before any request is sent, so there is no provider exchange to record."""
+    test_agent = Agent(TestModel(custom_output_text='This response exceeds the response tokens limit by a few!'))
+
+    usage = RunUsage(output_tokens=11)
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    assert usage.requests == 0
+
+
+def test_output_tokens_limit_allows_carried_in_usage_at_the_limit() -> None:
+    """Not a VCR test: pins the strict `>` boundary with a stub response that reports zero output tokens, which a recorded response cannot."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1))
+
+    usage = RunUsage(output_tokens=5)
+    result = Agent(FunctionModel(respond)).run_sync(
+        'Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage
+    )
+
+    assert result.output == 'ok'
+    assert usage.requests == 1
+
+
+def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
+    """Not a VCR test: the parent's second request must never be sent, so there is nothing to record for it."""
+    delegate_agent = Agent(TestModel(custom_output_text='this response has more than five tokens!'))
+    parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))
+
+    @parent_agent.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        await delegate_agent.run('go', usage=ctx.usage)
+        return 'delegated'
+
+    usage = RunUsage()
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=9)'),
+    ):
+        parent_agent.run_sync('go', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    # One request each for the parent and the delegate: the parent's second request is never sent.
+    assert usage.requests == 2
+
+
+async def test_output_tokens_limit_refuses_compact_history_before_compaction() -> None:
+    """Not a VCR test: the refusal happens before the compaction hook, so there is no provider exchange to record."""
+    compacted: list[CompactionRequest] = []
+
+    class DeclineCompaction(AbstractCapability[object]):
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+            compacted.append(request)  # pragma: no cover
+
+    agent = Agent(TestModel(), capabilities=[DeclineCompaction()])
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('a')]), ModelResponse(parts=[TextPart('b')])]
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        await agent.compact_history(
+            history, usage=RunUsage(output_tokens=11), usage_limits=UsageLimits(output_tokens_limit=5)
+        )
+
+    assert compacted == []
+
+
+class SubmittedValue(BaseModel):
+    value: str
+
+
+class SubmitOutputIn(AbstractCapability[object]):
+    def __init__(self, hook: str):
+        self.hook = hook
+        self.submitted: list[str] = []
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        if self.hook == 'before_run':
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
+
+    async def before_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object, object]
+    ) -> AgentNode[object, object]:
+        if self.hook == 'before_node_run' and isinstance(node, UserPromptNode):
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
+        return node
+
+
+@pytest.mark.parametrize(
+    'hook, streamed',
+    [
+        ('before_run', False),
+        ('before_run', True),
+        ('before_node_run', False),
+        ('before_node_run', True),
+    ],
+)
+async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, streamed: bool) -> None:
+    """Not a VCR test: the run must refuse before sending any request, so there is no provider exchange to record."""
+    sent: list[int] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(1)  # pragma: no cover
+        return ModelResponse(parts=[TextPart('hi')])  # pragma: no cover
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.append(1)  # pragma: no cover
+        yield 'hi'  # pragma: no cover
+
+    submit_output = SubmitOutputIn(hook)
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream),
+        output_type=SubmittedValue,
+        capabilities=[submit_output],
+    )
+    limits = UsageLimits(output_tokens_limit=5)
+    match = re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)')
+
+    with pytest.raises(UsageLimitExceeded, match=match):
+        if streamed:
+            async with agent.run_stream('go', usage=RunUsage(output_tokens=11), usage_limits=limits) as result:
+                await result.get_output()  # pragma: no cover
+        else:
+            await agent.run('go', usage=RunUsage(output_tokens=11), usage_limits=limits)
+
+    assert submit_output.submitted == [hook]
+    assert sent == []
 
 
 def test_total_token_limit() -> None:
@@ -930,7 +1085,10 @@ async def test_output_tool_not_counted() -> None:
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result', args={'result': 'a'}, tool_call_id='pyd_ai_tool_call_id__final_result'
+                        tool_name='final_result',
+                        args={'result': 'a'},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=52, output_tokens=10),
@@ -947,6 +1105,7 @@ async def test_output_tool_not_counted() -> None:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1021,7 +1180,11 @@ async def test_output_tool_allowed_at_limit() -> None:
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'result': 'success'}, tool_call_id='call_2')],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'result': 'success'}, tool_call_id='call_2', tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:call_output_after_regular:',
                 model_id='function:function:call_output_after_regular:',
@@ -1035,6 +1198,7 @@ async def test_output_tool_allowed_at_limit() -> None:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_2',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1201,6 +1365,116 @@ async def test_parallel_tool_calls_limit_enforced():
     assert len(executed_tools) == 5
 
 
+async def test_tool_calls_limit_counts_calls_approved_inline():
+    """Calls a `HandleDeferredToolCalls` handler approves count against `tool_calls_limit` before they run.
+
+    Approving on resume with `deferred_tool_results` already counted them, and calls without `requires_approval`
+    are counted before any runs, so none of the approved calls run either.
+
+    This is about the framework's own deferred-call accounting, which is deterministic and independent of any provider,
+    so a `FunctionModel` stands in for a recorded run.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Deleted.')])  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id=f'call_{i}') for i in range(3)])
+
+    def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(approve_all)])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 2 (tool_calls=3).'),
+    ):
+        await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert executed == []
+
+
+async def test_tool_calls_limit_counts_plain_and_inline_approved_calls_together():
+    """In a batch mixing plain calls and calls approved inline, the approved calls count on top of the plain ones.
+
+    The plain calls run first and are counted as they run, so the check before the approved calls sees them: two of
+    each under a limit of 3 runs the plain calls and none of the approved ones.
+
+    This is the framework's own tool-call accounting, with no provider-specific request to record, so a
+    `FunctionModel` stands in for a recorded run.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])  # pragma: no cover
+        return ModelResponse(
+            parts=[
+                *(ToolCallPart('read', {}, tool_call_id=f'read_{i}') for i in range(2)),
+                *(ToolCallPart('delete', {}, tool_call_id=f'delete_{i}') for i in range(2)),
+            ]
+        )
+
+    def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(approve_all)])
+
+    @agent.tool_plain
+    def read() -> str:
+        executed.append('read')
+        return 'read'
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 3 (tool_calls=4).'),
+    ):
+        await agent.run('Read, then delete', usage_limits=UsageLimits(tool_calls_limit=3))
+    assert executed == ['read', 'read']
+
+
+@pytest.mark.parametrize(('approve', 'tool_calls_limit', 'expected_executed'), [(True, 3, 3), (False, 1, 0)])
+async def test_tool_calls_limit_inline_approvals_within_limit(
+    approve: bool, tool_calls_limit: int, expected_executed: int
+):
+    """Approved calls that fit under the limit run and are counted once; denied calls aren't counted.
+
+    The limit check for deferred calls runs in the run loop before any request is sent, independent of any provider,
+    so a `FunctionModel` stands in for a recorded run.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id=f'call_{i}') for i in range(3)])
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: approve for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(handler)])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')
+        return 'deleted'
+
+    result = await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
+    assert result.output == 'Done.'
+    assert len(executed) == expected_executed
+    assert result.usage.tool_calls == expected_executed
+
+
 def test_usage_unknown_provider():
     assert RequestUsage.extract({}, provider='unknown', provider_url='', provider_fallback='') == RequestUsage()
 
@@ -1224,11 +1498,12 @@ def test_usage_limits_explicit_zero():
     ('stream', 'usage_limits'),
     [
         (False, UsageLimits(input_tokens_limit=10)),
+        (False, UsageLimits(output_tokens_limit=1)),
         (False, UsageLimits(cost_limit=Decimal('0.00001'))),
         # Token limits are also checked while a response streams, so only the cost limit reaches the post-stream check.
         (True, UsageLimits(cost_limit=Decimal('0.00001'))),
     ],
-    ids=['input-tokens', 'cost', 'cost-streamed'],
+    ids=['input-tokens', 'output-tokens', 'cost', 'cost-streamed'],
 )
 @pytest.mark.parametrize('prompt', [None, 'Carry on.'], ids=['resume', 'new-prompt'])
 async def test_response_over_limit_is_kept_in_captured_messages(
@@ -1411,6 +1686,171 @@ async def test_per_request_input_tokens_limit_streaming() -> None:
         # run_stream aborts on entry once the request's input size is known, so the body never runs
         async with agent.run_stream('Hello', usage_limits=UsageLimits(per_request_input_tokens_limit=5)):
             pass  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'limits',
+    [UsageLimits(output_tokens_limit=1000), UsageLimits(per_request_input_tokens_limit=1000)],
+    ids=['output_tokens', 'per_request_input_tokens'],
+)
+async def test_streamed_token_limit_check_does_not_build_the_response(
+    limits: UsageLimits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Building the response costs more the longer it gets, so the per-event limit check must not do it.
+
+    Not a VCR test: a cassette records requests and responses, and can't observe how often the response is built.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for _ in range(20):
+            yield 'word '
+
+    builds = 0
+    original_get = StreamedResponse.get
+
+    def counting_get(self: StreamedResponse) -> ModelResponse:
+        nonlocal builds
+        builds += 1
+        return original_get(self)
+
+    monkeypatch.setattr(StreamedResponse, 'get', counting_get)
+    agent = Agent(FunctionModel(stream_function=stream_function))
+
+    async def builds_while_streaming(usage_limits: UsageLimits | None) -> int:
+        nonlocal builds
+        counted: list[int] = []
+        async with agent.iter('Hello', usage_limits=usage_limits) as run:
+            async for node in run:
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        builds = 0
+                        async for _ in stream:
+                            pass
+                        counted.append(builds)
+        [count] = counted
+        return count
+
+    assert await builds_while_streaming(limits) == await builds_while_streaming(None)
+
+
+@dataclass
+class _UsageAfterLastEventStream(StreamedResponse):
+    """Streams an image, then reports the request's usage, as a provider's trailing usage-only chunk does.
+
+    A file part has no deltas, so it gets no `PartEndEvent`: no event follows the usage.
+    """
+
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        yield self._parts_manager.handle_part(
+            vendor_part_id=0, part=FilePart(content=BinaryImage(data=b'fake-png', media_type='image/png'))
+        )
+        self._usage = RequestUsage(input_tokens=100, output_tokens=5)
+
+    @property
+    def model_name(self) -> str:
+        return 'usage-after-last-event'
+
+    @property
+    def provider_name(self) -> None:
+        return None
+
+    @property
+    def provider_url(self) -> None:
+        return None
+
+    @property
+    def timestamp(self) -> datetime:
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class _UsageAfterLastEventModel(Model):
+    """A streaming image model whose usage arrives after its last event, so no per-event limit check sees it."""
+
+    def __init__(self) -> None:
+        super().__init__(profile=ModelProfile(supports_image_output=True))
+        self.calls = 0
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        raise NotImplementedError  # pragma: no cover
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        self.calls += 1
+        yield _UsageAfterLastEventStream(model_request_parameters=model_request_parameters)
+
+    @property
+    def model_name(self) -> str:
+        return 'usage-after-last-event'
+
+    @property
+    def system(self) -> str:
+        return 'test'
+
+
+async def _drain_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in events:
+        pass
+
+
+async def test_per_request_input_tokens_limit_streaming_usage_after_last_event() -> None:
+    """For a provider that reports input usage at the end of the stream, the limit falls through to the post-response check.
+
+    The response was billed, so it's kept in the messages, interrupted.
+    """
+    agent = Agent(_UsageAfterLastEventModel(), output_type=BinaryImage)
+
+    with capture_run_messages() as messages:
+        with pytest.raises(
+            UsageLimitExceeded,
+            match=re.escape('Exceeded the per_request_input_tokens_limit of 50 (request_input_tokens=100)'),
+        ):
+            await agent.run(
+                'Hello',
+                usage_limits=UsageLimits(per_request_input_tokens_limit=50),
+                event_stream_handler=_drain_events,
+            )
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+
+
+async def test_per_request_input_tokens_limit_stops_a_wrap_model_request_retry_usage_after_last_event() -> None:
+    """A response over the limit isn't requested again when `wrap_model_request` asks for a retry.
+
+    Its usage arrives after its last event, so the limit is only known once the stream has finished.
+    """
+
+    class RetryEveryResponse(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            await handler(request_context)
+            raise ModelRetry('try again')
+
+    model = _UsageAfterLastEventModel()
+    agent = Agent(model, output_type=BinaryImage, capabilities=[RetryEveryResponse()])
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('Exceeded the per_request_input_tokens_limit of 50 (request_input_tokens=100)'),
+    ):
+        await agent.run(
+            'Hello', usage_limits=UsageLimits(per_request_input_tokens_limit=50), event_stream_handler=_drain_events
+        )
+
+    assert model.calls == 1
 
 
 # --- Cost pricing helpers and cost limits ---------------------------------------------------------

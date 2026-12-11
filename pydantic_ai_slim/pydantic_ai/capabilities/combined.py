@@ -19,7 +19,7 @@ from pydantic_ai._instructions import (
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
-from pydantic_ai.messages import AgentStreamEvent, Authority, ModelResponse, ToolCallPart
+from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -43,8 +43,11 @@ from .abstract import (
     WrapOutputProcessHandler,
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
 
@@ -271,6 +274,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return any(c._has_prepare_model_request for c in self._dispatch)
 
     @property
+    def _has_process_history(self) -> bool:
+        # A subclass's own override counts, as `WrapperCapability`'s does, so it runs even when no child processes.
+        return type(self).process_history is not CombinedCapability.process_history or any(
+            c._has_process_history for c in self._dispatch
+        )
+
+    @property
     def _has_after_model_request(self) -> bool:
         return any(c._has_after_model_request for c in self._dispatch)
 
@@ -293,6 +303,33 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             and capability._handles_compact_history(cap_ctx)
             for capability in self._dispatch
         )
+
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        return any(
+            capability._has_compact_history
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compaction_for(cap_ctx, scope)
+            for capability in self._dispatch
+        )
+
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return any(
+            (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_deferred_tool_calls(cap_ctx)
+            for capability in self._dispatch
+        )
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._hands_streamed_deferred_calls_to_handlers(ctx):
+                return False
+        return True
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_output_while_pending(ctx):
+                return False
+        return True
 
     @property
     def _can_supply_model(self) -> bool:
@@ -779,15 +816,41 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     # --- Model request lifecycle hooks ---
 
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        for capability in self._dispatch:
+            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                messages = await capability.process_history(cap_ctx, messages)
+        return messages
+
+    async def _before_model_request_step(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if type(self).process_history is not CombinedCapability.process_history:
+            # A combination that processes the history itself runs its own `process_history`, then
+            # `before_model_request`.
+            return await super()._before_model_request_step(ctx, request_context)
+        # The children's steps run where `before_model_request` dispatches to them, so a subclass that overrides only
+        # `before_model_request` keeps their processing where its `super()` call is.
+        with _history_processing(done=False):
+            return await self.before_model_request(ctx, request_context)
+
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        # Unless this combination, or a container around it, already processed the history, each child's
+        # `process_history` runs at its own position in the chain, right before its `before_model_request`.
+        with_processing = (
+            type(self).process_history is CombinedCapability.process_history and not _history_processed.get()
+        )
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await capability.before_model_request(cap_ctx, request_context)
+                if with_processing:
+                    request_context = await capability._before_model_request_step(cap_ctx, request_context)
+                else:
+                    request_context = await capability.before_model_request(cap_ctx, request_context)
                 keep_mirroring(messages, request_context)
         return request_context
 
@@ -865,6 +928,31 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 result := await capability.compact_history(cap_ctx, request)
             ) is not None:
                 return result
+        return None
+
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+
+        Core calls it on the agent's root capability. A child that is, wraps or is part of one of those capabilities
+        compacts whole, and the others only on a fallback, after them.
+        """
+        if (scope := request.capabilities) is None:
+            return await self.compact_history(ctx, request)
+        # The scoped capabilities first, in dispatch order, then, on a fallback, the others, in dispatch order too.
+        others: list[tuple[AbstractCapability[AgentDepsT], RunContext[AgentDepsT]]] = []
+        for capability in self._dispatch:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                continue
+            if not _serves_compaction_for(capability, scope):
+                others.append((capability, cap_ctx))
+            elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
+                return result
+        if request.fallback:
+            for capability, cap_ctx in others:
+                if (result := await capability.compact_history(cap_ctx, request)) is not None:
+                    return result
         return None
 
     # --- Tool validate lifecycle hooks ---

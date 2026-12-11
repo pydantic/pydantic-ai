@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Pax 0.x: adds the built-in `detect_loops` (#15043, enabled by default), `planning` (#15037, off by default), `timers` (#15770, enabled by default in interactive sessions; `/plugins disable timers` opts out), and `terminal_status` (#15297, enabled by default) plugins. Saved declarations are preserved, and every other declaration is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15770"
+}

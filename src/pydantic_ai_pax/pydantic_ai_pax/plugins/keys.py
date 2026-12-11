@@ -7,22 +7,127 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 import asyncio
 import concurrent.futures
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
 from functools import partial
-from typing import TypeVar
+from typing import ClassVar, TypeVar
 
 from anyio import to_thread
+from pydantic import BaseModel, ValidationError
 
-from pydantic_ai_pax.config.api_keys import KeyExistsError, KeyReference, load_keys, save_key
+from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.config.api_keys import (
+    KeyExistsError,
+    KeyReference,
+    forget_connection,
+    load_keys,
+    resolve_key,
+    save_key,
+    save_key_connection,
+    validate_plugin_slot_name,
+)
+from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_codex_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
+__all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
+
 ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'
 """The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
+
+
+class _SavedKeyRef(BaseModel):
+    """The credential-store JSON shape `api_keys.key_users` expects: `{"token": {"name": "..."}}`."""
+
+    token: KeyReference
+    setup: str | None = None
+
+
+@dataclass(frozen=True)
+class KeySlot:
+    """One plugin's named `/keys` reference in the credential store, never the secret itself.
+
+    Stores `{"token": {"name": "..."}}` under a dedicated `plugin-key-<account>` account in the
+    credential store (isolated from provider logins and built-in slots), so `/keys` discovers it,
+    refuses to rename a key while the plugin uses it, and surfaces `setup` in save and rename errors.
+    """
+
+    account: str
+    default_name: str = field(kw_only=True)
+    service: str = field(kw_only=True)
+    setup: str = field(kw_only=True)
+    _builtin: ClassVar[bool] = False
+
+    def __post_init__(self) -> None:
+        validate_plugin_slot_name(self.account)
+
+    @property
+    def storage_account(self) -> str:
+        """The credential-store account holding this slot's reference."""
+        return self.account if self._builtin else f'{PLUGIN_KEY_PREFIX}{self.account}'
+
+    def load(self) -> KeyReference | None:
+        """The saved `/keys` reference, or `None` when none has been chosen. Blocking."""
+        raw = load_codex_credentials(account=self.storage_account)
+        if raw is None:
+            return None
+        try:
+            return _SavedKeyRef.model_validate_json(raw).token
+        except ValidationError:
+            raise UserError(f'The saved {self.service} key choice is invalid. {self.setup}') from None
+
+    def resolve(self) -> str | None:
+        """Resolve the saved key's current value, or `None` when no key is chosen.
+
+        Fails closed with `UserError` when the referenced key was deleted from `/keys`. Blocking.
+        """
+        reference = self.load()
+        if reference is None:
+            return None
+        return resolve_key(token=reference)
+
+    def save(self, ref: KeyReference) -> None:
+        """Remember `ref` in the credential store under the `/keys` lock so it cannot race a rename. Blocking."""
+        setup = None if self._builtin else self.setup
+        payload = _SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
+        save_key_connection(account=self.storage_account, token=ref, value=payload, setup=setup)
+
+    def clear(self) -> None:
+        """Forget the saved key reference; the key itself stays in `/keys`. Blocking."""
+        forget_connection(account=self.storage_account)
+
+    async def choose(
+        self,
+        dialogs: Dialogs,
+        *,
+        label: str | None = None,
+        check: Callable[[str], None] = lambda value: None,
+    ) -> KeyReference | None:
+        """Pick a saved key or enter a new masked one, save the reference, and return it; `None` means cancelled."""
+        prompt_label = label or f'{self.service} API key (saved in /keys as {self.default_name})'
+        reference = await choose_key(name=self.default_name, label=prompt_label, dialogs=dialogs, check=check)
+        if reference is None:
+            return None
+        await finish_write(asyncio.to_thread(self.save, reference))
+        return reference
+
+    def note(self, *, unset: str = '') -> str:
+        """Short status note for a settings menu `FieldRow`: `unset` when none chosen, empty when present in `/keys`. Blocking."""
+        try:
+            reference = self.load()
+        except UserError:
+            return 'invalid; choose again'
+        if reference is None:
+            return unset
+        try:
+            keys = load_keys()
+        except UserError:
+            return '/keys is unreadable'
+        return '' if reference.name in keys else 'missing from /keys'
 
 
 async def choose_key(

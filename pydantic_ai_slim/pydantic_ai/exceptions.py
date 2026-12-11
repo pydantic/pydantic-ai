@@ -63,6 +63,8 @@ __all__ = (
     'ModelAuthenticationError',
     'ModelNotFoundError',
     'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
@@ -832,8 +834,9 @@ class ModelConnectionError(ModelAPIError):
     - `'read'`: receiving the response, including a stream that broke off. The request was sent, so the provider
       may have acted on it.
 
-    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, and for a timeout the
-    provider reports, which is not a transport error.
+    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, when retrieving
+    credentials fails before the request is sent, and for a timeout the provider reports, which is not a transport
+    error.
     """
 
     def __init__(
@@ -955,6 +958,50 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
     """
 
 
+ModelFeature: TypeAlias = Literal[
+    'function_tools', 'tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice'
+]
+"""A feature a request can ask of a model, which the model may not support; see
+[`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
+
+- `'function_tools'`: [function tools](../tools.md).
+- `'tool_output'`: [Tool Output](../output.md#tool-output).
+- `'native_output'`: [Native Output](../output.md#native-output), which needs JSON schema output.
+- `'text_output'`: plain text output.
+- `'image_output'`: image output.
+- `'tool_choice'`: a `tool_choice` setting that forces tool use.
+"""
+
+
+class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
+    """Raised by Pydantic AI before sending a request that asks for something this model can't do, but another model might.
+
+    The model's profile or class says it doesn't support the
+    [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like Native
+    Output on a model without JSON schema output, so the request is never sent. As a
+    [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError],
+    [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] fall back on it by default, to a model that may
+    support the feature. It's also a [`UserError`][pydantic_ai.exceptions.UserError], as it was before it had a
+    class of its own, so an existing `except UserError` keeps catching it.
+
+    A request no model could serve, like one with an invalid setting, raises a plain `UserError` instead.
+    """
+
+    feature: ModelFeature | str
+    """The feature the request asks for that this model doesn't support.
+
+    One of the [`ModelFeature`][pydantic_ai.exceptions.ModelFeature] values, or one specific to a model class.
+    """
+
+    def __init__(self, model_name: str, feature: ModelFeature | str, message: str):
+        self.feature = feature
+        super().__init__(model_name, message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return self.__class__, (self.model_name, self.feature, self.message), self.__getstate__()
+
+
 class ModelRequestTimeout(ModelAPIError):
     """Raised when a model request didn't finish within its [`ModelSettings['request_timeout']`][pydantic_ai.settings.ModelSettings.request_timeout], or a streamed one produced no output within its [`ModelSettings['first_event_timeout']`][pydantic_ai.settings.ModelSettings.first_event_timeout].
 
@@ -1034,6 +1081,13 @@ class ModelEmptyResponseError(_ModelResponseError):
 
     Some adapters still raise a plain `ModelAPIError` for the same kind of response, so to handle all of them, catch
     `ModelAPIError`.
+
+    Named in the `fallback_on` of [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], or the `retry_on` of
+    [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors], it also stands for a response the provider
+    ended with `finish_reason='error'` and nothing the agent can act on, which isn't raised as an error; see
+    [empty error responses](../capabilities/model-fallback.md#empty-error-responses). `ModelFallback` and
+    `RetryOnModelErrors` name it by default.
     """
 
 
@@ -1591,10 +1645,11 @@ class EnumDocstringsUnavailableWarning(UserWarning):
     """Warning emitted when an enum mixing in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] has no source to read its member docstrings from.
 
     The docstrings are read from the enum's source, or from the notebook cell it was defined in. An enum with
-    neither, such as one built by calling an opted-in enum class (`Priority('Urgency', {...})`) or defined in a
-    plain `python` REPL, is described to the model by its values alone, and this warning names it. Define it with a
-    `class` statement in a module or notebook cell, or describe the options with
-    [`Choices()`][pydantic_ai.output.Choices].
+    neither, such as one built by calling an opted-in enum class (`Priority('Urgency', {...})`), defined in a
+    plain `python` REPL, or defined in a module installed as bytecode only (`.pyc` files without their `.py`
+    source, as some frozen or compiled deployments do), is described to the model by its values alone, and this
+    warning names it. Define it with a `class` statement in a notebook cell or in a module whose source is
+    installed, or describe the options with [`Choices()`][pydantic_ai.output.Choices].
 
     If the plain values are what you want, silence it with a warnings filter:
 

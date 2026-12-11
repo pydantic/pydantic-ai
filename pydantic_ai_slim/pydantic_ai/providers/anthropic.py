@@ -2,12 +2,18 @@ from __future__ import annotations as _annotations
 
 import os
 import warnings
+from collections.abc import Iterator, Mapping
+from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TypeAlias, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai._utils import secret_value
 from pydantic_ai.native_tools import ComputerTool
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.anthropic import (
@@ -22,6 +28,9 @@ from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema_keywords import Subschema, iter_subschemas
+from .._utils import is_str_dict
+from ..exceptions import UserError
 
 try:
     from anthropic import (
@@ -265,7 +274,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None: ...
@@ -273,7 +282,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         anthropic_client: AsyncAnthropicClient | None = None,
         http_client: httpx2.AsyncClient | None = None,
@@ -293,6 +302,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
                 If provided, the `api_key` and `http_client` arguments will be ignored.
             http_client: An existing `httpx2.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         if anthropic_client is not None:
             assert http_client is None, 'Cannot provide both `anthropic_client` and `http_client`'
             assert api_key is None, 'Cannot provide both `anthropic_client` and `api_key`'
@@ -386,6 +396,94 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if self.strict is True:
             _const_to_typed_enum(schema)
         return schema
+
+
+class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyright: ignore[reportUnusedClass]
+    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for plain `AsyncAnthropic` clients.
+
+    Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
+    points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
+    transformed as written.
+
+    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone,
+    proxies and the Pydantic AI Gateway included.
+    """
+
+    def walk(self) -> JsonSchema:
+        # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
+        # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
+        # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
+        # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
+        # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
+        # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
+        # What Anthropic accepts and rejects, here and below, is from live requests to `claude-haiku-4-5`:
+        # https://github.com/pydantic/pydantic-ai/pull/15392
+        definitions = self.schema.get('definitions')
+        outside = {key: value for key, value in self.schema.items() if key != 'definitions'}
+        defs = outside.get('$defs', {})
+        if (
+            self.strict is True
+            and is_str_dict(definitions)
+            and is_str_dict(defs)
+            and any(self._refs_into_definitions(outside, definitions))
+        ):
+            defs = dict(defs)
+            targets: dict[str, str] = {}
+            for name, definition in definitions.items():
+                target, suffix = name, 1
+                while target in defs or (target != name and target in definitions):
+                    target, suffix = f'{name}_{suffix}', suffix + 1
+                defs[target] = definition
+                targets[name] = target
+            moved: JsonSchema = deepcopy({**outside, '$defs': defs})
+            for node, name, rest in self._refs_into_definitions(moved, definitions):
+                escaped = targets[name].replace('~', '~0').replace('/', '~1')
+                node['$ref'] = f'#/$defs/{escaped}{rest}'
+            # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
+            # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
+            # arguments, the schema is transformed as written instead: `definitions` folds into the description and its
+            # `$ref`s dangle, which Anthropic accepts in a tool sent without `strict` and rejects with a 400 in a tool
+            # sent with it. The moved schema has no `definitions` left, so its own walk moves nothing. Its first walk is
+            # a trial, so that a moved schema that fails doesn't warn about the `dict` fields of a schema that isn't
+            # sent. A walk changes its transformer's definitions in place, so the second one has its own transformer.
+            with suppress(UserError, ValueError, TypeError):
+                trial, final = (
+                    type(self)(
+                        moved,
+                        strict=True,
+                        prefer_inlined_defs=self.prefer_inlined_defs,
+                        simplify_nullable_unions=self.simplify_nullable_unions,
+                    )
+                    for _ in range(2)
+                )
+                token = _COUNTING_STRICT_SCHEMAS.set(True)
+                try:
+                    trial.walk()
+                finally:
+                    _COUNTING_STRICT_SCHEMAS.reset(token)
+                return final.walk()
+
+        return super().walk()
+
+    @staticmethod
+    def _refs_into_definitions(
+        schema: Subschema, definitions: Mapping[str, object]
+    ) -> Iterator[tuple[dict[str, object], str, str]]:
+        """Each node under `schema` whose `$ref` points into an entry of root `definitions`.
+
+        Yields the node, the entry's name, and the rest of the `$ref`'s JSON pointer past the entry. A `$ref` in data
+        like `examples` is skipped, and so is one to a name `definitions` doesn't have, which would otherwise bind to a
+        `$defs` entry of that name.
+        """
+        pending: list[Subschema] = [schema]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                if isinstance(ref := node.get('$ref'), str) and ref.startswith('#/definitions/'):
+                    token, slash, rest = ref.removeprefix('#/definitions/').partition('/')
+                    if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
+                        yield node, name, f'{slash}{rest}'
+                pending.extend(iter_subschemas(node))
 
 
 def _const_to_typed_enum(schema: JsonSchema) -> None:

@@ -35,6 +35,9 @@ Before implementing or reviewing a capability change:
 
 1. Read `src/pydantic_ai_harness/agent_docs/index.md`.
 2. Read the linked `src/pydantic_ai_harness/agent_docs/` guide for the task.
+   For changes to a conversation store or to what reads stored history (`conversation_store/`,
+   `conversation_search/`, `memory/` or `step_persistence/` under `pydantic_ai_harness/`), also
+   read core's `agent_docs/conversation-storage.md`.
 3. Read the public Pydantic AI docs for every integration point you touch:
    - capabilities: <https://pydantic.dev/docs/ai/capabilities/overview/>
    - hooks: <https://pydantic.dev/docs/ai/core-concepts/hooks/>
@@ -87,8 +90,8 @@ changed course, and what it cost.
 Emitting nothing is a valid answer when core's own spans already cover the work.
 It is an answer to state in the docs, not a step to skip.
 
-The house pattern (`open_span`, `record_decision` and `tool_call_span` from
-`pydantic_ai.capabilities`, what to record, content, naming) is in
+The house pattern (`ctx.instrumentation.open_span`, `ctx.instrumentation.record_decision` and
+`ctx.instrumentation.annotate_tool_call`, what to record, content, naming) is in
 `src/pydantic_ai_harness/agent_docs/capability-authoring.md` "Telemetry".
 
 ## Framing tags
@@ -106,6 +109,22 @@ it with `pydantic_ai.framing.wrap()`. Registering is what makes core's own data 
 escaping only a frame's own closing tag leaves its opener and the `<system>` voice tag free to forge
 structure. Tag names are lowercase snake_case. See
 <https://pydantic.dev/docs/ai/capabilities/custom/#framing-data-in-prompt-text>.
+
+## Host access
+
+Reviewers enforce this: a capability that reads or writes files, runs commands, or starts processes does so
+through `ctx.workspace`, or through a backend or store the user passes to it explicitly. It never calls
+host I/O: `open()`, `Path.read_*`/`write_*`/`exists()`, `os` file calls or `subprocess` (pure path
+manipulation with `pathlib` is fine). The workspace capability alone sets where the agent
+works, its working directory and its limits, so every capability follows them, and adding a capability to an
+app that serves many users can't start touching the server's filesystem or open a path to running code on
+it. The exceptions are capabilities whose job is to provide the workspace, such as core's `LocalWorkspace`;
+a `working_dir=` option that adds one explicitly, as on `FileSystem`, `Shell` and `Coder`; and `CDPBrowser`,
+which may connect to, and launch, a browser on the local machine. No other capability gets an exception. Never
+make a local workspace the default when the run has none. New capabilities are reviewed against this rule;
+existing ones that don't comply yet are tracked in https://github.com/pydantic/pydantic-ai/issues/16938. See
+<https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability> and
+<https://pydantic.dev/docs/ai/capabilities/custom/#files-and-commands-go-through-the-workspace>.
 
 ## Coding standards
 
@@ -126,6 +145,8 @@ structure. Tag names are lowercase snake_case. See
   what a capability tells the model mid-conversation is a `CapabilityPart` kind (see "Framing tags"), with
   `snake_case` tag names, attributes and no preambles; text that can't be one goes through
   `pydantic_ai.framing.wrap()`/`neutralize_tags()` with the tag registered, never a hand-rolled escaper
+- every toolset a capability exposes has a stable `id`, the capability's own by default, as the "Durable
+  execution" rules in core's `agent_docs/capability-conformance.md` require and its `toolset_id` contract checks
 
 ## Writing style
 
@@ -170,9 +191,9 @@ definitions the Harness durable engines (`absurd`, `aws_lambda`, `azure_durable_
 harness-only PRs run `tests/durable_exec/test_durable_exec_contract_manifest.py`, which fails when
 an engine change leaves it stale: see
 [Core changes that engines depend on](../../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md#core-changes-that-engines-depend-on).
-`.github/CODEOWNERS` gives each of these engine directories to the durable runtime owners, so a new
-Harness durable engine's directory needs an entry there too. `Protect .github` accepts that edit
-only from an author with write access; any other author asks a maintainer to add the entry.
+A new Harness durable engine needs no `.github/CODEOWNERS` entry. Add its directory to the
+`durable-exec` path floor in `.github/scripts/review_areas.py` instead, so a change there always
+gets the `area-review:durable-exec` label (see "Code owners" in `.github/workflows/AGENTS.md`).
 
 ### Workspace and Python versions
 

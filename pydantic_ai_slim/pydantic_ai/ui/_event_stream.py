@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, TypeAlias, TypeVar, cast
 from uuid import uuid4
 
+import anyio
 from opentelemetry.trace import get_current_span
 
 from pydantic_ai import _utils
@@ -15,12 +16,15 @@ from pydantic_ai import _utils
 from .._instrumentation import record_exception
 from ..exceptions import RunCancelled
 from ..messages import (
+    _OUTPUT_TOOL_PART_KIND,  # pyright: ignore[reportPrivateUsage]
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
     CapabilityEvent,
     CapabilityLoadDeltaEvent,
     CompactionPart,
     CustomEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -65,6 +69,7 @@ from ..output import OutputDataT
 from ..run import AgentRunResult, AgentRunResultEvent
 from ..tools import AgentDepsT
 from ._utils import (
+    TOOL_INTERRUPTED_BY_ERROR,
     client_response_part,
     client_tool_return,
     return_ui_visibility,
@@ -113,15 +118,20 @@ OnCancelFunc: TypeAlias = _CallbackFunc[RunCancelled, EventT]
 
 async def dispatch_callback(
     callback: _CallbackFunc[_CallbackArgT, EventT], arg: _CallbackArgT
-) -> AsyncIterator[EventT]:
-    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces."""
+) -> AsyncGenerator[EventT, None]:
+    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces.
+
+    The async iterator the callback returns is closed here, so a consumer that closes this generator finalizes the
+    callback's own generator too, rather than leaving it to the event loop's async generator finalizer.
+    """
+    events: AsyncIterator[EventT]
     if inspect.isasyncgenfunction(callback):
         # Fast path for the common `async def ... yield` form.
-        async for event in callback(arg):
-            yield event
+        events = callback(arg)
     elif _utils.is_async_callable(callback):
         # `async def ... return None`, or a callable object with a coroutine `__call__`.
         await callback(arg)
+        return
     else:
         # A plain callable can still return an async iterator or awaitable that neither
         # `isasyncgenfunction` nor `is_async_callable` detects (a `def` that returns an async
@@ -129,11 +139,19 @@ async def dispatch_callback(
         # off-thread in case it's blocking-sync, then honour whatever it returned so those
         # `Callable[..., AsyncIterator]` / `Callable[..., Awaitable]` forms aren't silently dropped.
         result = await _utils.run_in_executor(callback, arg)
-        if isinstance(result, AsyncIterator):
-            async for event in result:
-                yield event
-        elif inspect.isawaitable(result):
-            await result
+        if not isinstance(result, AsyncIterator):
+            if inspect.isawaitable(result):
+                await result
+            return
+        events = result
+    try:
+        async for event in events:
+            yield event
+    finally:
+        # Shielded: a cancelled `anyio` scope is level-triggered, so it would cut the callback's cleanup at its first
+        # checkpoint when the stream is closed inside one.
+        with anyio.CancelScope(shield=True):
+            await _utils.aclose_if_supported(events)
 
 
 @dataclass
@@ -180,6 +198,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     _closeout_hid_tools: bool = field(default=False, init=False)
     """Whether the error path's closeout hid or redacted a tool result, so the warning goes out after the error."""
+
+    _on_cancel_failed: bool = field(default=False, init=False)
+    """Whether the `on_cancel` callback raised, so `on_error` is closing a cancelled run rather than a failed one."""
 
     _turn: Literal['request', 'response'] | None = None
 
@@ -317,13 +338,14 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         async for e in self.before_stream():
             yield e
 
-        # Each generator this method forwards from is closed with `aclosing`, so a consumer that abandons the
-        # stream unwinds them here, before the source stream is closed, rather than leaving them to the event
-        # loop's async generator finalizer.
+        # Each generator this method forwards from is closed here, so a consumer that abandons the stream unwinds
+        # them before the source stream is closed, rather than leaving them to the event loop's async generator
+        # finalizer. `events` is closed in `finally`, outside the `except`: an error an `on_complete` generator's
+        # cleanup raises when the consumer closes the stream can't be sent to the consumer, so it propagates.
+        events = self._transform_events(stream, on_complete)
         try:
-            async with aclosing(self._transform_events(stream, on_complete)) as events:
-                async for e in events:
-                    yield e
+            async for e in events:
+                yield e
         except Exception as exc:  # `exc` to avoid shadowing by `async for e in` below
             # Classify on the exception itself, not `from_cancellation()`: external cancellation is a
             # `CancelledError` (a `BaseException`) that never reaches this `except Exception` block, so
@@ -342,7 +364,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 # Warned only now, so a warning raised as an error can't take the place of the run's own error.
                 self._warn_once_on_hidden_tools()
         finally:
-            await _utils.aclose_if_supported(stream)
+            await _utils.aclose_all((events, stream))
 
         async for e in self._turn_to(None):
             yield e
@@ -413,8 +435,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 async for e in self._turn_to(None):
                     yield e
 
-                async for e in self._dispatch_on_complete(on_complete, result):
-                    yield e
+                async with aclosing(self._dispatch_on_complete(on_complete, result)) as complete_events:
+                    async for e in complete_events:
+                        yield e
             case FinalResultEvent():
                 self._final_result_event = event
             case ToolResultEvent():
@@ -520,7 +543,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         error_part = ToolReturnPart(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else 'Tool execution was interrupted by an error.',
+            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else TOOL_INTERRUPTED_BY_ERROR,
+            tool_kind=_OUTPUT_TOOL_PART_KIND if kind == 'output' else None,
             outcome='interrupted' if cancelled else 'failed',
         )
         client_part = client_tool_return(
@@ -543,33 +567,59 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     async def _closing_events(
         self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[EventT] | None
     ) -> AsyncGenerator[EventT, None]:
-        """The events that end a stream `exc` interrupted: `on_error`'s, or for a cancellation, `on_cancel`'s then `on_cancelled`'s."""
+        """The events that end a stream `exc` interrupted: `on_error`'s, or for a cancellation, `on_cancel`'s then `on_cancelled`'s.
+
+        An exception `on_cancel` raises goes to `on_error` in place of `on_cancelled`, as one `on_complete` raises does.
+        """
         if cancelled is None:
-            async for e in self.on_error(exc):
+            closing = self.on_error(exc)
+        else:
+            self._cancelled = cancelled
+            callback_error: Exception | None = None
+            if on_cancel is not None:
+                cancel_events = dispatch_callback(on_cancel, cancelled)
+                try:
+                    async for e in cancel_events:
+                        yield e
+                except Exception as error:
+                    self._record_callback_error(error)
+                    self._on_cancel_failed = True
+                    callback_error = error
+                finally:
+                    # Closed outside the `except`: an error its cleanup raises when the consumer closes the stream
+                    # can't be sent to the consumer as `on_error`'s events, so it propagates from `aclose()`.
+                    await cancel_events.aclose()
+            closing = self.on_cancelled(cancelled) if callback_error is None else self.on_error(callback_error)
+        # `on_error` and `on_cancelled` are typed as async iterators, so `aclosing` can't take them, but an override's
+        # generator still has to be closed here when the consumer closes the stream, not by the event loop's finalizer.
+        try:
+            async for e in closing:
                 yield e
-            return
-        self._cancelled = cancelled
-        if on_cancel is not None:
-            async for e in dispatch_callback(on_cancel, cancelled):
-                yield e
-        async for e in self.on_cancelled(cancelled):
-            yield e
+        finally:
+            await _utils.aclose_if_supported(closing)
 
     async def _dispatch_on_complete(
         self, on_complete: OnCompleteFunc[EventT] | None, result: AgentRunResult[Any]
-    ) -> AsyncIterator[EventT]:
+    ) -> AsyncGenerator[EventT, None]:
         if on_complete is None:
             return
         try:
-            async for event in dispatch_callback(on_complete, result):
-                yield event
+            async with aclosing(dispatch_callback(on_complete, result)) as events:
+                async for event in events:
+                    yield event
         except Exception as complete_error:
-            # The agent run's span has already ended, so record the failure on the span that's current now (the HTTP
-            # request's on an instrumented server), as `on_error` only tells the client. The stream doesn't know the
-            # run's `include_content` setting, and the message can quote the run's output, so only the exception's
-            # type is recorded.
-            record_exception(get_current_span(), complete_error, include_content=False, escaped=False)
+            self._record_callback_error(complete_error)
             raise
+
+    @staticmethod
+    def _record_callback_error(error: Exception) -> None:
+        """Record an exception `on_complete` or `on_cancel` raised on the span that's current now, as its type only.
+
+        The agent run's span has already ended, so that's the HTTP request's span on an instrumented server; `on_error`
+        only tells the client. The stream doesn't know the run's `include_content` setting, and the message can quote
+        the run's output or messages, so only the exception's type is recorded.
+        """
+        record_exception(get_current_span(), error, include_content=False, escaped=False)
 
     async def _end_rejected_response(self) -> AsyncIterator[EventT]:
         """End the part a rejected response left open, as one cut short mid-part does, and forget its final result.
@@ -630,6 +680,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         - [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] -> `handle_output_tool_result`
         - [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] -> `handle_deferred_tool_requests`
         - [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] -> `handle_deferred_tool_results`
+        - [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] -> `handle_deferred_tool_calls_wait_start`
+        - [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] -> `handle_deferred_tool_calls_wait_end`
         - [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] -> `handle_model_response_rejected`
         - [`CustomEvent`][pydantic_ai.messages.CustomEvent] -> `handle_custom_event`
         - [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] -> `handle_capability_event`
@@ -746,6 +798,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 return self.handle_deferred_tool_requests(event)
             case DeferredToolResultsEvent():
                 return self.handle_deferred_tool_results(event)
+            case DeferredToolCallsWaitStartEvent():
+                return self.handle_deferred_tool_calls_wait_start(event)
+            case DeferredToolCallsWaitEndEvent():
+                return self.handle_deferred_tool_calls_wait_end(event)
             case ModelResponseRejectedEvent():
                 return self.handle_model_response_rejected(event)
             case CustomEvent():
@@ -1219,7 +1275,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         via its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output instead.
         Override this to notify the frontend mid-stream, e.g. when a
         [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler
-        resolves the calls without ending the run.
+        resolves the calls without ending the run. This event fires before any handler runs, so it doesn't
+        say the calls are actually waiting: override
+        [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
+        to show the calls that are.
 
         Args:
             event: The deferred tool requests event.
@@ -1235,6 +1294,34 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         Args:
             event: The deferred tool results event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_deferred_tool_calls_wait_start(
+        self, event: DeferredToolCallsWaitStartEvent
+    ) -> AsyncIterator[EventT]:
+        """Handle a `DeferredToolCallsWaitStartEvent` (deferred tool calls are waiting inside the run for an answer).
+
+        By default no protocol events are emitted. Override this to show the waiting calls to the frontend.
+        The event carries no resume token: the handler receives it, so keep it on the server under an ID of your
+        own for the pending request (tool call IDs can repeat across runs), and have the client answer by that ID.
+
+        Args:
+            event: The wait start event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[EventT]:
+        """Handle a `DeferredToolCallsWaitEndEvent` (a wait that was announced has ended).
+
+        By default no protocol events are emitted. Override this to clear the calls
+        [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
+        showed, by `event.name` and `event.tool_call_ids`.
+
+        Args:
+            event: The wait end event.
         """
         return
         yield  # Make this an async generator

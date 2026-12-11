@@ -33,7 +33,7 @@ from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timedelta
 from difflib import get_close_matches
-from functools import cache, cached_property, wraps
+from functools import cache, cached_property, partial, wraps
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -64,13 +64,17 @@ from .._capability_parts import (
     LookalikeNaming,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
+    lowered_text_in_system_voice,
     render_capability_part,
     render_capability_parts,
 )
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
+    InlinesTextFile,
+    NamedToolFiles,
     SendableFile,
+    text_file_content,
     unsupported_file_input,
     unsupported_file_note,
 )
@@ -119,6 +123,11 @@ from .._special_tokens import (
     restore_special_tokens_in_response,
     restore_special_tokens_in_stream,
 )
+from .._ssrf import (
+    DEFAULT_MAX_DOWNLOAD_BYTES as _MAX_FILE_URL_DOWNLOAD_BYTES,
+    DownloadTooLargeError as _DownloadTooLargeError,
+    safe_download as safe_download,
+)
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
     DEPRECATED_MODEL_WARNING_SUPPRESSED,
@@ -127,7 +136,7 @@ from .._unsupported_settings import (
 )
 from .._warnings import PydanticAIDeprecationWarning as PydanticAIDeprecationWarning
 from ..computer_use import COMPUTER_KIND
-from ..exceptions import DeprecatedModelWarning, ModelAPIError, UserError
+from ..exceptions import DeprecatedModelWarning, ModelAPIError, ModelFeatureUnsupportedError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     STANDING_PROMPT_PLANTED_KEY,
@@ -138,6 +147,7 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DocumentUrl,
     FilePart,
     FileUrl,
     FinalResultEvent,
@@ -154,6 +164,8 @@ from ..messages import (
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaPart,
+    MultiModalContent,
+    NativeToolCallPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
     PartEndEvent,
     PartStartEvent,
@@ -234,9 +246,6 @@ else:
     # its caller owns and closes. Calling it without legacy HTTPX still raises (see its body).
     AsyncClient = legacy_httpx.AsyncClient if legacy_httpx is not None else object
 
-_MAX_FILE_URL_DOWNLOAD_BYTES = 50 * 1024 * 1024
-"""Default maximum response body size when downloading a [`FileUrl`][pydantic_ai.messages.FileUrl]."""
-
 # Set at Vertex AI's documented 500 MiB request payload limit, the largest of OpenAI, Anthropic, the Gemini API and
 # Vertex AI. Files are sent base64-encoded, so the request body is about a third larger than the bytes counted here.
 _MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES = 500 * 1024 * 1024
@@ -306,6 +315,7 @@ OpenAIChatCompatibleProvider = TypeAliasType(
         'crusoe',
         'deepseek',
         'fireworks',
+        # TODO(v3): remove `'github'`
         'github',
         'github-copilot',
         'heroku',
@@ -478,6 +488,24 @@ class ModelRequestParameters:
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
+    """
+
+    # Left out of serialized parameters while `False`, so durable engines that compare a task's input on replay, such
+    # as Hatchet, see the same input as before the field was added for every run without a deferred capability.
+    may_add_deferred_tools: Annotated[bool, Field(exclude_if=lambda value: not value)] = field(
+        default=False, repr=False
+    )
+    """Whether the run can reveal deferred tools that this request's `tools` don't declare yet.
+
+    `True` on every request of a run that has a [deferred capability](../../capabilities/on-demand.md) that may
+    contribute tools, whether or not the conversation has loaded one: one with a toolset, including an MCP server
+    whose tools aren't known until it connects, or a wrapper toolset. A deferred capability that only loads
+    instructions or settings doesn't count. Decided once at the run's first request and kept for the run, so a tool added
+    to a capability mid-run doesn't change it. A model that has to declare something up front to take deferred tools later
+    without moving the cached prefix reads it: Anthropic models that take standalone `defer_loading` send a
+    placeholder deferred tool, which adds a one-time preamble to the prefix from the first request rather than
+    on the request where the first real deferred tool appears. Depends only on the run's configuration, so every
+    request of a conversation, including those of later runs, renders alike.
     """
 
     output_mode: OutputMode = 'text'
@@ -685,8 +713,9 @@ class ModelRequestContext:
 
     Durable-execution capabilities carry this across the activity/step/task boundary in preference
     to the resolved model's own `model_id`, so an aliased model round-trips as the original string
-    the worker-side resolution chain can re-resolve. Only meaningful while `model` is still the run's
-    resolved model — a model swapped in by a hook invalidates it.
+    the worker-side resolution chain can re-resolve. Only meaningful while `model` is still the model
+    it was resolved to — the run's, or the one a `RetryModelRequest` named by a string — a model swapped
+    in by a hook invalidates it.
     """
 
     streaming: bool = False
@@ -721,6 +750,17 @@ class ModelRequestContext:
     _usage_response_ledger: _ModelRequestUsageLedger = field(
         default_factory=_ModelRequestUsageLedger, repr=False, compare=False
     )
+    _model_id_resolved_to: Model | None = field(default=None, repr=False, compare=False)
+    """The model `model_id` was resolved to for an attempt on another model than the run's: one a
+    [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] named by a string. While `model` is
+    still that model, `model_id` is its selection token as it is for the run's model."""
+
+    _new_fallback_pass: bool = field(default=False, repr=False, compare=False)
+    """Whether this attempt is the first of a new `ModelFallback` pass through its chain.
+
+    Set by `ModelFallback.prepare_model_request`, so that a `RetryOnModelErrors` gives the model a fresh budget even
+    when the pass starts over on the model the last pass ended on.
+    """
     _serving_wrapper: tuple[Model, Model] | None = field(default=None, repr=False, compare=False)
     """The model a capability's `get_wrapper_model` returned to serve the request, which is entered around it, and
     the model it wraps, whose lifecycle its owner manages."""
@@ -777,10 +817,9 @@ class ModelRequestContext:
     def _usage_attempts(self) -> tuple[ModelRequestAttempt, ...]:
         """The attempts of a request that failed with no response to carry them.
 
-        Filled from a `FallbackExceptionGroup` when every model of a `FallbackModel` failed on a non-streaming
-        request, before any `on_model_request_error` hook runs and before `wrap_model_request` unwinds. A
-        streamed request has none: `FallbackModel` only rejects responses outside streaming, so its failed
-        stream attempts were never billed. Attempts that preceded a
+        Filled from a `FallbackExceptionGroup` when every model of a `FallbackModel` failed, or from the error a
+        `FallbackModel` carries its attempts on when it raised another one, before any `on_model_request_error` hook
+        runs and before `wrap_model_request` unwinds. Attempts that preceded a
         response are on that response's `failed_attempts` instead, and a nested `FallbackModel`'s attempts
         are already flattened into its outer group, so each attempt appears once. An attempt with `usage`
         was billed. Request contexts copied with `dataclasses.replace()` see the same attempts.
@@ -902,6 +941,27 @@ class _SettingsLayer(NamedTuple):
     """Whether the user can set a provider-specific setting here, so the warning can suggest it."""
 
 
+_check_system_voice = False
+"""Whether `Model.prepare_messages` checks that no text below `'operator'` reaches the model as a system message.
+
+Off by default, since the check looks for each such text in every system message, on every request. The test suite
+turns it on (`tests/conftest.py`), so every request a test prepares is checked: see "Voice and authority" in
+`agent_docs/capability-conformance.md`.
+"""
+
+
+class _SystemVoiceLeak(AssertionError):
+    """Raised by `_check_lowered_text_out_of_system_voice`, so a test can tell it from any other failed assertion."""
+
+
+def _check_lowered_text_out_of_system_voice(authored: list[ModelMessage], rendered: list[ModelMessage]) -> None:
+    """Raise if text below `'operator'` in `authored` is in a system message in `rendered`, when the check is on."""
+    if not _check_system_voice:
+        return
+    if found := lowered_text_in_system_voice(authored, rendered):
+        raise _SystemVoiceLeak('\n'.join(found))
+
+
 def _warn_unified_setting_overridden(
     layers: Sequence[_SettingsLayer], unified_key: str, value: object, overriding: Sequence[str]
 ) -> None:
@@ -937,26 +997,23 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     """
     supported_tool_addition_modes: ClassVar[frozenset[ToolAdditionMode]] = frozenset()
     """`tool_addition_mode` values this adapter's renderer implements. See `supported_tool_deferral_modes`."""
+    # TODO(v3): remove, along with `OpenAIResponsesModel`'s declaration.
     compaction_requires_encrypted_content: ClassVar[bool] = False
-    """Whether this adapter's API only honors a [`CompactionPart`][pydantic_ai.messages.CompactionPart]
-    that carries encrypted content.
-
-    When set, a part without it isn't a wire boundary: the adapter would omit it, so letting it hide
-    the earlier history would send nothing in its place.
-
-    Declared by the adapter rather than the model profile: how an API carries compaction state is a
-    property of the API, not of the model behind it — the same model reached through OpenAI's Chat
-    Completions and Responses APIs answers differently, and eight providers route a profile of their
-    own through `OpenAIResponsesModel`. Independent of `compaction_retains_standing_prompt`, which
-    today's two adapters happen to answer the same way."""
+    """Deprecated, and no longer read: a [`CompactionPart`][pydantic_ai.messages.CompactionPart] is a wire
+    boundary whenever the adapter accepts it and it carries a payload, and an adapter that can't send the payload
+    an accepted part carries raises instead of skipping it."""
     compaction_retains_standing_prompt: ClassVar[bool] = False
     """Whether this adapter's compaction item keeps serving the leading system items of the window
     it replaced.
 
     When set, re-sending the standing prompt after the boundary would duplicate it. When not (the
     default), the standing prompt travels in a per-request channel rebuilt from those items, so the
-    trim has to re-insert them or it is silently dropped from every subsequent request. See
-    `compaction_requires_encrypted_content` for why this is declared here and not on the profile."""
+    trim has to re-insert them or it is silently dropped from every subsequent request.
+
+    Declared by the adapter rather than the model profile: how an API carries compaction state is a
+    property of the API, not of the model behind it — the same model reached through OpenAI's Chat
+    Completions and Responses APIs answers differently, and eight providers route a profile of their
+    own through `OpenAIResponsesModel`."""
     _unsupported_file_inputs: ClassVar[frozenset[FileInputKind]] = frozenset()
     """Kinds of file this adapter's message mapping cannot send, whatever the model.
 
@@ -997,6 +1054,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
     Set by adapters whose tool result channel carries text only, so `prepare_messages` knows such a request has a
     frame in it.
+    """
+    _names_every_tool_file: ClassVar[bool] = False
+    """Whether this adapter names every file a tool returned by its identifier, in text the model reads.
+
+    An adapter that names only some of them overrides `_tool_files_named_by_identifier`.
     """
     _lookalike_notes_precede_tool_results: ClassVar[bool] = False
     """Whether the API takes a lookalike note ahead of a request's tool results.
@@ -1301,6 +1363,53 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
             cls.request_stream = budgeted_request_stream
 
+    @classmethod
+    def _time_requests_at_the_model_boundary(cls) -> None:
+        """Have each method of `cls` that sends a request record when it was sent and how long the model took on it.
+
+        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a
+        response is timed where its request is sent, by the model that answers it rather than one that passes it on (see
+        `_answers_requests_itself`): a `FallbackModel` response carries the time of the model that produced it, and a
+        durable model's response the time recorded where its request ran, which a replay returns as is. A response that
+        already has them keeps them, so the innermost model's win.
+        """
+        request = cls.__dict__.get('request')
+        if inspect.iscoroutinefunction(request):
+
+            @wraps(request)
+            async def timed_request(self: Model, *args: Any, **kwargs: Any) -> ModelResponse:
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                response = await request(self, *args, **kwargs)
+                if self._answers_requests_itself:
+                    # In place, as the agent fills in `run_id`, so the response stays the object the model returned.
+                    if response.duration is None:
+                        response.duration = _ns_to_timedelta(time.perf_counter_ns() - start_ns)
+                    if response.request_timestamp is None:
+                        response.request_timestamp = requested_at
+                return response
+
+            cls.request = timed_request
+
+        request_stream = cls.__dict__.get('request_stream')
+        if inspect.isfunction(request_stream):
+
+            @wraps(request_stream)
+            @asynccontextmanager
+            async def timed_request_stream(
+                self: Model, *args: Any, **kwargs: Any
+            ) -> AsyncGenerator[StreamedResponse, None]:
+                # Taken before the stream is opened, which is when the request is sent.
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                async with request_stream(self, *args, **kwargs) as stream:
+                    if stream._request_start_ns is None and self._answers_requests_itself:
+                        stream._request_start_ns = start_ns
+                        stream._request_timestamp = requested_at
+                    yield stream
+
+            cls.request_stream = timed_request_stream
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # `@dataclass` generates `__eq__` and `__repr__` from the subclass's own fields, which leaves out the
@@ -1324,6 +1433,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             cls.resolve_cache_retention = legacy
         cls._restore_special_tokens_at_the_model_boundary()
         cls._budget_downloads_at_the_model_boundary()
+        cls._time_requests_at_the_model_boundary()
 
     def resolve_cache_retention(self, model_settings: ModelSettings | None) -> timedelta | None:
         """Resolve prompt cache retention requested by model settings.
@@ -1569,6 +1679,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return canonical_system
         return None if canonical_system == self.system else canonical_system
 
+    @property
+    def _pricing_provider_stamp(self) -> str | None:
+        """The `pricing_provider` to set on a response this model creates: its provider's, when that isn't `system`."""
+        provider = self.provider
+        pricing_provider = provider._pricing_provider if provider is not None else None  # pyright: ignore[reportPrivateUsage]
+        return None if pricing_provider == self.system else pricing_provider
+
     _honors_compaction_boundaries: ClassVar[bool] = False
     """Whether the adapter drops the history before a compaction part it sends, with `_trim_before_compaction`."""
 
@@ -1602,6 +1719,16 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return None
         return model.accepts_stateless_artifacts
 
+    def _restate_instructions_after_compaction(
+        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> list[ModelMessage]:
+        """`messages` with the request's instructions sent again after the latest compaction item this model sends."""
+        instruction_parts = model_request_parameters.instruction_parts if model_request_parameters else None
+        instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
+        if instructions is None or not self._honors_compaction_boundaries:
+            return messages
+        return _insert_instruction_restatement(messages, instructions, self.accepts_stateless_artifacts)
+
     def _trim_before_compaction(
         self,
         messages: list[ModelMessage],
@@ -1611,7 +1738,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """Drop history before the latest compaction boundary this adapter's API honors.
 
         Called only by adapters that render `CompactionPart`s on the wire, and the one place their
-        declared `compaction_*` facts are turned into trim behavior — so an adapter states what its
+        declared `compaction_retains_standing_prompt` is turned into trim behavior — so an adapter states what its
         API does rather than what to do about it. See `_trim_messages_before_compaction` for what
         the trim preserves.
 
@@ -1622,11 +1749,40 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return _trim_messages_before_compaction(
             messages,
             self.accepts_stateless_artifacts,
-            requires_encrypted_content=self.compaction_requires_encrypted_content,
             standing_prompt_retained=self.compaction_retains_standing_prompt
             if standing_prompt_retained is None
             else standing_prompt_retained,
         )
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        """The messages a durable model unit is given for a request with `messages`.
+
+        A compaction the provider does on its side leaves the history before its `CompactionPart` in the run's
+        messages, and only the adapter's `_trim_before_compaction` drops it, while building the request inside the
+        unit. The engine records the unit's input, which would otherwise carry, and keep growing with, history the
+        unit then throws away.
+
+        `messages` itself by default. An adapter that trims before compaction parts overrides this to return
+        `_trim_plain_history_before_compaction`, unless `model_settings` ask for something that reads the history
+        before the boundary, so the request it builds from the result is the one it builds from `messages`.
+        """
+        return messages
+
+    def _trim_plain_history_before_compaction(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """`messages` without the history before the latest compaction boundary, if that history is plain conversation.
+
+        The boundary is the one `_trim_before_compaction` finds, and the standing prompt's system parts are kept
+        whether or not the adapter's compaction item retains them, so the adapter's own trim, being idempotent, gives
+        the same messages from the result as from `messages`. What an adapter reads from the history besides the
+        messages it maps is in what `_is_plain_history_before` refuses, so `messages` is returned whole when the
+        history before the boundary holds any of it.
+        """
+        boundary = _latest_compaction_boundary(messages, self.accepts_stateless_artifacts)
+        if boundary is None or not _is_plain_history_before(messages, *boundary):
+            return messages
+        return self._trim_before_compaction(messages, standing_prompt_retained=False)
 
     @abstractmethod
     async def request(
@@ -1979,16 +2135,24 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         # Check if output mode is supported
         if params.output_mode == 'native' and not self.profile.get('supports_json_schema_output', False):
-            raise UserError('Native structured output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'native_output', 'Native structured output is not supported by this model.'
+            )
         if params.output_mode == 'tool' and not self.profile.get('supports_tools', True):
-            raise UserError('Tool output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'tool_output', 'Tool output is not supported by this model.'
+            )
         if params.allow_text_output and not self.profile.get('supports_text_output', True):
-            raise UserError(
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'text_output',
                 'Text output is not supported by this model. Give the agent one structured `output_type`, '
-                'such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.'
+                'such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.',
             )
         if params.allow_image_output and not self.profile.get('supports_image_output', False):
-            raise UserError('Image output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'image_output', 'Image output is not supported by this model.'
+            )
 
         # Check native tools, handle fallback swap, and resolve deferred-tool visibility. A deferred
         # tool has to get here on its own account: one gated by an on-demand capability belongs to no
@@ -2004,6 +2168,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 params,
                 tool_visibility={t.name: 'visible' for t in params.function_tools},
             )
+        # Checked once tools are resolved: a deferred tool that's withheld or sent through history isn't in `tools`.
+        _check_profile_supports_tools(self.model_name, self.profile, params)
 
         return model_settings, params
 
@@ -2046,10 +2212,53 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             has_function_tools=bool(model_request_parameters.function_tools),
         )
 
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        """Whether this adapter's message mapping inlines file `item` as text, with `_format_inlined_text_file`.
+
+        That frame writes the file's identifier and media type into the text, so `prepare_messages` checks them for
+        lookalikes along with the file's text, and a lookalike in either gets the note one in the text gets. It's asked
+        about bytes of any media type, and about a document URL whose media type is known.
+        """
+        return False
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        """The files of tool result `part` that this adapter's message mapping names by identifier."""
+        return part.files if self._names_every_tool_file else ()
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The files of user prompt `part` that this adapter's message mapping names by identifier."""
+        return ()
+
+    def _named_tool_files(
+        self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> NamedToolFiles:
+        """`_tool_files_named_by_identifier` for one request, for an adapter whose answer depends on the request."""
+        return self._tool_files_named_by_identifier
+
+    def _file_texts(self, part: ToolReturnPart | UserPromptPart, *, named_tool_files: NamedToolFiles) -> list[str]:
+        """The texts about the files of tool result or user prompt `part` to check for lookalikes.
+
+        That's the identifier of each file the adapter names, and, in a tool result, the note sent in place of a file
+        the model can't read.
+        """
+        if isinstance(part, UserPromptPart):
+            return [file.identifier for file in self._user_files_named_by_identifier(part)]
+        if not part.files:
+            return []
+        named = {id(file) for file in named_tool_files(part)}
+        texts: list[str] = []
+        for file in part.files:
+            if isinstance(file, SendableFile) and (unsupported := unsupported_file_input(file, self.profile)):
+                texts.append(unsupported_file_note(file, unsupported))
+            elif id(file) in named:
+                texts.append(file.identifier)
+        return texts
+
     def _format_inlined_text_file(self, text: str, *, media_type: str, identifier: str) -> str:
         """Frame a text file for a message-mapping step that inlines it into a text prompt.
 
-        It's downloaded or decoded in that step, so `prepare_messages` can't have seen its text.
+        It's downloaded or decoded in that step, so `prepare_messages` can't have seen its text. An adapter that calls
+        this overrides `_inlines_text_file`.
         """
         formatted = _utils.format_inlined_text_file(text, media_type=media_type, identifier=identifier)
         if self.profile.get('may_tokenize_special_tokens_in_content', False):
@@ -2083,6 +2292,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         mid-conversation effort change and the profile sets `supports_mid_conversation_effort`; everywhere else it
         drops them, so the current effort goes out as the request-level setting.
 
+        After the latest compaction item this model sends, restates the request's current instructions as a
+        `SystemPromptPart` in the request that follows it: after that request's own content, and before its first
+        `InstructionDeltaPart`.
+
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
@@ -2110,23 +2323,21 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         and moves the current request's ones to the end of the last request. On every profile, a downgraded
         request-scoped capability part goes there too once rendered, and is left out once answered.
 
-        Also wraps non-leading `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s when
-        the profile's `supports_inline_system_prompts` is `False`; a request-scoped one the API clears itself
-        (`supports_request_scoped_system_prompts`) gets the same tags and stays a `SystemPromptPart`. On such a
-        profile the system prompt also says what the tag means, from the request the `framing_announcement` setting
-        says (see `_announce_in_standing_prompt` and `_get_instruction_parts`).
-        Nothing the user or a tool wrote is
-        rewritten. A user, tool, file, compaction summary, retry feedback or carried reasoning item whose text resembles
-        a frame gets a note next to it, and on a profile with inline system messages the first request with a
-        frame or a note gets the announcement (see `_note_lookalike_frames`). It also converts
-        `SpeechPart`s from realtime session history into `UserPromptPart`s /
-        `TextPart`s that any model can consume, replaces each file a tool returned that the
-        profile's file-input flags say the model can't read with a note naming it, and puts the
-        tool results in each request in the order of the calls they answer, so the request bytes
-        (and the provider's prompt cache) don't depend on the order a history happened to store
-        them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
-        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful
-        tool return of a string goes out as a `{"tool_output": ...}` JSON string field.
+        Also wraps non-leading `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s when the profile's
+        `supports_inline_system_prompts` is `False`; a request-scoped one the API clears itself
+        (`supports_request_scoped_system_prompts`) gets the same tags and stays a `SystemPromptPart`. On such a profile
+        the system prompt also says what the tag means, from the request the `framing_announcement` setting says (see
+        `_announce_in_standing_prompt` and `_get_instruction_parts`). Nothing the user or a tool wrote is rewritten. A
+        user, tool, file, compaction summary, retry feedback or carried reasoning item, or a native tool result the
+        adapter sends back as a function tool's output, whose text resembles a frame gets a note next to it, and on a
+        profile with inline system messages the first request with a frame or a note gets the announcement (see
+        `_note_lookalike_frames`). It also converts `SpeechPart`s from realtime session history into `UserPromptPart`s /
+        `TextPart`s that any model can consume, replaces each file a tool returned that the profile's file-input flags
+        say the model can't read with a note naming it, and puts the tool results in each request in the order of the
+        calls they answer, so the request bytes (and the provider's prompt cache) don't depend on the order a history
+        happened to store them in. When the profile sets `tool_call_id_length`, tool call IDs that don't fit it are
+        replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful tool return of
+        a string goes out as a `{"tool_output": ...}` JSON string field.
 
         Subclasses normally don't need to override this; the framework calls it on the
         agent's behalf in `_agent_graph._make_request` so per-adapter message-prep code
@@ -2142,7 +2353,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
+        messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
             # `_wrap_non_leading_system_prompts` below `<system>`-wraps the update. Projection must run
@@ -2199,7 +2412,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             # wire carries. The pass below fits the parts rendered after this.
             messages = _fit_tool_call_ids(messages, tool_call_id_length)
         framing_announcement = self._framing_announcement(model_request_parameters)
-        messages, has_frame = self._note_lookalike_frames(authored, messages, announce=framing_announcement != 'never')
+        file_texts = partial(
+            self._file_texts, named_tool_files=self._named_tool_files(authored, model_request_parameters)
+        )
+        messages, has_frame = self._note_lookalike_frames(
+            authored, messages, announce=framing_announcement != 'never', file_texts=file_texts
+        )
         # Looked for before answered request-scoped prompts are dropped, so the announcement stays once it's in.
         had_system_prompt = _has_mid_conversation_system_prompt(messages, standing_prompt_count)
 
@@ -2280,6 +2498,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
 
         messages = _move_request_scoped_prompts_to_tail(messages, self._goes_in_request_scoped_tail)
+
+        # Every system message is still a `SystemPromptPart` here: the wrap below only moves them to `<system>` blocks,
+        # and what's added after is the framework's own announcement.
+        _check_lowered_text_out_of_system_voice(authored_history, messages)
 
         if not inline_system:
             unwrapped = messages
@@ -2386,7 +2608,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return False
 
     def _note_lookalike_frames(
-        self, authored: list[ModelMessage], messages: list[ModelMessage], *, announce: bool
+        self,
+        authored: list[ModelMessage],
+        messages: list[ModelMessage],
+        *,
+        announce: bool,
+        file_texts: _FileTexts,
     ) -> tuple[list[ModelMessage], bool]:
         """Note each item whose text resembles a framework frame, and announce the notes where needed.
 
@@ -2406,13 +2633,18 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         around either. So does reasoning this adapter
         carries into a user turn, with its note last in the request before that reply: the request has gone out by the
         time the reply is replayed, so anywhere earlier in it would move the prompt cache's prefix. A reply with no
-        request right before it, such as one that opens the history, gets its note in the next request instead.
+        request right before it, such as one that opens the history, gets its note in the next request instead. A native
+        tool result this adapter sends back as a function tool's output (`_native_results_as_tool_output`) gets its note
+        last in the request after that reply, worded like any tool result's note, also when that request continues from
+        a stored response and so doesn't send the result again: a note added to a request that already went out would
+        change the history the stored response's `history_digest` covers.
 
         On a model with inline system messages, the first request with a frame on the user channel or a note also
         gets the announcement when `announce` is set (see `_framing_announcement`), as a mid-conversation
         `SystemPromptPart` (on the others it goes in the system prompt instead; see `_announce_in_standing_prompt` and
         `_get_instruction_parts`). The frames counted are the retry feedback fences, a compaction summary, a tool's
-        files moved onto the user channel and reasoning carried into a user turn. The request is found from the history
+        files moved onto the user channel, reasoning carried into a user turn, and notes for native tool results sent
+        back as a function tool's output. The request is found from the history
         alone, so the announcement stays in the same place on every later request.
 
         Requests made inside `second_model_prompt()` (a judge or summarizer reading a transcript) get neither. Every
@@ -2432,11 +2664,14 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 continue
             assert isinstance(original, ModelRequest)
             parts, frame_at = self._request_with_lookalike_notes(
-                original, message, first_request=index == first_request_index
+                original, message, first_request=index == first_request_index, file_texts=file_texts
             )
             following = messages[index + 1 : index + 2]
             earlier = _replies_noted_later(messages, index)
-            frame_at = self._frame_index_with_thinking(parts, frame_at, following=[*following, *earlier])
+            tool_output_notes = self._carried_tool_output_notes(message, _replies_since_request(messages, index))
+            frame_at = self._frame_index_with_carried_content(
+                parts, frame_at, following=[*following, *earlier], tool_output_notes=tool_output_notes
+            )
             has_frame = has_frame or frame_at is not None
             if frame_at is not None and pending_announcement:
                 pending_announcement = False
@@ -2446,6 +2681,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 )
                 parts.insert(frame_at, announcement)
             parts.extend(self._carried_thinking_notes(message, following=following, earlier=earlier))
+            parts.extend(tool_output_notes)
             if _parts_changed(parts, message.parts):
                 message = replace(message, parts=parts)
                 changed = True
@@ -2458,6 +2694,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         request: ModelRequest,
         *,
         first_request: bool,
+        file_texts: _FileTexts,
     ) -> tuple[list[ModelRequestPart], int | None]:
         """`request`'s parts with lookalike notes added, and where the announcement goes if this request carries it.
 
@@ -2478,7 +2715,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # With a system role, a tool's note goes right after the tool results even where the API takes it ahead of
         # them: a genuine change in the same turn was followed more reliably with the note after them.
         precede_tool_results = self._lookalike_notes_precede_tool_results and not inline_system
-        expanded = _with_capability_parts_rendered(authored, request)
+        expanded = _with_capability_parts_rendered(
+            authored, request, inlines_text_file=self._inlines_text_file, file_texts=file_texts
+        )
         # A tool or file note names the application's own mid-conversation system message in the same request, unless
         # the user's text there has a lookalike too, which "the other <system> block" would no longer pick out.
         # A capability part is never among the standing prompt the first request opens with, so neither is what it
@@ -2499,6 +2738,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                         preceding=not precede_tool_results,
                         genuine_change=genuine_change,
                         relocated=self._moves_tool_files(part),
+                        file_texts=file_texts,
                     )
                 )
                 if self._moves_tool_files(part):
@@ -2534,6 +2774,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         *,
         preceding: bool,
         genuine_change: bool,
+        file_texts: _FileTexts,
         relocated: bool = False,
     ) -> list[_FrameworkNote]:
         """The notes for tool result `part`'s lookalikes in `request`, naming its tool and call id.
@@ -2543,7 +2784,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         own worded "following", and one in the result's own text keeps `preceding`.
         """
         if relocated and isinstance(part, ToolReturnPart):
-            in_text, in_files = _tool_result_lookalike_tags(part)
+            in_text, in_files = _tool_result_lookalike_tags(
+                part, inlines_text_file=self._inlines_text_file, file_texts=file_texts
+            )
             located = [(tags, preceding) for tags in (in_text,) if tags] + [
                 (tags, False) for tags in (in_files,) if tags
             ]
@@ -2664,9 +2907,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 system_role=self.profile.get('supports_inline_system_prompts', False),
                 genuine_change=genuine_change,
                 sealed=source != 'tool' and self._seals_system_blocks,
+                user_note_wording=self.profile.get('user_lookalike_note_wording', 'not_instructions'),
                 tool_name=naming.get('tool_name', tool_name),
                 tool_call_id=naming.get('tool_call_id', tool_call_id),
-                model_name=naming.get('model_name'),
+                author_name=naming.get('author_name'),
                 frame_tag=naming.get('frame_tag'),
             ),
             timestamp=request.timestamp or _utils.now_utc(),
@@ -2704,17 +2948,23 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             frame_at = len(parts)
         return frame_at
 
-    def _frame_index_with_thinking(
-        self, parts: list[ModelRequestPart], frame_at: int | None, *, following: list[ModelMessage]
+    def _frame_index_with_carried_content(
+        self,
+        parts: list[ModelRequestPart],
+        frame_at: int | None,
+        *,
+        following: list[ModelMessage],
+        tool_output_notes: Sequence[SystemPromptPart],
     ) -> int | None:
-        """`frame_at`, or the end of a request's `parts` when only its reply's reasoning frames the user turn.
+        """`frame_at`, or the end of a request's `parts` when only what replies carry gets a frame or a note there.
 
-        `following` is the message after the request, if any: reasoning in it that this adapter replays in a user turn
-        is a frame there.
+        `following` are the replies whose reasoning is noted in the request: reasoning in them that this adapter
+        replays in a user turn is a frame there. `tool_output_notes` are the request's notes for native tool results
+        the replies since the previous request send back as a function tool's output (`_carried_tool_output_notes`).
         """
         if frame_at is not None:
             return frame_at
-        return len(parts) if self._carried_thinking(following) else None
+        return len(parts) if tool_output_notes or self._carried_thinking(following) else None
 
     def _carried_thinking(self, following: list[ModelMessage]) -> list[ThinkingPart]:
         """The reasoning in `following` that this adapter replays in a user turn."""
@@ -2747,6 +2997,36 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if tags := [tag for part in self._carried_thinking(replies) for tag in lookalike_tags(part.content)]:
                 notes.append(self._lookalike_note(request, 'thinking', tags, preceding=preceding, genuine_change=False))
         return notes
+
+    def _carried_tool_output_notes(self, request: ModelRequest, replies: list[ModelMessage]) -> list[_FrameworkNote]:
+        """The notes `request` gets for lookalikes in native tool results that `replies` send back as a tool's output.
+
+        `replies` are the replies since the request before `request`. A note goes in the request after its reply, never
+        in one that already went out, and names the tool and call like any tool result's note.
+        """
+        return [
+            self._lookalike_note(
+                request,
+                'tool',
+                tags,
+                preceding=True,
+                genuine_change=False,
+                tool_name=call.tool_name,
+                tool_call_id=call.tool_call_id,
+            )
+            for response in replies
+            if isinstance(response, ModelResponse)
+            for call, text in self._native_results_as_tool_output(response)
+            if (tags := lookalike_tags(text))
+        ]
+
+    def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
+        """The native tool results in `response` that this adapter sends back as a function tool's output.
+
+        Each comes with its text as sent, so a lookalike in it gets a tool result's note in the request after
+        `response`. Empty by default.
+        """
+        return []
 
     def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
         """Whether this adapter replays `part` of `message` as an `<assistant_thinking>` frame in a user turn.
@@ -3154,6 +3434,10 @@ def _first_request_has_standing_prompt(messages: Sequence[ModelMessage]) -> bool
     return first_request is not None and _standing_system_prompt_count(first_request) > 0
 
 
+def _ns_to_timedelta(ns: int) -> timedelta:
+    return timedelta(microseconds=ns / 1_000)
+
+
 @dataclass
 class StreamedResponse(ABC):
     """Streamed response from an LLM when calling a tool."""
@@ -3166,6 +3450,8 @@ class StreamedResponse(ABC):
     provider_details: dict[str, Any] | None = field(default=None, init=False)
     canonical_system: str | None = field(default=None, init=False)
     """See [`ModelResponse.canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system]. Set by the model that opened the stream."""
+    pricing_provider: str | None = field(default=None, init=False)
+    """See [`ModelResponse.pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider]. Set by the model that opened the stream."""
     finish_reason: FinishReason | None = field(default=None, init=False)
     state: ModelResponseState = field(default='complete', init=False)
     """Lifecycle state of the response."""
@@ -3184,6 +3470,15 @@ class StreamedResponse(ABC):
     request."""
     _cancelled: bool = field(default=False, init=False)
     _finished: bool = field(default=False, init=False)
+    _request_start_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the model that answers the request started sending it, set where it opened this stream."""
+    _request_timestamp: datetime | None = field(default=None, init=False, repr=False)
+    """When the model that answers the request started sending it, as `ModelResponse.request_timestamp`."""
+    _provider_end_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the provider sent its last event so far, or ended the stream.
+
+    The time the consumer took over the last event before asking for the next is left out, so a slow consumer doesn't
+    add to the response's `duration`."""
     _first_chunk_monotonic: float | None = field(default=None, init=False)
     """`time.perf_counter()` stamped on the first event surfaced to the consumer, or `None` if nothing
     was yielded; surfaced as a duration by the `time_to_first_chunk` method."""
@@ -3238,7 +3533,7 @@ class StreamedResponse(ABC):
                         return None
 
                     index = last_start_event.index
-                    part = self._parts_manager.get_parts()[index]
+                    part = self._parts_manager.get_part(index)
                     if not isinstance(part, TextPart | ThinkingPart | BaseToolCallPart):
                         # Parts other than these 3 don't have deltas, so don't need an end part.
                         return None
@@ -3303,12 +3598,28 @@ class StreamedResponse(ABC):
                         self._finished = True
 
             events = restore_special_tokens_in_stream(
-                self._get_event_iterator(), self._parts_manager.special_token_restorer
+                self._provider_events(), self._parts_manager.special_token_restorer
             )
             if self._request_deadline is not None:
                 events = self._request_deadline.iterate(events)
             self._event_iterator = iterator_with_cancel_guard(iterator_with_part_end(iterator_with_final_event(events)))
         return self._event_iterator
+
+    async def _timed_provider_events(
+        self, iterator: AsyncIterator[ModelResponseStreamEvent]
+    ) -> AsyncIterator[ModelResponseStreamEvent]:
+        """`iterator`, the provider's events, stamping `_provider_end_ns` as each arrives and when the stream ends."""
+        # How long the consumer held the last event before asking for the next one.
+        held_ns = 0
+        while True:
+            try:
+                event = await anext(iterator)
+            except StopAsyncIteration:
+                self._provider_end_ns = time.perf_counter_ns() - held_ns
+                return
+            self._provider_end_ns = received_ns = time.perf_counter_ns()
+            yield event
+            held_ns = time.perf_counter_ns() - received_ns
 
     def _part_canonical_system(self, part: ModelResponsePart) -> str | None:
         """The `canonical_system` that applies to `part`: this response's, if `part` is from this response's provider."""
@@ -3367,6 +3678,13 @@ class StreamedResponse(ABC):
             'This model class must override `close_stream()` to support streaming cancellation.'
         )
 
+    async def _provider_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        """The provider's events, timed, then those of the text they held back as a possible thinking tag."""
+        async for event in self._timed_provider_events(self._get_event_iterator()):
+            yield event
+        for event in self._parts_manager.flush_text_tags():
+            yield event
+
     # TODO: We should not have public private methods which need to be overwritten.
     @abstractmethod
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -3403,10 +3721,13 @@ class StreamedResponse(ABC):
             parts=self._parts_manager.get_parts(),
             model_name=self.model_name,
             timestamp=self.timestamp,
+            request_timestamp=self._request_timestamp,
+            duration=self._duration(),
             usage=self.usage,
             provider_name=self.provider_name,
             provider_url=self.provider_url,
             canonical_system=self.canonical_system,
+            pricing_provider=self.pricing_provider,
             provider_response_id=self.provider_response_id,
             provider_details=self.provider_details,
             finish_reason=self.finish_reason,
@@ -3414,6 +3735,29 @@ class StreamedResponse(ABC):
             metadata=self.metadata,
             failed_attempts=self.failed_attempts,
         )
+
+    def _response_without_parts(self) -> ModelResponse:
+        """The fields of `get()` that token accounting reads, without building any parts; ignore its other fields.
+
+        Token limits are checked after every stream event, so this must not cost more as the response grows.
+        """
+        return ModelResponse(
+            parts=[],
+            usage=self.usage,
+            model_name=self.model_name,
+            timestamp=self.timestamp,
+            provider_response_id=self.provider_response_id,
+            metadata=self.metadata,
+        )
+
+    def _duration(self) -> timedelta | None:
+        """How long the model has taken on the response so far: until the provider's last event, or the stream's end.
+
+        `None` until the stream yields an event or ends, or when it wasn't opened by the model that answers the request.
+        """
+        if self._request_start_ns is None or self._provider_end_ns is None:
+            return None
+        return _ns_to_timedelta(self._provider_end_ns - self._request_start_ns)
 
     @property
     def usage(self) -> RequestUsage:
@@ -3583,6 +3927,7 @@ class CompletedStreamedResponse(StreamedResponse):
         self.response = response
         self.state = response.state
         self.canonical_system = response.canonical_system
+        self.pricing_provider = response.pricing_provider
         self._replay_events = replay_events
 
     def __aiter__(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -3630,6 +3975,10 @@ class CompletedStreamedResponse(StreamedResponse):
         if self.failed_attempts:
             response = replace(response, failed_attempts=[*self.failed_attempts, *(response.failed_attempts or [])])
         return response
+
+    def _response_without_parts(self) -> ModelResponse:
+        # `get()` takes these fields from `response`, not from this stream's own attributes.
+        return replace(self.response, parts=[])
 
     @property
     def usage(self) -> RequestUsage:
@@ -3750,8 +4099,8 @@ def _suggest_known_model_id_from_provider_error(  # pyright: ignore[reportUnused
     """The closest known model ID for a name the provider itself rejected, or `None`.
 
     The result rides on `ModelHTTPError.suggested_model_id` rather than a dedicated exception type.
-    Only some model classes carry a not-found signal at all — `MistralModel`, `CohereModel`,
-    `HuggingFaceModel` and `XaiModel` map their errors without one — so a distinct type would assert
+    Only some model classes carry a not-found signal at all — `CohereModel`, `HuggingFaceModel` and
+    `XaiModel` map their errors without one — so a distinct type would assert
     a taxonomy that holds for part of the matrix only. A hint that is sometimes absent degrades
     harmlessly; an exception type that is sometimes absent misclassifies.
     """
@@ -3797,14 +4146,19 @@ def infer_model_profile(model: str) -> ModelProfile:
         return DEFAULT_PROFILE
 
     try:
-        # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, and `GoogleProvider` a Gemini
-        # model for `generateContent`, so each decisions endpoint's model class brings its own profile, as
-        # `OpenAIDecisionsModel._provider_model_profile` and `GoogleDecisionsModel._provider_model_profile` do.
-        provider_profile = (
-            decision_model_profile(model_name)
-            if provider in ('openai-decisions', 'google-decisions')
-            else provider_class.model_profile(model_name)
-        )
+        # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, `GoogleProvider` a Gemini
+        # model for `generateContent`, and `CloudflareProvider` and `OpenRouterProvider` a chat model, so each
+        # decisions endpoint's model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
+        # `GoogleDecisionsModel._provider_model_profile`, `CloudflareDecisionsModel._provider_model_profile` and
+        # `OpenRouterDecisionsModel._provider_model_profile` do.
+        if provider in ('openai-decisions', 'google-decisions', 'openrouter-decisions'):
+            provider_profile = decision_model_profile(model_name)
+        elif provider == 'cloudflare-decisions':
+            from ..profiles.cloudflare import cloudflare_decisions_model_profile
+
+            provider_profile = cloudflare_decisions_model_profile(model_name)
+        else:
+            provider_profile = provider_class.model_profile(model_name)
     except (ValueError, UserError):
         return DEFAULT_PROFILE
     profile = provider_profile or DEFAULT_PROFILE
@@ -3821,11 +4175,33 @@ def infer_model_profile(model: str) -> ModelProfile:
     return profile
 
 
+_DecisionsKind = Literal[
+    'system-one', 'openrouter-decisions', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'
+]
+_DECISIONS_KINDS: tuple[_DecisionsKind, ...] = get_args(_DecisionsKind)
+
+
 def _decisions_model(
-    model_kind: Literal['openai-decisions', 'google-decisions'], model_name: str, provider: Provider[object]
+    model_kind: _DecisionsKind,
+    model_name: str,
+    provider: Provider[object],
 ) -> Model:
-    """The model for a provider's decisions endpoint, which takes the provider its other models take."""
+    """The model for a decisions endpoint, on its own provider class or the one the provider's other models take."""
     match model_kind:
+        case 'system-one':
+            from ..providers.system_one import SystemOneProvider
+            from .system_one import SystemOneModel
+
+            if not isinstance(provider, SystemOneProvider):
+                raise UserError('System One models require a `SystemOneProvider`.')
+            return SystemOneModel(model_name, provider=provider)
+        case 'openrouter-decisions':
+            from ..providers.openrouter import OpenRouterProvider
+            from .openrouter_decisions import OpenRouterDecisionsModel
+
+            if not isinstance(provider, OpenRouterProvider):
+                raise UserError('OpenRouter Decisions models require an `OpenRouterProvider`.')
+            return OpenRouterDecisionsModel(model_name, provider=provider)
         case 'openai-decisions':
             from ..providers.openai import OpenAIProvider
             from .openai_decisions import OpenAIDecisionsModel
@@ -3840,6 +4216,13 @@ def _decisions_model(
             if not isinstance(provider, GoogleProvider):
                 raise UserError('Google Decisions models require a `GoogleProvider`.')
             return GoogleDecisionsModel(model_name, provider=provider)
+        case 'cloudflare-decisions':
+            from ..providers.cloudflare import CloudflareProvider
+            from .cloudflare_decisions import CloudflareDecisionsModel
+
+            if not isinstance(provider, CloudflareProvider):
+                raise UserError('Cloudflare Decisions models require a `CloudflareProvider`.')
+            return CloudflareDecisionsModel(model_name, provider=provider)
         case _:
             assert_never(model_kind)
 
@@ -3962,14 +4345,14 @@ def infer_model(  # noqa: C901
         from .typesafe import TypeSafeModel
 
         return TypeSafeModel(model_name, provider=provider)
-    elif model_kind == 'system-one':
-        from ..providers.system_one import SystemOneProvider
-        from .system_one import SystemOneModel
+    elif model_kind == 'cloudflare':
+        from ..providers.cloudflare import CloudflareProvider
+        from .cloudflare import CloudflareChatModel
 
-        if not isinstance(provider, SystemOneProvider):
-            raise UserError('System One models require a `SystemOneProvider`.')
-        return SystemOneModel(model_name, provider=provider)
-    elif model_kind in ('openai-decisions', 'google-decisions'):
+        if not isinstance(provider, CloudflareProvider):
+            raise UserError('Cloudflare models require a `CloudflareProvider`.')
+        return CloudflareChatModel(model_name, provider=provider)
+    elif model_kind in _DECISIONS_KINDS:
         return _decisions_model(model_kind, model_name, provider)
     elif model_kind == 'anthropic':
         from .anthropic import AnthropicModel
@@ -3988,7 +4371,7 @@ def infer_model(  # noqa: C901
 
         return XaiModel(model_name, provider=provider)
     else:
-        raise UserError(f'Unknown model: {model}')  # pragma: no cover
+        raise UserError(f'Unknown model: {model}')
 
 
 def _infer_google_model(
@@ -4062,8 +4445,6 @@ class DownloadedItem(TypedDict, Generic[DataT]):
 
 async def _download_within_request_budget(url: str, *, allow_local: bool) -> httpx2.Response:
     """Download `url` within the per-file limit and what is left of the current model request's total."""
-    from .._ssrf import DownloadTooLargeError, safe_download
-
     budget = _request_download_budget.get()
     if budget is None:
         return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
@@ -4078,7 +4459,7 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
     try:
         response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
         downloaded = len(response.content)
-    except DownloadTooLargeError as e:
+    except _DownloadTooLargeError as e:
         if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
             raise
         raise ValueError(
@@ -4118,7 +4499,8 @@ async def download_item(
     - Private/internal IP addresses are blocked by default
     - Cloud metadata endpoints (169.254.169.254) are always blocked
     - Hostnames are resolved before requests to prevent DNS rebinding
-    - Response bodies are limited to 50 MiB, and the files one model request downloads to 500 MiB in total
+    - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
+      for one realtime session's seeded history or tool result, to 500 MiB in total
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 
@@ -4177,6 +4559,40 @@ async def download_item(
         return DownloadedItem[str](data=data.decode('utf-8'), data_type=data_type)
     else:
         return DownloadedItem[bytes](data=data, data_type=data_type)
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['bytes'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[bytes]: ...
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str]: ...
+
+
+async def _download_item(  # pyright: ignore[reportUnusedFunction]
+    item: FileUrl,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
+    """`download_item` for the library's own callers, which must run inside a per-request download budget.
+
+    Raises a `RuntimeError` when none is open, so a caller that forgot to open one fails in its own tests instead of
+    downloading the per-file limit once per URL. Open one with `_open_request_download_budget()`.
+    """
+    if _request_download_budget.get() is None:
+        raise RuntimeError(
+            'File URLs must be downloaded within a per-request download budget; '
+            'open one with `_open_request_download_budget()`.'
+        )
+    return await download_item(item, data_format, type_format)
 
 
 @cache
@@ -4655,7 +5071,6 @@ def _trim_messages_before_compaction(
     messages: list[ModelMessage],
     accepts: _StatelessArtifactPredicate,
     *,
-    requires_encrypted_content: bool = False,
     standing_prompt_retained: bool = False,
 ) -> list[ModelMessage]:
     """Drop history before the latest compaction part the request will send.
@@ -4665,14 +5080,14 @@ def _trim_messages_before_compaction(
     is a boundary exactly when the adapter sends it.
 
     Reached through [`Model._trim_before_compaction`][pydantic_ai.models.Model._trim_before_compaction],
-    which derives both flags from the adapter's declarations; adapters call that from their own
+    which derives `standing_prompt_retained` from the adapter's declaration; adapters call that from their own
     message-prep step, since where in a request build the trim belongs is provider mechanics.
     Anthropic ignores (and doesn't bill) pre-boundary blocks,
     so there the trim only saves request size; the OpenAI Responses API processes and bills
     replayed items that precede a compaction item (live-verified), so there it is what makes
-    compaction actually compact. `requires_encrypted_content` is this caller's own render condition,
-    passed to the shared wire-boundary predicate: a part the adapter would omit must not act as a
-    boundary either, or the history is dropped with nothing sent to stand in for it.
+    compaction actually compact. A boundary is what the shared `_compaction_part_is_wire_boundary`
+    says it is, the same predicate the adapters render by, so the history is never dropped with
+    nothing sent to stand in for it.
 
     The standing prompt survives via `_standing_prompt_request`; nothing else from the prefix does.
     `standing_prompt_retained` mirrors where the calling API carries the standing prompt: on
@@ -4696,25 +5111,117 @@ def _trim_messages_before_compaction(
     `tool_result` whose `tool_use` was trimmed away — validation runs even on ignored content.
     Idempotent: re-applying to an already-trimmed list is a no-op.
     """
+    boundary = _latest_compaction_boundary(messages, accepts)
+    if boundary is None:
+        return messages
+    message_index, part_index = boundary
+    message = messages[message_index]
+    assert isinstance(message, ModelResponse)
+    part = message.parts[part_index]
+    assert isinstance(part, CompactionPart)
+    tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
+    retained = standing_prompt_retained and bool(
+        part.provider_details and part.provider_details.get(STANDING_PROMPT_PLANTED_KEY)
+    )
+    return [
+        *_standing_prompt_request(messages[:message_index], include_system_parts=not retained),
+        *tail,
+    ]
+
+
+def _latest_compaction_boundary(
+    messages: Sequence[ModelMessage],
+    accepts: _StatelessArtifactPredicate,
+) -> tuple[int, int] | None:
+    """The message and part index of the latest compaction part that is a wire boundary, see `_trim_messages_before_compaction`."""
     for message_index in range(len(messages) - 1, -1, -1):
         message = messages[message_index]
         if not isinstance(message, ModelResponse):
             continue
         for part_index in range(len(message.parts) - 1, -1, -1):
             part = message.parts[part_index]
-            if not isinstance(part, CompactionPart) or not _compaction_part_is_wire_boundary(
-                message, part, accepts, requires_encrypted_content=requires_encrypted_content
-            ):
-                continue
-            tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
-            retained = standing_prompt_retained and bool(
-                part.provider_details and part.provider_details.get(STANDING_PROMPT_PLANTED_KEY)
-            )
-            return [
-                *_standing_prompt_request(messages[:message_index], include_system_parts=not retained),
-                *tail,
-            ]
-    return messages
+            if isinstance(part, CompactionPart) and _compaction_part_is_wire_boundary(message, part, accepts):
+                return message_index, part_index
+    return None
+
+
+def _is_plain_history_before(messages: Sequence[ModelMessage], message_index: int, part_index: int) -> bool:
+    """Whether everything before part `part_index` of message `message_index` is plain conversation.
+
+    That's text, thinking, function tool calls with their results and retries, and conversation-scoped system prompts
+    that aren't dynamic or context elements, in finished responses. An adapter reads anything else from the whole
+    history while building a request, not only from the messages it maps: files (which turn on betas), tool search,
+    settings and instruction changes, native tool parts, an unfinished response or a code execution container a
+    later request reuses. The standing prompt's system parts are kept by the trim, so they're plain whatever they are.
+    """
+    prefix = messages[:message_index]
+    first_request = next((message for message in prefix if isinstance(message, ModelRequest)), None)
+    for message in prefix:
+        if isinstance(message, ModelRequest):
+            standing = _standing_system_prompt_count(message) if message is first_request else 0
+            if not all(_is_plain_request_part(part) for part in message.parts[standing:]):
+                return False
+        elif message.state != 'complete' or (message.provider_details or {}).get('container_id') is not None:
+            return False
+        elif not all(_is_plain_response_part(part) for part in message.parts):
+            return False
+    boundary = messages[message_index]
+    assert isinstance(boundary, ModelResponse)
+    return all(_is_plain_response_part(part) for part in boundary.parts[:part_index])
+
+
+def _is_plain_request_part(part: ModelRequestPart) -> bool:
+    if isinstance(part, SystemPromptPart):
+        return part.scope == 'conversation' and part.dynamic_ref is None and part.context_id is None
+    if isinstance(part, UserPromptPart):
+        return isinstance(part.content, str) or all(isinstance(item, str | TextContent) for item in part.content)
+    # Exact types: tool search returns subclass `ToolReturnPart`.
+    if type(part) is ToolReturnPart:
+        metadata = part.metadata
+        return not part.files and not (isinstance(metadata, Mapping) and 'discovered_tools' in metadata)
+    return isinstance(part, RetryFeedbackPart | RetryPromptPart)  # pyright: ignore[reportDeprecated]
+
+
+def _is_plain_response_part(part: ModelResponsePart) -> bool:
+    return isinstance(part, TextPart | ThinkingPart) or type(part) is ToolCallPart
+
+
+def _insert_instruction_restatement(
+    messages: list[ModelMessage],
+    instructions: str,
+    accepts: _StatelessArtifactPredicate,
+) -> list[ModelMessage]:
+    """Send the current instructions again at the end of the request after the latest provider compaction.
+
+    A provider's compaction item carries the instructions in force when it was made, at the authority the
+    provider gives it, after the instruction prefix. An instruction changed since then (the prefix is sent fresh
+    on every request) lost to the stale one in the item, on both OpenAI and Anthropic. Restating the current
+    instructions after the item makes them the latest the model reads. It follows the request's own content, so an
+    adapter never hoists it as the standing prompt, and precedes the request's instruction changes, which are newer
+    than the prefix it restates. It's the same text on every request after that compaction, so the prompt cache
+    keeps it: its tokens are paid once per compaction.
+    """
+    boundary = _latest_compaction_boundary(messages, accepts)
+    if boundary is None:
+        return messages
+    compaction_index = boundary[0]
+    found = next(
+        ((index, m) for index, m in enumerate(messages) if index > compaction_index and isinstance(m, ModelRequest)),
+        None,
+    )
+    if found is None:
+        return messages
+    request_index, request = found
+    restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
+    at = next(
+        (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
+        len(request.parts),
+    )
+    return [
+        *messages[:request_index],
+        replace(request, parts=[*request.parts[:at], restatement, *request.parts[at:]]),
+        *messages[request_index + 1 :],
+    ]
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:
@@ -5047,16 +5554,23 @@ def _parts_changed(parts: Sequence[ModelRequestPart], original: Sequence[ModelRe
     return len(parts) != len(original) or any(new is not old for new, old in zip(parts, original))
 
 
+def _replies_since_request(messages: list[ModelMessage], index: int) -> list[ModelMessage]:
+    """The replies between the request at `index` and the request before it, or every message before `index`."""
+    start = index
+    while start > 0 and not isinstance(messages[start - 1], ModelRequest):
+        start -= 1
+    return messages[start:index]
+
+
 def _replies_noted_later(messages: list[ModelMessage], index: int) -> list[ModelMessage]:
     """The replies before the request at `index` that the request before them doesn't hold the reasoning note for.
 
     That's every reply since the previous request but the one right after it, or every reply before `index` when no
     request came before.
     """
-    start = index
-    while start > 0 and not isinstance(messages[start - 1], ModelRequest):
-        start -= 1
-    return messages[start + 1 if start > 0 else 0 : index]
+    replies = _replies_since_request(messages, index)
+    # Fewer replies than messages before `index` means a request came before them, holding the first one's note.
+    return replies[1:] if len(replies) < index else replies
 
 
 def _has_lasting_system_prompt(parts: Sequence[ModelRequestPart]) -> bool:
@@ -5173,8 +5687,16 @@ class _RenderedCapabilityBody(UserPromptPart):
 _LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
 
 
+_FileTexts: TypeAlias = Callable[[ToolReturnPart | UserPromptPart], list[str]]
+"""The texts about a tool result's or user prompt's files to check for lookalikes: `Model._file_texts`."""
+
+
 def _with_capability_parts_rendered(
-    authored: ModelRequest, request: ModelRequest
+    authored: ModelRequest,
+    request: ModelRequest,
+    *,
+    inlines_text_file: InlinesTextFile,
+    file_texts: _FileTexts,
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """Each of `request`'s parts with its authored form and its lookalikes, and every capability part rendered in place.
 
@@ -5184,17 +5706,18 @@ def _with_capability_parts_rendered(
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
-            expanded.extend(_rendered_capability_part(part))
+            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts))
         else:
-            expanded.append((original, _lookalike_sources(original), part))
+            sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, file_texts=file_texts)
+            expanded.append((original, sources, part))
     return expanded
 
 
 def _rendered_capability_part(
-    part: CapabilityPart,
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """The parts `part` renders as, each with its lookalikes, the way `_with_capability_parts_rendered` lists them."""
-    rendering = render_capability_part(part)
+    rendering = render_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     if rendering.body is None:
         return [(new, [], new) for new in rendering.parts]
     request_scoped = is_downgraded_request_scoped(part)
@@ -5214,53 +5737,74 @@ def _rendered_capability_part(
     return rendered
 
 
-def _lookalike_sources(part: ModelRequestPart) -> list[tuple[LookalikeSource, list[str]]]:
+def _lookalike_sources(
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
     A user prompt's text and its text files are checked separately, so each gets a note naming its author. A tool
-    result is checked whole, its text files included. Retry feedback is checked for the text it quotes, and a
-    compaction summary for the summarizer's text, not for the frame core puts around either. Text files are read as
-    UTF-8; other files have no text to check.
+    result is checked whole, its text files included. The texts about a part's files (`file_texts`) are checked with
+    the part's own text. Retry feedback is checked for the text it quotes, and a compaction summary for the
+    summarizer's text, not for the frame core puts around either. Text files are read as UTF-8; other files have no
+    text to check. A text file the adapter inlines (`inlines_text_file`) is checked as the frame it inlines it in
+    (`text_file_content`).
     """
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
     found: dict[LookalikeSource, list[str]] = {}
-    for source, text in _lookalike_texts(part):
+    for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts):
         if text is not None and (tags := lookalike_tags(text)):
             known = found.setdefault(source, [])
             known.extend(tag for tag in tags if tag not in known)
     return list(found.items())
 
 
-def _tool_result_lookalike_tags(part: ToolReturnPart) -> tuple[list[str], list[str]]:
+def _tool_result_lookalike_tags(
+    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+) -> tuple[list[str], list[str]]:
     """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
     in_text: list[str] = []
     in_files: list[str] = []
     for item in part.content_items(mode='str', wrap_if_error=False):
-        file_text = _text_file_content(item)
+        file_text = text_file_content(item, inlines_text_file=inlines_text_file)
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
             found.extend(tag for tag in lookalike_tags(text) if tag not in found)
+    for text in file_texts(part):
+        in_text.extend(tag for tag in lookalike_tags(text) if tag not in in_text)
     return in_text, in_files
 
 
-def _lookalike_texts(part: ModelRequestPart) -> Iterator[tuple[LookalikeSource, str | None]]:
+def _lookalike_texts(
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, UserPromptPart):
-        items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
-        for item in items:
-            yield 'user', _text_of(item)
-        for item in items:
-            yield 'file', _text_file_content(item)
+        yield from _user_prompt_lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     elif isinstance(part, ToolReturnPart):
         for item in part.content_items(mode='str', wrap_if_error=False):
-            text = _text_file_content(item)
+            text = text_file_content(item, inlines_text_file=inlines_text_file)
             yield 'tool', _text_of(item) if text is None else text
+        for text in file_texts(part):
+            yield 'tool', text
     elif isinstance(part, RetryFeedbackPart):
         yield 'retry', _retry_feedback_text(part)
     elif isinstance(part, CompactionPart):
         yield 'summary', part.content
+
+
+def _user_prompt_lookalike_texts(
+    part: UserPromptPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+) -> Iterator[tuple[LookalikeSource, str | None]]:
+    """The `_lookalike_texts` of user prompt `part`: the user's own, then its text files'."""
+    items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
+    for item in items:
+        yield 'user', _text_of(item)
+    for text in file_texts(part):
+        yield 'user', text
+    for item in items:
+        yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
 
 
 def _text_of(item: object) -> str | None:
@@ -5268,12 +5812,6 @@ def _text_of(item: object) -> str | None:
         return item
     if isinstance(item, TextContent):
         return item.content
-    return None
-
-
-def _text_file_content(item: object) -> str | None:
-    if isinstance(item, BinaryContent) and _utils.is_text_like_media_type(item.media_type):
-        return item.data.decode(errors='replace')
     return None
 
 
@@ -5301,8 +5839,9 @@ def _tool_returns_as_json_strings(messages: list[ModelMessage], profile: ModelPr
 def _as_json_string_tool_return(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with its content as `{"tool_output": ...}` JSON when it's a successful string return of a tool's text.
 
-    Status text is recognised by its content, because history from an earlier run can hold it for an output tool that
-    isn't in this request and `ToolReturnPart` carries no marker for it. So a tool that returns exactly one of
+    A call skipped after the final result is `outcome='skipped'`, so it's left as it is. Status text is still recognised
+    by its content, because history from an earlier run can hold it for an output tool that isn't in this request, and
+    history stored before `'skipped'` existed carries it as a `'success'`. So a tool that returns exactly one of
     `TOOL_STATUS_TEXTS` is sent as it is, without the JSON field.
     """
     if (
@@ -5348,7 +5887,7 @@ def _without_unsupported_files(part: ToolReturnPart, profile: ModelProfile) -> T
     new_items = [_note_if_unsupported(item, profile) for item in items]
     if all(new is old for new, old in zip(new_items, items)):
         return part
-    return replace(part, content=new_items if isinstance(part.content, list) else new_items[0])
+    return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
 
 
 def _narrowed_media_types(listed: frozenset[str] | None, adapter_media_types: frozenset[str]) -> frozenset[str]:
@@ -5391,6 +5930,12 @@ def _note_if_unsupported(item: object, profile: ModelProfile) -> object:
         return item
     unsupported = unsupported_file_input(item, profile)
     return item if unsupported is None else unsupported_file_note(item, unsupported)
+
+
+def _check_profile_supports_tools(model_name: str, profile: ModelProfile, params: ModelRequestParameters) -> None:
+    """Raise when the resolved request sends function tools and the profile says the model lacks them."""
+    if params.declared_function_tools and not profile.get('supports_tools', True):
+        raise ModelFeatureUnsupportedError(model_name, 'function_tools', 'Tools are not supported by this model.')
 
 
 def _render_append_blocks(params: ModelRequestParameters) -> ModelRequestParameters:
@@ -5812,12 +6357,14 @@ the parts every adapter already knows how to map, or drops it. So an adapter mee
 step never ran on, which is one branch to check rather than one per part. The one exception is a `RetryFeedbackPart` on
 a model that sets `Model._renders_retry_feedback`: `prepare_messages` leaves it for that model to render.
 A deprecated `RetryPromptPart` or a request-side `CompactionPart` never reaches this branch either:
-adapters map their parts through `_sendable_request_parts`, which renders each into user-facing parts. An adapter
-that maps its parts without it, as `OpenAIDecisionsModel` does, needs an arm of its own for each.
+adapters map their parts through `_sendable_request_parts`, which renders each into user-facing parts. A custom
+model maps them through the public `sendable_request_parts`; an adapter that maps its parts without either, as
+`OpenAIDecisionsModel` does, needs an arm of its own for each.
 """
 
 
-# TODO(v3): remove `_legacy_retry_as_sendable` and `_sendable_request_parts` along with `RetryPromptPart`
+# TODO(v3): remove `_legacy_retry_as_sendable` and the `RetryPromptPart` arm of `_sendable_request_parts` along
+# with `RetryPromptPart`; `_sendable_request_parts` itself stays, as it backs `sendable_request_parts`
 def _legacy_retry_as_sendable(
     part: RetryPromptPart,  # pyright: ignore[reportDeprecated]
 ) -> ToolReturnPart | UserPromptPart:
@@ -5836,7 +6383,7 @@ def _legacy_retry_as_sendable(
     return UserPromptPart(content=part.model_response(), timestamp=part.timestamp)
 
 
-def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
+def _sendable_request_parts(
     parts: Sequence[ModelRequestPart],
 ) -> Generator[ModelRequestPart]:
     """A request's parts as an adapter maps them, with any deprecated `RetryPromptPart` rendered.
@@ -5852,6 +6399,19 @@ def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
             yield UserPromptPart(_conversation_summary_text(part.content))
         else:
             yield part
+
+
+def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+    """A request's parts as the built-in adapters map them, for a [custom model](../../models/overview.md#custom-models).
+
+    Renders a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], inside the frame that says it's historical context, not new
+    instructions, and the deprecated `RetryPromptPart` a direct `Model.request` call can still carry. Every other part
+    comes through unchanged, so an index into the request still lines up. It only renders: run
+    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] first, as `Agent` does, for its protections, such as
+    breaking chat-template special tokens.
+    """
+    return list(_sendable_request_parts(parts))
 
 
 def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: ignore[reportUnusedFunction]

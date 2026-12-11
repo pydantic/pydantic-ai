@@ -41,6 +41,8 @@ from ._deferred import (
 )
 from ._json_schema import UseEnumMemberDocstrings
 from ._run_context import AgentDepsT, RunContext
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
@@ -57,6 +59,9 @@ __all__ = (
     'ArgsValidatorFunc',
     'DocstringFormat',
     'RunContext',
+    'RunDurability',
+    'RunInstrumentation',
+    'SpanReference',
     'SystemPromptFunc',
     'ToolFuncContext',
     'ToolFuncPlain',
@@ -307,8 +312,9 @@ def _warn_enum_source_unavailable(enum_cls: type[Enum]) -> None:
     _warned_enum_source_unavailable.add(enum_cls)
     warnings.warn(
         f'`{enum_cls.__qualname__}` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its '
-        'members are described to the model by their values alone. Define it with a `class` statement in a module '
-        'or notebook cell, or describe the options with `Choices`.',
+        'members are described to the model by their values alone. Define it with a `class` statement in a notebook '
+        'cell or in a module whose `.py` source is installed (not only its bytecode), or describe the options with '
+        '`Choices`.',
         EnumDocstringsUnavailableWarning,
     )
 
@@ -397,6 +403,7 @@ class Tool(Generic[ToolAgentDepsT]):
     requires_approval: bool
     metadata: dict[str, Any] | None
     tool_kind: ToolPartKind | None
+    annotations: ToolAnnotations | None
     timeout: float | None
     durable: bool | None
     ui_visibility: ToolUIVisibility | None
@@ -432,6 +439,7 @@ class Tool(Generic[ToolAgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -494,7 +502,7 @@ class Tool(Generic[ToolAgentDepsT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -504,6 +512,8 @@ class Tool(Generic[ToolAgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -543,6 +553,7 @@ class Tool(Generic[ToolAgentDepsT]):
         self.requires_approval = requires_approval
         self.metadata = metadata
         self.tool_kind = _tool_kind_id(tool_kind)
+        self.annotations = annotations
         self.timeout = timeout
         self.durable = durable
         self.ui_visibility = ui_visibility
@@ -620,6 +631,7 @@ class Tool(Generic[ToolAgentDepsT]):
             sequential=self.sequential and not (without_toolset and self._sequential_from_toolset),
             metadata=self.metadata,
             tool_kind=self.tool_kind,
+            annotations=self.annotations,
             timeout=self.timeout,
             durable=self.durable,
             ui_visibility=self.ui_visibility,
@@ -747,6 +759,60 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 
 
 @dataclass(repr=False, kw_only=True)
+class ToolAnnotations:
+    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`.
+
+    They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
+    staleness/checkpointing) can reason about how a tool behaves without pattern-matching tool
+    names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
+    means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
+    an MCP server are what that server declares, so only act on them for servers you trust.
+
+    The default for every hint is `None`, meaning "unknown/unspecified", which is distinct from an
+    explicit `True` or `False`.
+    """
+
+    read_only: bool | None = None
+    """If `True`, the tool does not modify its environment (MCP `readOnlyHint`)."""
+
+    destructive: bool | None = None
+    """If `True`, the tool may perform destructive updates; if `False`, it performs only additive updates (MCP `destructiveHint`).
+
+    Only meaningful when `read_only` is not `True`.
+    """
+
+    idempotent: bool | None = None
+    """If `True`, calling the tool repeatedly with the same arguments has no additional effect (MCP `idempotentHint`).
+
+    Only meaningful when `read_only` is not `True`.
+    """
+
+    open_world: bool | None = None
+    """If `True`, the tool may interact with an "open world" of external entities; if `False`, its domain of interaction is closed (MCP `openWorldHint`).
+
+    For example, a web search tool's world is open, whereas a memory tool's is not.
+    """
+
+    long_running: bool | None = None
+    """If `True`, the tool typically takes seconds or more to complete; if `False`, it returns quickly.
+
+    Consumers such as realtime sessions, durable execution engines, and UIs may act on it when it's set. MCP has
+    no equivalent hint, so it's never set on tools loaded from an MCP server.
+    """
+
+    model_facing: bool | None = None
+    """If `True`, the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at).
+
+    The tool then only does its job when the model calls it and sees the result directly, so consumers that run
+    tools on the model's behalf, such as code that calls tools, should leave it to the model. Pydantic AI sets it on
+    the `search_tools` and `load_capability` tools. MCP has no equivalent hint, so it's never set on tools loaded
+    from an MCP server.
+    """
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
 class ToolDefinition:
     """Definition of a tool passed to a model.
 
@@ -780,9 +846,9 @@ class ToolDefinition:
     `strict=False` keeps the whole request on `AUTO` (Gemini's mode is request-wide, not per-tool).
     When `None` (the default), the value is inferred per provider: OpenAI enables strict mode when the
     `parameters_json_schema` is strict-compatible; Google defaults to `VALIDATED` on supported models
-    (Gemini 2.5+); Anthropic and Bedrock leave it off unless you explicitly set `strict=True`.
+    (Gemini 2.5+); Anthropic, Bedrock and Mistral leave it off unless you explicitly set `strict=True`.
 
-    Note: this is currently supported by OpenAI, Anthropic, Google, and Bedrock models. See
+    Note: this is currently supported by OpenAI, Anthropic, Google, Mistral, and Bedrock models. See
     [Strict Mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode) for the full per-provider table.
     """
 
@@ -810,7 +876,15 @@ class ToolDefinition:
     metadata: dict[str, Any] | None = None
     """Tool metadata that can be set by the toolset this tool came from. It is not sent to the model, but can be used for filtering and tool behavior customization.
 
-    For MCP tools, this contains the `meta` and `annotations` fields from the tool definition, as well as a `task` flag indicating whether the toolset will use task-augmented execution for the tool.
+    For MCP tools, this contains the `meta` and `annotations` fields from the tool definition, as well as a `task` flag indicating whether the toolset will use task-augmented execution for the tool. The typed form of an MCP tool's annotations is [`annotations`][pydantic_ai.tools.ToolDefinition.annotations]; the raw `annotations` entry here is kept as the server sent it.
+    """
+
+    annotations: ToolAnnotations | None = None
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing how this tool behaves (read-only, destructive, idempotent, open-world, long-running, model-facing).
+
+    They're never sent to the model. They let capabilities reason
+    about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`
+    or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None` (unknown).
     """
 
     timeout: float | None = None

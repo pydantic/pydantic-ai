@@ -5,12 +5,15 @@ This module has no `mcp` dependency, so the UI adapters can read the record with
 
 from __future__ import annotations
 
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from ._utils import is_str_dict
+
+if TYPE_CHECKING:
+    from .tools import ToolDefinition
 
 MCP_APP_METADATA_KEY: Final = 'mcp_app'
 """Key under which the record sits in `ToolReturnPart.metadata`."""
@@ -29,7 +32,7 @@ class MCPAppToolResult(TypedDict):
     [`MCPToolset.read_resource_for_app`][pydantic_ai.mcp.MCPToolset.read_resource_for_app]."""
 
     tool_input: dict[str, Any]
-    """The arguments the model called the tool with."""
+    """The model's arguments that reached the toolset unchanged."""
 
     result: dict[str, Any]
     """The full MCP `CallToolResult` in wire format (camelCase keys), including `structuredContent`, `_meta` and `isError`."""
@@ -76,3 +79,12 @@ def _redact_wire_block(block: Any) -> Any:
             return {**block, 'resource': {key: value for key, value in resource.items() if key != 'blob'}}
         case _:
             return block
+
+
+def app_resource_uri(tool_def: ToolDefinition) -> str | None:
+    """Return the MCP Apps UI resource a tool renders with, from `_meta.ui.resourceUri` or the deprecated flat key."""
+    match (tool_def.metadata or {}).get('meta'):
+        case {'ui': {'resourceUri': str(uri)}} | {'ui/resourceUri': str(uri)}:
+            return uri
+        case _:
+            return None

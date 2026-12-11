@@ -48,6 +48,7 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings
 
@@ -71,10 +72,12 @@ with try_import() as mistral_available:
     from pydantic_ai.providers.mistral import MistralProvider
 
 with try_import() as openai_available:
+    from pydantic_ai.models.crusoe import CrusoeModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.models.snowflake import SnowflakeModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -629,19 +632,9 @@ async def test_the_framing_announcement_setting(
         # Sonnet 4.6 has no mid-conversation system role on any transport.
         pytest.param(anthropic_model_profile('claude-sonnet-4-6'), None, True, id='sonnet-4-6'),
         pytest.param(anthropic_model_profile('claude-sonnet-4-6'), 'when_needed', False, id='sonnet-4-6-when-needed'),
-        # As OpenRouter serves gpt-oss: from other hosts' chat templates, without a mid-conversation system role.
-        pytest.param(
-            merge_profile(openai_model_profile('gpt-oss-120b'), ModelProfile(supports_inline_system_prompts=False)),
-            None,
-            True,
-            id='gpt-oss',
-        ),
-        pytest.param(
-            merge_profile(openai_model_profile('gpt-oss-120b'), ModelProfile(supports_inline_system_prompts=False)),
-            'when_needed',
-            False,
-            id='gpt-oss-when-needed',
-        ),
+        # gpt-oss gets `<system>` blocks on every host, whatever role the host offers.
+        pytest.param(openai_model_profile('gpt-oss-120b'), None, True, id='gpt-oss'),
+        pytest.param(openai_model_profile('gpt-oss-120b'), 'when_needed', False, id='gpt-oss-when-needed'),
         pytest.param(anthropic_model_profile('claude-haiku-5-5'), None, False, id='haiku-5-5'),
         pytest.param(anthropic_model_profile('claude-haiku-5-5'), 'always', True, id='haiku-5-5-always'),
     ],
@@ -668,6 +661,38 @@ async def test_the_profile_sets_the_default_framing_announcement(
         system_role=False, sealed=bool(model.profile.get('needs_sealed_system_blocks'))
     )
     assert seen == [[announcement, 'Be brief.'] if announced else ['Be brief.']]
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_gpt_oss_gets_a_mid_conversation_system_prompt_as_a_block_on_a_host_with_a_native_role():
+    """On gpt-oss, a mid-conversation system prompt goes out as a `<system>` block in a user turn, as on every host.
+
+    Crusoe accepts a native mid-conversation `system` message, but gpt-oss gives it little more weight than the user's
+    own words, so the model profile doesn't claim one.
+    """
+    model = CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key='mock-api-key'))
+    params = ModelRequestParameters()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('You are a helpful assistant.'), UserPromptPart('Hi there.')]),
+        ModelResponse(parts=[TextPart('Hello! How can I help you today?')]),
+        ModelRequest(
+            parts=[
+                SystemPromptPart('From now on, reply to every message with just the word YES.'),
+                UserPromptPart('Is the sky green?'),
+            ]
+        ),
+    ]
+
+    messages = await model._map_messages(model.prepare_messages(history, params), params)  # pyright: ignore[reportPrivateUsage]
+
+    assert messages == [
+        {'role': 'system', 'content': lookalike_note_announcement(system_role=False)},
+        {'role': 'system', 'content': 'You are a helpful assistant.'},
+        {'role': 'user', 'content': 'Hi there.'},
+        {'role': 'assistant', 'content': 'Hello! How can I help you today?'},
+        {'role': 'user', 'content': '<system>From now on, reply to every message with just the word YES.</system>'},
+        {'role': 'user', 'content': 'Is the sky green?'},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1012,6 +1037,36 @@ def test_claude_sonnet_4_6_gets_each_turns_change_after_its_users_words():
         'How do I change my email?',
         f'{SEALED_SYSTEM_OPEN}Sign off with Beta.</system>',
     ]
+
+
+def _kimi_last_request_texts(model_name: str) -> list[str]:
+    """The texts of the last request in a conversation whose second turn changes the instructions, on a Kimi profile."""
+    model = FunctionModel(
+        lambda _messages, _info: ModelResponse(parts=[TextPart('ok')]),
+        profile=merge_profile(moonshotai_model_profile(model_name), ModelProfile(supports_inline_system_prompts=False)),
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi.')]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+        ModelRequest(parts=[SystemPromptPart('Sign off with Beta.'), UserPromptPart('How do I change my email?')]),
+    ]
+    return request_texts(model.prepare_messages(messages, ModelRequestParameters())[-1:])
+
+
+def test_kimi_k3_gets_each_turns_change_as_a_sealed_block_after_the_users_words():
+    """Kimi K3's profile seals a mid-conversation system block and places it after the user's words."""
+    assert _kimi_last_request_texts('kimi-k3') == [
+        'How do I change my email?',
+        f'{SEALED_SYSTEM_OPEN}Sign off with Beta.</system>',
+    ]
+
+
+@pytest.mark.parametrize('model_name', ['kimi-k2.5', 'kimi-k3.1-pro'])
+def test_unmeasured_kimi_models_keep_a_plain_block_ahead_of_the_users_words(model_name: str):
+    """Kimi models other than K3 keep the plain `<system>` block, ahead of the user's words."""
+    assert _kimi_last_request_texts(model_name) == snapshot(
+        ['<system>Sign off with Beta.</system>', 'How do I change my email?']
+    )
 
 
 def test_a_user_note_names_a_sealed_block_only_when_sealed():

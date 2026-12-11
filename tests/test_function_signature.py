@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import typing
+from copy import deepcopy
 from enum import Enum
 from typing import Any, Optional, Union
 
@@ -1955,7 +1956,7 @@ def b(*, user: b_User) -> Any:
 """)
 
 
-def test_resolving_again_replaces_the_names_of_the_last_set():
+def test_catalog_rebuilt_with_other_tools_gets_its_own_names():
     """A catalog gets rebuilt when its tools change, reusing their signatures."""
     item_a, item_c = _model('Item', a=str), _model('Item', c=str)
     a = _signature('a', user=USER_WITH_NAME, item=item_a)
@@ -1979,7 +1980,7 @@ def c(*, item: c_Item) -> Any:
 """)
 
 
-def test_resolved_name_is_not_part_of_the_type():
+def test_naming_a_type_does_not_change_it():
     """Comparing or printing a type gives the same result before and after it is named."""
     signatures = [_signature('a', user=USER_WITH_NAME), _signature('b', user=USER_WITH_ID)]
     resolved = signatures[0].referenced_types[0]
@@ -1987,6 +1988,93 @@ def test_resolved_name_is_not_part_of_the_type():
     FunctionSignature.get_conflicting_type_names(signatures)
     assert resolved == plain
     assert repr(resolved) == repr(plain)
+
+
+# No agent run, and so no VCR test, reaches the cases from here to the catalog resolved again: every in-repo caller
+# renders each signature under its own name, with the returned set, straight after `get_conflicting_type_names`.
+
+
+def _first_line(rendered: str) -> str:
+    return rendered.splitlines()[0]
+
+
+def _resolved_user_signature() -> tuple[FunctionSignature, frozenset[str]]:
+    """Tool `a`, whose `User` was named `a_User` for a catalog, and the set that names it."""
+    a, b = _signature('a', user=USER_WITH_NAME), _signature('b', user=USER_WITH_ID)
+    return a, FunctionSignature.get_conflicting_type_names([a, b])
+
+
+def test_returned_set_names_types_whatever_the_function_is_called():
+    a, names = _resolved_user_signature()
+    assert names == {'User'}
+    assert _first_line(a.render('...', name='x', conflicting_type_names=names)) == 'def x(*, user: a_User) -> Any:'
+    definition = a.referenced_types[0].render_definition(owner_name='x', conflicting_type_names=names)
+    assert _first_line(definition) == 'class a_User(TypedDict):'
+
+
+def test_hand_built_set_prefixes_with_the_function_name():
+    """https://github.com/pydantic/pydantic-ai/issues/12615: the names of an earlier catalog replaced the prefix."""
+    a, _ = _resolved_user_signature()
+    rendered = a.render('...', name='x', conflicting_type_names=frozenset({'User'}))
+    assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_hand_built_set_prefixes_a_definition_with_the_owner_name():
+    a, _ = _resolved_user_signature()
+    definition = a.referenced_types[0].render_definition(owner_name='x', conflicting_type_names=frozenset({'User'}))
+    assert _first_line(definition) == 'class x_User(TypedDict):'
+
+
+def test_set_derived_from_the_returned_one_prefixes_with_the_function_name():
+    a, names = _resolved_user_signature()
+    for derived in (frozenset(names), type(names)(names), names | {'Item'}):
+        rendered = a.render('...', name='x', conflicting_type_names=derived)
+        assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_deep_copy_of_the_returned_set_does_not_name_the_original_types():
+    """Its names belong to the copied types, though it finds them by the `id`s of the originals."""
+    a, names = _resolved_user_signature()
+    rendered = a.render('...', name='x', conflicting_type_names=deepcopy(names))
+    assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_set_of_another_catalog_does_not_rename_types():
+    """A type keeps its name when the set it renders with does not have it."""
+    a, _ = _resolved_user_signature()
+    c, d = _signature('c', item=_model('Item', c=str)), _signature('d', item=_model('Item', d=str))
+    names = FunctionSignature.get_conflicting_type_names([c, d])
+    assert names == {'Item'}
+    assert _first_line(a.render('...', conflicting_type_names=names)) == 'def a(*, user: User) -> Any:'
+
+
+def test_catalog_keeps_its_names_after_a_tool_is_resolved_again():
+    """Bug 3 of #8816, with its catalog rendered after another one that shares `tool_b`."""
+    signatures = [
+        _signature('tool_a', user=USER_WITH_NAME),
+        _signature('tool_b', user=USER_WITH_NAME),
+        _signature('tool_c', user=USER_WITH_ID),
+    ]
+    names = FunctionSignature.get_conflicting_type_names(signatures)
+    FunctionSignature.get_conflicting_type_names([signatures[1], _signature('tool_d', item=_model('Item', d=str))])
+    definitions = FunctionSignature.render_type_definitions(signatures, names)
+    functions = [signature.render('...', conflicting_type_names=names) for signature in signatures]
+    assert '\n\n'.join([*definitions, *functions]) == snapshot("""\
+class tool_a_User(TypedDict):
+    name: str
+
+class tool_c_User(TypedDict):
+    id: int
+
+def tool_a(*, user: tool_a_User) -> Any:
+    ...
+
+def tool_b(*, user: tool_a_User) -> Any:
+    ...
+
+def tool_c(*, user: tool_c_User) -> Any:
+    ...\
+""")
 
 
 def test_ref_that_does_not_resolve_keeps_rendering():

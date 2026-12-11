@@ -44,15 +44,23 @@ __all__ = [
 KnownImageGenerationModelName = TypeAliasType(
     'KnownImageGenerationModelName',
     Literal[
+        'cloudflare:@cf/black-forest-labs/flux-1-schnell',
+        'cloudflare:@cf/black-forest-labs/flux-2-klein-4b',
+        'cloudflare:@cf/leonardo/lucid-origin',
         'google-cloud:gemini-3-pro-image',
         'google-cloud:gemini-3.1-flash-image',
         'google-cloud:gemini-3.1-flash-lite-image',
+        'google-cloud:gemini-nano-banana-2.1',
+        'google-cloud:gemini-nano-banana-3',
         'google:gemini-3-pro-image',
         'google:gemini-3.1-flash-image',
         'google:gemini-3.1-flash-lite-image',
+        'google:gemini-nano-banana-2.1',
+        'google:gemini-nano-banana-3',
         'openai:gpt-image-1-mini',
         'openai:gpt-image-1.5',
         'openai:gpt-image-2',
+        'openai:gpt-image-2.5-flare',
         'openai:gpt-image-2.6-flare',
         'openai:gpt-image-2.6-sunburst',
         'xai:grok-imagine-image',
@@ -99,7 +107,14 @@ def infer_image_generation_model(
 
     provider = provider_factory(provider_name)
 
-    if model_kind == 'openai':
+    if model_kind == 'cloudflare':
+        from ..providers.cloudflare import CloudflareProvider
+        from .cloudflare import CloudflareImageGenerationModel
+
+        if not isinstance(provider, CloudflareProvider):
+            raise UserError('Cloudflare images require a `CloudflareProvider`.')
+        return CloudflareImageGenerationModel(model_name, provider=provider)
+    elif model_kind == 'openai':
         from .openai import OpenAIImageGenerationModel
 
         return OpenAIImageGenerationModel(model_name, provider=provider)

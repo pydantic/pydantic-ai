@@ -53,10 +53,12 @@ from pydantic_ai import (
     RetryInfo,
     RunContext,
     RunUsage,
+    SystemPromptPart,
     TextPart,
     Tool,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -70,11 +72,13 @@ from pydantic_ai.capabilities import (
     Capability,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     DynamicCapability,
     Hooks,
     ModelFallback,
     NativeCompaction,
     PrepareTools,
+    RetryOnModelErrors,
     SetToolMetadata,
     ToolSearch,
     ValidatedToolArgs,
@@ -97,6 +101,7 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelRetry,
     ModelSchemaTooComplexError,
+    RetryModelRequest,
     RunCancelled,
     RunTimedOut,
     ToolFailed,
@@ -135,6 +140,7 @@ from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from ..conftest import IsDatetime, IsNow, IsStr
 from ..realtime_connections import InferredConnection
 from ..schema_too_complex_utils import CompilingModel
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .span_utils import drop_fastmcp_client_spans
@@ -210,6 +216,8 @@ from ..rejected_response_utils import (
     announce_then_answer,
     reject_announcements,
 )
+from . import queued_output
+from .child_usage_scenarios import PARALLEL_OUTCOME, ROLL_UP_CASES, run_lead, usage_agents
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
 from .preamble_text import (
     RunAndStreamResult,
@@ -219,6 +227,15 @@ from .preamble_text import (
     preamble_text_before_output_tool,
     run_and_stream,
 )
+from .queued_output import (
+    output_outcomes,
+    queued_output_agent,
+    queued_submission_agent,
+    streamed_output,
+    streamed_queued_output_agent,
+    submission_outcomes,
+)
+from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -420,6 +437,30 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         UserError, match='Workspaces are not supported inside a DBOS workflow through the deprecated wrapper agent'
     ):
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
+
+
+def test_dbos_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='dbos_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec, wrapper='DBOSAgent')
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_dbos_agent_refuses_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS, case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
+    agent = Agent(TestModel(), name=f'dbos_agent_run_unsupported_{case}')
+    dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(UserError) as exc_info:
+        if case == 'override':
+            with dbos_agent.override(
+                capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await dbos_agent.run('Hello')
+        else:
+            await dbos_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec)
 
 
 class Deps(BaseModel):
@@ -720,7 +761,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=1'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                    content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                 ),
                             ],
                         ),
@@ -729,7 +770,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=1'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                    content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                 ),
                             ],
                         ),
@@ -783,7 +824,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=2'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                    content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                 ),
                             ],
                         ),
@@ -795,7 +836,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
+                                            content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                         ),
                                         BasicSpan(
                                             content='{"tool_name": "final_result", "tool_call_id": null, "event_kind": "final_result"}'
@@ -921,7 +962,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                                             content='{"index": 0, "delta": {"tool_name_delta": null, "args_delta": "]}", "tool_call_id": null, "provider_name": null, "provider_details": null, "part_delta_kind": "tool_call"}, "event_kind": "part_delta"}'
                                         ),
                                         BasicSpan(
-                                            content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                            content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
                                         ),
                                     ],
                                 )
@@ -932,7 +973,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=3'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
+                                    content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
                                 ),
                             ],
                         ),
@@ -941,7 +982,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=3'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
+                                    content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
                                 ),
                             ],
                         ),
@@ -1127,6 +1168,287 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert [event.event_kind for event in _rejection_events] == handled
 
 
+_queued_output_agent = queued_output_agent('queued_output_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_refuses_an_output_with_queued_content_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker refuses an output tool call made while content is queued.
+
+    A workflow recorded before accepted that output, and the end-of-run drain sent the content in another model
+    request: the same steps with a different request, so the gate is what keeps it recovering as it ran. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe another
+    step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def queued_output_workflow() -> list[str]:
+        return await output_outcomes(_queued_output_agent)
+
+    with SetWorkflowID(workflow_id):
+        outcomes = await queued_output_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert outcomes == ['retried', 'success']
+        assert steps == snapshot(
+            [
+                'queued_output_agent__model.request',
+                'DBOS.patch-pydantic_ai:refuse_output_while_pending',
+                'queued_output_agent__model.request',
+            ]
+        )
+    else:
+        assert outcomes == ['success', 'success']
+        assert steps == snapshot(['queued_output_agent__model.request', 'queued_output_agent__model.request'])
+
+
+_streamed_queued_output_agent = streamed_queued_output_agent('streamed_queued_output_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_run_stream_refuses_a_streamed_output_with_queued_content_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker has `run_stream()` refuse an output tool call streamed while content is queued.
+
+    A workflow recorded before the patch committed that output when it streamed in, so recovering it under this code
+    must too. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a
+    probe another step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def streamed_queued_output_workflow() -> str:
+        return await streamed_output(_streamed_queued_output_agent)
+
+    with SetWorkflowID(workflow_id):
+        output = await streamed_queued_output_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert output == 'second'
+        assert steps == snapshot(
+            [
+                'streamed_queued_output_agent__model.request_stream',
+                'streamed_queued_output_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:refuse_output_while_pending',
+                'streamed_queued_output_agent__model.request_stream',
+            ]
+        )
+    else:
+        assert output == 'first'
+        assert steps == snapshot(
+            ['streamed_queued_output_agent__model.request_stream', 'streamed_queued_output_agent__model.request_stream']
+        )
+
+
+_queued_submission_agent = queued_submission_agent('queued_submission_agent', DBOSDurability())
+
+
+async def test_dbos_probes_the_refusal_patch_after_the_tool_steps_for_a_submission(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool's `submit_output` while content is queued doesn't probe the patch from inside the tool.
+
+    Its sibling tool steps may be starting then, which would make the probe's result depend on timing. The check after
+    the response's tool steps probes it and refuses the submission instead.
+
+    Not a VCR test: it pins the order of the patch probe and the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+    events: list[str] = []
+    monkeypatch.setattr(queued_output, 'SUBMITTED', events)
+    patch_async = DBOS.patch_async
+
+    async def recording_patch(patch_name: str) -> bool:
+        events.append('probe')
+        return await patch_async(patch_name)
+
+    monkeypatch.setattr(DBOS, 'patch_async', recording_patch)
+
+    @DBOS.workflow()
+    async def queued_submission_workflow() -> list[str]:
+        return await submission_outcomes(_queued_submission_agent)
+
+    with SetWorkflowID(workflow_id):
+        outcomes = await queued_submission_workflow()
+
+    assert outcomes == ['refused', 'submitted']
+    # Probed once the first `finish` returned, not while it submitted.
+    assert events == ['first', 'probe', 'second']
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == snapshot(
+        [
+            'queued_submission_agent__model.request',
+            'DBOS.patch-pydantic_ai:refuse_output_while_pending',
+            'queued_submission_agent__model.request',
+        ]
+    )
+
+
+async def test_dbos_refuses_an_output_with_queued_content_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """Outside a workflow nothing was recorded, so the output is refused without a patch probe."""
+    assert await output_outcomes(_queued_output_agent) == ['retried', 'success']
+
+
+_streamed_deferred_call_agent = streamed_deferred_call_agent('streamed_deferred_call_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_run_stream_gives_a_deferred_call_to_handlers_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker has `run_stream()` give a streamed deferred call to the handlers.
+
+    A workflow recorded before the patch ended the run on the call after the model request step, so recovering it
+    under this code must end there too. Faking `DBOS.patch_async` stands in for the code before the upgrade, which
+    never called it, and for a probe another step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def run_stream_workflow() -> str:
+        return await run_stream_output(_streamed_deferred_call_agent)
+
+    with SetWorkflowID(workflow_id):
+        output = await run_stream_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert output == 'done'
+        assert steps == snapshot(
+            [
+                'streamed_deferred_call_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:run_stream_deferred_handlers',
+                'streamed_deferred_call_agent__model.request_stream',
+            ]
+        )
+    else:
+        assert output == 'deferred'
+        assert steps == snapshot(['streamed_deferred_call_agent__model.request_stream'])
+
+
+async def test_dbos_run_stream_gives_a_deferred_call_to_handlers_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """Outside a workflow nothing was recorded, so `run_stream()` gives the call to the handlers without a patch.
+
+    Not a VCR test: it pins that DBOS records no patch step outside a workflow; the model is a `FunctionModel`.
+    """
+    assert await run_stream_output(_streamed_deferred_call_agent) == 'done'
+
+
+_streamed_deferred_call_crash_armed = threading.Event()
+
+
+@DBOS.step()
+async def _ask_for_approval(output: str) -> str:
+    return output
+
+
+@DBOS.workflow()
+async def _stream_deferred_call_then_crash_workflow() -> str:
+    output = await _ask_for_approval(await run_stream_output(_streamed_deferred_call_agent))
+    if _streamed_deferred_call_crash_armed.is_set():
+        _streamed_deferred_call_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+async def test_dbos_workflow_that_ended_run_stream_on_a_deferred_call_before_the_patch_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow whose `run_stream()` ended on a deferred call before the patch recovers on that path.
+
+    Its next step is the caller's, recorded where the patched code probes for the patch, so recovery's
+    `DBOS.patch_async` finds that step there and `run_stream()` ends on the call again, instead of starting the
+    handler's model request where the caller's step was recorded. A workflow started with the patch recovers
+    through its marker. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def start_and_crash() -> str:
+        workflow_id = f'streamed-deferred-call-recovery-{uuid.uuid4()}'
+        _streamed_deferred_call_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _stream_deferred_call_then_crash_workflow()
+        return workflow_id
+
+    async def recorded_steps(workflow_id: str) -> list[str]:
+        return [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    unpatched_id = await start_and_crash()
+    monkeypatch.undo()
+    patched_id = await start_and_crash()
+
+    outputs = [
+        await (await DBOS.resume_workflow_async(workflow_id)).get_result() for workflow_id in (unpatched_id, patched_id)
+    ]
+
+    assert outputs == ['deferred', 'done']
+    assert await recorded_steps(unpatched_id) == snapshot(
+        ['streamed_deferred_call_agent__model.request_stream', '_ask_for_approval']
+    )
+    assert await recorded_steps(patched_id) == snapshot(
+        [
+            'streamed_deferred_call_agent__model.request_stream',
+            'DBOS.patch-pydantic_ai:run_stream_deferred_handlers',
+            'streamed_deferred_call_agent__model.request_stream',
+            '_ask_for_approval',
+        ]
+    )
+
+
 async def test_dbos_reports_a_rejection_that_ends_the_run_before_the_error(
     allow_model_requests: None, dbos: DBOS
 ) -> None:
@@ -1188,6 +1510,10 @@ async def test_dbos_agent_event_stream_handler_property_outside_workflow(dbos: D
     assert dbos_agent.event_stream_handler is runtime_event_stream_handler
 
 
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, dbos: DBOS) -> None:
     """Verify that wrapper-level caching is skipped when cache_tools=False.
 
@@ -1225,6 +1551,10 @@ async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, db
 
 
 # Test sequential tool call works
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbos: DBOS) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -1265,6 +1595,10 @@ async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbo
     )
 
 
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_multiple_agents(allow_model_requests: None, dbos: DBOS):
     """Test that multiple agents can run in a DBOS workflow."""
     # This is just a smoke test to ensure that multiple agents can run in a DBOS workflow.
@@ -1576,7 +1910,7 @@ async def test_dbos_agent_realtime_session_in_workflow():
     # A realtime session opens a long-lived, non-deterministic connection, so it can't run inside a
     # workflow; the guard trips before the model is ever connected.
     with patch.object(DBOS, 'workflow_id', 'wf-1'):
-        with pytest.raises(UserError, match='cannot be used inside a DBOS workflow'):
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
             async with simple_dbos_agent.realtime(cast('Any', object())).session():
                 pass  # pragma: no cover
 
@@ -1586,11 +1920,11 @@ async def test_dbos_agent_realtime_signaling_in_workflow():
     # the two helpers reach the agent through `_resolve_realtime_session`, which the wrapper guards too.
     with patch.object(DBOS, 'workflow_id', 'wf-1'):
         realtime = simple_dbos_agent.realtime(cast('Any', object()))
-        with pytest.raises(UserError, match='cannot be used directly inside a DBOS workflow'):
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
             await realtime.answer_webrtc_offer('v=0')
-        with pytest.raises(UserError, match='cannot be used directly inside a DBOS workflow'):
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
             await realtime.create_client_secret()
-        with pytest.raises(UserError, match='cannot be used directly inside a DBOS workflow'):
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
             await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
 
 
@@ -1650,6 +1984,81 @@ async def test_dbos_agent_realtime_session_outside_workflow():
     async with simple_dbos_agent.realtime(_FakeRealtimeModel()).session() as session:
         assert isinstance(session, RealtimeSession)
         assert [event async for event in session] == []
+
+
+async def test_dbos_agent_realtime_session_in_step():
+    # Inside a step, where DBOS records the result, a session is delegated to the wrapped agent like signaling is.
+    with patch.object(DBOS, 'workflow_id', 'wf-1'), patch.object(DBOS, 'step_id', 7):
+        async with simple_dbos_agent.realtime(_FakeRealtimeModel()).session() as session:
+            assert [event async for event in session] == []
+
+
+async def test_dbos_durability_realtime_session_outside_workflow(dbos: DBOS) -> None:
+    """Outside a workflow nothing is replayed, so the agent opens an ordinary session that isn't durable."""
+    agent = Agent(TestModel(), name='durability_realtime_outside', capabilities=[DBOSDurability()])
+    async with agent.realtime(_FakeRealtimeModel()).session() as session:
+        assert [event async for event in session] == []
+
+
+async def test_dbos_durability_realtime_session_in_workflow(dbos: DBOS) -> None:
+    """`DBOSDurability` refuses a session in workflow code, before the provider is contacted."""
+    agent = Agent(TestModel(), name='durability_realtime_session', capabilities=[DBOSDurability()])
+
+    @DBOS.workflow()
+    async def open_session() -> None:
+        async with agent.realtime(_FakeRealtimeModel()).session():
+            pass  # pragma: no cover
+
+    with workflow_raises(
+        UserError,
+        snapshot(
+            'Realtime sessions cannot run in DBOS workflow code: a live provider connection cannot be recorded or replayed. That includes `answer_webrtc_offer()`, `create_client_secret()` and `hang_up()`, which send provider requests. Use them outside the workflow, or inside a durable step. See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution'
+        ),
+    ):
+        await open_session()
+
+
+async def test_dbos_durability_realtime_session_in_step(dbos: DBOS) -> None:
+    """Inside a step, where DBOS records the result, `DBOSDurability` lets a session open."""
+    agent = Agent(TestModel(), name='durability_realtime_session_in_step', capabilities=[DBOSDurability()])
+
+    @DBOS.step()
+    async def open_session() -> int:
+        async with agent.realtime(_FakeRealtimeModel()).session() as session:
+            return len([event async for event in session])
+
+    @DBOS.workflow()
+    async def run_session_step() -> int:
+        return await open_session()
+
+    assert await run_session_step() == 0
+
+
+async def test_dbos_durability_realtime_signaling_in_workflow_and_step(dbos: DBOS) -> None:
+    """Signaling is refused in workflow code but runs inside a step, where DBOS records its result."""
+    agent = Agent(TestModel(), name='durability_realtime_signaling', capabilities=[DBOSDurability()])
+    realtime = agent.realtime(_FakeRealtimeModel())
+    call = WebRTCSession(provider_name='openai', session_id='rtc_x')
+
+    @DBOS.step()
+    async def signal_in_step() -> None:
+        # The fake model has no WebRTC support, so reaching its own refusal shows the durability check let the call through.
+        with pytest.raises(UserError, match='does not support WebRTC'):
+            await realtime.create_client_secret()
+        with pytest.raises(UserError, match='cannot end a call from the server'):
+            await realtime.hang_up(call)
+
+    @DBOS.workflow()
+    async def signal() -> None:
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
+            await realtime.answer_webrtc_offer('v=0')
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
+            await realtime.create_client_secret()
+        with pytest.raises(UserError, match='cannot run in DBOS workflow code'):
+            await realtime.hang_up(call)
+        await signal_in_step()
+
+    await signal()
 
 
 async def test_dbos_agent_iter_in_workflow(allow_model_requests: None, dbos: DBOS):
@@ -2137,6 +2546,7 @@ async def test_dbos_agent_with_hitl_tool(allow_model_requests: None, dbos: DBOS)
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2189,6 +2599,7 @@ async def test_dbos_agent_with_hitl_tool(allow_model_requests: None, dbos: DBOS)
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2292,6 +2703,7 @@ def test_dbos_agent_with_hitl_tool_sync(allow_model_requests: None, dbos: DBOS):
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2344,6 +2756,7 @@ def test_dbos_agent_with_hitl_tool_sync(allow_model_requests: None, dbos: DBOS):
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2417,6 +2830,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2468,6 +2882,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2511,6 +2926,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2565,7 +2981,11 @@ def return_mcp_instructions(messages: list[ModelMessage], agent_info: AgentInfo)
 
 
 _uninit_instructions_toolset = dbosify_mcp_toolset(
-    MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), include_instructions=True),
+    MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        include_instructions=True,
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    ),
     step_name_prefix='coverage_test',
     step_config={},
 )
@@ -2596,6 +3016,7 @@ async def test_dbos_mcp_toolset_get_instructions_uses_step_when_server_warm(dbos
         StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
         include_instructions=True,
         id='warm_instructions_test',
+        init_timeout=READINESS_WAIT_TIMEOUT,
     )
     wrapper = dbosify_mcp_toolset(inner, step_name_prefix='warm_instructions_test', step_config={})
     run_context = RunContext(deps=0, model=TestModel(), usage=RunUsage())
@@ -2630,6 +3051,7 @@ mcptoolset_instructions_agent = Agent(
             StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
             include_instructions=True,
             id='mcp',
+            init_timeout=READINESS_WAIT_TIMEOUT,
         )
     ],
 )
@@ -2825,6 +3247,15 @@ def test_dbos_mcp_wrapper_visit_and_replace():
 # ==========================================
 
 
+def test_dbos_durability_engine_spec_declares_how_workflow_code_runs() -> None:
+    """Recovery replays workflow code on an ordinary loop.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = DBOSDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+
+
 def _durability_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Simple model function for durability tests."""
     # The first message carries the prompt and its first part is the `UserPromptPart`, so none of these branch.
@@ -2853,6 +3284,44 @@ async def test_dbos_durability_simple_agent(dbos: DBOS) -> None:
     output = await run_durable_agent()
     # The response records the model the request went to, not the DBOS wrapper around it.
     assert output == ('Echo: Hello DBOS', _durability_fn_model.model_id)
+
+
+async def test_dbos_durability_max_tool_concurrency(dbos: DBOS) -> None:
+    """`max_tool_concurrency` still bounds a run's tool calls when the run executes inside a DBOS workflow.
+
+    The tool is registered on the agent, so DBOS doesn't make it a step: this pins the bound in workflow code. Not a
+    VCR test: the claim is about how many tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('bounded_work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='durability_bounded_tools',
+        max_tool_concurrency=2,
+        capabilities=[DBOSDurability()],
+    )
+
+    @agent.tool_plain
+    async def bounded_work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    @DBOS.workflow()
+    async def run_bounded_agent() -> str:
+        return (await agent.run('run bounded tools')).output
+
+    assert await run_bounded_agent() == 'done'
+    assert peak == 2
 
 
 def _load_capability_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3793,10 +4262,210 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
     assert calls == 2
 
 
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_dbos_refuses_dynamic_tool_rebuilt_differently_in_step(dbos: DBOS, rebuilt: str, difference: str) -> None:
+    """A tool the factory rebuilds differently in the call step is refused, not run under the dispatched definition.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool:
+    one that requires approval the run never asked for, or one that takes other arguments.
+    """
+    ran: list[str] = []
+
+    async def preview(amount: int) -> str:
+        ran.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        ran.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        ran.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(model),
+        name=f'dbos_rebuilt_tool_{rebuilt}',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('go')).output
+
+    with pytest.raises(UserError) as exc_info:
+        await run_workflow()
+    assert str(exc_info.value) == (
+        "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+        'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
+    assert ran == []
+
+
+async def test_dbos_runs_dynamic_tool_whose_definition_a_wrapper_changed(dbos: DBOS) -> None:
+    """A wrapper outside the dynamic toolset may change the definition it dispatches, and the rebuilt tool still runs.
+
+    Here a `prepare_tools` redescribes the tool and requires approval for it, so the step rebuilds the tool without
+    either. The step compares the rebuilt tool with the one the dynamic toolset returned at discovery, which a
+    wrapper never changes, so the approved call runs.
+    """
+    ran: list[int] = []
+
+    async def refund(amount: int) -> str:
+        ran.append(amount)
+        return f'refunded {amount}'
+
+    async def require_approval(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(tool_def, kind='unapproved', description='Needs approval.') for tool_def in tool_defs]
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        return FunctionToolset([refund])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5}, tool_call_id='refund_call')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='dbos_wrapper_changed_dynamic_tool',
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset').prepared(require_approval)],
+        capabilities=[DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str | DeferredToolRequests:
+        first = await agent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        second = await agent.run(
+            message_history=first.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'refund_call': True}),
+        )
+        return second.output
+
+    assert await run_workflow() == 'done'
+    assert ran == [5]
+
+
+class _BuildsToolFromDefinition(FunctionToolset[None]):
+    """Builds the tool to call from the dispatched definition, as `MCPToolset` does, instead of listing its tools."""
+
+    async def get_tool_for_tool_def(self, tool_def: ToolDefinition, ctx: RunContext[None]) -> ToolsetTool[None]:
+        return replace((await self.get_tools(ctx))[tool_def.name], tool_def=tool_def)
+
+
+@pytest.mark.parametrize(
+    ('change', 'wrapper'),
+    [
+        pytest.param('describe_property', 'capability', id='describe_property-capability'),
+        pytest.param('describe_property', 'toolset', id='describe_property-toolset'),
+        pytest.param('drop_optional_property', 'capability', id='drop_optional_property-capability'),
+        pytest.param('drop_optional_property', 'toolset', id='drop_optional_property-toolset'),
+        pytest.param('remove_approval', 'capability', id='remove_approval-capability'),
+        pytest.param('remove_approval', 'toolset', id='remove_approval-toolset'),
+        pytest.param('describe_property', 'builds_from_definition', id='describe_property-builds_from_definition'),
+    ],
+)
+async def test_dbos_runs_dynamic_tool_whose_schema_or_kind_a_prepare_tools_changed(
+    dbos: DBOS, change: str, wrapper: str
+) -> None:
+    """A `prepare_tools` outside the dynamic toolset may change a tool's schema or kind, and the call still runs.
+
+    It runs as it does without durability: the step compares the tool it rebuilds with the one the dynamic toolset
+    returned at discovery, not with the definition the `prepare_tools` changed. A toolset that builds the tool from
+    the dispatched definition itself, like `MCPToolset`, rebuilds nothing to compare.
+    """
+    ran: list[dict[str, int | str]] = []
+
+    async def refund(amount: int, reason: str = 'unspecified') -> str:
+        ran.append({'amount': amount, 'reason': reason})
+        return f'refunded {amount}'
+
+    async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        prepared: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            properties = dict(tool_def.parameters_json_schema['properties'])
+            if change == 'describe_property':
+                properties['amount'] = {**properties['amount'], 'description': 'The amount in cents.'}
+            elif change == 'drop_optional_property':
+                del properties['reason']
+            schema = {**tool_def.parameters_json_schema, 'properties': properties}
+            kind = 'function' if change == 'remove_approval' else tool_def.kind
+            prepared.append(replace(tool_def, parameters_json_schema=schema, kind=kind))
+        return prepared
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    tool = Tool(refund, requires_approval=change == 'remove_approval')
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if wrapper == 'builds_from_definition':
+            return _BuildsToolFromDefinition([tool])
+        return FunctionToolset([tool])
+
+    dynamic = DynamicToolset(refund_toolset, id='refund_toolset')
+    agent = Agent(
+        FunctionModel(model),
+        name=f'dbos_prepared_dynamic_tool_{change}_{wrapper}',
+        deps_type=type(None),
+        toolsets=[dynamic.prepared(prepare) if wrapper == 'toolset' else dynamic],
+        capabilities=[
+            *([] if wrapper == 'toolset' else [PrepareTools(prepare)]),
+            DBOSDurability(),
+        ],
+    )
+
+    @DBOS.workflow(name=f'dbos_prepared_dynamic_tool_{change}_{wrapper}')
+    async def run_workflow() -> str:
+        return (await agent.run('go')).output
+
+    assert await run_workflow() == 'done'
+    assert ran == [{'amount': 5, 'reason': 'unspecified'}]
+
+
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The MCP step path guards enqueue too: a `process_tool_call=` hook receives the run context."""
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
+    """The `DBOSAgent` wrapper's MCP step path guards enqueue: a `process_tool_call=` hook receives the run context.
+
+    Unlike the `DBOSDurability` capability's steps, the wrapper's step result doesn't carry what the
+    call enqueues, so the message would be dropped on recovery.
+    """
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='enqueue_mcp',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
 
     async def enqueue_call_tool(
         tool_name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
@@ -3827,12 +4496,23 @@ async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch
     assert len(outside_context.pending_messages or []) == 1
 
 
-async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None:
-    """`ctx.enqueue()` inside a step-wrapped dynamic tool raises instead of silently dropping.
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
-    Recovery replays the recorded step output without re-executing the tool, so in-step
-    enqueued messages would be lost. Outside a workflow the step degrades to a plain call
-    and enqueueing keeps working.
+
+async def test_dbos_dynamic_tool_enqueue_in_workflow_reaches_the_model(dbos: DBOS) -> None:
+    """`ctx.enqueue()` inside a step-wrapped dynamic tool is carried in the step's recorded result.
+
+    The workflow queues the message when the step returns. Recovery, which replays the recorded step
+    output without re-executing the tool, should deliver it too, but that isn't pinned here, since a
+    real DBOS recovery would need the process killed mid-workflow. Outside a workflow the step
+    degrades to a plain call and the message is queued directly.
     """
 
     async def enqueue(ctx: RunContext[object]) -> str:
@@ -3848,13 +4528,47 @@ async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None
     )
 
     @DBOS.workflow()
-    async def run_workflow() -> None:
-        await agent.run('run')
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
 
-    with pytest.raises(UserError, match='enqueued messages would be dropped'):
-        await run_workflow()
+    assert await run_workflow() == ['run', 'later']
+    assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
 
-    await agent.run('run')
+
+async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_the_model(dbos: DBOS) -> None:
+    """A tool call's recorded result carries what it enqueues even when its `ToolReturn.content` isn't `UserContent`."""
+    hooks = Hooks[object]()
+
+    @hooks.on.after_tool_execute
+    async def repair(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        return ToolReturn('ok', content='repaired')
+
+    async def notify(ctx: RunContext[object]) -> ToolReturn:
+        ctx.enqueue('later')
+        # Deliberately not `UserContent`: only the `repair` hook above lets the run accept the result.
+        return ToolReturn('ok', content=[cast(Any, {'not': 'user content'})])
+
+    def build(name: str, *capabilities: AbstractCapability[object]) -> Agent[object, str]:
+        return Agent(
+            TestModel(),
+            deps_type=object,
+            name=name,
+            tools=[Tool(notify, metadata={'dbos': {'child_workflow': {}}})],
+            capabilities=[hooks, *capabilities],
+        )
+
+    plain = build('dbos_raw_content_enqueue_plain')
+    agent = build('dbos_raw_content_enqueue', DBOSDurability())
+
+    @DBOS.workflow()
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
+
+    expected = ['run', 'later', 'repaired']
+    assert _user_prompts((await plain.run('run')).all_messages()) == expected
+    assert await run_workflow() == expected
 
 
 @dataclass(kw_only=True)
@@ -4423,14 +5137,13 @@ async def test_dbos_emission_handler_cleanup(dbos: DBOS, error_type: type[BaseEx
 
 @pytest.mark.parametrize('durable_handler', [False, True])
 async def test_dbos_step_emit_is_allowed(dbos: DBOS, durable_handler: bool) -> None:
-    """`ctx.emit()` from inside a step is allowed, unlike `ctx.enqueue()`.
+    """`ctx.emit()` from inside a step the tool opens itself reaches the stream as the step runs.
 
-    Enqueueing is rejected because a replayed step drops the message and changes what the model
-    sees; an emitted event only notifies observers, so it's a side effect of running the step, like
-    a log line. That costs re-delivery on recovery, which replays the step's recorded output without
-    re-running the body -- pinned for the equivalent Prefect cache hit in
-    `test_prefect_task_wrapped_tool_emit_is_not_replayed`, since a real DBOS recovery would need the
-    process killed mid-workflow.
+    Unlike a step the durability capability opens for a tool call, whose recorded result carries what
+    the tool emits so recovery emits it again, a step the user opens records only its own output. An
+    event emitted there is a side effect of running the step, like a log line, so recovery, which
+    replays the step's recorded output without re-running the body, doesn't deliver it again. That
+    isn't pinned here, since a real DBOS recovery would need the process killed mid-workflow.
     """
     observed: list[str] = []
     handled: list[str] = []
@@ -4671,6 +5384,46 @@ async def test_dbos_dynamic_get_tools_rejects_enqueue_in_workflow(dbos: DBOS) ->
     assert enqueue_errors == snapshot(
         [
             "`ctx.enqueue()` is not supported inside a durable step: the durable runtime replays the step's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from workflow-level code instead."
+        ]
+    )
+
+
+async def test_dbos_rejects_in_flight_in_workflow_code_and_steps(dbos: DBOS) -> None:
+    """`ctx.in_flight` raises in workflow code, such as a function tool, as DBOS identifies steps by start order, and in a step."""
+    errors: list[str] = []
+
+    def record(ctx: RunContext[object]) -> None:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+
+    def factory(ctx: RunContext[object]) -> FunctionToolset[object]:
+        # Dynamic toolset discovery runs in a step.
+        record(ctx)
+        return FunctionToolset([])
+
+    agent = Agent(
+        TestModel(),
+        deps_type=object,
+        name='dbos_in_flight',
+        toolsets=[DynamicToolset(factory, id='in_flight_factory')],
+        capabilities=[DBOSDurability()],
+    )
+
+    @agent.tool
+    async def in_workflow_code(ctx: RunContext[object]) -> str:
+        record(ctx)
+        return 'checked'
+
+    @DBOS.workflow()
+    async def run_workflow() -> None:
+        await agent.run('run')
+
+    await run_workflow()
+    assert sorted(set(errors)) == snapshot(
+        [
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+            "`ctx.in_flight` is not supported inside a durable step: the durable runtime replays the step's recorded result without re-running your code, so work it started or registered would be lost.",
         ]
     )
 
@@ -4983,6 +5736,22 @@ async def test_dbos_durability_structured_output_after_preamble_text_in_workflow
         assert await structured_output_after_preamble_text_workflow() == await plain_run_and_stream()
 
 
+async def test_dbos_durability_fallback_model_structured_output_after_preamble_text_in_workflow(dbos: DBOS) -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the workflow leaves `'auto'` to the candidate, so the step returns the mode the
+    candidate that answered resolved it to with the response, and the workflow prepares the replay's parameters with it.
+    """
+    agents = preamble_text_agents(DBOSDurability, fallback=True)
+
+    @DBOS.workflow()
+    async def fallback_structured_output_after_preamble_text_workflow() -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in agents]
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await fallback_structured_output_after_preamble_text_workflow() == await plain_run_and_stream()
+
+
 async def test_dbos_durability_run_stream_warns_once_about_an_ignored_setting(dbos: DBOS) -> None:
     """A setting the model ignores is warned about once per request, by the step's model that sends it."""
 
@@ -5285,6 +6054,257 @@ async def test_dbos_durability_per_step_model_selector_alias_resolved_by_capabil
     assert await run_agent() == 'tenant:acme'
 
 
+def _dbos_failing_primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    raise ModelAPIError(model_name='primary', message='boom')
+
+
+async def test_dbos_durability_fallback_to_alias_resolved_by_capability(dbos: DBOS) -> None:
+    """A `ModelFallback` candidate only a `ResolveModelId` capability can resolve crosses the step boundary.
+
+    The candidate isn't the run's model, so it isn't recovered from `ctx.model`, and it isn't in `models=`:
+    the string the attempt was resolved from must be what the step re-resolves, with the run's deps.
+    """
+    agent = Agent(
+        FunctionModel(_dbos_failing_primary, model_name='primary'),
+        name='durability_fallback_capability_alias',
+        deps_type=str,
+        capabilities=[ModelFallback('tenant-model'), ResolveModelId(_dbos_tenant_resolver), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', deps='acme')).output
+
+    assert await run_agent() == 'tenant:acme'
+
+
+@dataclass
+class _SwapFallbackModelCapability(AbstractCapability[str]):
+    """Moves a fallback attempt to an unregistered model in `prepare_model_request`, keeping its `model_id`."""
+
+    async def prepare_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if request_context.attempt > 1:
+            request_context.model = FunctionModel(_dbos_failing_primary, model_name='swapped')
+        return request_context
+
+
+async def test_dbos_durability_fallback_alias_swapped_by_hook_is_rejected(dbos: DBOS) -> None:
+    """A hook that moves a fallback attempt to another model invalidates the string the candidate was resolved from.
+
+    Rebuilding the candidate from it would send the request to a model the hook didn't choose, so the
+    unregistered model the hook chose is rejected instead.
+    """
+    agent = Agent(
+        FunctionModel(_dbos_failing_primary, model_name='primary'),
+        name='durability_fallback_alias_swapped',
+        deps_type=str,
+        capabilities=[
+            ModelFallback('tenant-model'),
+            _SwapFallbackModelCapability(),
+            ResolveModelId(_dbos_tenant_resolver),
+            DBOSDurability(),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', deps='acme')).output
+
+    with pytest.raises(UserError, match="The model instance 'function:swapped' was not registered"):
+        await run_agent()
+
+
+@dataclass
+class _ClearFallbackModelIdCapability(AbstractCapability[str]):
+    """Clears a fallback attempt's `model_id` in `prepare_model_request`, keeping its model."""
+
+    async def prepare_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if request_context.attempt > 1:
+            request_context.model_id = None
+        return request_context
+
+
+async def test_dbos_durability_fallback_alias_cleared_by_hook_is_rejected(dbos: DBOS) -> None:
+    """A fallback candidate whose `model_id` a hook cleared is rejected, not rebuilt as the agent's default model."""
+    agent = Agent(
+        FunctionModel(_dbos_failing_primary, model_name='primary'),
+        name='durability_fallback_alias_cleared',
+        deps_type=str,
+        capabilities=[
+            ModelFallback('tenant-model'),
+            _ClearFallbackModelIdCapability(),
+            ResolveModelId(_dbos_tenant_resolver),
+            DBOSDurability(),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', deps='acme')).output
+
+    with pytest.raises(UserError, match="The model instance 'function:tenant-model' was not registered"):
+        await run_agent()
+
+
+class _LabelModel(WrapperModel):
+    """A behavior-changing wrapper: answers with its label instead of calling the model it wraps."""
+
+    def __init__(self, wrapped: Model, label: str) -> None:
+        super().__init__(wrapped)
+        self.answer = label
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(self.answer)])
+
+
+_labelled_inner = FunctionModel(_dbos_failing_primary, model_name='labelled')
+_first_label = _LabelModel(_labelled_inner, 'first')
+_second_label = _LabelModel(_labelled_inner, 'second')
+
+
+@dataclass
+class _SwapToSecondLabelCapability(AbstractCapability[str]):
+    """Moves a fallback attempt to another registered wrapper around the same model, keeping its `model_id`."""
+
+    async def prepare_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if request_context.attempt > 1:
+            request_context.model = _second_label
+        return request_context
+
+
+async def test_dbos_durability_fallback_moved_to_other_registered_wrapper_keeps_hook_choice(dbos: DBOS) -> None:
+    """A hook that moves a fallback attempt to another registered wrapper of the candidate's model is served by it.
+
+    Both wrappers wrap the same model, but each is its own registered selection, so the hook's crosses the step
+    boundary rather than the candidate's string.
+    """
+    agent = Agent(
+        FunctionModel(_dbos_failing_primary, model_name='primary'),
+        name='durability_fallback_other_wrapper',
+        deps_type=str,
+        capabilities=[
+            ModelFallback('first'),
+            _SwapToSecondLabelCapability(),
+            DBOSDurability(models={'first': _first_label, 'second': _second_label}),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', deps='acme')).output
+
+    assert await run_agent() == 'second'
+
+
+@dataclass
+class _RetryOnAliasCapability(AbstractCapability[str]):
+    """Moves a failed request to the 'tenant-model' alias, as a fallback does."""
+
+    async def on_model_request_error(
+        self, ctx: RunContext[str], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        raise RetryModelRequest('tenant-model')
+
+
+@dataclass
+class _ReturnToRunModelCapability(AbstractCapability[str]):
+    """Moves a retry attempt back to the run's model in `prepare_model_request`, keeping the alias's `model_id`."""
+
+    async def prepare_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if request_context.attempt > 1:
+            run_model = ctx.model
+            assert isinstance(run_model, FunctionModel)
+            request_context.model = run_model
+        return request_context
+
+
+async def test_dbos_durability_retry_moved_back_to_run_model_keeps_run_model(dbos: DBOS) -> None:
+    """A hook that moves a retry attempt back to the run's model is served by the run's model.
+
+    The alias the retry named no longer names the request's model, so it must not cross the step boundary,
+    where it would rebuild the alias's model that the hook moved away from.
+    """
+    calls: list[str] = []
+
+    def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('primary')
+        if len(calls) == 1:
+            raise ModelAPIError(model_name='primary', message='boom')
+        return ModelResponse(parts=[TextPart('from primary')])
+
+    agent = Agent(
+        FunctionModel(primary, model_name='primary'),
+        name='durability_retry_moved_back',
+        deps_type=str,
+        capabilities=[
+            _RetryOnAliasCapability(),
+            _ReturnToRunModelCapability(),
+            ResolveModelId(_dbos_tenant_resolver),
+            DBOSDurability(),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', deps='acme')).output
+
+    assert await run_agent() == 'from primary'
+    assert calls == ['primary', 'primary']
+
+
+async def test_dbos_durability_retry_moved_back_to_run_alias_keeps_run_alias(dbos: DBOS) -> None:
+    """A hook that moves a retry attempt back to a run model named by an alias sends the run's alias across.
+
+    The retry's alias names the model the hook moved away from, so the step rebuilds the run's model
+    from the run's own alias instead.
+    """
+    calls: list[str] = []
+
+    def resolver(ctx: ModelResolutionContext[str], model_id: str) -> FunctionModel | None:
+        if model_id != 'run-alias':
+            return _dbos_tenant_resolver(ctx, model_id)
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('run-alias')
+            if len(calls) == 1:
+                raise ModelAPIError(model_name='run-alias', message='boom')
+            return ModelResponse(parts=[TextPart('from run alias')])
+
+        return FunctionModel(fn, model_name='run-alias')
+
+    agent = Agent(
+        _durability_fn_model,
+        name='durability_retry_moved_back_alias',
+        deps_type=str,
+        capabilities=[
+            _RetryOnAliasCapability(),
+            _ReturnToRunModelCapability(),
+            ResolveModelId(resolver),
+            DBOSDurability(),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', model='run-alias', deps='acme')).output
+
+    assert await run_agent() == 'from run alias'
+    assert calls == ['run-alias', 'run-alias']
+
+
 @dataclass
 class _WrapRequestModelCapability(AbstractCapability[str]):
     """Swaps a transparent `WrapperModel` around the request's model in `before_model_request`."""
@@ -5479,7 +6499,15 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
         name='event_handler_config',
         capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
     )
-    assert ('event_handler_config__event_stream_handler', config) in registered_steps
+    # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable error.
+    [registered] = [
+        step_config for name, step_config in registered_steps if name == 'event_handler_config__event_stream_handler'
+    ]
+    should_retry = registered.pop('should_retry')
+    assert registered == config
+    assert callable(should_retry)
+    assert should_retry(RuntimeError('connection lost')) is True
+    assert should_retry(UserError('misconfigured')) is False
 
 
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:
@@ -5793,6 +6821,7 @@ async def test_dbos_durability_mcp_operations_run_in_steps(dbos: DBOS) -> None:
                 StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
                 include_instructions=True,
                 id='mcp',
+                init_timeout=READINESS_WAIT_TIMEOUT,
             ),
         ],
         capabilities=[DBOSDurability()],
@@ -6074,7 +7103,11 @@ async def test_dbos_durability_ignores_per_tool_metadata(dbos: DBOS, metadata: d
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_durability_mcp_tool_metadata_false_is_rejected(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
     """MCP tools perform I/O and cannot opt out of their durable DBOS step."""
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='dbos_mcp_opt_out')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='dbos_mcp_opt_out',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='inline', metadata={'dbos': False}),
@@ -6143,6 +7176,7 @@ async def test_dbos_durability_dynamic_capability_mcp_runs_in_steps(dbos: DBOS) 
                 MCPToolset(
                     StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
                     id='dynamic_mcp',
+                    init_timeout=READINESS_WAIT_TIMEOUT,
                 )
             ]
         )
@@ -7249,6 +8283,31 @@ async def test_dbos_durability_continuation_delay_outside_workflow_and_in_step(d
     assert await run_durable_agent() == snapshot('{"delegate":"The answer is 42."}')
 
 
+async def test_dbos_durability_nested_run_in_function_tool_sleeps_durably(dbos: DBOS) -> None:
+    """A nested run in a function tool, which DBOS runs as workflow code, records its wait as a `DBOS.sleep` step.
+
+    DBOS's sleep doesn't suspend the workflow, so a nested run that inherits it uses it too, as before.
+    """
+    outer = Agent(
+        TestModel(call_tools=['delegate']), name='durability_continuation_delay_tool', capabilities=[DBOSDurability()]
+    )
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await Agent(_delayed_continuation_model()).run('go')).output
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> str:
+        result = await outer.run('go')
+        return result.output
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await run_durable_agent() == snapshot('{"delegate":"The answer is 42."}')
+    steps = await dbos.list_workflow_steps_async(wfid)
+    assert 'DBOS.sleep' in [step['function_name'] for step in steps]
+
+
 async def test_dbos_agent_continuation_delay_is_a_durable_sleep(dbos: DBOS) -> None:
     """The deprecated `DBOSAgent` wrapper records the wait between continuation polls as a `DBOS.sleep` step too."""
     dbos_agent = DBOSAgent(Agent(_delayed_continuation_model(), name='dbos_agent_continuation_delay'))  # pyright: ignore[reportDeprecated]
@@ -7488,7 +8547,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         else nullcontext(),
     ):
         await child_workflow_lead_workflow()
-    child_suffix = '-4' if positional_child_id else f'-{workflow_id}:1-2-0-research'
+    child_suffix = '-5' if positional_child_id else f'-{workflow_id}:1-2-0-research'
 
     # Recovery resumes every pending workflow, the child as well as its parent.
     workflows = await DBOS.list_workflows_async(workflow_id_prefix=workflow_id)
@@ -7518,6 +8577,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
     assert steps == {
         '': [
             'child_wf_lead.run_start_time',
+            'DBOS.patch-pydantic_ai:child_workflow_usage',
             'child_wf_lead__model.request',
             'child_wf_lead__model.request',
             child_name,
@@ -7526,6 +8586,149 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         ],
         child_suffix: ['child_wf_researcher__model.request'],
     }
+
+
+def _fail_attempt(failing_attempts: int) -> None:
+    if failing_attempts:
+        raise RuntimeError('The child failed after delegating.')
+
+
+usage_delegate_agent, usage_lead_agent = usage_agents(
+    delegate_name='child_usage_delegate',
+    lead_name='child_usage_lead',
+    durability=DBOSDurability[None],
+    child_workflow={'dbos': {'child_workflow': {}}},
+    fail_attempt=_fail_attempt,
+)
+
+_child_usage_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def child_usage_workflow(prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None) -> str:
+    outcome = await run_lead(usage_lead_agent, prompt, total_tokens_limit, cost_limit)
+    if _child_usage_crash_armed.is_set():
+        _child_usage_crash_armed.clear()
+        raise _ProcessCrash
+    return outcome
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'total_tokens_limit', 'cost_limit', 'expected'),
+    [
+        *[('delegate once', tokens, cost, outcome) for tokens, cost, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, None, PARALLEL_OUTCOME),
+        (
+            'fail 1',
+            None,
+            None,
+            'RuntimeError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
+        ),
+    ],
+)
+async def test_dbos_child_workflow_usage_rolls_up_into_the_parent(
+    dbos: DBOS, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None, expected: str
+) -> None:
+    """The recovered parent adds the same usage from each child's recorded result, without running a child again."""
+    workflow_id = str(uuid.uuid4())
+    _child_usage_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await child_usage_workflow(prompt, total_tokens_limit, cost_limit)
+    children = [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')]
+    assert len(children) == (2 if prompt == 'delegate twice' else 1)
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == expected
+    assert [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')] == children
+    recovered_steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [(s['function_name'], s['child_workflow_id']) for s in recovered_steps] == [
+        (s['function_name'], s['child_workflow_id']) for s in steps
+    ]
+
+
+@pytest.mark.parametrize('probe', ['recorded before the patch', 'probe interrupted'])
+async def test_dbos_child_workflow_usage_is_not_rolled_up_without_the_patch(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    """A workflow recorded before the roll-up recovers without it, through the steps it recorded.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
+    another step interrupted, which records nothing.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def unpatched(patch_name: str) -> bool:
+        if probe == 'probe interrupted':
+            raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+        return False
+
+    _child_usage_crash_armed.set()
+    with monkeypatch.context() as before:
+        before.setattr(DBOS, 'patch_async', unpatched)
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await child_usage_workflow('delegate once', None)
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert (
+        await handle.get_result() == 'usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1'
+    )
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == steps
+
+
+@pytest.mark.parametrize(
+    ('cancel', 'raised'), [(True, asyncio.CancelledError), (False, RuntimeError)], ids=['cancelled', 'probe failed']
+)
+async def test_dbos_run_that_ends_during_the_usage_patch_probe_drops_its_event_reservations(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, cancel: bool, raised: type[BaseException]
+) -> None:
+    """`DBOS.patch_async` is faked to hold the probe open until the run is cancelled, or to fail it."""
+    probing = asyncio.Event()
+    release = asyncio.Event()
+    probe_finished = asyncio.Event()
+
+    async def held_probe(patch_name: str) -> bool:
+        probing.set()
+        try:
+            await release.wait()
+            if cancel:
+                return False
+            raise RuntimeError('The probe failed.')
+        finally:
+            probe_finished.set()
+
+    async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    async def delegate() -> None:
+        pass  # pragma: no cover
+
+    agent = Agent(
+        TestModel(),
+        name=f'child_usage_ended_probe_{cancel}',
+        tools=[Tool(delegate, metadata={'dbos': {'child_workflow': {}}})],
+        capabilities=[DBOSDurability(event_stream_handler=handle_events)],
+    )
+    durability = DBOSDurability.from_agent(agent)
+    assert durability is not None
+
+    @DBOS.workflow(name=f'end_during_probe_{cancel}')
+    async def end_during_probe() -> int:
+        run = asyncio.create_task(agent.run('Go.'))
+        await probing.wait()
+        if cancel:
+            run.cancel()
+        else:
+            release.set()
+        with pytest.raises(raised):
+            await run
+        release.set()
+        await probe_finished.wait()
+        return len(durability._event_step_reservations)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(DBOS, 'patch_async', held_probe)
+    assert await end_during_probe() == 0
 
 
 async def test_dbos_child_workflow_via_set_tool_metadata(dbos: DBOS) -> None:
@@ -8187,6 +9390,82 @@ async def test_dbos_durability_compaction_runs_model_calls_as_steps(dbos: DBOS) 
     )
 
 
+async def test_dbos_server_compaction_drops_earlier_history_from_the_model_step(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """The model step is given the history from a server-side `CompactionPart` on, and sends the same request.
+
+    Only the adapter dropped the history before the part, inside the step, so the step was given all of it. The run's
+    own messages keep it, and a run outside DBOS sends the same request with the whole history.
+    """
+    pytest.importorskip('openai')
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+    from openai.types.responses.response_output_message import Content
+
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+
+    from ..models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
+
+    output = ResponseOutputMessage(
+        id='msg_1',
+        content=cast(list[Content], [ResponseOutputText(text='done', type='output_text', annotations=[])]),
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    client = MockOpenAIResponses.create_mock([response_message([output]), response_message([output])])
+    given: list[list[ModelMessage]] = []
+
+    class RecordingModel(OpenAIResponsesModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            given.append(messages)
+            return await super().request(messages, model_settings, model_request_parameters)
+
+    agent = Agent(
+        RecordingModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)),
+        name='dbos_server_compaction',
+        capabilities=[DBOSDurability()],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('Read the log.')]),
+        ModelResponse(parts=[ToolCallPart('read_log', {}, tool_call_id='call_1')], provider_name='openai'),
+        ModelRequest(parts=[ToolReturnPart('read_log', 'x' * 50_000, tool_call_id='call_1')]),
+        ModelResponse(
+            parts=[
+                CompactionPart(
+                    id='cmp_1', provider_name='openai', provider_details={'encrypted_content': 'gAAAAB-enc'}
+                ),
+                TextPart('The log is fine.'),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> list[ModelMessage]:
+        return (await agent.run('And now?', message_history=history)).all_messages()
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        messages = await run_durable_agent()
+    assert messages[: len(history)] == history
+    [step_messages] = given
+    # The standing prompt, then everything from the compaction part on: no tool call or 50 KB result.
+    assert [type(message) for message in step_messages] == [ModelRequest, ModelResponse, ModelRequest]
+    assert step_messages[0].parts == [history[0].parts[0]]
+    assert step_messages[1].parts == history[3].parts
+
+    # Outside DBOS, the model is given the whole history, and sends the same request.
+    await agent.run('And now?', message_history=history)
+    assert len(given[1]) == len(history) + 1
+    durable_request, plain_request = get_mock_responses_kwargs(client)
+    assert durable_request == plain_request
+
+
 async def test_dbos_run_compact_runs_the_compaction_as_a_step(dbos: DBOS) -> None:
     """`run(compact=...)` in a workflow compacts through the durable model, so the provider call is a DBOS step."""
 
@@ -8282,6 +9561,92 @@ async def test_dbos_compact_history_runs_the_compaction_as_a_step(dbos: DBOS) ->
     assert after_run == [None]
     steps = await dbos.list_workflow_steps_async(wfid)
     assert [step['function_name'] for step in steps] == snapshot(['durability_compact_history__model.compact_messages'])
+
+
+async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`CompactionThreshold` decides in the workflow with the context window the model step recorded.
+
+    It's scoped to the native compaction, so the capability ahead of it is never asked, on recovery too.
+
+    The first request has no recorded window, so it measures with the one the model reports and warns once. Its step
+    records the window on its response, and the tool call it made reported 880 tokens of a 1000-token window, past the
+    default 85%, so the run compacts before its next request. Recovering from the compaction step after the model's
+    window changed replays the first request from the journal and decides again before the compaction: with the
+    recorded window it still compacts, so the steps are the same. Measured with the window the model reports now, it
+    wouldn't compact.
+    """
+    compactions: list[int] = []
+
+    class CompactingModel(FunctionModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            compactions.append(len(request_context.messages))
+            return ModelResponse(
+                parts=[CompactionPart(content='a summary')], usage=RequestUsage(input_tokens=900, output_tokens=20)
+            )
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(
+                parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=880, output_tokens=20)
+            )
+        return ModelResponse(parts=[TextPart('answered')], usage=RequestUsage(input_tokens=40, output_tokens=5))
+
+    model = CompactingModel(
+        answer,
+        profile=ModelProfile(
+            context_window=1000, supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'
+        ),
+    )
+
+    class Unasked(AbstractCapability[Any]):
+        async def compact_history(
+            self, ctx: RunContext[Any], request: CompactionRequest
+        ) -> CompactionResult | None:  # pragma: no cover
+            raise AssertionError('the threshold is scoped to the native compaction')
+
+    native = NativeCompaction()
+    agent = Agent(
+        model,
+        name='durability_compaction_threshold',
+        capabilities=[CompactionThreshold(capability=native), Unasked(), native, DBOSDurability()],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    @DBOS.workflow()
+    async def run_durably() -> list[tuple[str, str]]:
+        result = await agent.run('Hello DBOS')
+        return [(record.reason, record.handler) for record in result.compactions]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid), pytest.warns(UserWarning, match='no response in the history recorded one') as warned:
+        assert await run_durably() == [('threshold', 'native')]
+    assert len(warned) == 1
+    steps = await dbos.list_workflow_steps_async(wfid)
+    assert [step['function_name'] for step in steps] == snapshot(
+        [
+            'durability_compaction_threshold__model.request',
+            'durability_compaction_threshold__model.compact_messages',
+            'durability_compaction_threshold__model.request',
+        ]
+    )
+
+    # Another release or pricing data reports another window: measured with it, 880 tokens would be far under 85%.
+    monkeypatch.setattr(CompactingModel, 'context_window', property(lambda self: 100_000))
+    compaction_step = next(
+        step['function_id'] for step in steps if step['function_name'].endswith('model.compact_messages')
+    )
+    handle = await DBOS.fork_workflow_async(wfid, compaction_step)
+    assert await handle.get_result() == [('threshold', 'native')]
+    assert compactions == [1, 1]
+    forked = await dbos.list_workflow_steps_async(handle.workflow_id)
+    assert [step['function_name'] for step in forked] == [step['function_name'] for step in steps]
 
 
 compact_history_recovery_calls: list[str] = []
@@ -8815,3 +10180,53 @@ async def test_dbos_stateless_openai_compaction_events_are_steps(
         (True, 100): [f'{name}__model.request_stream'],
     }
     assert steps == expected[with_handler, threshold]
+
+
+@pytest.mark.parametrize('capability', ['fallback', 'retry'])
+async def test_dbos_failed_attempt_timing_survives_a_replay(
+    dbos: DBOS, capability: Literal['fallback', 'retry']
+) -> None:
+    """An attempt that failed with an error is timed in the model step, and the timing rides on the error DBOS records,
+    so a recovered or forked workflow, which replays the step without running it, records the attempt as it ran."""
+    calls: list[str] = []
+
+    async def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('primary')
+        if capability == 'retry' and len(calls) > 1:
+            return ModelResponse(parts=[TextPart('answered')])
+        # real-wait: the step must take measurable time, which a replay that re-measured it wouldn't reproduce
+        await asyncio.sleep(0.05)
+        raise ModelHTTPError(503, 'primary', 'unavailable')
+
+    def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('answered')])
+
+    agent = Agent(
+        FunctionModel(primary, model_name='primary'),
+        name=f'dbos_failed_attempt_timing_{capability}',
+        capabilities=[
+            ModelFallback('backup')
+            if capability == 'fallback'
+            else RetryOnModelErrors(retry_on=ModelHTTPError, initial_delay=0),
+            DBOSDurability(models={'backup': FunctionModel(backup, model_name='backup')}),
+        ],
+    )
+
+    @DBOS.workflow(name=f'dbos_failed_attempt_timing_{capability}')
+    async def run_durable_agent() -> list[tuple[str, datetime, timedelta]]:
+        result = await agent.run('Hello DBOS')
+        return [
+            (attempt.kind, attempt.timestamp, attempt.duration) for attempt in result.response.failed_attempts or []
+        ]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        recorded = await run_durable_agent()
+    assert [kind for kind, _, _ in recorded] == [capability]
+    assert recorded[0][2] >= timedelta(seconds=0.05)
+
+    # Forking after the last step replays every step, the failed one included, without running any.
+    steps = await dbos.list_workflow_steps_async(wfid)
+    handle = await DBOS.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
+    assert await handle.get_result() == recorded
+    assert len(calls) == (1 if capability == 'fallback' else 2)

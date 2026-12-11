@@ -1,6 +1,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { ApiError, api } from '../api'
+import { saveSessionDraft } from '../drafts'
 import { MOD } from '../platform'
 import { Logo } from './Logo'
 import type { LiveEntry, Project, SessionEntry, TaskEntry, ThemeInfo } from '../protocol'
@@ -487,7 +488,10 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
               title={session.id in live || session.id === shown ? 'A session open in Pax cannot be deleted' : undefined}
               onClick={() =>
                 window.confirm(`Delete "${session.title}"? This cannot be undone.`) &&
-                void act(() => api.remove(session.id))
+                void act(async () => {
+                  await api.remove(session.id)
+                  saveSessionDraft(session.id, '')
+                })
               }
             >
               Delete

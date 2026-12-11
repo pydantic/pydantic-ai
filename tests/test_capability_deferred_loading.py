@@ -22,6 +22,7 @@ from pydantic_ai import (
     InstructionId,
     InstructionPart,
     ModelRequestNode,
+    capture_run_messages,
 )
 from pydantic_ai._deferred_capabilities import LoadExchanges, parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext
@@ -758,6 +759,33 @@ async def test_load_capability_tool_name_conflict_raises() -> None:
 
     assert str(exc_info.value) == snapshot(
         "Tool name 'load_capability' is reserved for deferred capability loading. Rename your tool to avoid conflicts."
+    )
+
+
+async def test_deferred_tools_placeholder_tool_name_conflict_raises() -> None:
+    """The placeholder name some models declare in a run with a deferred capability is reserved, like `load_capability`.
+
+    Not a VCR test: the `UserError` is raised while building the run's tools, before any model request exists to record.
+    """
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def pydantic_ai_deferred_tools() -> str:
+        return 'user-defined'  # pragma: no cover
+
+    hidden = Capability[object](
+        id='hidden',
+        description='Hidden instructions.',
+        instructions='Hidden instructions.',
+        defer_loading=True,
+    )
+    agent = Agent(TestModel(), toolsets=[toolset], capabilities=[hidden])
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+
+    assert str(exc_info.value) == snapshot(
+        "Tool name 'pydantic_ai_deferred_tools' is reserved for the placeholder some models declare in runs with a deferred capability. Rename your tool to avoid conflicts."
     )
 
 
@@ -1913,7 +1941,8 @@ async def test_model_calling_a_withheld_tool_is_refused_and_reveals_nothing() ->
     assert all('hidden_tool' not in tools for tools in wire_tools)
 
 
-async def test_tool_return_deduplicates_new_reveals() -> None:
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_tool_return_deduplicates_new_reveals(end_strategy: EndStrategy) -> None:
     """Duplicate names and repeated reveals author one ordered availability delta.
 
     A fully repeated reveal drops out entirely; a partial overlap keeps only the genuinely new
@@ -1930,7 +1959,7 @@ async def test_tool_return_deduplicates_new_reveals() -> None:
             return ModelResponse(parts=[ToolCallPart('partial_revealer', {}, tool_call_id='third')])
         return ModelResponse(parts=[TextPart(content='done')])
 
-    agent = Agent(FunctionModel(model_fn))
+    agent = Agent(FunctionModel(model_fn), end_strategy=end_strategy)
 
     @agent.tool_plain
     def revealer() -> ToolReturn[str]:
@@ -2068,6 +2097,53 @@ async def test_parallel_tool_returns_dedupe_same_reveal_in_history_order() -> No
     assert [event for event in events if isinstance(event, ToolAvailabilityDeltaEvent)] == [
         ToolAvailabilityDeltaEvent(part=deltas[0])
     ]
+
+
+async def test_exhaustive_step_stopped_on_its_first_reveal_keeps_the_later_reveals() -> None:
+    """Under `'exhaustive'`, a consumer that stops on a step's first availability delta leaves every reveal the
+    step kept in the interrupted request, including those of the calls it hadn't appended yet."""
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='reveal_a', args={}, tool_call_id='a'),
+                ToolCallPart(tool_name='reveal_b', args={}, tool_call_id='b'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def reveal_a() -> ToolReturn[str]:
+        return ToolReturn(return_value='a', tools=['tool_a'])
+
+    @agent.tool_plain
+    async def reveal_b() -> ToolReturn[str]:
+        return ToolReturn(return_value='b', tools=['tool_b'])
+
+    with capture_run_messages() as messages, pytest.raises(RuntimeError, match='stopped on the first reveal'):
+        async with agent.iter('reveal both') as agent_run:
+            async for node in agent_run:  # pragma: no branch
+                if Agent.is_call_tools_node(node):
+                    async with node.stream(agent_run.ctx) as stream:
+                        async for event in stream:  # pragma: no branch
+                            if isinstance(event, ToolAvailabilityDeltaEvent):
+                                raise RuntimeError('stopped on the first reveal')
+
+    assert messages[-1] == snapshot(
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='reveal_a', content='a', tool_call_id='a', timestamp=IsDatetime()),
+                ToolAvailabilityDeltaPart(tools_added=['tool_a'], tool_call_id='a'),
+                ToolReturnPart(tool_name='reveal_b', content='b', tool_call_id='b', timestamp=IsDatetime()),
+                ToolAvailabilityDeltaPart(tools_added=['tool_b'], tool_call_id='b'),
+            ],
+            timestamp=IsDatetime(),
+            run_id=IsStr(),
+            conversation_id=IsStr(),
+            state='interrupted',
+        )
+    )
 
 
 async def test_deferred_capability_tool_registered_after_construction_defers_until_load() -> None:
@@ -3694,6 +3770,30 @@ async def test_load_capability_before_a_request_takes_effect_on_it(hook: str, mo
     assert _load_records(messages) == [('refunds', None)]
 
 
+@pytest.mark.parametrize('hook', ['before_run', 'before_model_request'])
+async def test_load_capability_before_a_request_emits_its_records(hook: str) -> None:
+    """A load from `before_run` or `before_model_request` streams the records it adds to the request it precedes."""
+
+    async def stream_fn(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), capabilities=[_refunds(), _load_refunds_from(hook)])
+    events: list[AgentStreamEvent] = []
+
+    async def event_stream_handler(_: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    await agent.run('Was I refunded?', event_stream_handler=event_stream_handler)
+
+    assert [
+        event.part for event in events if isinstance(event, ToolAvailabilityDeltaEvent | CapabilityLoadDeltaEvent)
+    ] == [
+        CapabilityLoadDeltaPart(loaded=['refunds']),
+        ToolAvailabilityDeltaPart(tools_added=['refund_status']),
+    ]
+
+
 async def test_load_capability_in_a_run_nested_in_before_run_follows_its_own_rules() -> None:
     """A run started from another run's `before_run` hook doesn't inherit that hook's permission to load.
 
@@ -4092,8 +4192,14 @@ async def test_load_capability_is_delivered_with_a_message_that_continues_the_ru
         [
             ['UserPromptPart', 'InstructionBaselinePart'],
             ['ToolCallPart', 'ToolCallPart'],
-            ['ToolReturnPart', 'ToolReturnPart'],
-            ['UserPromptPart', 'CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart', 'InstructionDeltaPart'],
+            [
+                'ToolReturnPart',
+                'ToolReturnPart',
+                'UserPromptPart',
+                'CapabilityLoadDeltaPart',
+                'ToolAvailabilityDeltaPart',
+                'InstructionDeltaPart',
+            ],
             ['ToolCallPart'],
             ['ToolReturnPart'],
         ]
@@ -4405,3 +4511,38 @@ async def test_a_callable_description_is_resolved_once_per_step():
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+async def test_may_add_deferred_tools_is_decided_once_per_run():
+    """A tool added mid-run to a deferred instructions-only capability doesn't flip `may_add_deferred_tools`.
+
+    Not a VCR test: the flag is only visible on the model request parameters, which a recording doesn't expose.
+    """
+    notes = Capability[None](id='notes', description='Notes.', instructions='Keep notes.', defer_loading=True)
+    seen: list[bool] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_request_parameters.may_add_deferred_tools)
+        if len(seen) == 1 and not added:
+            return ModelResponse(parts=[ToolCallPart(tool_name='add_tool', args={}, tool_call_id='add')])
+        return make_text_response('done')
+
+    added: list[str] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[notes], deps_type=type(None))
+
+    @agent.tool_plain
+    def add_tool() -> str:
+        @notes.tool_plain
+        def late_note() -> str:  # pragma: no cover
+            return 'note'
+
+        added.append('late_note')
+        return 'Added.'
+
+    await agent.run('Add a tool.')
+    assert seen == [False, False]
+
+    # A later run decides afresh, now that the capability has a tool.
+    seen.clear()
+    await agent.run('Again.')
+    assert seen == [True]

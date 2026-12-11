@@ -16,6 +16,8 @@ _EVENT = TypeAdapter(dict[str, object])
 # The last fenced block is the answer when it ends the text; text after it still fails.
 _OPENING_FENCE = re.compile(r'[ \t]*```[\w+-]*[ \t]*')
 _CLOSING_FENCE = re.compile(r'[ \t]*```')
+# The shape of the JSON parser's message, such as `trailing characters at line 40 column 1`: fixed text and a position.
+_JSON_ERROR = re.compile(r'[a-zA-Z0-9 `:,()\\-]{1,80} at line [0-9]{1,9} column [0-9]{1,9}')
 
 
 def final_text(path: Path) -> str:
@@ -90,8 +92,14 @@ def unfenced(text: str) -> str:
 def rejection_reason(error: ValueError) -> str:
     """Say why `final_text`, or validation of the text it returned, rejected a stream, without repeating the stream."""
     if isinstance(error, ValidationError):
-        # A validation error's message repeats its input, which can be model text, and job logs are public.
-        return 'validation failed: ' + ', '.join(sorted({detail['type'] for detail in error.errors()}))
+        # A validation error's message repeats its input, which can be model text, and job logs are public. The JSON
+        # parser's own message names only where parsing stopped; one of another shape is left out.
+        reasons: set[str] = set()
+        for detail in error.errors():
+            parsed = str(detail.get('ctx', {}).get('error', ''))
+            json_error = detail['type'] == 'json_invalid' and _JSON_ERROR.fullmatch(parsed)
+            reasons.add(f'{detail["type"]} ({parsed})' if json_error else detail['type'])
+        return 'validation failed: ' + ', '.join(sorted(reasons))
     # A subclass, such as `UnicodeDecodeError`, can describe its input.
     return str(error) if type(error) is ValueError else type(error).__name__
 

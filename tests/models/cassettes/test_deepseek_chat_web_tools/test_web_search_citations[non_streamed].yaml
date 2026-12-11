@@ -1,0 +1,551 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "247"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Search for the title of RFC 9110 on rfc-editor.org. Answer in one short
+            sentence with a citation.
+        reasoning_effort: none
+        tools:
+        - type: deepseek_web_search
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 9f054fff-2910-4f2d-b8dd-fd8cf7fd13b3
+        object: chat.completion
+        created: 1796135117
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: The title of RFC 9110 is "HTTP Semantics".
+            annotations:
+            - type: url_citation
+              url_citation:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: "RFC 9110: HTTP Semantics | RFC Editor"
+                start_index: 0
+                end_index: 41
+            - type: url_citation
+              url_citation:
+                url: https://www.rfc-editor.org/rfc/rfc9110.html
+                title: "RFC 9110: HTTP Semantics"
+                start_index: 0
+                end_index: 41
+            server_tool_calls:
+            - index: 0
+              calls:
+              - index: 0
+                id: srvtoolu_s_00_f519f123a75d4f4bbe5b6c8eb33bc967
+                type: deepseek_web_search
+                kind: search
+                action:
+                  type: search
+                  queries:
+                  - RFC 9110 title site:rfc-editor.org
+                  - RFC 9110 title
+                status: completed
+                sources:
+                - type: url
+                  url: https://www.rfc-editor.org/rfc/inline-errata/rfc9110.html
+                  title: rfc9110
+                  snippet: |-
+                    Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                    Request for Comments: 9110                                         Adobe
+                    STD: 97                                               M. Nottingham, Ed.
+                    Category: Standards Track                                      June 2022
+                    HTTP Semantics
+                    Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                       level protocol for distributed, collaborative, hypertext information
+                       systems.
+                    Status of This Memo
+                    This is an Internet Standards Track document.
+                    (IETF).
+                  site_name: » RFC Editor
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: null
+                - type: url
+                  url: "https://httpwg.org/specs/rfc9110.html#PUT"
+                  title: RFC9110
+                  snippet: |-
+                    Internet Engineering Task Force (IETF) | R. Fielding, Editor
+                    Request for Comments: 9110 | Adobe
+                    Category: Standards Track | greenbytes
+                    ISSN: 2070-1721 | June 2022
+                    # HTTP Semantics
+                    ## Abstract
+                    Information about the current status of this document, any errata, and how to provide feedback on it may be obtained at https://www.rfc-editor.org/info/rfc9110.
+                  site_name: IETF HTTP Working Group
+                  site_icon: https://cdn.deepseek.com/site-icons/httpwg.org
+                  published_at: 2002-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://www.rfc-editor.org/authors/rfc10045.pdf#7#7#7"
+                  title: "[RFC8335] Bonica, R"
+                  snippet: |-
+                    [RFC9051] Melnikov, A., Ed. and B. Leiba, Ed., "Internet Message Access Protocol (IMAP) - Version 4rev2", RFC 9051, DOI 10.17487/RFC9051, August 2021, <https://www.rfc-editor.org/info/rfc9051>.
+                    Informative References
+                  site_name: null
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: null
+                - type: url
+                  url: https://dt-main.dev.ietf.org/doc/rfc9110/
+                  title: "RFC 9110: HTTP Semantics"
+                  snippet: |-
+                    # HTTP Semantics
+                    RFC 9110 also known as STD 97
+                    Document | Type | RFC - Internet Standard (June 2022) Errata IPR
+                    RFC stream  | Internet Engineering Task Force (IETF)
+                    RFC 9110
+                    STD: 97                                               M. Nottingham, Ed.
+                    HTTP Semantics
+                    Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                       level protocol for distributed, collaborative, hypertext information
+                       systems.
+                  site_name: ietf.org
+                  site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                  published_at: 2026-05-19T16:00:00+00:00
+                - type: url
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: "RFC 9110: HTTP Semantics | RFC Editor"
+                  snippet: |-
+                    # RFC 9110: STD 97: HTTP Semantics
+                    - R. Fielding, Ed.,
+                    - M. Nottingham, Ed.,
+                    - J. Reschke, Ed.
+                    Internet Standard
+                    ## Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                    ## Status of This Memo
+                    This is an Internet Standards Track document.¶
+                    This document is a product of the Internet Engineering Task Force (IETF). It represents the consensus of the IETF community.
+                  site_name: » RFC Editor
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: 2022-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1"
+                  title: STD 97, RFC 9110 on HTTP Semantics
+                  snippet: |-
+                    # STD 97, RFC 9110 on HTTP Semantics
+                    RFC 9110
+                    Title:      HTTP Semantics
+                    Author:     R. Fielding, Ed.,
+                    M. Nottingham, Ed.,
+                    J. Reschke, Ed.
+                    Status:     Standards Track
+                    Stream:     IETF
+                    Date:       June 2022
+                    URL:        https://www.rfc-editor.org/info/rfc9110
+                    DOI:        10.17487/RFC9110
+                  site_name: W3C
+                  site_icon: https://cdn.deepseek.com/site-icons/w3.org
+                  published_at: 2022-06-05T16:00:00+00:00
+                - type: url
+                  url: https://www.rfc-editor.org/search/?q=HTTP
+                  title: Search | RFC Editor
+                  snippet: |-
+                    # Search
+                    Find an RFC (number, subseries, title, author, etc.)
+                    ## Search results
+                    1,687 results
+                    Proposed Standard
+                    Proposed Standard
+                    ### RFC 9111: STD 98: HTTP Caching
+                    Internet Standard
+                    ### RFC 9110: STD 97: HTTP Semantics
+                    Internet Standard
+                    Experimental
+                    Proposed Standard
+                  site_name: » RFC Editor
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: null
+                - type: url
+                  url: "https://datatracker.ietf.org/doc/rfc9110/history/#1"
+                  title: HTTP Semantics RFC 9110 also known as STD 97
+                  snippet: |-
+                    # HTTP Semantics
+                    RFC 9110 also known as STD 97
+                    RFC 9110 (2022-06-06)
+                    ## Document history
+                    2022-06-06
+                    Received changes through RFC Editor sync (created alias RFC 9110, changed abstract to 'The Hypertext Transfer Protocol (HTTP) is a stateless application-level protocol for distributed, collaborative, hypertext information systems. This document describes the overall architecture of HTTP, establishes common terminology,... extensibility mechanisms,
+                  site_name: IETF Datatracker
+                  site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                  published_at: null
+                - type: url
+                  url: https://www.rfc-editor.org/rfc/rfc9110.html
+                  title: "RFC 9110: HTTP Semantics"
+                  snippet: |-
+                    RFC 9110 | HTTP Semantics | June 2022
+                    Fielding, et al. | Standards Track | [Page]
+                    - RFC:
+                    - 9110
+                    - Authors:
+                    Adobe M. Nottingham, Ed. Fastly J. Reschke, Ed. greenbytes
+                    # RFC 9110
+                    # HTTP Semantics
+                    ## Abstract
+                    This document describes the overall architecture of HTTP, establishes common terminology, and defines aspects of the protocol that are shared by all versions.
+                  site_name: » RFC Editor
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: 2002-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://ftp.nic.ad.jp/rfc/std/std97.txt#22"
+                  title: ""
+                  snippet: |-
+                    Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                    Request for Comments: 9110                                         Adobe
+                    STD: 97                                               M. Nottingham, Ed.
+                    Category: Standards Track                                      June 2022
+                    ISSN: 2070-1721
+                    HTTP Semantics
+                    Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                       level protocol for distributed, collaborative, hypertext information
+                       systems.
+                    Status of This Memo
+                    Purpose
+                  site_name: Japan Network Information Center
+                  site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                  published_at: null
+                - type: url
+                  url: "https://www.rfc-editor.org/authors/rfc10049.pdf#4#4#4"
+                  title: "[RFC9110] Fielding, R"
+                  snippet: "[RFC9110] Fielding, R., Ed., Nottingham, M., Ed., and J. Reschke, Ed., \"HTTP Semantics\", STD 97, RFC 9110, DOI 10.17487/RFC9110, June 2022, <https://www.rfc-editor.org/info/rfc9110>."
+                  site_name: null
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: null
+                - type: url
+                  url: "https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1"
+                  title: ITU-T work programme - Committed to connecting the world
+                  snippet: |-
+                    ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484
+                     | 1.  | Clear description of the referenced document:
+                     | Name:  | IETF RFC 9110 (2022)
+                    Title:  | HTTP Semantics
+                    2.  | Status of approval:
+                    Standards track document - Proposed Standard approved June 2022. Also known as STD 97.
+                  site_name: ITU
+                  site_icon: https://cdn.deepseek.com/site-icons/itu.int
+                  published_at: null
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 4071
+          completion_tokens: 21
+          total_tokens: 4092
+          prompt_tokens_details:
+            cached_tokens: 0
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 4071
+          server_tool_use:
+            tool_search: 2
+            tool_fetch: 0
+            tool_image_search: 0
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:25:19.520801+00:00
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "7914"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Search for the title of RFC 9110 on rfc-editor.org. Answer in one short
+            sentence with a citation.
+        - role: assistant
+          content: The title of RFC 9110 is "HTTP Semantics".
+          server_tool_calls:
+          - index: 0
+            calls:
+            - index: 0
+              id: srvtoolu_s_00_f519f123a75d4f4bbe5b6c8eb33bc967
+              status: completed
+              sources:
+              - type: url
+                url: https://www.rfc-editor.org/rfc/inline-errata/rfc9110.html
+                title: rfc9110
+                snippet: |-
+                  Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                  Request for Comments: 9110                                         Adobe
+                  STD: 97                                               M. Nottingham, Ed.
+                  Category: Standards Track                                      June 2022
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                  Status of This Memo
+                  This is an Internet Standards Track document.
+                  (IETF).
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: null
+              - type: url
+                url: "https://httpwg.org/specs/rfc9110.html#PUT"
+                title: RFC9110
+                snippet: |-
+                  Internet Engineering Task Force (IETF) | R. Fielding, Editor
+                  Request for Comments: 9110 | Adobe
+                  Category: Standards Track | greenbytes
+                  ISSN: 2070-1721 | June 2022
+                  # HTTP Semantics
+                  ## Abstract
+                  Information about the current status of this document, any errata, and how to provide feedback on it may be obtained at https://www.rfc-editor.org/info/rfc9110.
+                site_name: IETF HTTP Working Group
+                site_icon: https://cdn.deepseek.com/site-icons/httpwg.org
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: "https://www.rfc-editor.org/authors/rfc10045.pdf#7#7#7"
+                title: "[RFC8335] Bonica, R"
+                snippet: |-
+                  [RFC9051] Melnikov, A., Ed. and B. Leiba, Ed., "Internet Message Access Protocol (IMAP) - Version 4rev2", RFC 9051, DOI 10.17487/RFC9051, August 2021, <https://www.rfc-editor.org/info/rfc9051>.
+                  Informative References
+                site_name: null
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: null
+              - type: url
+                url: https://dt-main.dev.ietf.org/doc/rfc9110/
+                title: "RFC 9110: HTTP Semantics"
+                snippet: |-
+                  # HTTP Semantics
+                  RFC 9110 also known as STD 97
+                  Document | Type | RFC - Internet Standard (June 2022) Errata IPR
+                  RFC stream  | Internet Engineering Task Force (IETF)
+                  RFC 9110
+                  STD: 97                                               M. Nottingham, Ed.
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                site_name: ietf.org
+                site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                published_at: 2026-05-19T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: "RFC 9110: HTTP Semantics | RFC Editor"
+                snippet: |-
+                  # RFC 9110: STD 97: HTTP Semantics
+                  - R. Fielding, Ed.,
+                  - M. Nottingham, Ed.,
+                  - J. Reschke, Ed.
+                  Internet Standard
+                  ## Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                  ## Status of This Memo
+                  This is an Internet Standards Track document.¶
+                  This document is a product of the Internet Engineering Task Force (IETF). It represents the consensus of the IETF community.
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2022-06-05T16:00:00+00:00
+              - type: url
+                url: "https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1"
+                title: STD 97, RFC 9110 on HTTP Semantics
+                snippet: |-
+                  # STD 97, RFC 9110 on HTTP Semantics
+                  RFC 9110
+                  Title:      HTTP Semantics
+                  Author:     R. Fielding, Ed.,
+                  M. Nottingham, Ed.,
+                  J. Reschke, Ed.
+                  Status:     Standards Track
+                  Stream:     IETF
+                  Date:       June 2022
+                  URL:        https://www.rfc-editor.org/info/rfc9110
+                  DOI:        10.17487/RFC9110
+                site_name: W3C
+                site_icon: https://cdn.deepseek.com/site-icons/w3.org
+                published_at: 2022-06-05T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/search/?q=HTTP
+                title: Search | RFC Editor
+                snippet: |-
+                  # Search
+                  Find an RFC (number, subseries, title, author, etc.)
+                  ## Search results
+                  1,687 results
+                  Proposed Standard
+                  Proposed Standard
+                  ### RFC 9111: STD 98: HTTP Caching
+                  Internet Standard
+                  ### RFC 9110: STD 97: HTTP Semantics
+                  Internet Standard
+                  Experimental
+                  Proposed Standard
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: null
+              - type: url
+                url: "https://datatracker.ietf.org/doc/rfc9110/history/#1"
+                title: HTTP Semantics RFC 9110 also known as STD 97
+                snippet: |-
+                  # HTTP Semantics
+                  RFC 9110 also known as STD 97
+                  RFC 9110 (2022-06-06)
+                  ## Document history
+                  2022-06-06
+                  Received changes through RFC Editor sync (created alias RFC 9110, changed abstract to 'The Hypertext Transfer Protocol (HTTP) is a stateless application-level protocol for distributed, collaborative, hypertext information systems. This document describes the overall architecture of HTTP, establishes common terminology,... extensibility mechanisms,
+                site_name: IETF Datatracker
+                site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                published_at: null
+              - type: url
+                url: https://www.rfc-editor.org/rfc/rfc9110.html
+                title: "RFC 9110: HTTP Semantics"
+                snippet: |-
+                  RFC 9110 | HTTP Semantics | June 2022
+                  Fielding, et al. | Standards Track | [Page]
+                  - RFC:
+                  - 9110
+                  - Authors:
+                  Adobe M. Nottingham, Ed. Fastly J. Reschke, Ed. greenbytes
+                  # RFC 9110
+                  # HTTP Semantics
+                  ## Abstract
+                  This document describes the overall architecture of HTTP, establishes common terminology, and defines aspects of the protocol that are shared by all versions.
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: "https://ftp.nic.ad.jp/rfc/std/std97.txt#22"
+                title: ""
+                snippet: |-
+                  Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                  Request for Comments: 9110                                         Adobe
+                  STD: 97                                               M. Nottingham, Ed.
+                  Category: Standards Track                                      June 2022
+                  ISSN: 2070-1721
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                  Status of This Memo
+                  Purpose
+                site_name: Japan Network Information Center
+                site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                published_at: null
+              - type: url
+                url: "https://www.rfc-editor.org/authors/rfc10049.pdf#4#4#4"
+                title: "[RFC9110] Fielding, R"
+                snippet: "[RFC9110] Fielding, R., Ed., Nottingham, M., Ed., and J. Reschke, Ed., \"HTTP Semantics\", STD 97, RFC 9110, DOI 10.17487/RFC9110, June 2022, <https://www.rfc-editor.org/info/rfc9110>."
+                site_name: null
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: null
+              - type: url
+                url: "https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1"
+                title: ITU-T work programme - Committed to connecting the world
+                snippet: |-
+                  ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484
+                   | 1.  | Clear description of the referenced document:
+                   | Name:  | IETF RFC 9110 (2022)
+                  Title:  | HTTP Semantics
+                  2.  | Status of approval:
+                  Standards track document - Proposed Standard approved June 2022. Also known as STD 97.
+                site_name: ITU
+                site_icon: https://cdn.deepseek.com/site-icons/itu.int
+                published_at: null
+              type: deepseek_web_search
+              kind: search
+              action:
+                type: search
+                queries:
+                - RFC 9110 title site:rfc-editor.org
+                - RFC 9110 title
+        - role: user
+          content: What title did you find?
+        reasoning_effort: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 62aa81ed-6bc5-46e8-b4c6-85da243bd151
+        object: chat.completion
+        created: 1796135119
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: I found the title **"HTTP Semantics"** for RFC 9110.
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 52
+          completion_tokens: 17
+          total_tokens: 69
+          prompt_tokens_details:
+            cached_tokens: 0
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 52
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:25:20.297470+00:00

@@ -22,6 +22,7 @@ from ._output import (
     OutputSchema,
     OutputValidator,
     OutputValidatorFunc,
+    TextFunctionOutputProcessor,
     TextOutputSchema,
     are_tool_call_args_cut_off,
     incomplete_tool_call_message,
@@ -134,6 +135,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             ):
                 continue
             last_response = response
+            self._raise_if_interrupted()
 
             try:
                 yield await self.validate_response_output(response, allow_partial=True)
@@ -141,6 +143,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
 
         if self._raw_stream_response.final_result_event is not None:  # pragma: no branch
+            self._raise_if_interrupted()
             response = self.response
             # Final validation with allow_partial=False (the default).
             # We always yield the final result even if the content matches the last partial yield, because:
@@ -276,6 +279,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 model_name=self.response.model_name,
                 provider_api_url=self.response.provider_url,
                 provider_name=self.response.provider_name,
+                pricing_provider=self.response.pricing_provider,
                 genai_request_timestamp=self.response.timestamp,
                 price_context=self.response.provider_details,
             )
@@ -293,28 +297,38 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if self._output_validated:
             return deepcopy(cast(OutputDataT, self._cached_output))
 
+        self._raise_if_interrupted()
+
         # Iterate through any stream events
         async for _ in self:
             pass
+
+        # `cancel()` may have landed while draining
+        self._raise_if_interrupted()
 
         # Final validation with `allow_partial=False` (default)
         self._cached_output = await self.validate_response_output(self.response)
         self._output_validated = True
         return deepcopy(self._cached_output)
 
+    def _raise_if_interrupted(self) -> None:
+        """Refuse to validate an output once `cancel()` interrupted the response.
+
+        A response the provider had already finished when `cancel()` arrived stays `'complete'`, so it still has an output.
+        """
+        if self.cancelled and self.response.state != 'complete':
+            raise _cancelled_stream_error()
+
     def _settled_output(self) -> tuple[OutputDataT, str | None]:
         """The validated output and the name of the output tool that produced it, if any.
 
         Every path that consumes a stream to the end validates the response and caches the result,
-        so by then `_cached_output` holds it. Cancelling does not: it marks the stream complete
-        without a final response, and there is no output to settle on.
+        so by then `_cached_output` holds it. Cancelling an unfinished response does not: it marks the
+        stream complete without a final output, and there is no output to settle on. A response the provider had
+        already finished isn't affected.
         """
         if self._cached_output is None and self.cancelled:
-            raise exceptions.UserError(
-                'The stream was cancelled before it produced an output, so this run has no settled '
-                'result. The messages recorded up to the interruption are still available from '
-                '`all_messages()`.'
-            )
+            raise _cancelled_stream_error()
         final_result_event = self._raw_stream_response.final_result_event
         return (
             cast(OutputDataT, self._cached_output),
@@ -373,7 +387,14 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         elif text_processor := self._output_schema.text_processor:
             return await self._validate_text_output(
                 text_processor,
-                _output_text(message),
+                # `run_stream()` can't retry, so a transcript joins only text that is itself the output, not text that a
+                # schema or a `TextOutput` function parses.
+                _output_text(
+                    message,
+                    include_speech=not isinstance(
+                        text_processor, BaseObjectOutputProcessor | TextFunctionOutputProcessor
+                    ),
+                ),
                 # Only text parsed against a schema, as for `NativeOutput` and `PromptedOutput`, names the limit.
                 cut_off=message.finish_reason == 'length' and isinstance(text_processor, BaseObjectOutputProcessor),
                 allow_partial=allow_partial,
@@ -513,7 +534,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 self._model_events(),
                 self._usage_limits,
                 lambda: self._initial_run_ctx_usage + self._raw_stream_response.usage,
-                lambda: context_input_tokens(self._raw_stream_response.get()),
+                lambda: context_input_tokens(self._raw_stream_response._response_without_parts()),  # pyright: ignore[reportPrivateUsage]
             )
             # Wrap once, so a capability's `wrap_run_event_stream` sees each event exactly once no
             # matter how many times this stream is iterated (e.g. `stream_text()` then a drain).
@@ -910,9 +931,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             yield self._run_result.output
             await self._marked_completed()
         elif self._stream_response is not None:
+            output: OutputDataT | None = None
             async for output in self._stream_response.stream_output(debounce_by=debounce_by):
                 yield output
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so the final output is yielded again if they changed it.
+                processed = await self._stream_response.get_output()
+                if processed != output:
+                    yield processed
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
 
@@ -988,6 +1016,10 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         elif self._stream_response is not None:
             output = await self._stream_response.get_output()
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so read it again.
+                output = await self._stream_response.get_output()
             return output
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
@@ -1121,7 +1153,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         Whether this stops remote generation or closes the underlying transport depends on the provider SDK.
 
         The interrupted response state is recorded in the message history so that
-        `all_messages()` includes it.
+        `all_messages()` includes it. If the provider had already finished the response when `cancel()` arrived,
+        there is nothing to interrupt: `cancel()` doesn't mark the run complete or record the response. It is
+        recorded, and `result` becomes available, once the stream is consumed (e.g. with `get_output()`).
 
         This stops only the current model response; the run continues. To end the whole run,
         use [`AgentRun.cancel()`][pydantic_ai.run.AgentRun.cancel] or
@@ -1131,8 +1165,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             await self._stream_response.cancel()
             # Record the interrupted response in _all_messages so all_messages()
             # includes it. is_complete guard prevents double-append if the stream
-            # was already fully consumed before cancel was called.
-            if not self.is_complete:
+            # was already fully consumed before cancel was called. A response the provider
+            # had already finished isn't interrupted, so the run still finishes normally.
+            if not self.is_complete and self.response.state != 'complete':
                 self.is_complete = True
                 self._record_response(self.response)
 
@@ -1395,6 +1430,14 @@ class FinalResult(Generic[OutputDataT]):
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+def _cancelled_stream_error() -> exceptions.UserError:
+    return exceptions.UserError(
+        'The stream was cancelled before it produced an output, so this run has no settled '
+        'result. The messages recorded up to the interruption are still available from '
+        '`all_messages()`.'
+    )
+
+
 def _get_usage_checking_stream_response(
     events: AsyncIterator[_ModelOrRejectionEvent],
     limits: UsageLimits | None,
@@ -1408,7 +1451,7 @@ def _get_usage_checking_stream_response(
                 async for item in events:
                     # Omitted usage is warned about once the response completes, not on every event.
                     limits._check_token_limits(get_usage())  # pyright: ignore[reportPrivateUsage]
-                    # `get_request_input_tokens` builds a response snapshot, so only pay for it when the limit is set.
+                    # A resumed response's input tokens take a merge to read, so only pay for it when the limit is set.
                     if limits.per_request_input_tokens_limit is not None:
                         limits.check_per_request_input_tokens(get_request_input_tokens())
                     yield item
@@ -1441,12 +1484,12 @@ def _get_deferred_tool_requests(
     return DeferredToolRequests(calls=calls, approvals=approvals)
 
 
-def _output_text(message: _messages.ModelResponse) -> str:
+def _output_text(message: _messages.ModelResponse, *, include_speech: bool) -> str:
     """The text of a streamed response that `AgentStream.validate_response_output` validates as output."""
     text = ''
     text_before_native_tool_call = ''
     for part in message.parts:
-        if isinstance(part, _messages.TextPart):
+        if isinstance(part, _messages.TextPart) or (include_speech and isinstance(part, _messages.SpeechPart)):
             text += part.content
         elif isinstance(part, _messages.NativeToolCallPart):
             # Text parts before a built-in tool call are essentially thoughts,

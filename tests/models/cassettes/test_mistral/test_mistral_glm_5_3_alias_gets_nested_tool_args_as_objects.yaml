@@ -1,0 +1,241 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "664"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: zai-glm-latest
+        messages:
+        - content: >-
+            Schedule "Design review" on 2030-03-04 from 10:00 to 10:30 UTC. Call the tool,
+            then reply done.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        tools:
+        - function:
+            name: schedule
+            parameters:
+              additionalProperties: false
+              properties:
+                title:
+                  type: string
+                slot:
+                  properties:
+                    start:
+                      type: string
+                    end:
+                      type: string
+                  required:
+                  - start
+                  - end
+                  title: _MeetingSlot
+                  type: object
+              required:
+              - title
+              - slot
+              type: object
+            description: Schedule a meeting in the given slot.
+          type: function
+        tool_choice: auto
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a23269-6ed3-7eed-a1fc-513d8f164907
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: 36f3945b6940426bb9d97968436f57a9
+        created: 1796142100
+        model: zai-glm-latest
+        usage:
+          prompt_tokens: 243
+          total_tokens: 339
+          completion_tokens: 96
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 43
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: tool_calls
+          message:
+            role: assistant
+            tool_calls:
+            - id: chatcmpl-tool-869815d703d911a6
+              type: function
+              function:
+                name: schedule
+                arguments: "{\"slot\": {\"end\": \"2030-03-04T10:30:00Z\", \"start\": \"2030-03-04T10:00:00Z\"}, \"title\": \"Design review\"}"
+              index: 0
+            content:
+            - type: thinking
+              thinking:
+              - type: text
+                text: >-
+                  The user wants me to schedule a meeting called "Design review" on 2030-03-04
+                  from 10:00 to 10:30 UTC. I'll call the schedule tool with these parameters.
+              closed: true
+          logprobs: null
+          prompt_logprobs: null
+          response_error:
+            format_error: null
+            content_validation:
+            - valid_think_chunk
+            tool_calls_validation:
+            - valid_tool_call
+            extra_tags: []
+  recorded_at: 2026-12-01T16:21:41.407555+00:00
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1206"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: zai-glm-latest
+        messages:
+        - content: >-
+            Schedule "Design review" on 2030-03-04 from 10:00 to 10:30 UTC. Call the tool,
+            then reply done.
+          role: user
+        - role: assistant
+          content:
+          - thinking:
+            - text: >-
+                The user wants me to schedule a meeting called "Design review" on 2030-03-04
+                from 10:00 to 10:30 UTC. I'll call the schedule tool with these parameters.
+              type: text
+            type: thinking
+          tool_calls:
+          - function:
+              name: schedule
+              arguments: "{\"slot\":{\"end\":\"2030-03-04T10:30:00Z\",\"start\":\"2030-03-04T10:00:00Z\"},\"title\":\"Design review\"}"
+            id: NZC9PP3Pj
+            type: function
+            index: 0
+          prefix: false
+        - content: scheduled
+          role: tool
+          tool_call_id: NZC9PP3Pj
+        top_p: 1.0
+        stream: false
+        stop: null
+        tools:
+        - function:
+            name: schedule
+            parameters:
+              additionalProperties: false
+              properties:
+                title:
+                  type: string
+                slot:
+                  properties:
+                    start:
+                      type: string
+                    end:
+                      type: string
+                  required:
+                  - start
+                  - end
+                  title: _MeetingSlot
+                  type: object
+              required:
+              - title
+              - slot
+              type: object
+            description: Schedule a meeting in the given slot.
+          type: function
+        tool_choice: auto
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a23269-743d-736d-942a-26988f3f8ec0
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: 33f328baff53431c95249db0eb947f90
+        created: 1796142101
+        model: zai-glm-latest
+        usage:
+          prompt_tokens: 344
+          total_tokens: 347
+          completion_tokens: 3
+          prompt_tokens_details:
+            cached_tokens: 256
+          completion_tokens_details:
+            reasoning_tokens: 0
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: stop
+          message:
+            role: assistant
+            tool_calls: null
+            content: Done
+          logprobs: null
+          prompt_logprobs: null
+          response_error:
+            format_error: null
+            content_validation:
+            - valid_text_chunk
+            tool_calls_validation: []
+            extra_tags: []
+  recorded_at: 2026-12-01T16:21:42.057398+00:00

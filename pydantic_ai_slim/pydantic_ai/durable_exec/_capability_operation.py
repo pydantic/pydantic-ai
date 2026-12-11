@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import copy
 import inspect
-from collections.abc import Awaitable, Callable
-from dataclasses import KW_ONLY, dataclass, replace
-from functools import update_wrapper, wraps
-from typing import Any, Generic, ParamSpec, TypeVar, cast, get_type_hints
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import KW_ONLY, dataclass, field, fields, replace
+from functools import partial, update_wrapper, wraps
+from itertools import accumulate
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
 
+from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
     FunctionSchema,
     extract_return_schema_type,
@@ -17,7 +20,7 @@ from pydantic_ai._function_schema import (
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import GenerateToolJsonSchema, RunContext
@@ -25,6 +28,9 @@ from pydantic_ai.usage import RunUsage
 
 from ._operation import CacheIdentity
 from ._operation_backend import BoundDurableOperation
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 ResultT = TypeVar('ResultT')
 P = ParamSpec('P')
@@ -73,6 +79,7 @@ class CapabilityOperationResult(Generic[ResultT]):
     value: ResultT
     _: KW_ONLY
     usage_delta: RunUsage
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:
@@ -104,7 +111,7 @@ class ModelRequestContextProjection:
     `on_model_request_error` hook reads as it would in-process."""
 
     @classmethod
-    def from_context(cls, context: ModelRequestContext) -> ModelRequestContextProjection:
+    def from_context(cls, context: ModelRequestContext) -> Self:
         return cls(
             messages=context.messages,
             model_settings=cast(dict[str, Any] | None, context.model_settings),
@@ -138,11 +145,223 @@ class ModelRequestContextProjection:
         context.attempt = self.attempt
 
 
+_Part = ModelRequestPart | ModelResponsePart
+
+
+@dataclass
+class _ObjectSource:
+    """Which object a message or part a durable hook returned is.
+
+    The one at `index` among the objects the hook was given, followed by those it returned before this one.
+    """
+
+    index: int
+    _: KW_ONLY
+    changed: list[str] = field(default_factory=list[str])
+    """The fields the hook changed on that object in place, which the returned copy carries."""
+
+
+@dataclass
+class _HistoryObjects:
+    """The messages a model request hook is given, and their parts, as they are before it runs."""
+
+    messages: list[ModelMessage]
+    parts: list[_Part]
+
+    @classmethod
+    def of(cls, messages: Iterable[ModelMessage]) -> _HistoryObjects:
+        messages = list(messages)
+        return cls(messages, [part for message in messages for part in message.parts])
+
+
+class _RecordedAppends(list[ModelMessage]):
+    """The `ModelRequestContext.messages` a durable hook gets, which records what it adds with `append`, `extend` or `+=`.
+
+    In a `before_model_request` chain those messages are added to history as well (see `HistoryMirroringMessages`),
+    which the workflow side does with what this records.
+    """
+
+    def __init__(self, messages: Iterable[ModelMessage], appended: list[ModelMessage]):
+        super().__init__(messages)
+        self._appended = appended
+
+    def append(self, message: ModelMessage) -> None:
+        super().append(message)
+        self._appended.append(message)
+
+    def extend(self, messages: Iterable[ModelMessage]) -> None:
+        messages = list(messages)
+        super().extend(messages)
+        self._appended.extend(messages)
+
+    def __iadd__(self, messages: Iterable[ModelMessage]) -> Self:
+        self.extend(messages)
+        return self
+
+
+def _changed_fields(value: DataclassInstance, before: DataclassInstance, *, skip: str | None = None) -> list[str]:
+    return [f.name for f in fields(value) if f.name != skip and getattr(value, f.name) != getattr(before, f.name)]
+
+
+class HookHistoryWatch:
+    """Inside a durable unit, what a model request hook does to the messages and parts it's given.
+
+    A plain run keeps a hook's history changes through object identity: the request holds the history's own messages
+    and parts, so a change made to them in place is a change to history, and `before_model_request` appends are added
+    to history too. In the unit the hook gets copies, so this records which given object each returned message and
+    part is, what the hook changed on it, and what it appended, for `_ModelRequestContextResult` to carry back.
+    """
+
+    def __init__(self, context: ModelRequestContext):
+        self._given = _HistoryObjects.of(context.messages)
+        # Compared with what the hook returns, to tell which fields it changed in place.
+        self._before = _HistoryObjects.of(copy.deepcopy(self._given.messages))
+        self._appended: list[ModelMessage] = []
+        context.messages = _RecordedAppends(context.messages, self._appended)
+
+    def result(self, context: ModelRequestContext) -> _ModelRequestContextResult:
+        """The projection of the request context the hook returned, with where its messages and parts came from."""
+        given = self._given
+        returned = [*context.messages, *self._appended]
+        # Positions by `id()`, which stays unique while every object here is alive; an object seen twice keeps the first.
+        message_positions: dict[int, int] = {}
+        for position, message in enumerate(given.messages):
+            message_positions.setdefault(id(message), position)
+        part_positions: dict[int, int] = {}
+        for position, part in enumerate(given.parts):
+            part_positions.setdefault(id(part), position)
+        # From the snapshot: the hook may have changed the given messages' parts in place.
+        part_starts = list(accumulate((len(message.parts) for message in self._before.messages), initial=0))
+
+        message_sources: list[_ObjectSource | None] = []
+        part_sources: list[list[_ObjectSource | None] | None] = []
+        next_part = len(given.parts)
+        for offset, message in enumerate(returned):
+            message_source = self._source(message, message_positions, self._before.messages, skip='parts')
+            message_positions.setdefault(id(message), len(given.messages) + offset)
+            message_sources.append(message_source)
+            sources: list[_ObjectSource | None] = []
+            for part in message.parts:
+                sources.append(self._source(part, part_positions, self._before.parts))
+                part_positions.setdefault(id(part), next_part)
+                next_part += 1
+            # A given message that kept the parts it had, unchanged, doesn't list them: most of the history.
+            kept_parts = (
+                message_source is not None
+                and (index := message_source.index) < len(given.messages)
+                and [source.index if source is not None else None for source in sources]
+                == list(range(part_starts[index], part_starts[index + 1]))
+                and not any(source is not None and source.changed for source in sources)
+            )
+            part_sources.append(None if kept_parts else sources)
+
+        return replace(
+            _ModelRequestContextResult.from_context(context),
+            # A plain list: the recording one can't be unpickled, as engines like DBOS journal results.
+            messages=list(context.messages),
+            message_sources=message_sources,
+            part_sources=part_sources,
+            appended_messages=list(self._appended),
+        )
+
+    @staticmethod
+    def _source(
+        value: DataclassInstance,
+        positions: dict[int, int],
+        before: Sequence[DataclassInstance],
+        *,
+        skip: str | None = None,
+    ) -> _ObjectSource | None:
+        index = positions.get(id(value))
+        if index is None:
+            return None
+        # An object first seen among the returned ones had its changes carried where it was first seen.
+        changed = _changed_fields(value, before[index], skip=skip) if index < len(before) else []
+        return _ObjectSource(index, changed=changed)
+
+
+@dataclass
+class _ModelRequestContextResult(ModelRequestContextProjection):
+    """The request context a durable model request hook returned, with what it did to the history's objects.
+
+    The hook ran on copies, so `apply` puts the history's own messages and parts back where the hook kept them,
+    with the changes it made to them in place, and adds what it appended to history through the live list, so
+    history holds what it would after a plain run. The fields default to `None`, so a result recorded before they
+    existed still loads, and is applied as it was then.
+    """
+
+    message_sources: list[_ObjectSource | None] | None = None
+    """Per returned message, then per appended one, the given or earlier returned message it is, if any."""
+    part_sources: list[list[_ObjectSource | None] | None] | None = None
+    """Per message in `message_sources`, the source of each of its parts, or `None` when it kept the parts it had."""
+    appended_messages: list[ModelMessage] | None = None
+    """What the hook added to `request_context.messages` with `append`, `extend` or `+=`."""
+
+    def apply_to_history(
+        self, context: ModelRequestContext, given: _HistoryObjects, model: Model | None = None
+    ) -> None:
+        """Apply the returned context to `context`, whose messages were `given` before the hook ran."""
+        live = context.messages
+        self.apply(context, model)
+        if self.message_sources is None or self.part_sources is None:
+            return
+        returned = [*self.messages, *(self.appended_messages or [])]
+        messages = list(given.messages)
+        parts = list(given.parts)
+        rebuilt: list[ModelMessage] = []
+        for copied, source, part_sources in zip(returned, self.message_sources, self.part_sources, strict=True):
+            message = copied if source is None else _carry(messages[source.index], copied, source)
+            if part_sources is None:
+                parts.extend(message.parts)
+            else:
+                _keep_parts(message, copied, part_sources, parts)
+            messages.append(message)
+            rebuilt.append(message)
+        context.messages = rebuilt[: len(self.messages)]
+        if appended := rebuilt[len(self.messages) :]:
+            # In a `before_model_request` chain this is the mirroring list, which adds them to history.
+            live.extend(appended)
+
+
+def _keep_parts(
+    message: ModelMessage, copied: ModelMessage, sources: list[_ObjectSource | None], parts: list[_Part]
+) -> None:
+    """Give `message` the parts of `copied`, with the live part objects in `parts` where `sources` names them.
+
+    Each kept part is added to `parts` as it is kept, as a later part of the same message can be the same object.
+    """
+    kept: list[_Part] = []
+    for part, source in zip(copied.parts, sources, strict=True):
+        kept.append(part if source is None else _carry(parts[source.index], part, source))
+        parts.append(kept[-1])
+    if len(kept) != len(message.parts) or any(part is not current for part, current in zip(kept, message.parts)):
+        # The parts of `copied`, a message of the same kind as `message`.
+        message.parts = cast(Any, kept)
+
+
+_CarriedT = TypeVar('_CarriedT')
+
+
+def _carry(live: _CarriedT, copied: object, source: _ObjectSource) -> _CarriedT:
+    """`live`, with the fields the hook changed on its copy set from `copied`."""
+    for name in source.changed:
+        setattr(live, name, getattr(copied, name))
+    return live
+
+
 @dataclass(frozen=True)
 class _ResolvedModelRequestContext:
     projection: ModelRequestContextProjection
     _: KW_ONLY
     model: Model | None = None
+
+    def apply(self, context: ModelRequestContext, given: _HistoryObjects) -> None:
+        """Apply the returned request context to the live `context`, whose messages were `given` before the hook ran."""
+        if isinstance(self.projection, _ModelRequestContextResult):
+            self.projection.apply_to_history(context, given, self.model)
+        else:
+            # Recorded by an engine that pickles results (DBOS) before hooks returned `_ModelRequestContextResult`.
+            self.projection.apply(context, self.model)
 
 
 @dataclass(frozen=True)
@@ -168,7 +387,7 @@ class CapabilityMethodDeclaration:
 
         As `before_model_request` does, rather than a value of its own, as `after_model_request` does with its response.
         """
-        return self.result_type is ModelRequestContextProjection
+        return self.result_type is _ModelRequestContextResult
 
 
 class CapabilityCacheIdentity(CacheIdentity[CapabilityOperationParams]):
@@ -215,7 +434,7 @@ def _validate_operation_name(name: object) -> str:
 
 
 def durable_operation_dispatch(
-    ctx: RunContext[Any], capability_id: str | None, name: str
+    ctx: RunContext[Any], capability: AbstractCapability[Any], name: str
 ) -> Callable[[RunContext[Any], tuple[Any, ...], dict[str, Any]], Awaitable[Any]] | None:
     """The dispatcher the run installed for a capability's `@durable_operation(name)`, or `None` when it runs inline.
 
@@ -223,9 +442,43 @@ def durable_operation_dispatch(
     an operation leaves the workflow asks the same question `durable_operation` does.
     """
     operations = ctx._durable_operations  # pyright: ignore[reportPrivateUsage]
+    capability_id = capability.id
     if operations is None or capability_id is None:
         return None
-    return operations.get((capability_id, name))
+    dispatcher = operations.get((capability_id, name))
+    if dispatcher is None:
+        return None
+    # The dispatcher runs the capability the run registered under this `id`, or the agent's capability
+    # it was built from. Another instance sharing the `id`, such as one held in a registered
+    # capability's field, runs inline as itself, like a nested capability with an `id` of its own.
+    run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
+    if run_capabilities.get(capability_id) is capability:
+        return dispatcher
+    agent = ctx.agent
+    if agent is not None and any(leaf is capability for leaf in leaf_capabilities(agent.root_capability)):
+        return dispatcher
+    return None
+
+
+def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
+    """Whether `function` is a capability's `@durable_operation` method, bound or bound through one `functools.partial`, that the current run dispatches as its own durable unit."""
+    target: object = function
+    bound_args: tuple[object, ...] = ()
+    if isinstance(target, partial):
+        partial_function = cast('partial[object]', target)
+        target = partial_function.func
+        bound_args = (*partial_function.args, *partial_function.keywords.values())
+    capability: AbstractCapability[Any] | None = getattr(target, '__self__', None)
+    marker = get_durable_operation_marker(target)
+    if marker is None or not isinstance(capability, AbstractCapability):
+        return False
+    # As `_call_durable_operation` finds it: an explicit run context argument, else the ambient one.
+    ctx: RunContext[Any] | None = get_current_run_context()
+    for value in bound_args:
+        if isinstance(value, RunContext):
+            ctx = cast(RunContext[Any], value)
+            break
+    return ctx is not None and durable_operation_dispatch(ctx, capability, marker.name) is not None
 
 
 def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
@@ -313,14 +566,18 @@ async def _call_durable_operation(
     request_context = next(
         (value for value in bound.arguments.values() if isinstance(value, ModelRequestContext)), None
     )
+    given: _HistoryObjects | None = None
 
     # The run installs one dispatcher per bound operation on every context it builds. A
     # context without them was never prepared by a run (or was rebuilt worker-side, past
     # the boundary already), so the call belongs inline.
-    dispatcher = durable_operation_dispatch(ctx, capability.id, marker.name)
+    dispatcher = durable_operation_dispatch(ctx, capability, marker.name)
     if dispatcher is None:
         result = await target.__get__(capability, type(capability))(*args, **kwargs)
     else:
+        if request_context is not None:
+            # Taken before dispatch: an engine that passes objects through lets the operation change them in place.
+            given = _HistoryObjects.of(request_context.messages)
         result = await dispatcher(
             ctx,
             cast(tuple[object, ...], args),
@@ -328,8 +585,8 @@ async def _call_durable_operation(
         )
 
     # Apply worker-side model-request mutations back to the live context.
-    if request_context is not None and isinstance(result, _ResolvedModelRequestContext):
-        result.projection.apply(request_context, result.model)
+    if request_context is not None and given is not None and isinstance(result, _ResolvedModelRequestContext):
+        result.apply(request_context, given)
         return request_context
     return result
 
@@ -446,7 +703,7 @@ def _declaration(
         bound, signature, ctx_parameter, type_hints, annotation_replacements=replacements
     )
     result_type = (
-        ModelRequestContextProjection
+        _ModelRequestContextResult
         if returns_model_request_context
         else extract_return_schema_type(hook_return_hint or type_hints.get('return'), bound)
     )

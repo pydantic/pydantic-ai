@@ -1,0 +1,67 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-5.6-luna/converse
+    headers:
+      amz-sdk-invocation-id:
+      - 98eaba68-4ba5-4cda-89d0-759f2faf24b1
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "142"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: "Reply with exactly the word: OK"
+        system: []
+        inferenceConfig:
+          maxTokens: 32
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.0000086USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0000USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 551
+        output:
+          message:
+            content:
+            - text: OK
+            role: assistant
+        stopReason: end_turn
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 13
+          outputTokens: 5
+          serverToolUsage: {}
+          totalTokens: 18
+          logfire_ai_gateway:
+            cost: "0.0000086"
+          pydantic_ai_gateway:
+            cost_estimate: "0.0000086"
+  recorded_at: 2026-12-02T04:37:27.866004+00:00

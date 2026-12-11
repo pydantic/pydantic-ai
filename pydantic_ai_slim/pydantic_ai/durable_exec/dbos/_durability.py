@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import uuid
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
@@ -13,35 +15,38 @@ from weakref import WeakKeyDictionary
 import anyio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
-from dbos._error import DBOSPatchNondeterminismError, DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError
+from dbos._error import (
+    DBOSPatchNondeterminismError,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
-from pydantic_ai._utils import now_utc
+from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
+    RUN_STREAM_DEFERRED_HANDLERS_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
     selects_child_workflow,
     toolset_selects_child_workflow,
 )
-from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams, ToolsetCallToolId, ToolsetKind
 from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
     holds_tool_instance_defaults,
-    wrap_tool_call_result,
+    record_child_workflow_usage,
+    record_tool_call_result,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
@@ -50,10 +55,18 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._agent import DBOSParallelExecutionMode
-from ._function_toolset import ToolInstanceDefaultsGateToolset
+from ._external_events import DBOSExternalEventWaiter
+from ._function_toolset import (
+    ToolInstanceDefaultsGateToolset,
+    patch_child_workflow_usage,
+    patched_replay_stable_workspace_token,
+    refuses_output_while_pending,
+    rolls_up_child_workflow_usage,
+)
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
-from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, using_durable_sleep
+from ._spec import DBOS_ENGINE_SPEC
+from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, sleep_in_workflow
 
 if TYPE_CHECKING:
     from dbos import StepReservation
@@ -103,25 +116,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         ```
     """
 
-    engine_spec = DurabilityEngineSpec(
-        engine_name='DBOS',
-        durable_unit_noun='step',
-        durable_unit_plural='steps',
-        durable_container_noun='workflow',
-        codec=IDENTITY_CODEC,
-        unsupported_runtime_toolset_kinds=frozenset({'mcp', 'dynamic'}),
-        wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
-        toolset_lifecycles={'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
-        tool_call_result_upgrade_lenient=True,
-        journal_discovery=True,
-        sequential_tools_in_durable_context=False,
-        tool_config_key=None,
-        # `DBOS.cancel_workflow()` aborts the run with one of these `BaseException`s rather than a
-        # `CancelledError`: `DBOSWorkflowCancelledError` when a step starts (or a preemptible step is
-        # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
-        # the workflow was cancelled tries to record its result after the cancel handed ownership off.
-        cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
-    )
+    engine_spec = DBOS_ENGINE_SPEC
     # No `tool_config_key`: DBOS takes no per-tool step config, and tool metadata other than
     # `{'dbos': {'child_workflow': ...}}` is ignored (as it was before this capability existed). It
     # can't be supported without changing durable history: a step is registered once per name, and
@@ -278,6 +273,23 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     def in_durable_context(self) -> bool:
         return in_workflow_code()
 
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with `DBOS.sleep_async`, a recorded step, so recovery skips a completed wait."""
+        await sleep_in_workflow(seconds)
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        if not self.in_durable_context:
+            return True
+        try:
+            return await DBOS.patch_async(RUN_STREAM_DEFERRED_HANDLERS_PATCH)
+        except DBOSPatchNondeterminismError:
+            # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe
+            # finds that step at this position, so it takes the same branch.
+            return False
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
+
     @property
     def in_durable_unit(self) -> bool:
         return DBOS.step_id is not None or super().in_durable_unit
@@ -307,6 +319,18 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             return now_utc()
 
         return await DBOS.run_step_async({'name': f'{self.name}.run_start_time'}, run_start_time)
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # A workflow recorded before the patch has its `ensure` step where the probe looks, so it recovers
+        # without the token step, as it was recorded.
+        if not self.in_durable_context or not await patched_replay_stable_workspace_token():
+            return None
+
+        # Recorded as a step, so a recovered workflow hands its `ensure` the token the first attempt had.
+        async def workspace_create_token() -> str:
+            return uuid.uuid4().hex
+
+        return await DBOS.run_step_async({'name': f'{self.name}.workspace_create_token'}, workspace_create_token)
 
     def _durable_run_context(self, ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
         # A DBOS step degrades to a plain inline call outside a workflow, where enqueueing is
@@ -388,13 +412,18 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 tool_args,
                 tool.tool_def,
                 tool.original_name,
-                DurableRunContext.serialize_run_context(ctx),
+                # DBOS runs the child in this process with the objects passed to it, so a run that adds the
+                # child's recorded usage hands it a copy, or it would count that usage twice.
+                DurableRunContext.serialize_run_context(
+                    replace_no_init(ctx, usage=copy.copy(ctx.usage)) if rolls_up_child_workflow_usage() else ctx
+                ),
                 ctx.deps,
             )
             payload = await _call_child_workflow(
                 call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
             )
-            return self._unwrap_tool_result(payload)
+            # The child workflow rebuilds its run context, so its tool delivered no events live here.
+            return await self._recorded_tool_result(payload, ctx, run_here=set())
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
             toolset,
@@ -426,7 +455,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             provide_run_deadline(ctx.deadline) if ctx.deadline is not None else nullcontext(),
             self._tool_run_context_scope(ctx) as durable_ctx,
         ):
-            return await wrap_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
+            return await record_child_workflow_usage(
+                durable_ctx, record_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
+            )
 
     def _toolset_base_config(self, kind: ToolsetKind) -> StepConfig:
         return self._mcp_step_config
@@ -474,6 +505,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 await event_operation.call_reserved(reservation, EventStreamHandlerParams(event, run_context=ctx))
                 return
         await super()._dispatch_event_stream_event(ctx, event)
+
+    def _rolls_up_child_workflow_usage(self) -> bool:
+        return rolls_up_child_workflow_usage()
 
     # --- Capability hooks ---
 
@@ -523,7 +557,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode, and make agent-graph waits durable in workflows."""
+        """Apply the configured parallel-execution mode to every run, and make external-event waits durable in workflows."""
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
@@ -540,7 +574,12 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if reserve_events:
             self._event_step_reservations[key] = {}
         try:
-            with agent.parallel_tool_call_execution_mode(mode), using_durable_sleep():
+            if self._child_workflow_toolsets and self.in_durable_context:
+                await patch_child_workflow_usage()
+            with (
+                agent.parallel_tool_call_execution_mode(mode),
+                external_event_scope(DBOSExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext(),
+            ):
                 return await super().wrap_run(ctx, handler=handler)
         finally:
             if reserve_events:

@@ -8,7 +8,8 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai._utils import replace_no_init
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -23,6 +24,14 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
+    FallbackCompaction,
+    RelevanceCompaction,
+    ResetCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
@@ -88,6 +97,12 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     `None` doesn't wrap up for time. A negative margin is refused, as it would wrap up too late.
     """
 
+    id: str | None = field(default='wrap_up_at_limits', kw_only=True)
+    """Fixed, so two `WrapUpAtLimits` on one agent combine into one and a run-level instance replaces the agent's.
+
+    Pass a distinct `id` to keep them apart.
+    """
+
     _last_remaining: float | None = field(default=None, init=False, repr=False, compare=False)
     """The seconds left before the deadline at this run's previous request."""
 
@@ -101,6 +116,47 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
         if self.timeout_margin is not None and self.timeout_margin < 0:
             raise UserError(f'`WrapUpAtLimits.timeout_margin` must not be negative, got {self.timeout_margin}.')
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `WrapUpAtLimits` sharing an id: the later custom `prompt` and the larger `timeout_margin` win.
+
+        A custom `prompt` survives a later plain `WrapUpAtLimits()`, falling back to `DEFAULT_WRAP_UP_PROMPT` only
+        when no instance changed it. The larger margin wraps up earlier, so neither instance's reserve is cut short.
+        The combined one doesn't wrap up for time only when no instance does. The merge's other state, such as the
+        lowest authority ceiling, is kept.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, WrapUpAtLimits)
+        prompts = [
+            capability.prompt
+            for capability in capabilities
+            if isinstance(capability, WrapUpAtLimits) and capability.prompt != DEFAULT_WRAP_UP_PROMPT
+        ]
+        margins = [
+            capability.timeout_margin
+            for capability in capabilities
+            if isinstance(capability, WrapUpAtLimits) and capability.timeout_margin is not None
+        ]
+        return replace_no_init(
+            merged,
+            prompt=prompts[-1] if prompts else DEFAULT_WRAP_UP_PROMPT,
+            timeout_margin=max(margins) if margins else None,
+        )
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # Inside the compactions that can make model requests, so a summary charged to the run's usage
+        # is counted before this decides whether the request is the last.
+        return CapabilityOrdering(
+            wrapped_by=[
+                SummarizingCompaction,
+                RelevanceCompaction,
+                TieredCompaction,
+                FallbackCompaction,
+                ResetCompaction,
+                CompactOnRequest,
+            ]
+        )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
         """Return a fresh capability, so each run measures its own steps."""

@@ -10,6 +10,17 @@ Pydantic AI is model-agnostic: switch an agent between OpenAI, Anthropic, Gemini
 
 To keep an agent running when a provider fails, give it other models to fall back to with the [`ModelFallback`](../capabilities/model-fallback.md) capability: see [Fallback Model](#fallback-model).
 
+## Choosing a model {#choosing-a-model}
+
+Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a model. It lists every model you can use with Pydantic AI, with each provider's price, benchmark scores including Pydantic AI's own agent benchmarks, and the model string to pass to [`Agent`][pydantic_ai.Agent]. Its [model selector](https://pydantic.dev/models/select/) takes a description of your agent, or its code, and recommends up to five models for it.
+
+Don't let your coding agent choose the model:
+
+- A coding agent knows the models that existed when its training data was collected, months before you run it. So it suggests old models, which usually cost more and are less capable than the newer models that replaced them.
+- Models are trained to know more about their own developer's models than about anyone else's, so a coding agent leans towards models from the company that trained it.
+
+Have it ask the registry instead. The [Pydantic AI skill](../coding-agent-skills.md) tells a coding agent to call the registry's API; for an agent without it, the registry has its own [agent skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md), [API and MCP server](https://pydantic.dev/models/usage/).
+
 ## Provider directory
 
 Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to select a provider by its prefix. Some routes require an explicit model or client instead; each setup guide shows the available options.
@@ -25,11 +36,14 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Microsoft Azure / Foundry](azure.md) | Cloud platform | `azure:`, `azure-responses:`; Anthropic client |
 | [Alibaba Cloud / Qwen (DashScope)](compatible-apis.md#alibaba-cloud-model-studio-dashscope) | Cloud platform; model developer | `alibaba:` |
 | [Cerebras](cerebras.md) | Inference platform | `cerebras:` |
+| [Cloudflare Workers AI](cloudflare.md) | Inference platform, with separate embedding and image interfaces | `cloudflare:` |
+| [Cloudflare Workers AI decisions](cloudflare.md#decisions) | [Decision model](decision.md) | `cloudflare-decisions:` |
 | [Cohere](cohere.md) | Model developer | `cohere:` |
 | [Crusoe](crusoe.md) | Inference platform | `crusoe:` |
 | [DeepSeek](deepseek.md) | Model developer | `deepseek:`; explicit Responses model |
 | [Fireworks AI](compatible-apis.md#fireworks-ai) | Inference platform | `fireworks:` |
 | [GitHub Copilot](github-copilot.md) | Subscription access | `github-copilot:` |
+| [GMI Cloud](compatible-apis.md#gmi-cloud) | Inference platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Google / Gemini API decisions](google.md#decisions-api) | [Decision model](decision.md) | `google-decisions:` |
 | [Groq](groq.md) | Inference platform | `groq:` |
 | [Heroku AI](compatible-apis.md#heroku-ai) | Cloud platform | `heroku:` |
@@ -40,10 +54,11 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Moonshot AI / Kimi](moonshotai.md) | Model developer | `moonshotai:` |
 | [Nebius AI Studio](compatible-apis.md#nebius-ai-studio) | Inference platform | `nebius:` |
 | [Ollama](ollama.md) | Local inference; cloud inference | `ollama:` |
-| [OpenAI ChatGPT plan usage](openai-chatgpt.md) | Subscription access for your app's users | `openai-chatgpt:` with an explicit provider |
+| [OpenAI ChatGPT sign-in](openai-chatgpt.md) | Subscription access for your app's users | `openai-chatgpt:` with an explicit provider |
 | [OpenAI Codex](openai-codex.md) | Subscription access | `openai-codex:` |
 | [OpenAI Decisions API](openai.md#decisions-api) | [Decision model](decision.md) | `openai-decisions:` |
 | [OpenRouter](openrouter.md) | Gateway | `openrouter:` |
+| [OpenRouter decisions](openrouter.md#decision-models) | [Decision models](decision.md) | `openrouter-decisions:` |
 | [Oracle Cloud Infrastructure (OCI) Generative AI](compatible-apis.md#oci-generative-ai) | Cloud platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Otari](compatible-apis.md#otari) | Gateway | `otari:` |
 | [OVHcloud AI Endpoints](compatible-apis.md#ovhcloud-ai-endpoints) | Cloud platform | `ovhcloud:` |
@@ -63,6 +78,8 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
     The easiest way to try models from several providers is the [Pydantic AI Gateway](../gateway.md): one API key for models from OpenAI, Anthropic, Google Cloud, Groq, and AWS Bedrock, with spending limits and cost monitoring in [Pydantic Logfire](../logfire.md). Set `PYDANTIC_AI_GATEWAY_API_KEY` and add the `gateway/` prefix to the model string, for example `Agent('gateway/{{ anthropic:xlarge }}')`. The [Gateway quick start](../gateway.md#quick-start) shows how to create a key.
 
 The service descriptions help you find a deployment option; a company may offer more than one kind of service. Feature support depends on the model and API you select, even when two services use the same API format.
+
+The `github:` prefix and [`GitHubProvider`][pydantic_ai.providers.github.GitHubProvider] are deprecated and will be removed in v3: GitHub Models was [retired on 2026-07-30](https://docs.github.com/en/github-models). GitHub Copilot's `github-copilot:` prefix is a separate provider.
 
 For work that isn't waiting on a user, Anthropic, OpenAI and Gemini API models can also send requests through their providers' [batch APIs](../batch.md), at about half the price.
 
@@ -122,7 +139,9 @@ print(WebSearchTool in profile.get('supported_native_tools', frozenset()))
 #> True
 ```
 
-The profile also says which files the model accepts: [`supports_image_input`][pydantic_ai.profiles.ModelProfile.supports_image_input], [`supports_document_input`][pydantic_ai.profiles.ModelProfile.supports_document_input], [`supports_audio_file_input`][pydantic_ai.profiles.ModelProfile.supports_audio_file_input] and [`supports_video_input`][pydantic_ai.profiles.ModelProfile.supports_video_input] for each kind of file, narrowed to particular media types by [`supported_image_media_types`][pydantic_ai.profiles.ModelProfile.supported_image_media_types], [`supported_document_media_types`][pydantic_ai.profiles.ModelProfile.supported_document_media_types], [`supported_audio_media_types`][pydantic_ai.profiles.ModelProfile.supported_audio_media_types] and [`supported_video_media_types`][pydantic_ai.profiles.ModelProfile.supported_video_media_types]. The image, audio and video sets are unset by default, so a file of those kinds is judged by its kind alone; where a profile sets one, a file of a media type outside it counts as one the model can't read. The [OpenAI](openai.md#image-input), [Anthropic](anthropic.md#image-input), [Google](google.md#document-image-audio-and-video-input) and [xAI](xai.md#image-input) pages list the formats their models read. Each model class also turns off what its API can't take, whatever the profile says: [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel], for example, reads neither audio nor video, and only PDF and plain-text documents, and [OpenAI Chat Completions](openai.md#audio-input) takes only WAV and MP3 audio. A file a tool returns that the model can't take is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance), and the [File Understanding](../capabilities/file-understanding.md) capability reads the same flags to decide which files to describe in text first.
+When a request asks for something the profile says the model can't do, like Native Output from a model with `supports_json_schema_output=False`, or function tools or Tool Output from one with `supports_tools=False`, Pydantic AI raises a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] without sending it. A [`FallbackModel`](#fallback-model) or [`ModelFallback`](../capabilities/model-fallback.md) then moves on to the next model, which may support it.
+
+The profile also says which files the model accepts: [`supports_image_input`][pydantic_ai.profiles.ModelProfile.supports_image_input], [`supports_document_input`][pydantic_ai.profiles.ModelProfile.supports_document_input], [`supports_audio_file_input`][pydantic_ai.profiles.ModelProfile.supports_audio_file_input] and [`supports_video_input`][pydantic_ai.profiles.ModelProfile.supports_video_input] for each kind of file, narrowed to particular media types by [`supported_image_media_types`][pydantic_ai.profiles.ModelProfile.supported_image_media_types], [`supported_document_media_types`][pydantic_ai.profiles.ModelProfile.supported_document_media_types], [`supported_audio_media_types`][pydantic_ai.profiles.ModelProfile.supported_audio_media_types] and [`supported_video_media_types`][pydantic_ai.profiles.ModelProfile.supported_video_media_types]. The image, audio and video sets are unset by default, so a file of those kinds is judged by its kind alone; where a profile sets one, a file of a media type outside it counts as one the model can't read. The [OpenAI](openai.md#image-input), [Anthropic](anthropic.md#image-input), [Google](google.md#document-image-audio-and-video-input), [xAI](xai.md#image-input) and [Groq](groq.md#image-input) pages list the formats their models read. Each model class also turns off what its API can't take, whatever the profile says: [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel], for example, reads neither audio nor video, and only PDF and plain-text documents, and [OpenAI Chat Completions](openai.md#audio-input) takes only WAV and MP3 audio. A file a tool returns that the model can't take is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance), and the [File Understanding](../capabilities/file-understanding.md) capability reads the same flags to decide which files to describe in text first.
 
 `model.profile` is usually the fully *resolved* profile: keys from [`DEFAULT_PROFILE`][pydantic_ai.profiles.DEFAULT_PROFILE] are merged with the provider's defaults, so `profile.get('supports_tools')` returns a value. If you supply `profile=` as a callable (or otherwise have a partial profile dict), pass the default as the fallback, `profile.get('supports_tools', DEFAULT_PROFILE['supports_tools'])` (after importing `DEFAULT_PROFILE`), to tolerate missing keys.
 Individual model adapters expose their resolved profile the same way, so the same check works whether the model was selected automatically from a `<provider>:<model>` name or instantiated directly. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is different: it has no single profile because its candidate models may have different capabilities. Inspect the profile of each model in `fallback_model.models` instead. With the [`ModelFallback`](../capabilities/model-fallback.md) capability, each attempt is made with a model of its own, so a capability hook reads the profile of the model serving the attempt from `request_context.model`. Don't confuse profiles with [Capabilities](../capabilities/overview.md), which are reusable bundles of tools, hooks, and settings you add to an agent — the profile describes what the underlying model itself supports.
@@ -137,7 +156,7 @@ The deprecation comes from the model's profile, whose [`deprecation`][pydantic_a
 
 To turn the warning into an error, use a [warnings filter](https://docs.python.org/3/library/warnings.html#the-warnings-filter). To stop it for one model, set the profile's `deprecation` to `None`; to warn about a model you serve elsewhere, set it to a `ModelDeprecation` of your own:
 
-```python {test="skip"}
+```python
 import warnings
 
 from pydantic_ai import DeprecatedModelWarning
@@ -216,6 +235,11 @@ For streaming, you'll also need to implement the [`StreamedResponse`][pydantic_a
 A subclass with dataclass equality, including one that inherits it, compares its `settings` and `profile` along with its dataclass fields. A subclass that hashes by identity, such as a direct non-dataclass subclass of `Model` or a direct `@dataclass(eq=False)` subclass, compares by identity. Its `repr` shows its `model_name`, any dataclass fields, and its `settings` and `profile` when set. Define `__eq__` or `__repr__` on the subclass to replace either.
 
 The best place to start is to review the source code for existing implementations, e.g. [`OpenAIChatModel`](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/models/openai/_chat_model.py).
+
+`Agent` runs [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] before every request, so a request your model receives holds only [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus a [`CompactionPart`][pydantic_ai.messages.CompactionPart] where a local compaction, such as Pydantic AI Harness's `SummarizingCompaction`, stored its summary, and [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s if your model declares [`supported_tool_addition_modes`][pydantic_ai.models.Model.supported_tool_addition_modes] and its profile sets `tool_addition_mode`. Map a request's parts through [`sendable_request_parts`][pydantic_ai.models.sendable_request_parts] to have that summary rendered as user text, the way the built-in models send it. A [direct `Model.request`](../direct.md) call skips `prepare_messages`, so other parts can arrive; the built-in models raise a [`UserError`][pydantic_ai.exceptions.UserError] telling the caller to run it first.
+
+!!! warning
+    The built-in models also call private methods and attributes of `Model` (those whose names start with `_`, such as `_get_instruction_parts`). Those can change in any release without a deprecation period, so a custom model that calls them can break on a minor upgrade. A minor release can also add a request or response part kind, which a custom model then has to handle, so don't make it fail on a part it doesn't know (see the [version policy](../version-policy.md)). Check the [upgrade guide](../changelog.md) for notes on custom models before upgrading.
 
 For details on when we'll accept contributions adding new models to Pydantic AI, see the [contributing guidelines](../contributing.md#new-model-rules).
 
@@ -322,6 +346,7 @@ these categories, whichever provider it came from:
 | [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] | The provider rejected the credentials, or doesn't allow them to make the request, e.g. an HTTP 401 or 403. A subclass of `ModelRequestRejectedError`. |
 | [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError] | The provider couldn't find the model, deployment or other resource the request names, e.g. an HTTP 404. A subclass of `ModelRequestRejectedError`. |
 | [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] | The provider couldn't compile the request's strict schemas, like Anthropic's 400 for a [schema that's too complex](anthropic.md#schema-complexity-limits). A subclass of `ModelRequestRejectedError`. |
+| [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] | Not a provider error: Pydantic AI raises it before sending a request the model's [profile](#inspecting-a-models-profile) says it can't serve, like Native Output on a model without JSON schema output. A subclass of `ModelRequestRejectedError`, and also a [`UserError`][pydantic_ai.exceptions.UserError]. |
 
 A provider's own signal decides between categories that share a status code: a 429 is a rate limit unless the
 provider says the quota is exhausted (the Gemini API names the exceeded quotas in its `RESOURCE_EXHAUSTED` error, so
@@ -337,7 +362,7 @@ raise that as a model error too, before the agent sees the response, so it's han
 
 | Exception | Raised when |
 |---|---|
-| [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] | The provider sent no response, e.g. a stream that ended before its first event, or a completion without choices. Often a transient glitch, so sending the request again may help. [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) doesn't retry it by default; pass `retry_on=(*TRANSIENT_MODEL_ERRORS, ModelEmptyResponseError)` to include it. |
+| [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] | The provider sent no response, e.g. a stream that ended before its first event, or a completion without choices. Often a transient glitch, so sending the request again may help, which [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) does by default. In `fallback_on` and `retry_on`, it also stands for an [empty response the provider ended with an error](../capabilities/model-fallback.md#empty-error-responses). |
 | [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError] | The response couldn't be read, e.g. a completion that doesn't match the API's schema. Sending the same request again often gets the same response. |
 
 Both are also an [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], which these responses used
@@ -369,7 +394,7 @@ stream. For example, both an HTTP 503 from Bedrock and a `serviceUnavailableExce
 
 This lets you decide what to do about a failure without knowing which provider it came from:
 
-```python {title="handle_model_errors.py" test="skip" lint="skip"}
+```python {title="handle_model_errors.py" test="skip - fragment: history and MyRateLimitException are your own" lint="skip"}
 from pydantic_ai import Agent, ModelContextWindowExceededError, ModelRateLimitError
 
 agent = Agent('{{ openai:medium }}')
@@ -415,8 +440,9 @@ print(should_retry(ModelHTTPError.for_category(ModelRateLimitError, status_code=
 
 [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError],
 [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError],
-[`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError] and
-[`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] are all a
+[`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError],
+[`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] and
+[`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] are all a
 `ModelRequestRejectedError`, so `should_retry` skips them too. Under [Temporal](../durable_execution/temporal.md#activity-retries), the activity
 doesn't retry them either, as they're in `non_retryable_model_errors` by default.
 
@@ -449,7 +475,7 @@ that OpenAI and Anthropic send to say whether retrying may help. A status a
 [retrying transport](../retries.md#error-handling) gave up on carries its body and headers too.
 
 When [OpenAI](openai.md), [Anthropic](anthropic.md), the [Google Gemini API](google.md),
-[Amazon Bedrock](bedrock.md), or [Groq](groq.md) reports that a requested model identifier is
+[Amazon Bedrock](bedrock.md), [Groq](groq.md), or [Mistral](mistral.md) reports that a requested model identifier is
 unavailable, Pydantic AI adds a close known match to the error message when one exists. The
 suggestion is also available as
 [`suggested_model_id`][pydantic_ai.exceptions.ModelHTTPError.suggested_model_id]. This is
@@ -524,8 +550,15 @@ and rejected requests, including [context window overflows](#context-window-over
 accept a request, credentials or model name the first one rejected, and a model with a larger context window may
 accept an input that overflowed another model's. It also includes a response the model couldn't use, a
 [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] or
-[`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError]. To fall back only on some of them, pass those categories
-as `fallback_on`, e.g. `fallback_on=(ModelRateLimitError, ModelUnavailableError, ModelServerError)`.
+[`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError], and a request the model can't serve,
+which Pydantic AI refuses before sending it with a
+[`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] when the model's
+[profile](#inspecting-a-models-profile) says it doesn't support what the request asks for, like Native Output or a
+`tool_choice` that forces tool use. To fall back only on some of them, pass those categories
+as `fallback_on`, e.g. `fallback_on=(ModelRateLimitError, ModelUnavailableError, ModelServerError)`. To also fall
+back on an [empty response the provider ended with an error](../capabilities/model-fallback.md#empty-error-responses),
+which the agent otherwise sends a retry prompt or, when the output type allows `None`, accepts as `None`, name `ModelEmptyResponseError`:
+`fallback_on=(ModelAPIError, ModelEmptyResponseError)`.
 
 This behavior is controlled by the `fallback_on` parameter (see
 [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel]), which accepts exception types,
@@ -671,7 +704,7 @@ have a larger context window. If the whole chain fails, the overflow is in the
 reaches it. If none of your models has a larger window, you can avoid sending the oversized request to each of
 them by excluding the overflow from `fallback_on`, so it propagates as is:
 
-```python {title="fallback_without_overflow.py" test="skip" lint="skip"}
+```python {title="fallback_without_overflow.py" test="skip - fragment: history is your own message history" lint="skip"}
 from pydantic_ai import Agent, ModelContextWindowExceededError, ModelAPIError
 from pydantic_ai.models.fallback import FallbackModel
 
@@ -690,7 +723,7 @@ except ModelContextWindowExceededError:
 
 ### Failed attempts and usage
 
-The response that answers lists every attempt the `FallbackModel` moved on from in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts], in order. Each [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] records the model and provider it tried, whether it raised an error (with the error as `'ExceptionType: message'`) or returned a response a [response handler](#response-based-fallback) rejected, when it started and how long it took, and the usage the provider reported for it. An attempt that raised has no usage, as the provider reported none. When every model fails, the same attempts are on the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]'s `attempts`.
+The response that answers lists every attempt the `FallbackModel` moved on from in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts], in order. Each [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] records the model and provider it tried, whether it raised an error (with the error as `'ExceptionType: message'`) or returned a response a [response handler](#response-based-fallback) rejected, when it started and how long it took, and the usage the provider reported for it. An attempt that raised usually has no usage, as the provider reported none. A streamed attempt can fail after the provider reported some, like the input tokens it reports on opening the stream, before any output: it has that usage, which counts in the run's usage like a rejected response's. When every model fails, the same attempts are on the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup]'s `attempts`.
 
 A rejected response was still generated and billed, so its tokens and cost are added to the run's [`RunUsage`][pydantic_ai.usage.RunUsage] and count towards the token and cost limits in [`UsageLimits`][pydantic_ai.usage.UsageLimits]. They stay on the attempt rather than being folded into the answering response's `usage`, and the rejected response itself is not added to the message history. A fallback attempt isn't a response the agent acted on, so it doesn't count towards [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit].
 
@@ -804,14 +837,15 @@ print(result.output)
     the token limit mid-thinking), and an empty or thinking-only response with a `'content_filter'` finish
     reason raises [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError]. Other empty or thinking-only
     responses are re-prompted, up to the output retry limit. Non-empty responses are handled normally
-    regardless of finish reason: a function tool call truncated mid-arguments is re-prompted like any other
-    invalid-arguments failure, and only once its retry budget is exhausted does it surface as
-    [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
-    `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`). The exceptions are output that was cut off at
-    `'length'` into JSON that doesn't parse, or into a tool call with no arguments: an output tool call raises
-    `IncompleteToolCall` right away, and
-    [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput]
-    text raises `OutputTokenLimitExceeded` right away.
+    regardless of finish reason, except for output that was cut off at `'length'`. A tool call, function or output
+    tool alike, whose arguments were cut off into JSON that doesn't parse, or into no arguments that the tool's
+    schema doesn't accept, raises [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
+    `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`) right away. A function tool call in a response
+    that also has an output tool call with valid arguments is not treated as cut off: under the `'graceful'` and
+    `'exhaustive'` [end strategies](../output.md#parallel-output-tool-calls) it's retried, and under `'early'` it's
+    skipped once that output becomes the final result. [`NativeOutput`][pydantic_ai.output.NativeOutput] or
+    [`PromptedOutput`][pydantic_ai.output.PromptedOutput] text that was cut off into JSON that doesn't parse raises
+    `OutputTokenLimitExceeded` right away.
 
     All of these are raised from the agent loop, after `model.request()` has already returned
     successfully, so an exception-based `fallback_on` can't catch them: not the default
@@ -1015,7 +1049,7 @@ def handle_api_errors(func: Callable[..., T]) -> Callable[..., T]:
 
 You can also catch `FallbackExceptionGroup` directly if you want to handle it specifically:
 
-```python {title="catch_fallback_exception_group.py" test="skip"}
+```python {title="catch_fallback_exception_group.py"}
 from pydantic_ai import Agent, FallbackExceptionGroup
 from pydantic_ai.models.fallback import FallbackModel
 

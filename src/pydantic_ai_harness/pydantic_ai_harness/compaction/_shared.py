@@ -1,556 +1,69 @@
 """Shared utilities for the compaction capabilities.
 
-Token estimation, the `CompactionStrategy` protocol, tool-pair-safe cutoff logic, first-user
-preservation, and in-place tool-result clearing -- anything used by more than one capability.
+Token estimation, tool-pair-safe cutoff logic, first-user lookup, and in-place tool-result
+clearing -- anything used by more than one capability.
 """
 
 from __future__ import annotations
 
-import re
-import string
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from json import dumps
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, fields, replace
 from typing import (
     TYPE_CHECKING,
     Literal,
     NamedTuple,
-    Protocol,
-    Self,
     TypeAlias,
     TypeGuard,
-    assert_never,
-    runtime_checkable,
 )
 
-from pydantic_ai._context_size import context_input_tokens, context_tokens
-from pydantic_ai._instructions import instruction_window_start, is_loaded_block, window_boundary_index
+from pydantic_ai._token_estimate import (
+    collect_message_text,
+    count_segments,
+    estimate_context_tokens as estimate_context_tokens,
+    estimate_message_tokens as estimate_message_tokens,
+    estimate_text_tokens as estimate_text_tokens,
+    estimate_token_count as estimate_token_count,
+    has_reported_usage,
+)
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
-    CapabilityLoadDeltaPart,
-    CapabilityPart,
-    CompactionPart,
     DataCapabilityPart,
-    InstructionBaselinePart,
-    InstructionDeltaPart,
     LoadCapabilityCallPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
-    ModelSettingsDeltaPart,
-    NativeToolCallPart,
-    NativeToolReturnPart,
-    RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
-    SpeechPart,
-    SystemPromptPart,
     TextContent,
-    TextPart,
-    ThinkingPart,
-    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserContent,
     UserPromptPart,
-    _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness._provenance import harness_origin
+from pydantic_ai_harness._typeguards import is_object_dict
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned
-from pydantic_ai_harness.compaction._receipts import (
-    RECEIPT_EVENT_NAME,
-    drain_receipts,
-    is_receipt_part,
-    open_receipt_scope,
-    record_receipt,
-    reset_receipt_scope,
-)
+from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 
 if TYPE_CHECKING:
     from opentelemetry.util.types import AttributeValue
 
-    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.models import ModelRequestContext
 
 # ---------------------------------------------------------------------------
 # Token estimation
 # ---------------------------------------------------------------------------
 
-_COMPACTION_RECLAIM: ContextVar[tuple[str | None, int, int] | None] = ContextVar(
-    'pydantic_ai_harness.compaction.reclaim', default=None
-)
-"""`(run_id, run_step, reclaimed)`: heuristic reclaim from compaction earlier in this request's hook chain.
-
-Keyed by the request (`run_step` advances once per model request) rather than by request-context
-identity: strategies return `replace()` copies of the context, so an identity key would have to be
-re-attached at every hop, and a strategy that forgot would silently drop the correction.
-"""
-
-
-def _collect_message_text(messages: Sequence[ModelMessage]) -> list[str]:
-    """Collect all text segments from a sequence of messages, excluding instructions."""
-    return [segment for segments in _message_segments(messages) for segment in segments]
-
-
-def _message_segments(messages: Sequence[ModelMessage]) -> list[list[str]]:
-    """The text segments of each message, excluding instructions.
-
-    Every part that carries text the provider is sent counts, including the ones a run only
-    grows under load: a retry prompt, an extended-thinking block, the result of a
-    provider-side tool. Leaving those out was tolerable while the budget was an absolute
-    `max_tokens` the caller had calibrated against this same estimator; a fraction of the
-    real window is only meaningful if the numerator measures the same request the
-    denominator describes.
-
-    `FilePart` is deliberately absent: its payload is binary, and counting its length as
-    characters would be a number with no relation to what the provider bills.
-    """
-    # Core omits the changes from before the current instruction window, down to the part that opened it,
-    # except a loaded capability's statements, which it keeps sending until a compaction ends the load.
-    baseline_index = instruction_window_start(messages)
-    loads_start = _post_compaction_window_start(messages)
-    per_message: list[list[str]] = []
-    for index, message in enumerate(messages):
-        if isinstance(message, ModelRequest):
-            per_message.append(_request_segments(message, index, baseline_index, loads_start))
-        else:
-            segments: list[str] = []
-            for response_part in message.parts:
-                segments.extend(_response_part_text(response_part))
-            per_message.append(segments)
-    return per_message
-
-
-def _request_segments(
-    message: ModelRequest, index: int, baseline_index: int, loads_start: tuple[int, int]
-) -> list[str]:
-    """The text segments of the request at *index*, without the instruction changes core omits."""
-    opened_at = window_boundary_index(message) if index == baseline_index else -1
-    segments: list[str] = []
-    for part_index, request_part in enumerate(message.parts):
-        if (
-            isinstance(request_part, InstructionDeltaPart)
-            and (index < baseline_index or part_index <= opened_at)
-            and not (is_loaded_block(request_part.id) and (index, part_index) >= loads_start)
-        ):
-            continue
-        segments.extend(_request_part_text(request_part))
-    return segments
-
-
-def _collect_text(messages: Sequence[ModelMessage]) -> list[str]:
-    """Collect all text segments from a sequence of messages, instructions included."""
-    segments = _collect_message_text(messages)
-    segments.extend(_instructions_text(messages))
-    return segments
-
-
-def _request_part_text(part: ModelRequestPart) -> list[str]:
-    """Text segments a single request part contributes to the token estimate."""
-    match part:
-        case UserPromptPart():
-            return [''.join(user_prompt_texts(part))]
-        case SystemPromptPart():
-            return [part.content]
-        case InstructionDeltaPart():
-            return [part.render()]
-        # Records what the request's instructions were made of, which are counted with the request.
-        case InstructionBaselinePart():
-            return []
-        case ToolReturnPart():
-            # Sent in full, a retried call's feedback included: a retry that answers a call travels as
-            # that call's return. The tool-search and capability-load returns subclass `ToolReturnPart`,
-            # so they arrive here too.
-            return [tool_return_text(part)]
-        case RetryFeedbackPart():
-            # Retry feedback that answers no tool call. It is stored model-neutral and translated at
-            # request time into a system prompt or a `<pyai:validation_errors>`-fenced user prompt, so it
-            # occupies the window like the parts above. `model_response()` rather than
-            # `str(part.content)`: the content is a list of `ErrorDetails` for a validation failure,
-            # and this renders it the way the model sees it.
-            return [part.model_response()]
-        # TODO(v3): remove RetryPromptPart
-        case RetryPromptPart():  # pyright: ignore[reportDeprecated]
-            # The part the two above replaced. A stored history loads as one of them, but code that
-            # builds one by hand and passes it as `message_history` still puts an instance here, and
-            # this reads the history before the model translates it.
-            return [str(part.content)]
-        # Control bookkeeping rather than message text: it records which tools became available or capabilities were
-        # loaded, and the schemas themselves travel in the request's tool definitions. Those schemas are not free -- this
-        # estimator counts no tool definitions at all, so revealing tools mid-run costs context it does not see (tracked
-        # separately); skipping the part is not a claim that the reveal was free.
-        case ToolAvailabilityDeltaPart() | CapabilityLoadDeltaPart() | ModelSettingsDeltaPart():
-            return []
-        case CompactionPart():
-            # A summary the application wrote, sent as text.
-            return [part.content or '']
-        case CapabilityPart():
-            # A capability's record, rendered on the way to the model: its content fills the window. The frame's tags
-            # and a kind's note aren't counted.
-            return [capability_part_text(part)]
-        case SpeechPart():
-            # Count the transcript the provider bills against the window, not the binary audio.
-            # Its own case keeps `case _` a real runtime branch.
-            return [part.transcript or '']
-        case _:  # pragma: no cover - reachable only on a pydantic-ai release newer than this one
-            # A part type newer than this code: skip it, since this runs on every request.
-            # `assert_never` under `TYPE_CHECKING` keeps the match exhaustive for pyright
-            # without crashing at runtime on a newer pydantic-ai.
-            if TYPE_CHECKING:
-                assert_never(part)
-            return []
-
-
-def _response_part_text(part: ModelResponsePart) -> list[str]:
-    """Text segments a single response part contributes to the token estimate."""
-    if isinstance(part, TextPart):
-        return [part.content]
-    elif isinstance(part, ToolCallPart):
-        return [part.tool_name, str(part.args)]
-    elif isinstance(part, (ThinkingPart, CompactionPart)):
-        # A redacted thinking block carries a signature and no text.
-        return [part.content or '']
-    elif isinstance(part, NativeToolCallPart):
-        return [part.tool_name, str(part.args)]
-    elif isinstance(part, NativeToolReturnPart):
-        return [part.tool_name, part.model_response_str()]
-    elif isinstance(part, SpeechPart):
-        # `SpeechPart` is in both unions; a realtime assistant turn lands here. Count its
-        # transcript for the same reason as on the request side.
-        return [part.transcript or '']
-    # Any other response part (e.g. `FilePart`) contributes no counted text, as before.
-    return []
-
-
-def _instructions_text(messages: Sequence[ModelMessage]) -> list[str]:
-    """The instructions this history would be sent with, counted once.
-
-    Every `ModelRequest` in a history carries the instructions in force when it was made, but
-    a request sends one set. Summing them would multiply a system prompt by the number of
-    turns, which is the opposite error from ignoring it. The most recent non-empty set is the
-    one that goes, mirroring how a model synthesizes instructions from history.
-    """
-    for message in reversed(messages):
-        if isinstance(message, ModelRequest) and message.instructions:
-            return [message.instructions]
-    return []
-
-
-_LATIN_OR_CYRILLIC = re.compile(r'[\u00c0-\u024f\u0400-\u04ff]')
-"""Accented Latin and Cyrillic letters, which tokenize denser than other non-ASCII text."""
-
-_ASTRAL = re.compile(r'[\U00010000-\U0010ffff]')
-"""Code points outside the BMP (emoji, CJK Extension B and later): about three tokens each."""
-
-_ENCODED_RUN = re.compile(r'[A-Za-z0-9+/_-]{24,}={0,2}')
-"""A base64 or base64url-like run, counted only when it mixes digits and both cases.
-
-That rules out paths and identifiers, and leaves lowercase hex (hashes, UUIDs) at the prose rate.
-"""
-
-
-def _dense_surcharge(text: str) -> float:
-    """Tokens *text* costs beyond `CHARS_PER_TOKEN`, for content that tokenizes denser than English prose.
-
-    Rates are set at or above cl100k_base counts for Latin, Cyrillic, Greek, Arabic, CJK, base64 and
-    JSON: an overcount compacts a little early, an undercount sends a request the provider rejects.
-    cl100k_base spends more than the one-token rate on Hebrew and Thai (up to ~1.15 tokens per
-    character), Indic scripts (1.3 to 1.5), Georgian, Armenian and Myanmar (~2) and Ethiopic (~2.3,
-    on o200k_base too). o200k_base spends under 0.5 on most of these, so charging cl100k_base's rate
-    would overcount newer tokenizers several times over; a `tokenizer` measures them exactly.
-
-    - Accented Latin and Cyrillic cost 1.5 characters per token (Cyrillic measures ~2), code points
-      outside the BMP three tokens each, and other non-ASCII characters a token each.
-    - Encoded runs cost 1.25 characters per token (random base64 measures ~1.4).
-    - Of the rest, the baseline covers a 12% share of JSON punctuation and an 8% share of digits, which
-      prose and code stay under; each one beyond that costs ~1.25 and 0.5 tokens. Charging the surplus
-      rather than switching on a density threshold means appended prose never lowers the estimate: the
-      surplus shrinks by at most 0.14 tokens per added character, against the baseline's 0.25. Text
-      under 32 characters skips this, so a reference like `See file 1a2b3c.` stays at the baseline.
-    """
-    baseline = 1 / CHARS_PER_TOKEN
-    ascii_chars = len(text) if text.isascii() else len(text.encode('ascii', 'ignore'))
-    non_ascii = len(text) - ascii_chars
-    latin_or_cyrillic = len(text) - len(_LATIN_OR_CYRILLIC.sub('', text)) if non_ascii else 0
-    astral = len(text) - len(_ASTRAL.sub('', text)) if non_ascii else 0
-    runs = [
-        run
-        for run in _ENCODED_RUN.findall(text)
-        if any(c.isdigit() for c in run) and any(c.isupper() for c in run) and any(c.islower() for c in run)
-    ]
-    encoded = sum(map(len, runs))
-    surcharge = (
-        latin_or_cyrillic * (1 / 1.5 - baseline)
-        + astral * (3 - baseline)
-        + (non_ascii - latin_or_cyrillic - astral) * (1 - baseline)
-        + encoded * (1 / 1.25 - baseline)
-    )
-    if len(text) < 32:
-        return surcharge
-    plain = len(text) - encoded
-    punctuation = sum(text.count(c) for c in '{}[],:"')
-    digits = sum(text.count(c) - sum(run.count(c) for run in runs) for c in string.digits)
-    return (
-        surcharge
-        + max(0, punctuation - 0.12 * plain) * (1.25 - baseline)
-        + max(0, digits - 0.08 * plain) * (0.5 - baseline)
-    )
-
-
-def estimate_text_tokens(text: str, tokenizer: Callable[[str], int] | None = None) -> int:
-    """Approximate the token count of a single string.
-
-    Uses *tokenizer* when given, otherwise ~4 characters per token, priced up for non-ASCII
-    scripts, base64-like runs and compact JSON (see the compaction docs' Triggers section).
-    """
-    return _count_segments([text], tokenizer)
-
-
-def _count_segments(segments: Sequence[str], tokenizer: Callable[[str], int] | None) -> int:
-    """Token count of text segments: per segment with *tokenizer* or the text estimate, truncated once over the sum."""
-    if tokenizer is not None:
-        return sum(tokenizer(s) for s in segments)
-    return int(sum(len(s) / CHARS_PER_TOKEN + _dense_surcharge(s) for s in segments))
-
-
-def estimate_token_count(
-    messages: Sequence[ModelMessage],
-    tokenizer: Callable[[str], int] | None = None,
-) -> int:
-    """Approximate token count for a sequence of messages.
-
-    Args:
-        messages: Messages to count tokens for.
-        tokenizer: Optional callable that returns the token count for a string.
-            When `None`, uses ~4 characters per token, priced up for non-ASCII scripts,
-            base64-like runs and compact JSON (see the compaction docs' Triggers section).
-    """
-    return _count_segments(_collect_text(messages), tokenizer)
-
-
-def estimate_context_tokens(
-    messages: Sequence[ModelMessage],
-    tokenizer: Callable[[str], int] | None = None,
-    *,
-    model_request_parameters: ModelRequestParameters | None = None,
-) -> int:
-    """Best-available token count for the request this history would produce.
-
-    Anchors on the most recent `ModelResponse` carrying provider-reported usage: its
-    `input_tokens` measured everything the provider was actually sent for that request --
-    instructions, tool definitions, and every prior message -- and its `output_tokens` measured
-    the response's own parts, so their sum is ground truth for the history up to and including
-    that response. A response whose usage sums several model requests re-counts the context of each,
-    so it anchors on the input tokens of the one that measures the context instead: the first
-    request of a Google long decode, the last sampling pass of an Anthropic response that reported
-    its passes. Only the messages after the anchor are estimated with *tokenizer* or ~4
-    characters per token, priced up for non-ASCII scripts, base64-like runs and compact JSON,
-    without re-counting instructions, which the anchor already covers; when the instructions
-    changed since the anchor, the estimate swaps the old set for the new one rather than adding
-    the new set on top. Tool schemas named by availability deltas after the anchor are estimated
-    from the pending request parameters. The tool definitions the heuristic cannot see, and the
-    exact count of token-dense content before the anchor, are both inside the provider's number.
-
-    Without provider usage, the history's message text falls back to `estimate_token_count`,
-    while schemas named by availability deltas are still estimated from the pending request
-    parameters.
-
-    A history rewritten *after* the anchor's request went out (a compaction strategy editing
-    older messages mid-cycle) is overestimated, because the anchor still describes the
-    pre-rewrite request; the next real response re-anchors it. `TieredCompaction` compensates
-    inside its escalation loop by subtracting each tier's estimated reclaim from its anchored
-    baseline. Compacting slightly early is the cheap failure mode; the heuristic's multi-x
-    underestimate on dense content, which lets the history blow the context window, is the
-    expensive one.
-    """
-    if anchor := _latest_usage_anchor(messages):
-        index, message = anchor
-        anchored = context_tokens(message)
-        segments = [
-            *_collect_message_text(messages[index + 1 :]),
-            *_revealed_tool_schema_text(messages[index + 1 :], model_request_parameters),
-        ]
-        # The anchor paid for the instructions in force when its request was made. When the
-        # latest instructions differ (dynamic instructions such as a clock, or a persisted
-        # history resumed under a new prompt), the next request sends the new set *instead of*
-        # the old one: swap one estimate for the other. Adding the new set on top would count
-        # the instructions twice, and when unchanged neither needs counting.
-        current_instructions = _instructions_text(messages)
-        anchored_instructions = _instructions_text(messages[: index + 1])
-        if current_instructions != anchored_instructions:
-            anchored += _count_segments(current_instructions, tokenizer)
-            anchored -= _count_segments(anchored_instructions, tokenizer)
-        return max(anchored + _count_segments(segments, tokenizer), 0)
-    return _count_segments(
-        [*_collect_text(messages), *_revealed_tool_schema_text(messages, model_request_parameters)], tokenizer
-    )
-
-
-def estimate_message_tokens(
-    messages: Sequence[ModelMessage],
-    tokenizer: Callable[[str], int] | None = None,
-) -> list[int]:
-    """Tokens each message adds to a request, measured with provider-reported usage where the history has it.
-
-    The text estimate (`tokenizer`, or ~4 characters per token priced up for dense text) misses
-    what a provider counts but does not return as text, such as thinking kept as an empty part
-    with a signature, and only approximates token-dense content. Usage measures both. A response
-    counts at least its `output_tokens`. Between two responses that carry usage, the later
-    `input_tokens` minus the earlier one is exactly what the earlier response and the requests
-    after it added, so those messages share that difference in proportion to their estimates.
-    Where the history did not grow between two such responses, as across a compaction, the
-    difference measures nothing and the estimates stand; so do messages before the first such
-    response and after the last. A response
-    whose usage sums several model requests enters the difference with its input tokens as
-    `context_input_tokens` reads them, since its summed `input_tokens` re-count each request's context.
-    An Anthropic last pass also read that response's own earlier passes, so the difference credits
-    them to the messages before it, which the response then counts again: the tail measures high.
-
-    Instructions are left out: they are sent with every request, not carried by any one message.
-    """
-    counts = [
-        max(
-            _count_segments(segments, tokenizer),
-            message.usage.output_tokens if isinstance(message, ModelResponse) else 0,
-        )
-        for message, segments in zip(messages, _message_segments(messages))
-    ]
-    anchors = [index for index, message in enumerate(messages) if _reported_input_tokens(message)]
-    for start, end in zip(anchors, anchors[1:]):
-        span = _reported_input_tokens(messages[end]) - _reported_input_tokens(messages[start])
-        if span <= 0:
-            continue
-        estimated = max(sum(counts[start:end]), 1)
-        shares = [count * span // estimated for count in counts[start:end]]
-        shares[0] += span - sum(shares)
-        counts[start:end] = shares
-    return counts
-
-
-def _reported_input_tokens(message: ModelMessage) -> int:
-    """The provider-reported input tokens of a response, or 0 for a request or a response without usage.
-
-    For a response whose usage sums several model requests, as `context_input_tokens` reads it.
-    """
-    return context_input_tokens(message) if isinstance(message, ModelResponse) else 0
-
-
-def _has_reported_usage(messages: Sequence[ModelMessage]) -> bool:
-    """Whether any response carries provider-reported input or output tokens."""
-    return any(
-        isinstance(message, ModelResponse) and (message.usage.input_tokens or message.usage.output_tokens)
-        for message in messages
-    )
-
-
-def has_context_usage_anchor(messages: Sequence[ModelMessage]) -> bool:
-    """Return whether `estimate_context_tokens` uses provider-reported usage for *messages*."""
-    return _latest_usage_anchor(messages) is not None
-
-
-def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelResponse] | None:
-    """Return the most recent response with provider-reported input usage."""
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if isinstance(message, ModelResponse) and message.usage.input_tokens:
-            return index, message
-    return None
-
-
-def _revealed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
-    """Return tool names recorded as newly available in *messages*."""
-    return {
-        tool_name
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolAvailabilityDeltaPart)
-        for tool_name in part.tools_added
-    }
-
-
-def _revealed_tool_schema_text(
-    messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
-) -> list[str]:
-    """Return schemas added to the request by availability deltas in *messages*."""
-    if model_request_parameters is None:
-        return []
-    return [
-        _tool_schema_text(tool)
-        for tool_name in _revealed_tool_names(messages)
-        if (tool := model_request_parameters.tool_defs.get(tool_name)) is not None
-    ]
-
-
-def _tool_schema_text(tool: ToolDefinition) -> str:
-    """Return the model-visible text fields of a tool definition for local estimation."""
-    return ''.join((tool.name, tool.description or '', dumps(tool.parameters_json_schema, sort_keys=True)))
-
-
-def reset_compaction_reclaim() -> None:
-    """Start a run without corrections inherited from a previous invocation."""
-    _COMPACTION_RECLAIM.set(None)
-
-
-def record_compaction_reclaim(ctx: RunContext[AgentDepsT], before: int, after: int) -> None:
-    """Record a conservative correction for a later usage reporter in this hook chain."""
-    previous = _COMPACTION_RECLAIM.get()
-    reclaimed = max(before - after, 0)
-    if previous is not None and previous[:2] == (ctx.run_id, ctx.run_step):
-        reclaimed += previous[2]
-    _COMPACTION_RECLAIM.set((ctx.run_id, ctx.run_step, reclaimed))
-
-
-def get_compaction_reclaim(ctx: RunContext[AgentDepsT]) -> int:
-    """Return the reclaim recorded for this request, or 0 for one left over from another."""
-    previous = _COMPACTION_RECLAIM.get()
-    if previous is None or previous[:2] != (ctx.run_id, ctx.run_step):
-        return 0
-    return previous[2]
-
-
-def exceeds(
-    messages: Sequence[ModelMessage],
-    max_messages: int | None,
-    max_tokens: int | None,
-    tokenizer: Callable[[str], int] | None,
-    *,
-    model_request_parameters: ModelRequestParameters | None = None,
-) -> bool:
-    """Return True if *messages* exceeds either configured size threshold."""
-    if max_messages is not None and len(messages) > max_messages:
-        return True
-    if (
-        max_tokens is not None
-        and estimate_context_tokens(messages, tokenizer, model_request_parameters=model_request_parameters) > max_tokens
-    ):
-        return True
-    return False
-
-
 # ---------------------------------------------------------------------------
 # Token triggers
 # ---------------------------------------------------------------------------
-
-
-def require_trigger(
-    strategy: str, max_messages: int | None, max_tokens: int | None, max_fraction: float | None
-) -> None:
-    """Reject *strategy* registered on an agent without a trigger, where its request hook would never compact."""
-    if max_messages is None and max_tokens is None and max_fraction is None:
-        raise UserError(
-            f'`{strategy}` registered as a capability needs one of max_messages, max_tokens, or max_fraction. '
-            'Without a trigger it only runs when its `compact` is called, as a `TieredCompaction` tier does.'
-        )
 
 
 def validate_token_trigger(
@@ -590,13 +103,14 @@ def context_for_request(
     strategy driven from `before_model_request` has to see the model the request is going to
     rather than the one the run started with. Everything a strategy reads off the context
     follows: the window a fraction resolves against, the model a summarizing tier calls, and
-    the same for a `TieredCompaction` nested inside another one.
+    the same for a `TieredCompaction` nested inside another one. The request's model settings
+    follow too, both when they come with a replaced model and when a capability changed them.
 
-    Returns `ctx` itself when no capability replaced the model, which is the common case.
+    Returns `ctx` itself when no capability replaced the model or its settings, which is the common case.
     """
-    if request_context.model is ctx.model:
+    if request_context.model is ctx.model and request_context.model_settings is ctx.model_settings:
         return ctx
-    return replace(ctx, model=request_context.model)
+    return replace(ctx, model=request_context.model, model_settings=request_context.model_settings)
 
 
 def is_realtime_model(model: AbstractModel | str) -> bool:
@@ -660,7 +174,7 @@ def resolve_token_trigger(
 BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
 """What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
 
-_SPAN_NAME = 'compact_messages'
+SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
@@ -676,6 +190,18 @@ def record_span_attributes(attributes: Mapping[str, AttributeValue]) -> None:
     pending = _pending_span_attributes.get()
     if pending is not None:
         pending.update(attributes)
+
+
+def pending_span_attributes() -> Token[dict[str, AttributeValue] | None]:
+    """Start collecting the attributes `record_span_attributes` records, for a span emitted afterwards."""
+    return _pending_span_attributes.set({})
+
+
+def reset_pending_span_attributes(token: Token[dict[str, AttributeValue] | None]) -> dict[str, AttributeValue]:
+    """Stop collecting span attributes, returning what was recorded since `pending_span_attributes`."""
+    recorded = _pending_span_attributes.get() or {}
+    _pending_span_attributes.reset(token)
+    return recorded
 
 
 def _history_changed(before: list[ModelMessage], after: list[ModelMessage]) -> bool:
@@ -718,18 +244,15 @@ async def compact_with_span(
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
     """
-    token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
     attributes_token = _pending_span_attributes.set(recorded_attributes)
     try:
         compacted = await compact()
-        receipts = drain_receipts()
     finally:
         _pending_span_attributes.reset(attributes_token)
-        reset_receipt_scope(token)
     if not _history_changed(messages, compacted):
         return messages
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
@@ -747,16 +270,6 @@ async def compact_with_span(
             if background is not None:
                 span.set_attribute('compaction.background', background)
             span.set_attributes(recorded_attributes)
-            for receipt in receipts:
-                attributes = {
-                    'compaction.receipt.strategy': receipt.strategy,
-                    'compaction.receipt.messages_dropped': receipt.dropped_messages,
-                    'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
-                    'compaction.receipt.by': receipt.by,
-                }
-                if receipt.handle is not None:
-                    attributes['compaction.receipt.handle'] = receipt.handle
-                span.add_event(RECEIPT_EVENT_NAME, attributes)
     return compacted
 
 
@@ -770,7 +283,7 @@ def record_failed_compaction(
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
     """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         span.set_attributes(
             {
                 'compaction.strategy': strategy,
@@ -782,98 +295,13 @@ def record_failed_compaction(
         )
 
 
-async def compact_if_smaller(
-    ctx: RunContext[AgentDepsT],
-    *,
-    strategy: str,
-    messages: list[ModelMessage],
-    compact: Callable[[], Awaitable[list[ModelMessage]]],
-    tokenizer: Callable[[str], int] | None = None,
-    skip_on: tuple[type[Exception], ...] = (),
-) -> list[ModelMessage] | None:
-    """Run *compact*, and return `None` when its result is not estimated smaller than *messages*.
-
-    Automatic compaction runs to make the request smaller, so a result that isn't is rejected: the
-    receipts the attempt recorded are discarded with it, and a `compact_messages` span with
-    `compaction.skipped='not_smaller'` records the attempt's estimated size. A result that is smaller,
-    or the unchanged history, is returned, and its receipts reach the enclosing `compact_with_span`.
-
-    An exception in *skip_on* rejects the attempt the same way, recorded as
-    `compaction.skipped='summary_failed'` with its `error.type`.
-    """
-    token = open_receipt_scope()
-    try:
-        compacted = await compact()
-        receipts = drain_receipts()
-    except skip_on as error:
-        with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-            span.set_attributes(
-                {
-                    'compaction.strategy': strategy,
-                    'compaction.skipped': 'summary_failed',
-                    'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
-                    'compaction.messages_before': len(messages),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
-                }
-            )
-        return None
-    finally:
-        reset_receipt_scope(token)
-    if _history_changed(messages, compacted):
-        tokens_before = estimate_token_count(messages, tokenizer)
-        tokens_after = estimate_token_count(compacted, tokenizer)
-        if tokens_after >= tokens_before:
-            with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-                span.set_attributes(
-                    {
-                        'compaction.strategy': strategy,
-                        'compaction.skipped': 'not_smaller',
-                        'compaction.messages_before': len(messages),
-                        'compaction.messages_after': len(compacted),
-                        'compaction.tokens_before': tokens_before,
-                        'compaction.tokens_after': tokens_after,
-                    }
-                )
-            return None
-    for receipt in receipts:
-        record_receipt(receipt)
-    return compacted
-
-
-# ---------------------------------------------------------------------------
-# Compaction strategy protocol
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class SupportsFocus(Protocol):
-    """A strategy whose output can be steered toward a topic.
-
-    Only a strategy that *writes* something -- a summary -- can be focused. One that drops or
-    blanks content by rule has nothing to steer, so `compact_now` passes a focus it cannot
-    honour over rather than rejecting it. A composing strategy is focusable when any strategy
-    it wraps is, so the hint reaches the tier that writes the prose.
-    """
-
-    def with_focus(self, focus: str) -> Self:
-        """Return a copy of this strategy that prioritizes `focus`."""
-        ...  # pragma: no cover
-
-
-class CompactionStrategy(Protocol[AgentDepsT]):
-    """A history transform that can be used standalone or as a `TieredCompaction` tier.
-
-    `compact` applies the transform *unconditionally* (the trigger check lives in the
-    capability's `before_model_request`).  A strategy that composes others may define its own
-    stop condition instead -- `TieredCompaction` escalates only until the history fits its
-    target.  Implementations must preserve tool-call / tool-return pairing.
-    """
-
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]: ...  # pragma: no cover
+def strategy_id(strategy: object) -> str:
+    """The stable identifier *strategy*'s span attributes, receipts and compaction records carry."""
+    declared = getattr(strategy, 'strategy_id', None)
+    if isinstance(declared, str) and declared:
+        return declared
+    name = type(strategy).__name__.removesuffix('Compaction') or type(strategy).__name__
+    return ''.join(f'_{c.lower()}' if c.isupper() else c for c in name).lstrip('_')
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +363,11 @@ def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
     )
 
 
+def _ends_with_empty_request(messages: Sequence[ModelMessage]) -> bool:
+    """Whether *messages* ends with a request with no parts, as core's `compact_history` adds for the next turn."""
+    return len(messages) > 1 and isinstance(last := messages[-1], ModelRequest) and not last.parts
+
+
 def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     """Find a cutoff index that keeps *keep* tail messages without splitting tool pairs.
 
@@ -943,6 +376,10 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     The tail also reaches back to the latest response when it names a workspace, as the next run
     finds its workspace there.
     """
+    if _ends_with_empty_request(messages):
+        # Compacting between turns, core adds the request being answered with no parts: the newest message kept
+        # is the one before it, as in the run that continues the history.
+        return find_safe_cutoff(messages[:-1], keep)
     keep = max(keep, 1)
     if len(messages) <= keep:
         return 0
@@ -952,6 +389,11 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
         if _is_safe_cutoff(messages, index):
             return index
     return 0  # pragma: no cover
+
+
+def safe_cutoff_from(messages: list[ModelMessage], start: int) -> int:
+    """The first cutoff at or after *start* that doesn't split a tool pair, or `len(messages)` when there's none."""
+    return next((index for index in range(start, len(messages)) if _is_safe_cutoff(messages, index)), len(messages))
 
 
 def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
@@ -968,8 +410,42 @@ def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
     return cutoff
 
 
+def leaves_out_workspace(messages: list[ModelMessage], cutoff: int) -> bool:
+    """Whether a cut at *cutoff* leaves out the latest response when it names a workspace.
+
+    A cutoff moved past a provider's compaction in that response does, and the next run would lose its workspace.
+    """
+    return _keeping_workspace(messages, cutoff) < cutoff
+
+
 def _include_tool_dependencies(messages: list[ModelMessage], cutoff: int) -> int:
     """Expand a suffix to include all original tool calls required by its results."""
+    dependencies = _tool_dependencies(messages)
+    # Dependencies only point backward, so one reverse pass also covers transitive pairs.
+    for index in range(len(messages) - 1, -1, -1):
+        if index < cutoff:
+            break
+        cutoff = min(cutoff, dependencies[index])
+    return cutoff
+
+
+def tool_pair_boundaries(messages: Sequence[ModelMessage]) -> list[int]:
+    """The indices, ascending and ending with `len(messages)`, at which *messages* can be split in two.
+
+    A split at one of them leaves every tool call on the same side as its replies.
+    """
+    dependencies = _tool_dependencies(messages)
+    boundaries = [len(messages)]
+    earliest = len(messages)
+    for index in range(len(messages) - 1, 0, -1):
+        earliest = min(earliest, dependencies[index])
+        if earliest >= index:
+            boundaries.append(index)
+    return boundaries[::-1]
+
+
+def _tool_dependencies(messages: Sequence[ModelMessage]) -> list[int]:
+    """For each message, the index of the earliest message it must stay with: the call a reply in it answers."""
     calls: dict[str, int] = {}
     dependencies: list[int] = []
     for index, message in enumerate(messages):
@@ -987,13 +463,7 @@ def _include_tool_dependencies(messages: list[ModelMessage], cutoff: int) -> int
             dependencies.append(
                 min([index, *(calls.get(part.tool_call_id, index) for part in message.parts if _is_tool_reply(part))])
             )
-
-    # Dependencies only point backward, so one reverse pass also covers transitive pairs.
-    for index in range(len(messages) - 1, -1, -1):
-        if index < cutoff:
-            break
-        cutoff = min(cutoff, dependencies[index])
-    return cutoff
+    return dependencies
 
 
 def find_token_cutoff(
@@ -1009,7 +479,9 @@ def find_token_cutoff(
     target retains the legacy behavior below. Either way the suffix also reaches back to the latest
     response when it names a workspace, as the next run finds its workspace there.
     """
-    if _has_reported_usage(messages):
+    if _ends_with_empty_request(messages):
+        return find_token_cutoff(messages[:-1], target_tokens, tokenizer)
+    if has_reported_usage(messages):
         counts = estimate_message_tokens(messages, tokenizer)
 
         def tail_tokens(start: int) -> int:
@@ -1017,7 +489,7 @@ def find_token_cutoff(
     elif target_tokens > 0:
 
         def tail_tokens(start: int) -> int:
-            return _count_segments(_collect_message_text(messages[start:]), tokenizer)
+            return count_segments(collect_message_text(messages[start:]), tokenizer)
     else:
 
         def tail_tokens(start: int) -> int:
@@ -1198,29 +670,6 @@ def find_first_user_message(messages: list[ModelMessage]) -> ModelRequest | None
     return None
 
 
-def prepend_first_user_message(
-    original: list[ModelMessage],
-    cutoff: int,
-    trimmed: list[ModelMessage],
-) -> list[ModelMessage]:
-    """Ensure the first user message from *original* appears in *trimmed*.
-
-    If the first `ModelRequest` containing a `UserPromptPart` in *original*
-    was discarded (its index is before *cutoff*) and is not already in *trimmed*,
-    prepend it. Harness data merged into that request, such as a `SubAgents` task
-    report delivered with the user's prompt, is left out: it isn't the user's turn,
-    and keeping it would hold it outside the window on every run.
-    """
-    first = find_first_user_message(original)
-    if first is None:
-        return trimmed
-    index = original.index(first)
-    if index < cutoff and first not in trimmed:
-        genuine = [part for part in first.parts if not is_harness_data(part)]
-        return [first if len(genuine) == len(first.parts) else replace(first, parts=genuine), *trimmed]
-    return trimmed
-
-
 # ---------------------------------------------------------------------------
 # Tool-pair inspection and in-place clearing
 # ---------------------------------------------------------------------------
@@ -1360,7 +809,7 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     -- so they are left alone, even when the placeholder happens to fit their shape.
 
     The cleared part is marked in its `metadata` when that is `None` or a `dict`, so
-    `is_cleared_return` recognizes it without trusting its model-visible content. A typed part with
+    `has_cleared_mark` recognizes it without trusting its model-visible content. A typed part with
     other metadata can't be marked, so it isn't cleared.
     """
     if not _has_clearable_type(part):
@@ -1370,13 +819,51 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**metadata, CLEARED_TOOL_RESULT_METADATA: True}
+        metadata = {**_with_cleared_nested_returns(metadata), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
-        # `is_cleared_return` only falls back to the content for plain parts, so a cleared typed part
-        # without the mark would go unrecognized, and `ClearToolResults` would count from the start of
-        # history again on every request.
+        # Only a plain part's clear is recognized by its content, so a cleared typed part without the mark
+        # would go unrecognized.
         return None
     return replace(part, content=placeholder, metadata=metadata)
+
+
+_NESTED_RETURN_CLEARED = '[cleared with the enclosing result]'
+"""Content of each nested return in a cleared Code Mode `run_code` result's `metadata['tool_returns']`."""
+
+
+def _with_cleared_nested_returns(metadata: dict[str, object]) -> dict[str, object]:
+    """*metadata* with the nested returns a Code Mode `run_code` result keeps under `tool_returns` cleared too.
+
+    The model never sees them, but they hold every nested call's full result. Each is a `ToolReturnPart` in
+    memory, or a dict after a JSON round trip; either way only its content is replaced, with a fixed marker
+    rather than the carrier's placeholder, so a pruned result's summary isn't copied into each.
+    """
+    returns = metadata.get('tool_returns')
+    if metadata.get('code_mode') is not True or not is_object_dict(returns):
+        return metadata
+    cleared: dict[object, object] = {}
+    for key, nested in returns.items():
+        if _is_tool_return(nested):
+            cleared[key] = _cleared_nested(nested)
+        elif is_str_dict(nested):
+            entry = {**nested, 'content': _NESTED_RETURN_CLEARED}
+            entry.pop('content_file_digests', None)
+            cleared[key] = entry
+        else:
+            cleared[key] = nested
+    return {**metadata, 'tool_returns': cleared}
+
+
+def _cleared_nested(part: ToolReturnPart) -> ToolReturnPart:
+    """*part* with the marker as content; a typed part whose content has a declared shape becomes a plain one."""
+    if _has_clearable_type(part):
+        return replace(part, content=_NESTED_RETURN_CLEARED)
+    plain = {f.name: getattr(part, f.name) for f in fields(ToolReturnPart) if f.name != 'content'}
+    return ToolReturnPart(**plain, content=_NESTED_RETURN_CLEARED)
+
+
+def _is_tool_return(value: object) -> TypeGuard[ToolReturnPart]:
+    return isinstance(value, ToolReturnPart)
 
 
 def has_cleared_mark(part: ToolReturnPart) -> bool:
@@ -1384,31 +871,16 @@ def has_cleared_mark(part: ToolReturnPart) -> bool:
     return is_str_dict(part.metadata) and part.metadata.get(CLEARED_TOOL_RESULT_METADATA) is True
 
 
-def is_cleared_return(part: ToolReturnPart, placeholder: str) -> bool:
-    """Whether a compaction using *placeholder* cleared *part*.
-
-    The content must be *placeholder*, so another strategy's clears, which use their own placeholder,
-    don't count. A typed result must also carry the mark `cleared_return` leaves in its metadata, as
-    its content is the tool's output and may equal the placeholder by coincidence. A plain
-    `ToolReturnPart` counts without the mark: histories cleared before the mark existed only ever
-    cleared plain parts.
-    """
-    if str(part.content) != placeholder:
-        return False
-    return type(part) is ToolReturnPart or has_cleared_mark(part)
+def _is_code_mode_result(part: ToolReturnPart) -> bool:
+    return is_str_dict(part.metadata) and part.metadata.get('code_mode') is True
 
 
 PLACEHOLDER_FUNCTION_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'
 """Model-invisible `ToolReturnPart.metadata` key marking a result cleared with a placeholder function.
 
 Set next to `CLEARED_TOOL_RESULT_METADATA`, which other strategies set too: a function's output differs
-per result, so this key is what tells `ClearToolResults` which cleared results are its own.
+per result, so this key tells a result `ClearToolResults` cleared with one apart from other strategies' clears.
 """
-
-
-def is_cleared_by_placeholder_function(part: ToolReturnPart) -> bool:
-    """Whether a compaction with a placeholder function cleared *part*."""
-    return is_str_dict(part.metadata) and part.metadata.get(PLACEHOLDER_FUNCTION_METADATA) is True
 
 
 def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:
@@ -1417,15 +889,27 @@ def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPar
     A string placeholder recognizes its own clears by their content, as it always has. A function's
     output differs per part, so its clears are recognized by their metadata marks instead, and a part
     whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output.
+    own output. An already cleared `run_code` result whose nested returns an older version left in place
+    only gets those cleared.
     """
     if isinstance(placeholder, str):
-        return cleared_return(part, placeholder) if str(part.content) != placeholder else None
+        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
-    if not is_str_dict(metadata) or has_cleared_mark(part) or not _has_clearable_type(part):
+    if not is_str_dict(metadata) or not _has_clearable_type(part):
         return None
+    if has_cleared_mark(part):
+        return _with_nested_cleared(part)
     marks = {CLEARED_TOOL_RESULT_METADATA: True, PLACEHOLDER_FUNCTION_METADATA: True}
-    return replace(part, content=placeholder(part), metadata={**metadata, **marks})
+    return replace(part, content=placeholder(part), metadata={**_with_cleared_nested_returns(metadata), **marks})
+
+
+def _with_nested_cleared(part: ToolReturnPart) -> ToolReturnPart | None:
+    """*part* with only its nested returns cleared, or `None` if there are none left to clear."""
+    if not is_str_dict(part.metadata):
+        return None
+    metadata = _with_cleared_nested_returns(part.metadata)
+    return None if metadata == part.metadata else replace(part, metadata=metadata)
 
 
 def rebuild_with_cleared(
@@ -1475,6 +959,17 @@ def _clear_returns(
         else:
             request_parts.append(part)
     return replace(message, parts=request_parts) if changed else message
+
+
+def cleared_count(messages: Sequence[ModelMessage], cleared: Sequence[ModelMessage]) -> int:
+    """How many tool results `rebuild_with_cleared` cleared in *messages* to make *cleared*, position by position."""
+    return sum(
+        before is not after
+        for message, rebuilt in zip(messages, cleared)
+        if isinstance(message, ModelRequest) and message is not rebuilt
+        for before, after in zip(message.parts, rebuilt.parts)
+        if isinstance(before, ToolReturnPart)
+    )
 
 
 def replace_returns(messages: Sequence[ModelMessage], contents: Mapping[str, str]) -> list[ModelMessage]:

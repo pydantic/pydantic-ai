@@ -4,16 +4,18 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, overload
 
+from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._enqueue import EnqueueGuard
+from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, SpanReference
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
@@ -24,6 +26,7 @@ from ._toolset import (
     compaction_request_not_supported_message,
     validation_context_from_agent,
 )
+from ._utils import agent_instrumentation_settings
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -56,6 +59,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
     ('_deferred_capability_ids', list, _str_set_ta),
     ('_anchored_evidence', dict, TypeAdapter(AnchoredEvidence)),
     ('_tool_name_path', list, TypeAdapter(ToolNamePath)),
+    ('_run_span', dict, TypeAdapter(SpanReference)),
+    ('_tool_call_span', dict, TypeAdapter(SpanReference)),
     # Not a `RunContext` field: the ref rides alongside so the unit can rebuild `workspace`.
     ('workspace_ref', dict, TypeAdapter(WorkspaceRef)),
 )
@@ -71,6 +76,7 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # already makes `None` mean "not available here". `_run_held_toolsets` is the same: a unit may run
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit.
+# `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -82,6 +88,7 @@ _NONE_UNLESS_ATTACHED = (
     '_run_capabilities_by_id',
     '_run_held_toolsets',
     '_dispatched_tool_name',
+    '_answered_by',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,
@@ -101,11 +108,15 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # listing outside one carries: a payload without it lists like a run without wrappers did.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
+# `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
+# has: a payload without them, also from a worker that predates them, opens its spans as before.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
     ('trace_include_content', False),
+    ('_run_span', None),
+    ('_tool_call_span', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -129,7 +140,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
     `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
     `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
     `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
-    attributes are carried. Reading any other field raises a `UserError` rather than returning its default
+    attributes are carried, plus, for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
     value, so a field that didn't cross the boundary can't be mistaken for real run state.
 
     `agent` and `root_capability` are re-attached from the worker's agent instance, `pending_messages`
@@ -211,6 +222,17 @@ class DurableRunContext(RunContext[AgentDepsT]):
         instance_fields[name] = RunContext.__dataclass_fields__[name]
 
     @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call, looked up at dispatch for a tool with an MCP Apps UI.
+
+        The unit gets no message history, so without the snapshot the base property finds the call only if a custom
+        `serialize_run_context` carries `messages`.
+        """
+        if (snapshot := self.__dict__.get('_model_call_args')) is not None:
+            return snapshot
+        return super()._model_call_args
+
+    @property
     def available_tool_names(self) -> set[str]:
         """The availability snapshot serialized at dispatch time.
 
@@ -273,14 +295,19 @@ class DurableRunContext(RunContext[AgentDepsT]):
     async def emit(self, event: CapabilityEventT, /) -> CapabilityEventT: ...
 
     async def emit(self, event: CustomEvent | CapabilityEvent, /) -> CustomEvent | CapabilityEvent:
-        """Reject `emit` from inside a durable unit, where the run's event stream isn't reachable.
+        """Record the event in the durable unit's result, or reject it where nothing carries it back.
 
-        Raising beats silently dropping the event. Engines that can carry events back to the
-        container override this.
+        The run's event stream isn't reachable from inside the unit, so a unit whose result carries its side
+        effects records the event, and the container emits it when it gets the result. Elsewhere, and for an
+        event dispatched immediately, raising beats silently dropping the event.
         """
+        if self._record_in_durable_unit(event, attributed=False):
+            return event
         raise UserError(
-            'Emitting events from a tool or event stream handler is not supported inside a durable unit that runs '
-            'outside the run, as it cannot reach the run event stream. Emit events from capability hooks instead.'
+            'Emitting events inside a durable unit that runs outside the run is only supported from a tool call or '
+            'a capability durable operation that a durability capability runs, whose result carries them to the '
+            "run, and not for an event that's dispatched immediately or from a deprecated wrapper agent's units. "
+            'Emit events from capability hooks instead.'
         )
 
     @classmethod
@@ -339,6 +366,21 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
+        # them, and nothing else may, as their ids differ on every attempt and replay.
+        if (run_span := ctx.instrumentation.run_span) is not None:
+            serialized['_run_span'] = run_span
+        if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
+            serialized['_tool_call_span'] = tool_call_span
+        # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
+        # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
+        if (
+            (tool_manager := ctx.tool_manager) is not None
+            and (tool_name := ctx._dispatched_tool_name) is not None
+            and (tool_def := tool_manager.get_tool_def(tool_name)) is not None
+            and app_resource_uri(tool_def) is not None
+        ):
+            serialized['_model_call_args'] = ctx._model_call_args
         return serialized
 
     @classmethod
@@ -419,3 +461,24 @@ def _tool_names_by_kind(ctx: RunContext[Any]) -> dict[str, str]:
         if tool_def.tool_kind is not None:
             names.setdefault(tool_def.tool_kind, name)
     return names
+
+
+def restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) -> None:
+    """Give `ctx.tracer` the tracer the worker's agent would trace a run with.
+
+    A run always has a tracer, a no-op one when it isn't instrumented, so tools open spans without checking
+    for one. The live tracer can't cross the durable unit boundary, so it's resolved here the way model units
+    resolve their instrumentation: from the worker's agent, which can't see an `Instrumentation` passed to a
+    single `run()`. A tracer the subclass already restored is left alone, and so is the content flag beside it.
+
+    The run's `trace_include_content` crosses the boundary, but the unit's spans go to this worker's
+    tracer, so they record content only if this worker's instrumentation allows it too, as model requests do.
+    """
+    if 'tracer' in ctx.__dict__:
+        return
+    settings = agent_instrumentation_settings(agent) if agent is not None else None
+    # Always present: a payload that doesn't carry it gets `False` (see `_DEFAULTED_UNLESS_CARRIED`).
+    ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
+    ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
+    assert isinstance(ctx, DurableRunContext)
+    ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]

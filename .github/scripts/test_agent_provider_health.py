@@ -54,12 +54,6 @@ def _no_incident_reread_delay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_backup_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check only the primary account unless a test configures the backup key."""
-    monkeypatch.delenv('ZAI_BACKUP_API_KEY', raising=False)
-
-
-@pytest.fixture(autouse=True)
 def _no_otlp_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """Export no decision span unless a test serves its own endpoint."""
     monkeypatch.delenv('OTEL_EXPORTER_OTLP_ENDPOINT', raising=False)
@@ -1848,7 +1842,7 @@ def test_agent_start_recheck_blocks_a_stale_ready_gate_and_replaces_its_decision
     start_decision = tmp_path / 'agent-start' / 'provider-health.json'
 
     assert health.main(['check', '--output', str(gate_decision)]) == 0
-    assert github_output.read_text() == 'ready=true\nreason=Provider health check passed\naccount=primary\n'
+    assert github_output.read_text() == 'ready=true\nreason=Provider health check passed\n'
 
     if blocker == 'provider_incident':
         client.issues.append(_issue(10572, health.IncidentMarker('provider', 'zai', 'rate_limit', '39', None)))
@@ -2395,7 +2389,12 @@ def _agent_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseE
 
 
 def _record(
-    session: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quota: health.Quota
+    session: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quota: health.Quota,
+    *,
+    health_artifact: Path | None = None,
 ) -> tuple[Path, list[str]]:
     """Run the host-side `record` command with a stubbed Z.ai check, returning the record path and checked keys."""
     probes: list[str] = []
@@ -2407,7 +2406,8 @@ def _record(
     monkeypatch.setattr(health, '_fetch_zai_quota', probe)
     monkeypatch.setenv('ZAI_API_KEY', 'zai-host-key')
     record = tmp_path / 'provider-health' / 'run-result.json'
-    assert health.main(['record', '--agent-session', str(session), '--output', str(record)]) == 0
+    extra = ['--health-artifact', str(health_artifact)] if health_artifact is not None else []
+    assert health.main(['record', '--agent-session', str(session), *extra, '--output', str(record)]) == 0
     return record, probes
 
 
@@ -3416,7 +3416,7 @@ def test_gate_rereads_an_incident_less_read_before_passing(tmp_path: Path, monke
 
     output = _run_gate(client, tmp_path, monkeypatch)
 
-    assert output == 'ready=false\nreason=Open operational incident #7 blocks inference\naccount=\n'
+    assert output == 'ready=false\nreason=Open operational incident #7 blocks inference\n'
     assert client.reads == 3
     assert delays == [2, 2]
 
@@ -3425,9 +3425,7 @@ def test_gate_passes_only_after_every_read_finds_no_incident(tmp_path: Path, mon
     """With nothing open, the gate spends its whole re-read budget before it passes."""
     client = DegradedGitHub([], misses=0)
 
-    assert (
-        _run_gate(client, tmp_path, monkeypatch) == 'ready=true\nreason=Provider health check passed\naccount=primary\n'
-    )
+    assert _run_gate(client, tmp_path, monkeypatch) == 'ready=true\nreason=Provider health check passed\n'
     assert client.reads == health._INCIDENT_READS  # pyright: ignore[reportPrivateUsage]
 
 
@@ -3438,9 +3436,7 @@ def test_gate_trusts_a_read_that_returns_another_scopes_incident(
     other_task = _issue(8, health.IncidentMarker('task', 'CI Review:other-task', 'execution', '1', None))
     client = DegradedGitHub([other_task], misses=0)
 
-    assert (
-        _run_gate(client, tmp_path, monkeypatch) == 'ready=true\nreason=Provider health check passed\naccount=primary\n'
-    )
+    assert _run_gate(client, tmp_path, monkeypatch) == 'ready=true\nreason=Provider health check passed\n'
     assert client.reads == 1
 
 
@@ -3987,34 +3983,16 @@ def test_monitor_does_not_classify_untrusted_terminal_metadata_without_host_stag
     assert client.posts == []
 
 
-_PRIMARY_KEY = 'zai-primary-key'
-_BACKUP_KEY = 'zai-backup-key'
-_EXHAUSTED = health.Quota('exhausted', '2026-10-22T18:00:00Z')
-_BACKUP_EXHAUSTED = health.Quota('exhausted', '2026-10-22T19:00:00Z')
+def _stub_quota(monkeypatch: pytest.MonkeyPatch, quota: health.Quota) -> None:
+    """Answer the gate's Z.ai check with `quota`."""
+    monkeypatch.setattr(health, '_fetch_zai_quota', lambda *_: quota)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
 
 
-def _stub_account_quotas(
-    monkeypatch: pytest.MonkeyPatch, primary: health.Quota, backup: health.Quota | None
-) -> list[str]:
-    """Answer each account's Z.ai check by its key, returning the keys checked in order."""
-    quotas = {_PRIMARY_KEY: primary, **({_BACKUP_KEY: backup} if backup is not None else {})}
-    probes: list[str] = []
-
-    def probe(api_key: str) -> health.Quota:
-        probes.append(api_key)
-        return quotas[api_key]
-
-    monkeypatch.setattr(health, '_fetch_zai_quota', probe)
-    monkeypatch.setenv('ZAI_API_KEY', _PRIMARY_KEY)
-    if backup is not None:
-        monkeypatch.setenv('ZAI_BACKUP_API_KEY', _BACKUP_KEY)
-    return probes
-
-
-def _run_account_gate(
+def _run_gate_decision(
     client: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[health.Health, str, str]:
-    """Run `check` as the CI Review gate, returning its decision, its step outputs and its step summary."""
+) -> tuple[health.Health, str]:
+    """Run `check` as the CI Review gate, returning its decision and its step outputs."""
     monkeypatch.setattr(health, 'GitHubClient', lambda *_: client)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
     monkeypatch.setenv('GITHUB_WORKFLOW', 'CI Review')
     monkeypatch.setenv('PYDANTIC_AI_TASK_KEY', 'task-1')
@@ -4023,70 +4001,12 @@ def _run_account_gate(
     monkeypatch.setenv('GITHUB_REPOSITORY', 'org/repo')
     monkeypatch.setenv('GITHUB_TOKEN', 'github-token')
     github_output = tmp_path / 'output'
-    summary = tmp_path / 'summary'
     github_output.write_text('')
     monkeypatch.setenv('GITHUB_OUTPUT', str(github_output))
-    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
     artifact = tmp_path / 'provider-health.json'
 
     assert health.main(['check', '--output', str(artifact)]) == 0
-    return _health_from_json(json.loads(artifact.read_text())), github_output.read_text(), summary.read_text()
-
-
-@pytest.mark.parametrize('blocker', ['quota', 'incident'])
-def test_gate_falls_back_to_the_backup_account_when_the_primary_is_unusable(
-    blocker: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An exhausted or incident-blocked primary hands the run to a healthy backup, which the engine key follows."""
-    primary_incident = _issue(5, health.IncidentMarker('provider', 'zai', 'authentication', '5', None))
-    client = FakeGitHub([primary_incident] if blocker == 'incident' else [])
-    primary_quota = _EXHAUSTED if blocker == 'quota' else health.Quota('healthy')
-    probes = _stub_account_quotas(monkeypatch, primary_quota, health.Quota('healthy'))
-
-    decision, outputs, summary = _run_account_gate(client, tmp_path, monkeypatch)
-
-    assert probes == [_PRIMARY_KEY, _BACKUP_KEY]
-    assert (decision.ready, decision.account) == (True, 'backup')
-    assert outputs.endswith('account=backup\n')
-    primary_reason = (
-        'Z.ai quota is exhausted' if blocker == 'quota' else 'Open operational incident #5 blocks inference'
-    )
-    assert (
-        decision.reason == f'Provider health check passed on the backup Z.ai account; primary account: {primary_reason}'
-    )
-    assert decision.accounts == (
-        health.AccountHealth('primary', False, primary_reason, primary_quota),
-        health.AccountHealth('backup', True, 'Provider health check passed', health.Quota('healthy')),
-    )
-    assert _BACKUP_KEY not in outputs + summary
-
-
-def test_gate_checks_only_the_primary_while_it_is_usable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A usable primary runs without a backup check, and a backup incident does not block it."""
-    backup_incident = _issue(6, health.IncidentMarker('provider', 'zai:backup', 'authentication', '6', None))
-    probes = _stub_account_quotas(monkeypatch, health.Quota('healthy'), _EXHAUSTED)
-
-    decision, outputs, _ = _run_account_gate(FakeGitHub([backup_incident]), tmp_path, monkeypatch)
-
-    assert probes == [_PRIMARY_KEY]
-    assert (decision.ready, decision.account, decision.accounts) == (True, 'primary', ())
-    assert outputs == 'ready=true\nreason=Provider health check passed\naccount=primary\n'
-
-
-@pytest.mark.parametrize('backup_key', [None, ''])
-def test_gate_without_a_backup_key_blocks_as_before(
-    backup_key: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A missing or empty backup key leaves an exhausted primary blocking the run, with the primary-only decision."""
-    probes = _stub_account_quotas(monkeypatch, _EXHAUSTED, None)
-    if backup_key is not None:
-        monkeypatch.setenv('ZAI_BACKUP_API_KEY', backup_key)
-
-    decision, outputs, _ = _run_account_gate(FakeGitHub(), tmp_path, monkeypatch)
-
-    assert probes == [_PRIMARY_KEY]
-    assert decision == replace(decision, ready=False, reason='Z.ai quota is exhausted', account=None, accounts=())
-    assert outputs == 'ready=false\nreason=Z.ai quota is exhausted\naccount=\n'
+    return _health_from_json(json.loads(artifact.read_text())), github_output.read_text()
 
 
 @contextmanager
@@ -4126,16 +4046,12 @@ def _otlp(values: Mapping[str, Mapping[str, object]]) -> list[dict[str, object]]
 
 
 @pytest.mark.parametrize('job', ['agent', 'provider_health'])
-def test_each_decision_exports_one_span_with_both_accounts_quota(
-    job: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A backup-account decision reaches the OTLP endpoint as one span with both accounts' quota windows.
+def test_each_decision_exports_one_span(job: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each decision reaches the OTLP endpoint as one span with its quota windows.
 
     The agent-start recheck joins gh-aw's agent-job trace. The gate runs before that trace exists and starts its own.
     """
-    _stub_account_quotas(
-        monkeypatch, _parse_zai_quota(_quota_response(interval_percentage=100)), _parse_zai_quota(_quota_response())
-    )
+    _stub_quota(monkeypatch, _parse_zai_quota(_quota_response(interval_percentage=100)))
     received: list[tuple[str, str | None, bytes]] = []
     monkeypatch.setattr(_Collector, 'received', received)
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'Authorization=logfire%20fixture-token')
@@ -4157,37 +4073,28 @@ def test_each_decision_exports_one_span_with_both_accounts_quota(
 
     with _http_server(_Collector) as endpoint:
         monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', endpoint + '/')
-        decision, _, _ = _run_account_gate(FakeGitHub(), tmp_path, monkeypatch)
+        decision, _ = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
 
-    assert decision.account == 'backup'
+    assert (decision.ready, decision.reason) == (False, 'Z.ai quota is exhausted')
     [(path, authorization, body)] = received
     assert (path, authorization) == ('/v1/traces', 'logfire fixture-token')
-    windows = {
-        'weekly_remaining_percent': {'doubleValue': 84.0},
-        'interval_reset_at': {'stringValue': '2026-10-03T07:35:26Z'},
-        'weekly_reset_at': {'stringValue': '2026-10-08T14:54:29Z'},
-    }
     attributes = {
         'github.job': {'stringValue': job},
-        'provider_health.ready': {'boolValue': True},
-        'provider_health.reason': {'stringValue': decision.reason},
+        'provider_health.ready': {'boolValue': False},
+        'provider_health.reason': {'stringValue': 'Z.ai quota is exhausted'},
         'provider_health.workflow': {'stringValue': 'CI Review'},
         'provider_health.task_key': {'stringValue': 'task-1'},
         'provider_health.trigger_event': {'stringValue': 'workflow_run'},
         'provider_health.run_attempt': {'intValue': '1'},
-        'provider_health.account': {'stringValue': 'backup'},
         'provider_health.recovery_issue': {'intValue': '7'},
         'provider_health.primary.ready': {'boolValue': False},
         'provider_health.primary.reason': {'stringValue': 'Z.ai quota is exhausted'},
         'provider_health.primary.quota.status': {'stringValue': 'exhausted'},
         'provider_health.primary.quota.reset_at': {'stringValue': '2026-10-03T07:35:26Z'},
         'provider_health.primary.quota.interval_remaining_percent': {'doubleValue': 0.0},
-        **{f'provider_health.primary.quota.{name}': value for name, value in windows.items()},
-        'provider_health.backup.ready': {'boolValue': True},
-        'provider_health.backup.reason': {'stringValue': 'Provider health check passed'},
-        'provider_health.backup.quota.status': {'stringValue': 'healthy'},
-        'provider_health.backup.quota.interval_remaining_percent': {'doubleValue': 99.0},
-        **{f'provider_health.backup.quota.{name}': value for name, value in windows.items()},
+        'provider_health.primary.quota.weekly_remaining_percent': {'doubleValue': 84.0},
+        'provider_health.primary.quota.interval_reset_at': {'stringValue': '2026-10-03T07:35:26Z'},
+        'provider_health.primary.quota.weekly_reset_at': {'stringValue': '2026-10-08T14:54:29Z'},
     }
     resource = {
         'service.name': {'stringValue': 'gh-aw.pydantic-ai-pr-review'},
@@ -4236,7 +4143,7 @@ def test_decision_span_export_never_changes_the_decision(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A run without the token sends nothing; a refused or invalid export only warns, without the token."""
-    _stub_account_quotas(monkeypatch, health.Quota('healthy'), None)
+    _stub_quota(monkeypatch, health.Quota('healthy'))
     received: list[tuple[str, str | None, bytes]] = []
     monkeypatch.setattr(_Collector, 'received', received)
     monkeypatch.setattr(_Collector, 'status', status)
@@ -4244,10 +4151,10 @@ def test_decision_span_export_never_changes_the_decision(
 
     with _http_server(_Collector) as url:
         monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', endpoint or url)
-        decision, outputs, _ = _run_account_gate(FakeGitHub(), tmp_path, monkeypatch)
+        decision, outputs = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
 
     assert decision.ready
-    assert outputs == 'ready=true\nreason=Provider health check passed\naccount=primary\n'
+    assert outputs == 'ready=true\nreason=Provider health check passed\n'
     assert [path for path, _, _ in received] == (['/v1/traces'] if sent else [])
     out = capsys.readouterr().out
     assert 'secret-fixture' not in out
@@ -4274,38 +4181,38 @@ def test_a_broken_export_connection_only_warns(
     reply: bytes, error: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A dropped connection (`OSError`) or a reply that is not HTTP (`HTTPException`) warns, and the decision stands."""
-    _stub_account_quotas(monkeypatch, health.Quota('healthy'), None)
+    _stub_quota(monkeypatch, health.Quota('healthy'))
     monkeypatch.setattr(_BrokenEndpoint, 'reply', reply)
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'Authorization=token')
 
     with _http_server(_BrokenEndpoint) as url:
         monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', url)
-        decision, outputs, _ = _run_account_gate(FakeGitHub(), tmp_path, monkeypatch)
+        decision, outputs = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
 
     assert decision.ready
-    assert outputs == 'ready=true\nreason=Provider health check passed\naccount=primary\n'
+    assert outputs == 'ready=true\nreason=Provider health check passed\n'
     warnings = [line for line in capsys.readouterr().out.splitlines() if line.startswith('::warning::')]
     assert warnings == [f'::warning::Could not export the provider health span: {error}']
 
 
-def test_a_blocked_decision_exports_its_unknown_quota_without_an_account(
+def test_a_blocked_decision_exports_its_unknown_quota_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A gate blocked by an unreadable primary quota, with no backup key, exports the diagnostic and no account."""
-    _stub_account_quotas(monkeypatch, health.Quota('unknown', diagnostic='http_error', http_status=503), None)
+    """A gate blocked by an unreadable quota exports the diagnostic, and no account or backup attribute."""
+    _stub_quota(monkeypatch, health.Quota('unknown', diagnostic='http_error', http_status=503))
     received: list[tuple[str, str | None, bytes]] = []
     monkeypatch.setattr(_Collector, 'received', received)
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'Authorization=token')
 
     with _http_server(_Collector) as url:
         monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', url)
-        decision, _, _ = _run_account_gate(FakeGitHub(), tmp_path, monkeypatch)
+        decision, _ = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
 
-    assert (decision.ready, decision.account) == (False, None)
+    assert not decision.ready
     [(_, _, body)] = received
     [span] = json.loads(body)['resourceSpans'][0]['scopeSpans'][0]['spans']
     attributes = {item['key']: item['value'] for item in span['attributes']}
-    assert 'provider_health.account' not in attributes
+    assert not any(key == 'provider_health.account' or key.startswith('provider_health.backup.') for key in attributes)
     assert {key: value for key, value in attributes.items() if key.startswith('provider_health.primary.')} == {
         'provider_health.primary.ready': {'boolValue': False},
         'provider_health.primary.reason': {'stringValue': decision.reason},
@@ -4315,249 +4222,66 @@ def test_a_blocked_decision_exports_its_unknown_quota_without_an_account(
     }
 
 
-def _monitor_blocked_gate(decision: health.Health, client: FakeGitHub, tmp_path: Path) -> None:
-    artifact = tmp_path / 'monitor' / 'provider-health.json'
-    _write_health(artifact, replace(decision, run_id='43'))
-    agent_artifact = tmp_path / 'agent'
-    agent_artifact.mkdir(exist_ok=True)
-    (agent_artifact / 'agent-stdio.log').write_text('')
-    args = argparse.Namespace(
-        repository='org/repo',
-        run_id=43,
-        run_attempt=1,
-        conclusion='success',
-        health_artifact=artifact,
-        run_result=None,
-        agent_artifact=agent_artifact,
-        dry_run=False,
-        recover_issue=None,
-    )
-    assert _monitor_command(args) == 0
-
-
-def test_a_run_both_accounts_block_opens_each_accounts_quota_incident(
+def test_record_checks_the_zai_api_key_without_reading_a_passed_health_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each exhausted account gets its own incident, which blocks only that account."""
-    client = FakeGitHub()
-    monkeypatch.setenv('GITHUB_TOKEN', 'token')
-    _stub_account_quotas(monkeypatch, _EXHAUSTED, _BACKUP_EXHAUSTED)
-    decision, _, summary = _run_account_gate(client, tmp_path, monkeypatch)
-    assert not decision.ready
-    assert (
-        decision.reason == 'Primary Z.ai account: Z.ai quota is exhausted; backup Z.ai account: Z.ai quota is exhausted'
-    )
-    assert '### Provider health: blocked' in summary
-
-    _monitor_blocked_gate(decision, client, tmp_path)
-    _monitor_blocked_gate(decision, client, tmp_path)
-
-    assert [_marker_from_payload(post) for post in client.posts] == [
-        health.IncidentMarker('provider', 'zai', 'quota_exhausted', '43', '2026-10-22T18:00:00Z'),
-        health.IncidentMarker('provider', 'zai:backup', 'quota_exhausted', '43', '2026-10-22T19:00:00Z'),
-    ]
-    assert '- Z.ai account: backup\n' in str((_mapping(client.posts[1]) or {}).get('body'))
-
-
-def test_gate_log_names_each_accounts_quota_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A rejected backup key shows its own diagnostic in the step output, next to the backup account."""
-    rejected = health.Quota('unknown', diagnostic='http_error', http_status=401)
-    _stub_account_quotas(monkeypatch, health.Quota('unknown', diagnostic='timeout'), rejected)
-
-    decision, outputs, summary = _run_account_gate(FakeGitHub(), tmp_path, monkeypatch)
-
-    reason = (
-        'Primary Z.ai account: Z.ai quota health is unknown (quota diagnostic: timeout); '
-        'backup Z.ai account: Z.ai quota health is unknown (quota diagnostic: http_error; HTTP status 401)'
-    )
-    assert decision.reason == reason
-    assert outputs == f'ready=false\nreason={reason}\naccount=\n'
-    assert f'{reason}.' in summary
-    assert summary.count('quota diagnostic: timeout') == 1
-
-
-def test_a_run_blocked_by_its_own_incident_opens_no_quota_incident(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A workflow incident blocks both accounts, so the gate skips the backup and opens nothing new."""
-    workflow_incident = _issue(7, health.IncidentMarker('workflow', 'CI Review', 'inference', '7', None, 'inference'))
-    client = FakeGitHub([workflow_incident])
-    monkeypatch.setenv('GITHUB_TOKEN', 'token')
-    probes = _stub_account_quotas(monkeypatch, _EXHAUSTED, _BACKUP_EXHAUSTED)
-    decision, _, _ = _run_account_gate(client, tmp_path, monkeypatch)
-
-    _monitor_blocked_gate(decision, client, tmp_path)
-
-    assert (decision.reason, decision.accounts) == ('Open operational incident #7 blocks inference', ())
-    assert probes == [_PRIMARY_KEY]
-    assert client.posts == []
-
-
-def test_scheduled_check_opens_no_incident_while_the_other_account_can_serve(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One exhausted account alone opens no incident; once both are, each gets its own."""
-    client = FakeGitHub()
-    monkeypatch.setenv('PYDANTIC_AI_RUN_ATTEMPT', '1')
-    args = argparse.Namespace(dry_run=False, recover_issue=None)
-    _stub_account_quotas(monkeypatch, _EXHAUSTED, health.Quota('healthy'))
-
-    assert _reconcile_recovery(client, args) == 0
-    assert client.posts == []
-
-    _stub_account_quotas(monkeypatch, _EXHAUSTED, _BACKUP_EXHAUSTED)
-    assert _reconcile_recovery(client, args) == 0
-    assert _reconcile_recovery(client, args) == 0
-    assert [_marker_from_payload(post) for post in client.posts] == [
-        health.IncidentMarker('provider', 'zai', 'quota_exhausted', None, '2026-10-22T18:00:00Z'),
-        health.IncidentMarker('provider', 'zai:backup', 'quota_exhausted', None, '2026-10-22T19:00:00Z'),
-    ]
-
-
-@pytest.mark.parametrize(('primary_healthy', 'closed'), [(True, [1]), (False, [2])])
-def test_scheduled_recovery_closes_each_incident_only_on_its_own_accounts_health(
-    primary_healthy: bool, closed: list[int], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Neither account's healthy quota closes the other account's incident."""
-    created_at = '2026-10-15T08:00:00Z'
-    client = FakeGitHub(
-        [
-            _issue(1, health.IncidentMarker('provider', 'zai', 'quota_exhausted', '1', None), created_at=created_at),
-            _issue(
-                2, health.IncidentMarker('provider', 'zai:backup', 'quota_exhausted', '2', None), created_at=created_at
-            ),
-        ]
-    )
-    healthy, exhausted = health.Quota('healthy'), health.Quota('exhausted', '2026-10-15T17:00:00Z')
-    _stub_account_quotas(
-        monkeypatch, healthy if primary_healthy else exhausted, exhausted if primary_healthy else healthy
-    )
-    monkeypatch.setattr(health, '_now', lambda: dt.datetime(2026, 10, 15, 12, tzinfo=dt.UTC))
-
-    assert _reconcile_recovery(client, argparse.Namespace(dry_run=False, recover_issue=None)) == 0
-    assert client.closed == closed
-    assert client.posts == []
-
-
-def test_scheduled_recovery_without_the_backup_key_leaves_backup_incidents_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A backup incident never closes on the primary's health."""
-    incident = _issue(
-        2,
-        health.IncidentMarker('provider', 'zai:backup', 'quota_unknown', '2', None),
-        created_at='2026-10-15T08:00:00Z',
-    )
-    client = FakeGitHub([incident])
-    probes = _stub_account_quotas(monkeypatch, health.Quota('healthy'), None)
-    monkeypatch.setattr(health, '_now', lambda: dt.datetime(2026, 10, 15, 12, tzinfo=dt.UTC))
-
-    assert _reconcile_recovery(client, argparse.Namespace(dry_run=False, recover_issue=None)) == 0
-    assert (probes, client.closed, client.posts) == ([_PRIMARY_KEY], [], [])
-
-
-def test_manual_recovery_checks_only_the_incidents_account(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A named backup incident recovers on the backup key's health alone."""
-    client = FakeGitHub([_issue(9, health.IncidentMarker('provider', 'zai:backup', 'authentication', '9', None))])
-    probes = _stub_account_quotas(monkeypatch, health.Quota('unknown', diagnostic='timeout'), health.Quota('healthy'))
-
-    _reconcile_recovery(client, argparse.Namespace(dry_run=False, recover_issue=9))
-
-    assert (probes, client.closed) == ([_BACKUP_KEY], [9])
-
-
-def test_a_confirmed_failure_on_the_backup_blocks_only_the_backup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The record confirms with the key the engine used, and its incident leaves the primary usable."""
+    """An older lock passes `--health-artifact`; the record accepts it and checks `ZAI_API_KEY` without reading it."""
     session = _agent_session(tmp_path, monkeypatch, _zai_error(401, '1000'))
-    health_artifact = tmp_path / 'provider-health' / 'provider-health.json'
-    workflow, task_key, trigger_event = _SCHEDULED_RUN
-    _write_health(
-        health_artifact,
-        health.Health(
-            workflow,
-            task_key,
-            trigger_event,
-            1,
-            True,
-            'Provider health check passed on the backup Z.ai account; primary account: Z.ai quota is exhausted',
-            '2026-10-22T16:00:00Z',
-            _EXHAUSTED,
-            run_id='42',
-            account='backup',
-        ),
+
+    record, probes = _record(
+        session,
+        tmp_path,
+        monkeypatch,
+        _CREDENTIAL_REJECTED,
+        health_artifact=tmp_path / 'absent' / 'provider-health.json',
     )
-    probes = _stub_account_quotas(monkeypatch, health.Quota('healthy'), _CREDENTIAL_REJECTED)
-    record = tmp_path / 'provider-health' / 'run-result.json'
-    assert (
-        health.main(
-            [
-                'record',
-                '--agent-session',
-                str(session),
-                '--health-artifact',
-                str(health_artifact),
-                '--output',
-                str(record),
-            ]
-        )
-        == 0
-    )
-    assert probes == [_BACKUP_KEY]
+
+    assert probes == ['zai-host-key']
     assert json.loads(record.read_text())['provider_confirmed'] is True
 
-    client = FakeGitHub()
-    monkeypatch.setattr(health, 'GitHubClient', lambda *_: client)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
-    monkeypatch.setenv('GITHUB_REPOSITORY', 'org/repo')
-    monkeypatch.setenv('GITHUB_TOKEN', 'token')
-    monitor = ['--run-id', '42', '--run-attempt', '1', '--conclusion', 'failure', '--health-artifact']
-    assert (
-        health.main(
-            [
-                'monitor',
-                *monitor,
-                str(health_artifact),
-                '--run-result',
-                str(record),
-                '--agent-artifact',
-                str(session.parent),
-            ]
-        )
-        == 0
-    )
 
-    [issue] = client.issues
-    marker = _marker_from_body(issue.body)
-    assert marker is not None
-    assert (marker.scope, marker.key, marker.kind) == ('provider', 'zai:backup', 'authentication')
-    primary = health.check_health(
-        'Pydantic AI Bug Hunter', 'other-task', 'schedule', 1, health.Quota('healthy'), client.issues
-    )
-    assert (primary.ready, primary.account) == (True, 'primary')
-    both = health.check_health(
-        'Pydantic AI Bug Hunter',
-        'other-task',
-        'schedule',
+def test_health_artifact_from_the_two_account_gate_still_parses() -> None:
+    """The monitor reads an artifact the two-account gate wrote, and ignores its `account` and `accounts` fields."""
+    exhausted: dict[str, object] = {
+        'status': 'exhausted',
+        'reset_at': '2026-10-22T18:00:00Z',
+        'interval_remaining_percent': 0,
+        'weekly_remaining_percent': 40,
+        'interval_reset_at': '2026-10-22T18:00:00Z',
+        'weekly_reset_at': '2026-10-27T00:00:00Z',
+    }
+    reason = 'Provider health check passed on the backup Z.ai account; primary account: Z.ai quota is exhausted'
+    artifact: dict[str, object] = {
+        'version': 1,
+        'workflow': 'CI Review',
+        'task_key': 'task-1',
+        'trigger_event': 'workflow_run',
+        'run_attempt': 1,
+        'ready': True,
+        'reason': reason,
+        'checked_at': '2026-10-22T16:00:00Z',
+        'quota': exhausted,
+        'run_id': '43',
+        'account': 'backup',
+        'accounts': [
+            {'account': 'primary', 'ready': False, 'reason': 'Z.ai quota is exhausted', 'quota': exhausted},
+            {
+                'account': 'backup',
+                'ready': True,
+                'reason': 'Provider health check passed',
+                'quota': {'status': 'healthy'},
+            },
+        ],
+    }
+
+    assert _health_from_json(artifact) == health.Health(
+        'CI Review',
+        'task-1',
+        'workflow_run',
         1,
-        _EXHAUSTED,
-        client.issues,
-        backup_quota=lambda: health.Quota('healthy'),
+        True,
+        reason,
+        '2026-10-22T16:00:00Z',
+        health.Quota('exhausted', '2026-10-22T18:00:00Z', 0.0, 40.0, '2026-10-22T18:00:00Z', '2026-10-27T00:00:00Z'),
+        run_id='43',
     )
-    assert not both.ready
-
-
-def test_health_artifact_round_trips_account_decisions(tmp_path: Path) -> None:
-    """The monitor reads back each account's decision, and an artifact without them stays a primary-only decision."""
-    decision = health.check_health(
-        'CI Review', 'task-1', 'workflow_run', 1, _EXHAUSTED, [], backup_quota=lambda: _BACKUP_EXHAUSTED
-    )
-    artifact = tmp_path / 'provider-health.json'
-    _write_health(artifact, decision)
-
-    assert _health_from_json(json.loads(artifact.read_text())) == decision
-    legacy = json.loads(artifact.read_text())
-    del legacy['accounts']
-    assert _health_from_json(legacy) == replace(decision, accounts=())
-    with pytest.raises(ValueError, match='invalid account'):
-        _health_from_json({**legacy, 'account': 'tertiary'})

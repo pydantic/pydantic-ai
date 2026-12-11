@@ -13,8 +13,10 @@ from anyio.to_thread import run_sync as in_worker
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import JsonValue
 from rich.console import Console
 from rich.text import Text
+from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks
@@ -23,25 +25,41 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax import Session, chat
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.day_ai import DayAIPlugin
 from pydantic_ai_pax.builtin_plugins.google_workspace import GoogleWorkspacePlugin
 from pydantic_ai_pax.builtin_plugins.grain import GrainPlugin
+from pydantic_ai_pax.builtin_plugins.linear import LinearPlugin
+from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPPlugin
+from pydantic_ai_pax.builtin_plugins.notion import NotionPlugin
+from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalPlugin
+from pydantic_ai_pax.builtin_plugins.posthog import PostHogPlugin
 from pydantic_ai_pax.builtin_plugins.pylon import PylonPlugin
+from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin
+from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin
+from pydantic_ai_pax.builtin_plugins.web import WebPlugin
+from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesPlugin
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
+from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
+from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output, run_worker
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
+from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import scrollback
 from tests.pax.test_tasks import task
 
@@ -74,6 +92,10 @@ def test_only_bare_opted_in_commands_run_during_a_turn() -> None:
     assert not commands.runs_during_turn('menu')
 
 
+def _host(name: str, settings: dict[str, JsonValue] | None = None) -> PluginHost[None]:
+    return PluginHost(name=name, console=Console(file=io.StringIO()), settings=settings or {})
+
+
 async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path: Path) -> None:
     shell = create_shell(
         Agent(TestModel()),
@@ -90,13 +112,10 @@ async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path
     assert all(shell.commands.runs_during_turn(text) for text in ('/keys', '/login', '/resume'))
     assert not any(shell.commands.runs_during_turn(text) for text in ('/login openai-codex', '/resume ID'))
 
-    def host(name: str) -> PluginHost[None]:
-        return PluginHost(name=name, console=Console(file=io.StringIO()), settings={})
-
     for name, loaded in (
-        ('google_workspace', load_plugin(GoogleWorkspacePlugin, host('google_workspace'))),
-        ('grain', load_plugin(GrainPlugin, host('grain'))),
-        ('pylon', load_plugin(PylonPlugin, host('pylon'))),
+        ('google_workspace', load_plugin(GoogleWorkspacePlugin, _host('google_workspace'))),
+        ('grain', load_plugin(GrainPlugin, _host('grain'))),
+        ('pylon', load_plugin(PylonPlugin, _host('pylon'))),
     ):
         assert loaded.commands.runs_during_turn(f'/{name}')
         assert not loaded.commands.runs_during_turn(f'/{name} status')
@@ -721,3 +740,380 @@ async def test_speculation_toggled_mid_turn_shows_at_once_and_binds_on_the_next_
     first, after_tool, next_prompt = tools
     assert first == after_tool == ['work']
     assert 'run_code' in next_prompt and 'work' not in next_prompt
+
+
+async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
+    """Every agreed non-blocking command runs mid-turn while state-changing/ordered forms stay queued."""
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model='openai-codex:gpt-6-astra'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    SessionWorkspace(
+        session=shell.session,
+        context=shell.context,
+        loader=shell.loader,
+        status=shell.status,
+        settings=lambda _: Settings(),
+    ).attach(sessions=shell.sessions, commands=shell.commands)
+
+    allowed_shell = (
+        '/config',
+        '/config show',
+        '/config get model',
+        '/config set display.thinking false',
+        '/config reset display.thinking',
+        '/help',
+        '/help extra',
+        '/forks',
+        '/cd',
+        '/trust',
+        '/project',
+        '/project list',
+        '/spinner',
+        '/spinner dots',
+        '/spinner zoomies 0.1',
+        '/spinner init',
+        '/effort',
+        '/effort high',
+        '/effort reset',
+        '/fast',
+        '/fast on',
+        '/fast off',
+        '/fast ultrafast',
+    )
+    queued_shell = (
+        '/forks extra',
+        '/cd /tmp',
+        '/trust yes',
+        '/trust no',
+        '/project approve all',
+        '/project revoke all',
+        '/project list extra',
+        '/set model test',
+        '/settings model test',
+        '/model test',
+        '/update',
+        '/update now',
+        '/tasks stop aaaa',
+        '/clear',
+        '/new',
+        '/exit',
+        '/reload',
+        '/fork check this',
+        '/monty 1 + 1',
+    )
+    assert all(shell.commands.runs_during_turn(text) for text in allowed_shell)
+    assert not any(shell.commands.runs_during_turn(text) for text in queued_shell)
+
+    web = load_plugin(WebPlugin, _host('web'))
+    assert all(web.commands.runs_during_turn(text) for text in ('/web', '/web start', '/web stop', '/web status'))
+
+    sandbox = load_plugin(SandboxPlugin, _host('sandbox'))
+    assert all(sandbox.commands.runs_during_turn(text) for text in ('/workspace', '/sandbox'))
+    assert not any(
+        sandbox.commands.runs_during_turn(text)
+        for text in (
+            '/workspace local',
+            '/workspace bubblewrap',
+            '/workspace delete',
+            '/computer-use',
+            '/computer-use on',
+        )
+    )
+
+    workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
+    assert workspaces.commands.runs_during_turn('/workspaces')
+    assert workspaces.commands.runs_during_turn('/workspaces list')
+    assert not any(
+        workspaces.commands.runs_during_turn(text)
+        for text in ('/workspaces create default', '/workspaces destroy ws1', '/workspaces list extra')
+    )
+
+    compaction = collect(CompactionPlugin.from_host(_host('compaction')))
+    assert compaction.commands.runs_during_turn('/auto-compact')
+    assert not any(
+        compaction.commands.runs_during_turn(text)
+        for text in ('/auto-compact 70%', '/auto-compact 150k', '/auto-compact reset', '/compact', '/compact focus')
+    )
+
+    timers = load_plugin(TimersPlugin, _host('timers'))
+    assert all(
+        timers.commands.runs_during_turn(text) for text in ('/timers', '/timers cancel all', '/timers cancel t1')
+    )
+
+    for names, loaded in (
+        (('linear',), load_plugin(LinearPlugin, _host('linear', {'auth': 'oauth'}))),
+        (('day_ai',), load_plugin(DayAIPlugin, _host('day_ai'))),
+        (('notion',), load_plugin(NotionPlugin, _host('notion'))),
+        (('posthog',), load_plugin(PostHogPlugin, _host('posthog'))),
+        (('logfire', 'logfire_mcp'), load_plugin(LogfireMCPPlugin, _host('logfire_mcp'))),
+        (('ordinal',), load_plugin(OrdinalPlugin, _host('ordinal'))),
+    ):
+        for name in names:
+            assert loaded.commands.runs_during_turn(f'/{name}')
+            assert not any(loaded.commands.runs_during_turn(f'/{name} {sub}') for sub in ('login', 'logout', 'status'))
+
+
+async def test_effort_and_fast_apply_mid_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`/effort` and `/fast` run mid-turn and reach the active model's next request in the same turn."""
+    working, finish, applied, done = (anyio.Event() for _ in range(4))
+    written: list[str] = []
+
+    class Surface(PromptSurface):
+        def write(self, text: str) -> int:
+            written.append(text)
+            if 'Codex speed standard' in ''.join(written):
+                applied.set()
+            return super().write(text)
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
+    model = 'openai-codex:gpt-6-astra'
+    store = SettingsStore(tmp_path / 'config.db')
+    seen: list[ModelSettings | None] = []
+    hooks = Hooks[None]()
+
+    @hooks.on.before_model_request
+    async def capture(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        seen.append(request_context.model_settings)
+        return request_context
+
+    agent = Agent(
+        TestModel(model_name=model, call_tools=['work'], custom_output_text='Finished work'), deps_type=type(None)
+    )
+
+    @agent.tool_plain
+    async def work() -> str:
+        working.set()
+        await finish.wait()
+        return 'done'
+
+    output = io.StringIO()
+
+    async def run() -> None:
+        await chat(
+            agent,
+            deps=None,
+            plugins=[hooks],
+            console=Console(file=output, force_terminal=True, width=120, height=24),
+            store=store,
+        )
+        done.set()
+
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run)
+            pipe.send_text('start\r')
+            await working.wait()
+            pipe.send_text('/effort high\r')
+            pipe.send_text('/fast off\r')
+            await applied.wait()
+            assert store.model_settings(model) == {
+                'openai_reasoning_effort': 'high',
+                'codex_speed': 'standard',
+                'service_tier': 'default',
+            }
+            finish.set()
+            pipe.send_text('/exit\r')
+            await done.wait()
+    assert len(seen) == 2
+    assert seen[0] is not None and seen[0].get('openai_reasoning_effort') == 'medium'
+    assert seen[0].get('openai_service_tier') == 'ultrafast'
+    assert seen[1] is not None and seen[1].get('openai_reasoning_effort') == 'high'
+    assert seen[1].get('openai_service_tier') == 'default'
+
+
+async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bare `/auto-compact` reloads compaction mid-turn with deferred teardown while `/auto-compact VALUE` queues."""
+    working, finish, menu_saved, queued, done = (anyio.Event() for _ in range(5))
+    written: list[str] = []
+    closed_chains: list[str] = []
+
+    class Surface(PromptSurface):
+        def write(self, text: str) -> int:
+            written.append(text)
+            if 'Saved Compact at.' in ''.join(written):
+                menu_saved.set()
+            return super().write(text)
+
+        def paint(self, rows: tuple[str, ...], *, select_pinned: bool = False) -> None:
+            if any('Command: /auto-compact 60%' in Text.from_ansi(row).plain for row in rows):
+                queued.set()
+            super().paint(rows, select_pinned=select_pinned)
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
+    script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
+    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+
+    compaction_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
+    store = SettingsStore(tmp_path / 'config.db')
+    agent = Agent(TestModel(call_tools=['work'], custom_output_text='Finished work'), deps_type=type(None))
+
+    @agent.tool_plain
+    async def work() -> str:
+        working.set()
+        await finish.wait()
+        return 'done'
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=120, height=24),
+        settings=None,
+        store=store,
+        builtin_plugins=(compaction_decl,),
+        project=ProjectSettings(),
+    )
+
+    async def run() -> None:
+        await shell.loader.load_all()
+        loaded = shell.loader.entries()[0].loaded
+        assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
+        original_aclose = loaded.plugin.chain.aclose
+
+        async def track_close() -> None:
+            closed_chains.append('closed')
+            await original_aclose()
+
+        monkeypatch.setattr(loaded.plugin.chain, 'aclose', track_close)
+        assert await shell.run() == 'exit'
+        await shell.loader.close('exit')
+        done.set()
+
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run)
+            pipe.send_text('start\r')
+            await working.wait()
+            pipe.send_text('/auto-compact\r')
+            await menu_saved.wait()
+            # Reload happened immediately, but the old chain stays alive until the running turn finishes.
+            assert store.plugins()[0].settings == {'threshold': 0.7}
+            assert closed_chains == []
+            # `/auto-compact VALUE` stays queued behind the running turn until it finishes.
+            pipe.send_text('/auto-compact 60%\r')
+            await queued.wait()
+            assert store.plugins()[0].settings == {'threshold': 0.7}
+            assert closed_chains == []
+            finish.set()
+            pipe.send_text('/exit\r')
+            await done.wait()
+    assert closed_chains == ['closed']
+    assert store.plugins()[0].settings == {'threshold': 0.6}
+
+
+async def test_read_only_and_quick_control_commands_run_mid_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status queries, `/spinner NAME`, and `/timers cancel` execute immediately while a turn is running."""
+    working, finish, cancelled_timer, done = (anyio.Event() for _ in range(4))
+    written: list[str] = []
+
+    class Surface(PromptSurface):
+        def write(self, text: str) -> int:
+            written.append(text)
+            if 'Cancelled 1 timer.' in ''.join(written):
+                cancelled_timer.set()
+            return super().write(text)
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
+    timers_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'timers')
+    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    store = SettingsStore(tmp_path / 'config.db')
+    agent = Agent(TestModel(call_tools=['work'], custom_output_text='Finished work'), deps_type=type(None))
+
+    @agent.tool_plain
+    async def work() -> str:
+        working.set()
+        await finish.wait()
+        return 'done'
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=120, height=24),
+        settings=None,
+        store=store,
+        builtin_plugins=(timers_decl, sandbox_decl),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+    )
+    SessionWorkspace(
+        session=shell.session,
+        context=shell.context,
+        loader=shell.loader,
+        status=shell.status,
+        settings=lambda _: Settings(),
+    ).attach(sessions=shell.sessions, commands=shell.commands)
+
+    async def run() -> None:
+        await shell.loader.load_all()
+        timers_loaded = next(entry.loaded for entry in shell.loader.entries() if entry.name == 'timers')
+        assert timers_loaded is not None and isinstance(timers_loaded.plugin, TimersPlugin)
+        timers_loaded.plugin.timers.schedule(
+            delay_seconds=300.0,
+            prompt='check later',
+            conversation_id=shell.session.conversation_id,
+        )
+        assert await shell.run() == 'exit'
+        await shell.loader.close('exit')
+        done.set()
+
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run)
+            pipe.send_text('start\r')
+            await working.wait()
+            for cmd in (
+                '/help',
+                '/config get display.thinking',
+                '/config set display.thinking false',
+                '/forks',
+                '/cd',
+                '/trust',
+                '/workspace',
+                '/spinner dots',
+                '/timers cancel all',
+            ):
+                pipe.send_text(f'{cmd}\r')
+            await cancelled_timer.wait()
+            raw_mid_turn = ''.join(written)
+            mid_turn_text = ' '.join(raw_mid_turn.split())
+            assert '/help: Show commands' in mid_turn_text
+            assert '\ntrue\n' in raw_mid_turn
+            assert 'Saved. Applies when you restart Pax or run /reload.' in mid_turn_text
+            assert store.overrides().get('display.thinking') is False
+            assert 'No forks yet.' in mid_turn_text
+            assert f'This session works in {tmp_path}.' in mid_turn_text
+            assert 'This folder is ' in mid_turn_text
+            assert 'This conversation runs on this machine.' in mid_turn_text
+            assert 'Spinner set to dots' in mid_turn_text
+            assert shell.context.settings.spinner == 'dots'
+            finish.set()
+            pipe.send_text('/exit\r')
+            await done.wait()

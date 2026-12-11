@@ -87,7 +87,11 @@ from ...providers._bedrock_model_names import (
     bedrock_claude_supports_mid_conversation_effort,
     bedrock_lacks_claude_structured_output,
 )
-from ...providers.anthropic import AsyncAnthropicClient
+from ...providers.anthropic import (
+    AnthropicJsonSchemaTransformer,
+    AsyncAnthropicClient,
+    _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+)
 from ...providers.gateway import is_gateway_provider
 from ...settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from ...tools import AgentDepsT, ToolDefinition
@@ -98,6 +102,7 @@ from .. import (
     StreamedResponse,
     ToolVisibility,
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -109,7 +114,6 @@ from .. import (
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from .._anthropic_max_tokens import cap_max_tokens
 from .._anthropic_sampling import drop_conflicting_sampling_settings
@@ -131,6 +135,7 @@ try:
         NOT_GIVEN,
         APIConnectionError,
         APIStatusError,
+        AsyncAnthropic,
         AsyncAnthropicAWS,
         AsyncAnthropicBedrock,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
@@ -253,6 +258,7 @@ try:
     from ._containers import is_tool_result_only
     from ._deferred_loading import (
         append_revealed_tool_params,
+        declare_deferred_tools_placeholder,
         revealed_deferred_tool_order,
         validate_wire_tools_not_all_deferred,
     )
@@ -265,6 +271,7 @@ try:
         thread_error_code,
     )
     from ._message_passes import (
+        THINKING_BLOCK_TYPES,
         anchor_system_messages,
         drop_unpaired_native_tool_calls,
         end_tool_results_before_system_messages,
@@ -302,11 +309,13 @@ try:
     )
     from ._request_params import (
         MAX_NON_STREAMING_TOKENS,
+        MIN_TOKENS_AFTER_THINKING_BUDGET as _MIN_TOKENS_AFTER_THINKING_BUDGET,
         CountTokensArgs,
         MessagesCreateArgs,
         PreparedMessagesCreate,
         build_extra_body,
         default_max_tokens,
+        extra_body_thinking,
         resolve_anthropic_service_tier,
         resolve_effective_thinking,
         with_max_retries_keeping_aws_profile,
@@ -520,6 +529,10 @@ _INFERENCE_GEO_UNSUPPORTED_CLIENTS = (
 # managed) and Microsoft Foundry, not on Bedrock or Vertex AI (Google managed).
 _MESSAGE_THREADS_UNSUPPORTED_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
 
+# The smallest `budget_tokens`, `max_tokens > budget_tokens`, and the interleaved thinking exception to it:
+# https://platform.claude.com/docs/en/build-with-claude/extended-thinking#budget-rules-and-tuning
+_MIN_THINKING_BUDGET = 1024
+_INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14'
 _ANTHROPIC_TASK_BUDGETS_BETA = 'task-budgets-2026-03-13'
 _ANTHROPIC_TURN_SCOPED_SYSTEM_BETA = 'mid-conversation-system-clear-at-2026-08-21'
 _ANTHROPIC_FILES_API_BETA = 'files-api-2025-04-14'
@@ -898,12 +911,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # request size here — but it also keeps a `tool_result` whose `tool_use` was trimmed away from
     # 400ing, since validation runs even on ignored content.
     #
-    # Both declarations match the inherited defaults, restated because they're what makes this
-    # adapter's trim correct rather than an accident: the summary is plaintext message content, so
-    # there is no encrypted blob to require, and the standing prompt travels in the top-level
-    # `system` parameter, rebuilt from the opening `SystemPromptPart`s on every request, so the trim
-    # has to re-insert them.
-    compaction_requires_encrypted_content = False
+    # Matches the inherited default, restated because it's what makes this adapter's trim correct
+    # rather than an accident: the standing prompt travels in the top-level `system` parameter,
+    # rebuilt from the opening `SystemPromptPart`s on every request, so the trim has to re-insert them.
     compaction_retains_standing_prompt = False
     _honors_compaction_boundaries = True
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
@@ -1044,6 +1054,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         for clients that don't support them (e.g. Bedrock, Vertex). Thinking-block binding is likewise narrowed, but
         by client class rather than by base URL: its beta and drop-block retry are verified against
         Anthropic's Messages API, which a proxied or gateway `AsyncAnthropic` still reaches.
+
+        A `json_schema_transformer` from `_instance_profile_defaults` that moves a strict schema's draft-07
+        `definitions` is dropped when the resolved `supports_json_schema_output` is off, since tools then go out
+        without `strict`.
         """
         _profile = super().profile
         client = self._provider.client
@@ -1090,6 +1104,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     and not bedrock_lacks_claude_structured_output(self._model_name),
                 ),
             )
+        if _profile.get('json_schema_transformer') is _ClaudeAPIJsonSchemaTransformer and not _profile.get(
+            'supports_json_schema_output', False
+        ):
+            # `_map_tool_definition` then sends a strict tool without `strict`, where the `$ref`s may dangle, and a
+            # moved `dict` entry would be closed to `{}`.
+            _profile = merge_profile(
+                _profile, AnthropicModelProfile(json_schema_transformer=AnthropicJsonSchemaTransformer)
+            )
         return cast(AnthropicModelProfile, _profile)
 
     def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
@@ -1128,8 +1150,18 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Vertex AI and Foundry clients, which aren't verified to reject an unpaired tool call, unless the provider's
         profile already sets it.
 
+        `anthropic_fits_thinking_budget_to_max_tokens` is on for Claude models on the `AsyncAnthropic` client itself,
+        where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
+        other models served over the same API, unless the provider's profile already sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
+
+        `json_schema_transformer` moves a strict schema's draft-07 `definitions` under `$defs` on plain `AsyncAnthropic`
+        clients, proxies and the Pydantic AI Gateway included. The move is verified on the Claude API only, so every
+        other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
+        does a provider whose profile sets another transformer. `profile` drops it again when the resolved
+        `supports_json_schema_output` is off.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
@@ -1193,6 +1225,20 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 AnthropicModelProfile(
                     rejects_unpaired_tool_calls=not isinstance(client, _UNPAIRED_TOOL_CALLS_UNVERIFIED_CLIENTS)
                 ),
+            )
+        if 'anthropic_fits_thinking_budget_to_max_tokens' not in profile:
+            # The rejection of `max_tokens <= budget_tokens` was reproduced on the Claude API, directly and through
+            # the gateway, and not on the other clients: https://platform.claude.com/docs/en/build-with-claude/extended-thinking
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    anthropic_fits_thinking_budget_to_max_tokens=type(client) is AsyncAnthropic
+                    and self._model_name.startswith('claude-')
+                ),
+            )
+        if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
+            profile = merge_profile(
+                profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
             )
         return profile
 
@@ -1528,8 +1574,34 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             filtered: ModelSettings = {**model_settings}
             self._drop_unsupported_sampling_settings(filtered, api_version=api_version)
             return filtered or None
-        thinking = request_thinking_type(profile, model_settings, model_request_parameters) is not None
-        return drop_conflicting_sampling_settings(model_settings, profile, thinking=thinking) or None
+        return self._drop_sampling_settings_rejected_on_wire(model_settings, model_request_parameters)
+
+    def _drop_sampling_settings_rejected_on_wire(
+        self, model_settings: ModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> ModelSettings | None:
+        """Drop the sampling settings the model rejects with the rest of the request, as the request goes out.
+
+        An `extra_body` entry wins over the setting of the same name on the wire, so a `thinking` or sampling
+        setting there is the one judged, and a dropped one is removed from `extra_body` too.
+        """
+        if (caller_thinking := extra_body_thinking(cast(AnthropicModelSettings, model_settings))) is not None:
+            thinking = caller_thinking.get('type') in ('enabled', 'adaptive')
+        else:
+            thinking = request_thinking_type(self.profile, model_settings, model_request_parameters) is not None
+        extra_body = model_settings.get('extra_body')
+        body: dict[str, Any] = dict(extra_body) if is_str_mapping(extra_body) else {}
+        wire_settings: ModelSettings = {**model_settings}
+        for setting in ANTHROPIC_SAMPLING_PARAMS:
+            if setting in body:
+                wire_settings[setting] = body[setting]
+        kept = drop_conflicting_sampling_settings(wire_settings, self.profile, thinking=thinking)
+        dropped = {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in wire_settings and setting not in kept}
+        filtered: ModelSettings = {**model_settings}
+        for setting in dropped:
+            filtered.pop(setting, None)
+        if dropped & body.keys():
+            filtered['extra_body'] = {key: value for key, value in body.items() if key not in dropped}
+        return filtered or None
 
     def _sampling_rejecting_api_version(self, model_settings: ModelSettings) -> str | None:
         """The request's API version, if it rejects `temperature`, `top_p` and `top_k` on every model.
@@ -2065,6 +2137,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             code_execution_in_open_turn=open_turn_has_code_execution(messages, self.system),
         )
+        declare_deferred_tools_placeholder(
+            tools, model_request_parameters, standalone=self.tool_deferral_mode == 'standalone'
+        )
         append_revealed_tool_params(tools, revealed_tool_order)
         # Without a server tool, a request whose function tools are all deferred can't be counted either: the endpoint
         # rejects a `tools` list in which every tool is deferred. A count is judged on the request's `tools`, which also
@@ -2109,6 +2184,22 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         betas.update(native_tool_betas)
         context_management = self._add_compaction_params(messages, betas, model_settings)
+        # Only a budget unified `thinking` picked is lowered, and only when Anthropic would reject it and a valid one
+        # exists. The new budget leaves the answer the same room the default `max_tokens` does, down to the minimum.
+        if (
+            anthropic_profile.get('anthropic_fits_thinking_budget_to_max_tokens', False)
+            and (explicit_max_tokens := model_settings.get('max_tokens')) is not None
+            and not model_settings.get('anthropic_thinking')
+            and not isinstance(thinking, Omit)
+            and thinking['type'] == 'enabled'
+            and _MIN_THINKING_BUDGET < explicit_max_tokens <= thinking['budget_tokens']
+            and _INTERLEAVED_THINKING_BETA not in betas
+        ):
+            thinking = thinking.copy()
+            thinking['budget_tokens'] = max(
+                _MIN_THINKING_BUDGET, explicit_max_tokens - _MIN_TOKENS_AFTER_THINKING_BUDGET
+            )
+            effective_thinking = resolve_effective_thinking(model_settings, thinking)
         stop_sequences = model_settings.get('stop_sequences', OMIT)
         if compaction is not None:
             betas.add(ON_DEMAND_COMPACTION_BETA)
@@ -2156,6 +2247,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             # `count_tokens` takes no `inference_geo`, so a count doesn't resolve it or warn that it's ignored.
             inference_geo=OMIT if count_tokens else self._effective_inference_geo(model_settings, anthropic_profile),
         )
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        # A message thread is resolved from, and recorded with a digest of, the whole history.
+        merged = cast(AnthropicModelSettings, merge_model_settings(self.settings, model_settings) or {})
+        if merged.get('anthropic_previous_message_id') is not None:
+            return messages
+        return self._trim_plain_history_before_compaction(messages)
 
     def _stale_thinking_block_recovery_history(
         self, messages: list[ModelMessage]
@@ -2644,8 +2744,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     items.append(
                         CompactionPart(
                             content=item.content,
+                            encrypted_content=item.encrypted_content,
                             provider_name=self.system,
-                            provider_details=compaction_provider_details(item.encrypted_content, item.signature),
+                            provider_details=compaction_provider_details(item.signature),
                         )
                     )
                 case _:
@@ -3510,7 +3611,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Append a `ModelResponse`'s assistant turn to `map_context.anthropic_messages`."""
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
+        late_return_ids = self._late_native_tool_return_ids(message)
+        # The blocks that open the content and are all results for native calls made in an earlier response.
+        late_results = 0
+        # Whether an advisor block was left out since the last block that was sent.
+        advisor_gap = False
         for response_part in message.parts:
+            emitted = len(assistant_content_params)
             match response_part:
                 case TextPart():
                     self._map_text_part(message, response_part, assistant_content_params)
@@ -3534,14 +3641,56 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     raise _unconverted_speech_part_error()
                 case _:
                     assert_never(response_part)
+            advisor_gap = self._leave_out_joined_thinking(
+                response_part, assistant_content_params, emitted, advisor_gap, map_context
+            )
+            if (
+                late_results == emitted
+                and isinstance(response_part, NativeToolReturnPart)
+                and response_part.tool_call_id in late_return_ids
+            ):
+                late_results = len(assistant_content_params)
         self._append_model_response_turns(
-            assistant_content_params, carried_thinking_params, map_context.anthropic_messages
+            assistant_content_params, carried_thinking_params, late_results, map_context.anthropic_messages
         )
+
+    @staticmethod
+    def _leave_out_joined_thinking(
+        part: ModelResponsePart,
+        assistant_content_params: list[_AssistantContentBlockParam],
+        emitted: int,
+        advisor_gap: bool,
+        map_context: _MapMessagesContext,
+    ) -> bool:
+        """Take back a thinking block that leaving out advisor blocks put directly after another one.
+
+        `part` was just mapped, onto the `emitted` blocks before it. Returns whether an advisor block has been left
+        out since the last block that is sent.
+
+        Anthropic rejects signed thinking blocks that end up side by side after the blocks between them are removed:
+        "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified" (verified live
+        on Claude Haiku 5.5 and Sonnet 4.6). Leaving the later ones out is accepted:
+        https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+        """
+        if (
+            not map_context.advisor_active
+            and isinstance(part, (NativeToolCallPart, NativeToolReturnPart))
+            and part.tool_name == AdvisorTool.kind
+        ):
+            return True
+        if not advisor_gap or len(assistant_content_params) == emitted:
+            return advisor_gap
+        last_two = assistant_content_params[-2:]
+        if len(last_two) == 2 and all(block['type'] in THINKING_BLOCK_TYPES for block in last_two):
+            assistant_content_params.pop()
+            return True
+        return False
 
     @staticmethod
     def _append_model_response_turns(
         assistant_content_params: list[_AssistantContentBlockParam],
         carried_thinking_params: list[BetaTextBlockParam],
+        late_results: int,
         anthropic_messages: list[BetaMessageParam],
     ) -> None:
         if carried_thinking_params:
@@ -3554,9 +3703,36 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             insert_at = len(anthropic_messages)
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
-            anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
+            if late_results:
+                # A response that opens with results for native calls made in an earlier
+                # response (e.g. a late `tool_search_tool_result`) can't have the carried
+                # thinking turn between that call and its result: Anthropic rejects the
+                # request (https://github.com/pydantic/pydantic-ai/issues/13239). Send the
+                # leading result blocks as their own assistant turn ahead of the
+                # carried-thinking user turn, so the call and its result stay adjacent and the
+                # thinking is still sent. The rest of the content follows as today.
+                anthropic_messages.insert(
+                    insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
+                )
+                anthropic_messages.insert(insert_at + 1, {'role': 'user', 'content': carried_thinking_params})
+                assistant_content_params = assistant_content_params[late_results:]
+            else:
+                anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
         if len(assistant_content_params) > 0:
             anthropic_messages.append({'role': 'assistant', 'content': assistant_content_params})
+
+    def _late_native_tool_return_ids(self, message: ModelResponse) -> set[str]:
+        """The ids of the native tool returns in `message` whose call isn't a replayed native tool call in `message`."""
+        call_ids = {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolCallPart) and self._replays_native_tool_part(message, part)
+        }
+        return {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart) and part.tool_call_id not in call_ids
+        }
 
     def _register_thread_computer_calls(
         self, thread_history: Sequence[ModelMessage], map_context: _MapMessagesContext
@@ -3634,10 +3810,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
         if self.accepts_stateless_artifacts(message, part):  # pragma: no branch
             compaction_block = BetaCompactionBlockParam(content=part.content, type='compaction')
-            details = part.provider_details or {}
-            if (encrypted_content := details.get('encrypted_content')) is not None:
-                compaction_block['encrypted_content'] = encrypted_content
-            if (signature := details.get('signature')) is not None:
+            if part.encrypted_content is not None:
+                compaction_block['encrypted_content'] = part.encrypted_content
+            if (signature := (part.provider_details or {}).get('signature')) is not None:
                 compaction_block['signature'] = signature
             assistant_content_params.append(compaction_block)
 
@@ -4138,7 +4313,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     @staticmethod
     async def _map_image_url(item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
-            downloaded = await download_item(item, data_format='bytes')
+            downloaded = await _download_item(item, data_format='bytes')
             return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], item.media_type, include_citations=include_citations
             )
@@ -4148,7 +4323,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_document_url(item: DocumentUrl, *, include_citations: bool = False) -> BetaRequestDocumentBlockParam:
         if item.media_type == 'application/pdf':
             if item.force_download:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
                     downloaded['data'], item.media_type, include_citations=include_citations
                 )
@@ -4157,7 +4332,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         elif item.media_type == 'text/plain':
-            downloaded_item = await download_item(item, data_format='text')
+            downloaded_item = await _download_item(item, data_format='text')
             return with_document_citations(
                 BetaRequestDocumentBlockParam(
                     source=BetaPlainTextSourceParam(

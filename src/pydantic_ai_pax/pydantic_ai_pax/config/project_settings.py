@@ -1,5 +1,6 @@
-"""Project-local settings: `.clai/settings.json`, found by walking up from the workspace to the git root."""
+"""Project-local settings: `.pax/settings.json` (with `.clai/settings.json` fallback), found by walking up to the git root."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -18,8 +19,12 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookTable
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 
-PROJECT_FILE = Path('.clai') / 'settings.json'
+PROJECT_FILE = Path('.pax') / 'settings.json'
 """The file name, relative to any directory between the workspace and the git root."""
+_LEGACY_PROJECT_FILE = Path('.clai') / 'settings.json'
+"""Fallback project settings path for repositories still using `.clai/settings.json`."""
+PROJECT_FILES = (PROJECT_FILE, _LEGACY_PROJECT_FILE)
+"""Project settings paths in precedence order."""
 
 _FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _PLUGINS: TypeAdapter[list[PluginSettings]] = TypeAdapter(list[PluginSettings])
@@ -62,7 +67,7 @@ class ProjectSettings:
     plugins: tuple[PluginSettings, ...] = ()
     """Declarations from the file, every one disabled: the user approves each with `/plugins enable`.
 
-    A relative `path` is already made absolute against the project root, the folder holding `.clai`.
+    A relative `path` is already made absolute against the project root, the folder holding `.pax` (or `.clai`).
     A `hooks` table is one more, `project_hooks`, which runs it from that root.
     """
     unknown: tuple[str, ...] = ()
@@ -70,7 +75,7 @@ class ProjectSettings:
 
     @property
     def root(self) -> Path | None:
-        """The folder holding `.clai`, which approvals are kept for; `None` without a file."""
+        """The folder holding `.pax` (or `.clai`), which approvals are kept for; `None` without a file."""
         return None if self.path is None else self.path.parent.parent
 
     @property
@@ -99,17 +104,20 @@ def _present(path: Path) -> bool:
     return True
 
 
-def find_project_file(workspace: Path, name: Path = PROJECT_FILE) -> Path | None:
+def find_project_file(workspace: Path, name: Path | Sequence[Path] = PROJECT_FILES) -> Path | None:
     """The nearest `name` at or above `workspace`. The search stops at the first `.git`.
 
+    When `name` is a sequence of paths, they are checked in precedence order in each directory.
     An unreadable project file is still returned, so loading it fails loudly rather than silently
     dropping the repository's settings; an unreadable `.git` still ends the walk.
     """
+    names = (name,) if isinstance(name, Path) else name
     start = workspace.resolve()
     for directory in (start, *start.parents):
-        candidate = directory / name
-        if _present(candidate):
-            return candidate
+        for candidate_name in names:
+            candidate = directory / candidate_name
+            if _present(candidate):
+                return candidate
         if _present(directory / '.git'):
             return None
     return None

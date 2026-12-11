@@ -20,6 +20,8 @@ permissions:
 # referenced in open issues. fetch-depth: 0 gives the full commit history.
 checkout:
   fetch-depth: 0
+  # As in `shared/checkout.md`.
+  pull-request: false
 concurrency:
   group: ${{ github.workflow }}-stale-issues-finder
   cancel-in-progress: true

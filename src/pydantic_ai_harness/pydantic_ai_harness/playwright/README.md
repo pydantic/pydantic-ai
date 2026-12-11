@@ -92,7 +92,7 @@ result = await agent.run('Open https://example.com and tell me the page title.')
 | `press_key` | `(key, selector=None, timeout_ms=None)` | page text after the key press; `key` is a Playwright key name (`Enter`, `Escape`, `Tab`, `Control+a`) |
 | `select_option` | `(selector, values, timeout_ms=None)` | page text after choosing options in a `<select>` |
 | `hover` | `(selector, timeout_ms=None)` | page text after hovering, revealing hover-only menus |
-| `wait_for` | `(selector=None, text=None, gone=False, timeout_ms=None)` | page text once the element/text appears -- or, with `gone=True`, once it is gone -- in the page or any frame; pass exactly one of `selector`/`text` |
+| `wait_for` | `(selector=None, text=None, gone=False, timeout_ms=None)` | page text once the element or text appears in the page or any frame (or, with `gone=True`, once it is gone); pass exactly one of `selector`/`text` |
 | `screenshot` | `(full_page=False, timeout_ms=None)` | a note with the page URL, plus the PNG as image content |
 | `get_text` | `(selector=None, timeout_ms=None)` | the element's text, or the full page's visible text |
 | `scroll` | `(direction, x=None, y=None, timeout_ms=None)` | where the page now sits, and its text; `direction` is up/down/left/right (one screenful) or top/bottom |
@@ -103,6 +103,14 @@ result = await agent.run('Open https://example.com and tell me the page title.')
 | `tabs` | `(action='list', index=None)` | the open tabs, or a confirmation plus the active tab's text; `action` is `list`/`select`/`close`/`new` |
 | `handle_next_dialog` | `(accept, prompt_text=None)` | a confirmation of how the next `alert`/`confirm`/`prompt` will be answered |
 | `network_requests` | `(url_contains=None, errors_only=False)` | requests the page made with their status, including ones the egress policy refused |
+
+State-changing tools (`navigate`, `click`, `type_text`, `press_key`,
+`select_option`, `hover`, `scroll`, `go_back`, `go_forward`, `execute_js`,
+`tabs`, `handle_next_dialog`) are
+[sequential](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency),
+so batched calls run in emitted order. Read-only tools (`snapshot`, `get_text`,
+`screenshot`, `wait_for`, `console_messages`, `network_requests`) stay
+concurrent.
 
 Every page action accepts an optional `timeout_ms` to override both defaults for
 that one call. An override has to be greater than 0: `0` disables the deadline
@@ -132,7 +140,7 @@ a visual check is needed (charts, layout).
 native `<select>` does not open as page content, so `select_option` operates it
 rather than `click`. `type_text` sets the value in one step and dispatches no key
 events, which is faster and enough for an ordinary form; pass `sequential=True`
-for a field that reacts to each keystroke -- autocomplete and type-ahead widgets,
+for a field that reacts to each keystroke: autocomplete and type-ahead widgets,
 masked or formatted inputs, and editors that ignore a value set directly.
 
 `wait_for` waits for content to arrive; `wait_for(gone=True)` waits for it to go
@@ -146,7 +154,7 @@ session keeps up to eight tabs: past that, a tab the page opens is closed and
 recorded, while `tabs('new')` is refused and asks the model to close one first.
 A page dialog (`alert`, `confirm`, `prompt`) blocks the page until it is
 answered, and is dismissed unless `handle_next_dialog(accept=True)` was called
-before the action that opened it -- that call covers one dialog, not the rest of
+before the action that opened it; that call covers one dialog, not the rest of
 the run. A `beforeunload` dialog is accepted automatically so the navigation
 that raised it goes through, and does not consume the `handle_next_dialog`
 decision.
@@ -160,8 +168,8 @@ content, because model providers reject oversized images and the failure would
 otherwise abort the run; capture the viewport or scroll and capture sections
 instead.
 
-Browser tool failures -- a timeout, a selector that matches no element, a
-navigation error, or a browser that closed mid-run -- are returned to the model
+Browser tool failures (a timeout, a selector that matches no element, a
+navigation error, or a browser that closed mid-run) are returned to the model
 as error strings it can act on (retry, try another selector, navigate again),
 not raised to abort the agent run.
 
@@ -191,14 +199,11 @@ share it are one browser stated twice: they become one when they agree, and the 
 `UserError` when it's built if they differ. Merging them instead could widen the egress one of them was given. To keep two, give each its own `id` and wrap them
 in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register the same browser tools.
 
-Earlier releases declared no default `id`, so two always failed on the tool name when the run
-started. Two identical ones now become one, and two that differ fail when the agent is built.
-
 ## Authenticated sites
 
 Pass `storage_state` to start the browser already logged in. It is a Playwright
-[storage state](https://playwright.dev/python/docs/auth) object -- cookies plus
-localStorage -- loaded into the browser context at launch, so the first
+[storage state](https://playwright.dev/python/docs/auth) object (cookies plus
+localStorage), loaded into the browser context at launch, so the first
 navigation is already authenticated.
 
 Capture it once, in your own code, by logging in with a visible browser:
@@ -243,7 +248,7 @@ agent = Agent(
 The option takes an object rather than a path because agents commonly run in
 shared environments where the local filesystem is not somewhere to put anything
 durable: where the state lives is your decision, not the capability's. For the
-same reason `PlaywrightBrowser.from_spec` does not accept `storage_state` --
+same reason `PlaywrightBrowser.from_spec` does not accept `storage_state`:
 a spec would carry the cookies into whatever stores it. Set it on the
 constructed capability instead.
 
@@ -286,58 +291,41 @@ CDP endpoints can contain authentication tokens and must be kept secret.
 
 Set `cdp_context='default'` to reuse the browser's sign-ins, tabs, and in-memory
 state. Pydantic AI selects the first page or opens one if none exists. A missing
-default context or more than eight tabs returns a tool error. This mode cannot
-be combined with `storage_state`.
+default context, or one with more than eight tabs, returns a tool error, and
+this mode cannot be combined with `storage_state`.
 
 This is the higher-risk mode: the agent can act as every account signed in to
 that browser, and one prompt injection reaches all of them. Attach it to a
 profile dedicated to the agent, never your everyday browser, and set
 `allowed_domains` when the agent reads pages you do not control.
 
-Loaded tab and frame URLs must pass the policy's navigation and subframe rules
-before handlers are attached and before page operations. Chromium's error page
-and `srcdoc`, `data:` and `blob:` subframes load no document a request could
-carry, so they are not put to the policy. On refusal, close or
-navigate the blocked tab in the provider browser and retry; Pydantic AI leaves it
-unchanged. A frame that reports no URL yet gets one second to load; if it still
-has none, the call returns a tool error asking the model to retry. The check runs
-on every call, but a document that passed is not checked again until its frame
-navigates, and one call spends at most five seconds on it. A context with more
-documents than that allows gets a tool error asking the model to retry, and each
-retry picks up from the documents already checked.
+Existing tab and frame URLs must pass the egress policy before the session uses
+them. On refusal, Pydantic AI leaves the tab untouched; close or navigate the
+blocked tab in the provider browser and retry. Only `http(s)` pages,
+`about:blank`, and Chromium error pages are adopted. Non-web tabs (such as
+`chrome://`, extension pages, `file:`, `data:`, or `blob:`) and tabs with
+non-web frames other than inline `srcdoc`, `data:`, or `blob:` subframes are
+ignored and do not count toward the eight-tab limit; if an adopted tab moves to
+one while attached, the session stops using it and returns a tool error.
 
-Only tabs showing an `http(s)` page, `about:blank` or Chromium's error page are
-adopted. Any other tab, such as the browser's own `chrome://newtab/` start page,
-an extension page, or a `file:`, `data:` or `blob:` document, is left out
-whatever the policy: Pydantic AI does not list, read, navigate or close it, or
-count it toward the eight tabs, and opens a blank tab when no other is left. The
-same goes for a tab holding a frame outside the web, other than an inline
-`srcdoc`, `data:` or `blob:` one: extensions such as password managers inject
-their own UI into the pages they run on as a `chrome-extension://` frame, so give
-the agent a profile whose extensions do not. When a tab moves to such a page, or
-gets such a frame, while attached, such as a site's `blob:` receipt popup, the
-call that finds it returns a tool error naming the page by its scheme
-and host only, since the rest of a `data:` URL is the document itself, and the
-agent stops using that tab, which stays open in the browser. The next call works
-on another tab, or on a new blank one. A frame that appears during a call, such
-as an extension's menu injected when the agent clicks into a login field, can
-still be captured by that call's `snapshot` or `screenshot_on_navigate` image;
-the next call drops the tab. A `chrome://` page the agent opens itself through
-`navigate` follows the policy instead: under a policy that admits it, `navigate`
-returns its text before the next call drops the tab
-([#13698](https://github.com/pydantic/pydantic-ai/issues/13698)).
+Extensions such as password managers inject UI as a non-web frame, so use a
+profile whose extensions do not. A frame injected mid-call (such as an autofill
+menu) can still appear in that call's `snapshot` or `screenshot_on_navigate`,
+but in the default CDP context tools skip it: page text, `wait_for`, and
+`network_requests` leave it out, and while a tab holds it, that tab's console
+messages, page errors, and dialogs are omitted from `console_messages` and its
+`alert`, `confirm`, and `prompt` dialogs are dismissed. Frame-switching
+selectors (`internal:control`) are refused in this mode, and an `aria-ref`
+selector must be the bare handle `snapshot` issues. The next call drops the tab.
 
-While attached, the session refuses new service-worker registrations, and
-Playwright leaves the browser's download and emulation settings as they are.
-Playwright routes service-worker requests through the request guards, including
-those of workers registered before attachment, unless
-`PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before
-attachment bypass the guards, and so does a new WebSocket opened through the
-browser's own `WebSocket` constructor if script that ran before attachment kept
-a reference to it. A page loaded before attachment can still register a worker
-until it navigates. Those documents also keep the page APIs the session removes
-under an enforced policy (see [Egress and SSRF](#egress-and-ssrf)) until they
-navigate.
+While attached, the session refuses new service-worker registrations and leaves
+download and emulation settings unchanged. Playwright routes service-worker
+requests through the request guards, including pre-attachment workers, unless
+`PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Pre-attachment connections
+bypass the request guards, as does a WebSocket opened through a constructor
+reference saved before attachment. Pre-attachment pages can also register
+service workers and keep page APIs removed under an enforced policy (see
+[Egress and SSRF](#egress-and-ssrf)) until they navigate.
 
 ### Provisioning a browser per run
 
@@ -437,8 +425,14 @@ three places:
   wins.
 - `snapshot` includes frame content, and its refs carry the frame they came
   from (`f1e4` rather than `e4`). Passing such a ref to `click`, `type_text`,
-  `hover` or `get_text` resolves inside that frame -- the one handle that reaches
-  embedded content.
+  `hover`, or `get_text` resolves inside that frame, the one handle that
+  reaches embedded content.
+
+Under `cdp_context='default'`, page text, `wait_for` child-frame waits, and
+browser event logs skip non-web frames, and frame-switching selectors
+(`internal:control`, produced by Playwright frame locators) are refused. Use a
+bare `snapshot` ref to reach a frame there (see
+[Reusing the default context](#reusing-the-default-context)).
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.
@@ -475,7 +469,7 @@ between tool calls.
 
 Logfire's default scrubbing redacts values matching patterns such as `session`,
 `auth`, `cookie` and `credit card`, which match page content more often than you
-would expect -- a conference site whose every heading says "session" comes back
+would expect: a conference site whose every heading says "session" comes back
 as `[Scrubbed due to 'session']`, and a pricing page as
 `[Scrubbed due to 'credit card']`. Keep tool results readable by scrubbing them
 selectively:
@@ -502,14 +496,12 @@ logfire.configure(scrubbing=logfire.ScrubbingOptions(callback=keep_browser_resul
 
 Returning `match.value` keeps the original text; returning `None` leaves the
 redaction in place. The callback is given the attribute, not the tool that
-produced it, so it cannot be limited to the browser's results -- narrowing on the
+produced it, so it cannot be limited to the browser's results; narrowing on the
 word that triggered the redaction is what keeps `password`, `api_key` and `jwt`
 redacted whichever tool returned them.
 
 ## Limitations
 
-- A session keeps up to eight tabs open; a page that opens more has the extras
-  closed, which is recorded in the event log.
 - Uploads and downloads are not exposed: a new context refuses downloads (with
   `cdp_context='default'` the browser's own setting applies), and there is no tool
   to put a file into a page. Both need an artifact contract between the
@@ -527,17 +519,17 @@ redacted whichever tool returned them.
 
 ## Egress and SSRF
 
-By default the browser refuses addresses that are not globally routable --
-`169.254.169.254` (the cloud metadata endpoint), `127.0.0.1`, `::1`, `localhost`
-and `*.localhost` names, and the RFC 1918 private ranges -- even when no
-allowlist is set. A hostname is resolved first, so pointing a name at one of
-those addresses does not get past it. Set `block_private_addresses=False` when
-the agent should reach a local app or an internal dashboard.
+By default the browser refuses non-globally-routable addresses, even without an
+allowlist: `169.254.169.254` (cloud metadata), `127.0.0.1`, `::1`, `localhost`
+and `*.localhost`, and the RFC 1918 private ranges. A hostname is resolved
+first, so pointing a name at one of those addresses does not get past it. Set
+`block_private_addresses=False` when the agent should reach a local app or an
+internal dashboard.
 
 With `allowed_domains=None` (the default) the agent can reach any public URL.
 When the agent may act on untrusted input, set `allowed_domains` to an explicit
-allowlist. Each entry matches its exact host and any subdomain -- `example.com`
-reaches `api.example.com` -- compared in the ASCII form Chromium itself uses, so
+allowlist. Each entry matches its exact host and any subdomain (`example.com`
+reaches `api.example.com`), compared in the ASCII form Chromium itself uses, so
 an internationalized host and its `xn--` spelling get the same verdict. An entry
 written as a wildcard (`*.example.com`) raises at construction: it would match no
 host at all, while reading like a configured allowlist.
@@ -552,35 +544,54 @@ How far the allowlist reaches depends on what the request is for:
 | Sub-frame documents | no |
 
 Data requests are included because a script on a permitted page can otherwise
-read from, or post to, anywhere; passive subresources and sub-frame documents are
-not, because a page whose assets are aborted renders as a broken page and a
+read from, or post to, anywhere; passive subresources and sub-frame documents
+are not, because a page whose assets are aborted renders as a broken page and a
 permitted site's identity-provider and payment steps live in frames. The
 private-address block ignores that split entirely: it applies to every frame and
-every resource type. WebSocket connections, which a network route never sees, get
-their own guard, applying the same policy the table above describes.
+every resource type. WebSocket connections, which a network route never sees,
+get their own guard, applying the same policy the table above describes.
 
 Some page APIs open connections or send requests that neither guard sees: WebRTC
-(`RTCPeerConnection`), WebTransport, `WebSocketStream`, and FedCM, whose requests
-the browser sends itself. Under an enforced policy, which
-`block_private_addresses=True` makes the default, every context the session uses
-gets an init script that removes `RTCPeerConnection`, `webkitRTCPeerConnection`,
-`WebTransport`, `WebSocketStream`, `IdentityCredential` and `IdentityProvider`,
-and rejects a `navigator.credentials.get` call that carries `identity`. A browser
-the session launches also starts with
-`--disable-blink-features=FedCm,WebSocketStream`. A session with nothing to
-enforce keeps them all.
+(`RTCPeerConnection`), WebTransport, `WebSocketStream`, and FedCM. Under an
+enforced policy (which `block_private_addresses=True` makes the default), the
+session disables these APIs in every page it uses. Under an enforced policy, pages
+lose `SharedWorker` and speculation rules, both `<script type="speculationrules">`
+elements and the `Speculation-Rules` response header. Dedicated workers also lose
+`WebSocket`, `WebSocketStream` and `WebTransport`, except in the cases listed under
+**Workers** below, so a WebSocket that a worker opens can fail even to a permitted
+host. Open it from the page instead, where the policy's guard checks it. A session
+with nothing to enforce keeps them all.
 
 These paths stay outside the policy:
 
-- **Workers.** The init script does not reach dedicated, nested or shared workers.
-  A worker can open a WebTransport connection, and in a browser reached over
-  `cdp_url`, a `WebSocketStream`.
+- **Workers.** The removal can miss a dedicated or nested worker in these cases:
+  the worker's own script runs before the removal; the worker is nested more than
+  ten levels deep, counting any cross-site frames above it; a setup message to the
+  worker fails; or, with `cdp_context='default'`, the worker started before the
+  session attached. Such a worker can open a WebSocket or a WebTransport
+  connection to a refused host, and in a browser reached over `cdp_url`, a
+  `WebSocketStream` too. To block that, enforce egress at the network level.
+- **Tabs a page opens.** Setup in such a tab can finish after its first scripts
+  run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
   sandboxed iframe in a process of its own and gives it `WebTransport` back. This
   affects `headless=False` and `cdp_url` browsers, not the default headless
   launch.
-- **Documents loaded before attachment** under `cdp_context='default'` keep every
-  API the script removes until they navigate.
+- **Documents loaded before attachment** under `cdp_context='default'` keep these
+  APIs until they navigate. A tab already open when the session attaches is checked
+  only for each request's first URL until it loads a new document, so the browser
+  follows a redirect from it to a refused host.
+- **Speculation rules in declarative closed shadow DOM.** A `<template
+  shadowrootmode="closed">` element carrying `<script type="speculationrules">`
+  is attached by Chromium's HTML parser outside `Element.prototype.attachShadow`
+  with `shadowRoot === null`, so the page observer does not reach it. Read-back
+  remains blocked by the tool URL re-checks.
+- **`103 Early Hints` and `<link rel="preconnect">`.** HTTP/2 `103 Early Hints`
+  `Link` preloads and preconnects, and `<link rel="preconnect">` hints, bypass
+  DevTools `Fetch` interception.
+- **Browser-generated reports and payment manifests.** `Reporting API` reports,
+  Network Error Logging (NEL) reports, and `PaymentRequest` method-manifest
+  requests bypass DevTools `Fetch` interception wherever Chromium sends them.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.
@@ -590,27 +601,52 @@ classifies it, so a name pointing at an internal address (`169.254.169.254.nip.i
 and similar wildcard DNS services) is refused rather than followed. That lookup runs
 for every kind, matching the literal check, so a spelling does not decide the
 verdict; answers are cached, which makes it a lookup per distinct host rather than
-per request. `resolved_kinds` sets which kinds are looked up. A host that
-`allowed_domains` or `blocked_domains` already refuses by name is refused with
-that reason and not looked up.
+per request, and a lookup that does not answer in time is refused.
+`resolved_kinds` sets which kinds are looked up. A host that `allowed_domains` or
+`blocked_domains` already refuses by name is refused with that reason and not
+looked up.
 
-A lookup that does not answer within two seconds is a refusal, not an allow:
-whoever controls a name controls whether its lookup answers, so a stall would
-otherwise be a way past the block. The cost of that is small when the failure is
-honest, since a name this process cannot resolve is one the browser is about to
-fail on too. None of this is proof against DNS rebinding: Chromium resolves the
-name a second time before it connects, and a record that changes in between
-defeats it. The policies
-are independent and deny wins -- an allowlisted
-private address is still refused until you opt out of `block_private_addresses`.
+The policies are independent and deny wins: an allowlisted private address is
+still refused until you opt out of `block_private_addresses`.
 
-Enforcement is at two layers: a network route guard aborts a refused request
+With the private-address block on, a browser the session launches, where no proxy is
+already set, connects through a local SOCKS5 proxy, so Chromium does not resolve
+names itself. The proxy resolves each name, reusing the answer the route guard
+looked up, and connects only to addresses that pass the block, so a record that
+changes between the guard's lookup and the connection (DNS rebinding) cannot reach a
+private address. The proxy applies the address block alone: Chromium shares one
+connection between requests of different kinds to a host, so the domain lists stay
+with the route guard, which sees each request. It checks every name it connects to,
+whatever `resolved_kinds` holds, and a custom `refuse` that admits a private address
+does not reach it; set `block_private_addresses=False` for that.
+
+A launched browser gets no local proxy when a proxy is already set: the
+`http_proxy`, `https_proxy` or `all_proxy` environment variable, in either case, or
+on macOS and Windows the system proxy. A proxy set any other way, such as a PAC
+script, a Linux desktop setting, `socks_proxy` alone, or a SOCKS-only macOS system
+setting under Python 3.11, isn't detected: the browser still connects through the
+local proxy, so a host it can reach only through that proxy fails. Chromium keeps
+its own proxy settings, so only the route guard applies the block and DNS rebinding
+stays open there. A browser reached over `cdp_url` is already running with its own
+network settings and gets no local proxy either, so DNS rebinding stays open there
+too.
+
+Enforcement is at three layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
-`navigate`), and each tool re-checks the resulting URL and bounces to
-`about:blank` so disallowed content never reaches the model. Service workers are
-blocked in a new browser context so their traffic cannot slip past the route
-guard; [Reusing the default context](#reusing-the-default-context) covers what an
-inherited context leaves outside it.
+`navigate`), and `get_text`, `snapshot`, `screenshot`, `tabs` and the navigation
+and interaction tools re-check the resulting URL and bounce to `about:blank` so
+disallowed content never reaches the model. Service workers are blocked in a new
+browser context so their traffic cannot slip past the route guard; [Reusing the
+default context](#reusing-the-default-context) covers what an inherited context
+leaves outside it.
+The third layer is the browser itself, which asks the policy about the HTTP
+requests Chromium is about to load for documents loaded after attachment, in every
+launch mode, including redirects and requests from workers that the route guard
+does not see, and it removes the `Speculation-Rules` header from document
+responses.
+With `cdp_url`, an enforced policy also pauses requests from other windows of the
+attached browser while the session checks whose they are. Requests that aren't the
+session's are continued, and a request whose check fails is failed.
 
 ### Rules the two fields cannot express
 
@@ -635,8 +671,8 @@ browser = PlaywrightBrowser(policy=locked_down)
 ```
 
 For a decision the fields do not describe, subclass and override `refuse`. It is
-given the URL, the kind, Playwright's own `resource_type`, the method, and whether
-the request is the main frame's own document:
+given the URL, the kind, the `resource_type`, the method, and whether the request
+is the main frame's own document:
 
 ```python
 from pydantic_ai_harness.playwright import EgressPolicy, EgressRequest
@@ -655,33 +691,38 @@ An override that narrows what `refuse` allows should override `describe` too:
 `describe` is what the model is told about its reach, and it reads only the
 fields.
 
+Under an enforced policy, `refuse` can be asked about one request more than once:
+by the route guard with Playwright's `resource_type`, and by the browser-level
+layer with the browser's own type. A `refuse` with side effects therefore runs
+more than once. The browser-level layer does not distinguish `xhr` from `fetch`:
+it asks about either as `xhr` and then, if allowed, as `fetch`, so a rule that
+refuses one of the two there refuses both.
+
 The built-in policy does not look up a host its domain lists refuse, but an
 override of `refuse` may permit such a host, so a policy that overrides `refuse`
 has every host looked up as before. If your override refuses some hosts by name,
 also override `needs_resolution` to return `False` for them, so they are not
 looked up.
 
-Neither policy is a general security boundary. Microsoft's own playwright-mcp
-disclaims its origin filter the same way. A page can still signal outward through
-the request kinds the allowlist leaves alone -- an image or script URL carries
-whatever the page puts in it -- and a hostname is classified on the answer this
-process gets, while Chromium resolves it again before connecting, so a record
-that changes in between (DNS rebinding) still wins. That, and the proxy-based
-enforcement mode which is what closes it, are tracked in
-[#415](https://github.com/pydantic/pydantic-ai-harness/issues/415).
+A policy blocks what this page says it blocks, and nothing more. A page can
+still signal outward through the request kinds the allowlist leaves alone (an
+image or script URL carries whatever the page puts in it). In a browser reached
+over `cdp_url`, or launched where a proxy is already set, a hostname is classified
+on the answer this process gets, while Chromium resolves it again before
+connecting, so a record that changes in between (DNS rebinding) still wins there.
 
-For untrusted-input scenarios, run the browser in a container or VM with an
-egress firewall, or front it with a proxy, and pair it with the harness's
-tool-approval hooks for consequential actions. Treat these as defense in depth,
-not a guarantee.
+For untrusted-input scenarios, also run the browser in a container or VM with
+an egress firewall, or front it with a proxy, and pair it with the harness's
+tool-approval hooks for consequential actions, to cover what the policy
+doesn't.
 
 ## Further reading
 
-- [Browser automation with Pydantic-AI + Playwright](https://techcommunity.microsoft.com/blog/azuredevcommunityblog/browser-automation-with-pydantic-ai--playwright/4547971) (Microsoft) -- this
+- [Browser automation with Pydantic-AI + Playwright](https://techcommunity.microsoft.com/blog/azuredevcommunityblog/browser-automation-with-pydantic-ai--playwright/4547971) (Microsoft): this
   capability driving a manual QA pass over a live site, wired to Microsoft
   Foundry models, with the run's OpenTelemetry traces.
-- [Browser Use](../browser_use/README.md) and [CDP Browser](../cdp_browser/README.md) --
+- [Browser Use](../browser_use/README.md) and [CDP Browser](../cdp_browser/README.md):
   the other browser capabilities. Each runs its own browser, so give an agent one of them.
-- [Playwright for Python](https://playwright.dev/python/) -- the automation
+- [Playwright for Python](https://playwright.dev/python/): the automation
   library underneath, and the reference for selector syntax.
 - [Pydantic AI capabilities](https://ai.pydantic.dev/capabilities/)

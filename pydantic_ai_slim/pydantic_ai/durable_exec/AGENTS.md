@@ -42,9 +42,17 @@ restoration into the integration.
 Set the public `engine_spec` once using `DurabilityEngineSpec`. Declare the engine name, durable
 unit noun, durable container noun, codec, unsupported runtime toolset kinds, wrapped toolset kinds,
 toolset lifecycles, tool-call result upgrade policy, discovery policy, sequential tool policy,
-tool config key, and cancellation-token policy deliberately. Use `IDENTITY_CODEC` when the engine SDK serializes Python values
-itself. Use `JSON_CODEC` when the integration must reduce values to JSON-compatible payloads before
-journaling them.
+tool config key, cancellation-token policy, and whether container code replays and runs on a loop
+other threads can wake (`replays_orchestrator_code`, `thread_wakeable_loop`) deliberately. Use `IDENTITY_CODEC`
+when the engine SDK serializes Python values itself. Use `JSON_CODEC` when the integration must
+reduce values to JSON-compatible payloads before journaling them.
+
+Override `durable_sleep` with the engine's durable timer, so the waits between polls of a background
+response or a batch hold no process and recovery doesn't repeat them. If the timer suspends the
+container by raising, list that error in `engine_spec.control_flow_error_types`, so the job being
+waited on is left running for the replayed run. An engine without a durable timer doesn't override
+it and keeps plain in-process sleeps: say so in its docs, with what it costs (the process stays up,
+recovery waits again).
 
 Persisted operation names are compatibility data, independent of Python class names. Prefer
 `JournalOperationNamer` when its convention fits. Otherwise implement `DurableOperationNamer` and
@@ -114,11 +122,10 @@ routing.
 CI labels a pull request `needs-durable-exec-review` while its changed lines touch an entry for which
 `gates` holds, and removes the label once a push no longer does. A changed line counts for the
 innermost definition around it, a comment, docstring or blank line for none, and a removed or renamed
-core file for all of its entries; `touched_entries` in the generator has the rules. For such a pull
-request, CI Review gets this file and the touched entries with their engine sites, and checks each
-site. The label job (`durable-exec-label` in `.github/workflows/bots.yml`) and CI Review run the
-generator and the manifest from the base branch, never the pull request's copies, so an edit to
-either takes effect only once merged. To list the touched entries yourself, run
+core file for all of its entries; `touched_entries` in the generator has the rules. The label job
+(`durable-exec-label` in `.github/workflows/bots.yml`) runs the generator and the manifest from the
+base branch, never the pull request's copies, so an edit to either takes effect only once merged. To
+list the touched entries yourself, run
 `uv run python scripts/durable_exec_contract.py --touched <owner/repo> <pr> <base sha> <head sha>`.
 
 A durable-exec reviewer with write access signs off by commenting the marker line that
@@ -143,9 +150,8 @@ Read the diff: a new entry is a new dependency an engine took on core.
 `tests/durable_exec/test_workflow_side_determinism.py` fails when a module in its workflow-side set
 directly calls a clock, a random source, a sleep, a thread, a task-completion wait, an environment
 read or I/O that its `_DENYLIST` names. Prefer the replay-safe alternative the durability capability
-supplies. For a delay, await `_agent_graph_sleep`, which Temporal and DBOS route through
-`set_agent_graph_sleep` (Prefect and the Harness engines do not yet:
-[#11178](https://github.com/pydantic/pydantic-ai/issues/11178)). When the call is safe, mark it
+supplies. For a delay, await `_agent_graph_sleep`, which `BaseDurabilityCapability.wrap_run` routes
+through `set_agent_graph_sleep` to the engine's `durable_sleep`. When the call is safe, mark it
 with `# workflow-nondeterminism-ok: <reason>` and name why replay cannot diverge. The test
 docstring is the reference for the workflow-side modules, the pragma rules, and what the test does
 not see, which needs a workflow-level test.

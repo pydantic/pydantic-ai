@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -97,6 +98,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
     @property
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         return self.wrapped.root_capability
+
+    def _overridden(self) -> bool:
+        return self.wrapped._overridden()
 
     @property
     def validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
@@ -306,6 +310,7 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -331,6 +336,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
+        if infer_name and self.name is None:
+            self._infer_name_from_generator(inspect.currentframe())
+
         async with self.wrapped.iter(
             user_prompt=user_prompt,
             output_type=output_type,
@@ -349,7 +357,7 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage=usage,
             metadata=metadata,
             retries=retries,
-            infer_name=infer_name,
+            infer_name=False,
             toolsets=toolsets,
             capabilities=capabilities,
             workspace=workspace,
@@ -386,6 +394,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
         Forwarded rather than run through this agent's `run()`, so a wrapped agent that runs it its own way, like
         `DBOSAgent` in a workflow of its own, still does.
         """
+        if infer_name and self.name is None:
+            self._infer_name(inspect.currentframe())
+
         return await self.wrapped.compact_history(
             message_history,
             focus=focus,
@@ -401,7 +412,7 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             timeout=timeout,
             usage=usage,
             metadata=metadata,
-            infer_name=infer_name,
+            infer_name=False,
             toolsets=toolsets,
             event_stream_handler=event_stream_handler,
             capabilities=capabilities,

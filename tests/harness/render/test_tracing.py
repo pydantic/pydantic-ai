@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from typing import Literal
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -109,7 +110,9 @@ async def test_wire_tracer_flag_uses_only_worker_configuration(instrumented: boo
 
 @pytest.mark.parametrize('worker_content', [False, True])
 @pytest.mark.parametrize('configured_on', ['model', 'capability'])
-async def test_a_task_records_content_only_if_the_worker_allows_it(worker_content: bool, configured_on: str) -> None:
+async def test_a_task_records_content_only_if_the_worker_allows_it(
+    worker_content: bool, configured_on: Literal['model', 'capability']
+) -> None:
     """A run that allows content still records none in a task whose worker doesn't, since the task's spans go to it.
 
     An `Instrumentation` capability on the worker's agent wins over an `InstrumentedModel` and `agent.instrument`,

@@ -36,6 +36,7 @@ from tests.harness.sub_agents._background import (
     background_worker,
     reset_worker,
 )
+from tests.harness.sub_agents._delegation import delegate_each
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -171,6 +172,73 @@ async def test_delegation_to_self_with_a_model_menu_runs_in_the_workflow(
             execution_timeout=timedelta(seconds=60),
         )
     assert output == expected
+
+
+MIXED_CALLS: list[str] = []
+
+
+def _mixed_worker(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    MIXED_CALLS.append('worker')
+    return ModelResponse(parts=[TextPart('from the worker')])
+
+
+mixed_worker = Agent(FunctionModel(_mixed_worker), name='worker')
+mixed_agent = Agent(
+    delegate_each(('worker', 'self'), MIXED_CALLS),
+    name='mixed_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](agents=[SubAgent(mixed_worker)], include_self=True),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class MixedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mixed_agent.run(prompt)).output
+
+
+async def test_delegation_to_self_alongside_other_agents_survives_replay(client: Client) -> None:
+    """With `include_self=True` next to other delegates, `worker` runs in the `delegate` activity and `self` in the workflow."""
+    MIXED_CALLS.clear()
+    workflow_id = 'test_subagents_temporal_mixed'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MixedWorkflow],
+        plugins=[AgentPlugin(mixed_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+        debug_mode=True,
+    ):
+        output = await client.execute_workflow(
+            MixedWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'lead got: from the worker, from the child'
+    assert MIXED_CALLS == ['lead', 'worker', 'lead', 'child', 'lead']
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert _activities(history) == [
+        'agent__mixed_delegating_agent__model_request',
+        'agent__mixed_delegating_agent__capability__sub_agents__delegate',
+        'agent__mixed_delegating_agent__model_request',
+        'agent__mixed_delegating_agent__model_request',
+        'agent__mixed_delegating_agent__model_request',
+    ]
+    replay = await Replayer(
+        workflows=[MixedWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        debug_mode=True,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 dynamic_agent = Agent(

@@ -12,12 +12,13 @@ import pytest
 from pydantic import TypeAdapter
 from render.workflows import TaskDefinition, Workflows
 
-from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext
+from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
@@ -278,6 +279,48 @@ async def test_counter_only_child_usage_is_applied_to_the_parent() -> None:
     assert isinstance(await run_agent_in_task(agent, runtime, JsonRecordingTaskContext(), usage=usage), str)
 
     assert usage.unmeasured_requests == 1
+
+
+async def test_tool_return_with_non_user_content_is_a_completed_call_whose_usage_is_applied() -> None:
+    """A `ToolReturn` whose `content` isn't all `UserContent` still completes the call, so its child usage applies."""
+
+    class RepairContent(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: object,
+            result: object,
+        ) -> object:
+            assert isinstance(result, ToolReturn)
+            return ToolReturn(return_value='marked', content=['repaired'])
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        TestModel(call_tools=['mark_with_raw_content']),
+        name='raw-content-effects',
+        deps_type=type(None),
+        capabilities=[RepairContent(), runtime],
+    )
+
+    @agent.tool
+    async def mark_with_raw_content(ctx: RunContext[None]) -> ToolReturn:
+        ctx.usage.incr(RunUsage(details={'raw_content_marker': 1}))
+        return ToolReturn(
+            return_value='marked',
+            # Deliberately not `UserContent`: this is the content recorded as returned.
+            content=[{'kind': 'image-url', 'url': 'https://example.com/a.png'}],  # pyright: ignore[reportArgumentType]
+        )
+
+    context = JsonRecordingTaskContext()
+    usage = RunUsage()
+    assert isinstance(await run_agent_in_task(agent, runtime, context, usage=usage), str)
+
+    assert usage.details['raw_content_marker'] == 1
+    (tool_result,) = [result['payload'] for name, result in context.results if name.endswith('.call_tool')]
+    assert _is_json_envelope(tool_result) and tool_result['kind'] == 'tool_return_with_raw_content'
 
 
 async def test_concurrent_child_effects_are_additive_and_ordered_per_child() -> None:

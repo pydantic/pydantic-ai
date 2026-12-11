@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
-from collections.abc import AsyncIterator, Awaitable, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
@@ -12,16 +12,19 @@ import anyio
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, _utils
+from pydantic_ai import Agent, RunContext, ToolOutput, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     BinaryImage,
     CompactionPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -78,6 +81,7 @@ from .conftest import (
     IsDatetime,
     conversation_view,
     history_with_server_system_prompts,
+    legacy_retry_prompt_part,
     message,
     message_part,
     try_import,
@@ -419,6 +423,135 @@ async def test_event_stream_close_finalizes_native_stream_without_protocol_trail
 
     with anyio.fail_after(5):
         await finalized.wait()
+
+
+async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
+    """Closing the stream while it's suspended in an `on_error` override finalizes the override before `aclose()` returns."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    class ErrorEventStream(DummyUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[str]:
+            try:
+                yield '<error>'
+                yield '<unreachable>'  # pragma: no cover
+            finally:
+                finalized_in.append(asyncio.current_task())
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        raise ValueError('boom')
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    transformed = ErrorEventStream(run_input=request).transform_stream(event_generator())
+    async for event in transformed:  # pragma: no branch
+        if event == '<error>':
+            break
+    await _utils.aclose_if_supported(transformed)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
+async def _stream_until_callback_event(
+    callback_name: Literal['on_complete', 'on_cancel'],
+    callback: Callable[[Any], AsyncIterator[str]],
+    *,
+    with_store: bool = False,
+) -> AsyncIterator[str]:
+    """A `DummyUIAdapter` run that calls `callback` as its `callback_name`, consumed up to the callback's `'<callback>'` event.
+
+    `TestModel`, not a recording: no provider response changes how the stream closes its callback.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        if callback_name == 'on_cancel':
+            ctx.cancel()
+        return 'done'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request, conversation_store=InMemoryConversationStore() if with_store else None)
+    stream = (
+        adapter.run_stream(conversation_id='chat', on_complete=callback)
+        if callback_name == 'on_complete'
+        else adapter.run_stream(on_cancel=callback)
+    )
+    async for event in stream:  # pragma: no branch
+        if event == '<callback>':
+            break
+    return stream
+
+
+@pytest.mark.parametrize(
+    ('callback_name', 'returns_generator', 'with_store'),
+    [
+        pytest.param('on_complete', False, False, id='on_complete'),
+        pytest.param('on_cancel', False, False, id='on_cancel'),
+        pytest.param('on_cancel', True, False, id='on_cancel-def-returning-generator'),
+        pytest.param('on_complete', False, True, id='on_complete-conversation_store'),
+    ],
+)
+async def test_run_stream_close_finalizes_callback_in_the_closing_task(
+    callback_name: Literal['on_complete', 'on_cancel'], returns_generator: bool, with_store: bool
+):
+    """Closing the stream while it's suspended in an `on_complete` or `on_cancel` generator finalizes it before `aclose()` returns. See #15807."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            finalized_in.append(asyncio.current_task())
+
+    stream = await _stream_until_callback_event(
+        callback_name, (lambda arg: events(arg)) if returns_generator else events, with_store=with_store
+    )
+    await _utils.aclose_if_supported(stream)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_propagates_callback_cleanup_error(callback_name: Literal['on_complete', 'on_cancel']):
+    """An error an `on_complete` or `on_cancel` generator's cleanup raises when the consumer closes the stream propagates from `aclose()`.
+
+    The consumer is gone, so the error can't be sent to it as `on_error`'s events instead.
+    """
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            raise ValueError('Could not save the conversation')
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with pytest.raises(ValueError, match='Could not save the conversation'):
+        await _utils.aclose_if_supported(stream)
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_in_cancelled_scope_finishes_callback_cleanup(
+    callback_name: Literal['on_complete', 'on_cancel'],
+):
+    """Closing the stream inside a cancelled `anyio` scope still runs an `on_complete` or `on_cancel` generator's async cleanup to its end."""
+    cleaned_up: list[bool] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            await anyio.lowlevel.checkpoint()
+            cleaned_up.append(True)
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await _utils.aclose_if_supported(stream)
+
+    assert cleaned_up == [True]
 
 
 async def test_event_stream_error_closes_open_text():
@@ -916,6 +1049,76 @@ async def test_event_stream_deferred_tool_hook_overrides():
             '<stream>',
             "<deferred-tool-requests approvals=['my_tool'] />",
             "<deferred-tool-results approvals=['approval_1'] />",
+            '</stream>',
+        ]
+    )
+
+
+async def test_run_stream_with_a_deferred_tool_call_wait_matches_one_answered_in_place():
+    """A run that waits for a resume token streams the same protocol output as one answered in place: the wait hooks are no-ops by default."""
+
+    async def answer_in_place(ctx: RunContext, requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        return requests.build_results(approve_all=True)
+
+    async def hand_the_token_on(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
+        # Resolved once the run has started waiting, so the wait start and end events do reach the stream.
+        asyncio.get_running_loop().call_soon(resolve_external_event, token, requests.build_results(approve_all=True))
+
+    outputs: list[list[str]] = []
+    for handler in (answer_in_place, hand_the_token_on):
+        agent = Agent(model=TestModel(), capabilities=[HandleDeferredToolCalls(handler=handler)])
+
+        @agent.tool_plain(requires_approval=True)
+        def my_tool(x: int) -> int:
+            return x + 1
+
+        request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+        outputs.append([event async for event in DummyUIAdapter(agent, request).run_stream()])
+
+    assert outputs[0] == outputs[1]
+
+    # The second run did wait: the same events reach a plain stream consumer.
+    async with agent.run_stream_events('Call a tool') as stream:
+        kinds = [event.event_kind async for event in stream]
+    assert [kind for kind in kinds if 'wait' in kind] == snapshot(
+        ['deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end']
+    )
+
+
+class DeferredWaitAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_deferred_tool_calls_wait_start(self, event: DeferredToolCallsWaitStartEvent) -> AsyncIterator[str]:
+        yield f'<wait-start name={event.name!r} calls={[part.tool_call_id for part in event.requests.approvals]!r} />'
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[str]:
+        yield f'<wait-end calls={event.tool_call_ids!r} error={event.error!r} />'
+
+
+async def test_event_stream_deferred_tool_calls_wait_hook_overrides():
+    """Subclasses can override the wait hooks to show the waiting calls to the frontend and clear them again."""
+
+    async def event_generator():
+        yield DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(
+                approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='approval_1')]
+            ),
+            name='deferred_tool_calls',
+        )
+        yield DeferredToolCallsWaitEndEvent(
+            name='deferred_tool_calls', tool_call_ids=['approval_1'], error='Timed out.'
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+    base_events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+    assert base_events == snapshot(['<stream>', '</stream>'])
+
+    events = [
+        event async for event in DeferredWaitAwareUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert events == snapshot(
+        [
+            '<stream>',
+            "<wait-start name='deferred_tool_calls' calls=['approval_1'] />",
+            "<wait-end calls=['approval_1'] error='Timed out.' />",
             '</stream>',
         ]
     )
@@ -1543,6 +1746,47 @@ async def test_run_stream_on_complete_error_is_recorded_on_current_span():
     )
 
 
+@pytest.mark.skipif(not otel_sdk_imports_successful(), reason='opentelemetry-sdk not installed')
+async def test_run_stream_on_cancel_error_is_recorded_on_current_span():
+    """An `on_cancel` failure ends the stream with `on_error`'s events in place of `on_cancelled`'s.
+
+    Like an `on_complete` failure, it runs after the agent run's span has ended, so only its type is recorded, on the
+    span current then. The stream still holds the cancellation.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    def raise_error(cancelled: RunCancelled) -> None:
+        raise ValueError(f'Could not save {len(cancelled.all_messages())} messages')
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+    event_stream = adapter.build_event_stream()
+    with provider.get_tracer('test').start_as_current_span('POST /chat'):
+        events = [
+            event async for event in event_stream.transform_stream(adapter.run_stream_native(), on_cancel=raise_error)
+        ]
+
+    assert events[-3:] == snapshot(
+        [
+            "<error type='ValueError'>Could not save 3 messages</error>",
+            '</request>',
+            '</stream>',
+        ]
+    )
+    assert event_stream.cancelled is not None
+    [span] = exporter.get_finished_spans()
+    assert [(event.name, dict(event.attributes or {})) for event in span.events] == snapshot(
+        [('exception', {'exception.type': 'ValueError', 'exception.escaped': 'False'})]
+    )
+
+
 async def test_run_stream_on_complete():
     agent = Agent(model=TestModel())
 
@@ -2053,6 +2297,22 @@ async def test_reinject_system_prompt_replace_keeps_mid_run_system_prompts():
     assert len(requests) == 2
     assert _contents(requests[1]) == snapshot(['Server prompt', 'Hi', 'Go', '<system>Mid-run steering</system>'])
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Hi', 'Go', 'Mid-run steering'])
+
+
+async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agent_without_one():
+    """An agent without a system prompt of its own still has the history's replaced, here by nothing.
+
+    The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
+    """
+    agent = Agent(TestModel(), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), SystemPromptPart('Client prompt')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+
+    result = await agent.run('Go', message_history=history)
+
+    assert _contents(result.all_messages()) == snapshot(['Hi', 'Go'])
 
 
 async def test_reinject_system_prompt_replace_keeps_summary_added_to_head_on_first_request():
@@ -2675,6 +2935,28 @@ def test_server_message_history_cut_is_part_of_the_result():
 
     assert _take_new_turn([hi, hello, and_now, ok], [edited]) == _ServerHeldTurn([hi, hello], [edited], cut_at=2)
     assert _take_new_turn([hi, hello], [hi, hello, new]) == _ServerHeldTurn([hi, hello], [new], cut_at=None)
+
+
+async def test_server_message_history_keeps_a_legacy_tool_retry_for_a_pending_call():
+    """A deprecated tool-bound `RetryPromptPart` in the client's turn still answers its pending call, as it was sent.
+
+    No built-in adapter loads one, so only a custom adapter can send it, and it isn't rebuilt from the stored call as a
+    `ToolReturnPart` is: that would mean constructing the deprecated part again. A unit test because only a custom
+    adapter reaches it.
+    """
+    agent, _ = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('where am I?'),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='call-1')]),
+    ]
+    retry = legacy_retry_prompt_part('Ask the user first.', tool_name='get_location', tool_call_id='call-1')
+    adapter = DummyUIAdapter(
+        agent=agent, run_input=DummyUIRunInput(messages=[ModelRequest(parts=[retry])]), manage_message_history='server'
+    )
+
+    result = await _run(adapter, stored)
+
+    assert result.all_messages()[2].parts == [retry]
 
 
 async def test_server_message_history_cuts_only_at_a_user_message():
@@ -3846,3 +4128,44 @@ def test_messages_builder_copies_parts_it_did_not_make():
     assert own_parts == [TextPart('a')]
     assert message.parts == [TextPart('a'), TextPart('b'), TextPart('c')]
     assert builder.last_modified(checkpoint, of_type=ModelResponse) is message
+
+
+async def test_interrupted_closeout_carries_the_output_tool_kind():
+    """The closeout of an interrupted output tool call carries `tool_kind='output'`; a function tool's has none.
+
+    Not VCR-backed: the closeout is built locally by the UI event stream when a run is cancelled or errors.
+    """
+    closeouts: list[tuple[str, str | None, str]] = []
+
+    class RecordingEventStream(DummyUIEventStream[None, str]):
+        async def handle_output_tool_result(self, event: OutputToolResultEvent) -> AsyncIterator[str]:
+            closeouts.append((event.part.tool_name, event.part.tool_kind, event.part.outcome))
+            async for e in super().handle_output_tool_result(event):
+                yield e
+
+        async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[str]:
+            closeouts.append((event.part.tool_name, event.part.tool_kind, event.part.outcome))
+            async for e in super().handle_function_tool_result(event):
+                yield e
+
+    class RecordingAdapter(DummyUIAdapter[None, str]):
+        def build_event_stream(self) -> UIEventStream[DummyUIRunInput, str, None, str]:
+            return RecordingEventStream(self.run_input, accept=self.accept)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='lookup', json_args='{"query": "a"}', tool_call_id='call_1')}
+        yield {
+            1: DeltaToolCall(name=info.output_tools[0].name, json_args='{"response": "done"}', tool_call_id='call_2')
+        }
+
+    agent = Agent(FunctionModel(stream_function=respond), output_type=ToolOutput(str, name='submit_report'))
+
+    @agent.tool
+    async def lookup(ctx: RunContext, query: str) -> str:
+        ctx.cancel()
+        return 'completed before the cancellation took effect'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    [_ async for _ in RecordingAdapter(agent, request).run_stream()]
+
+    assert closeouts == snapshot([('lookup', None, 'interrupted'), ('submit_report', 'output', 'interrupted')])

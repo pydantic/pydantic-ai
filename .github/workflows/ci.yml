@@ -1,4 +1,4 @@
-# description: Runs quality checks and the test matrix on pull requests, pushes to main and tags, and the merge queue, and publishes tagged releases to PyPI.
+# description: Runs quality checks and the test matrix on pull requests, pushes to main and tags, and the merge queue (a push to main can reuse the queue's results), and publishes tagged releases to PyPI.
 name: CI
 
 on:
@@ -7,7 +7,7 @@ on:
       - main
     tags:
       - "**"
-      # Moved by `clai2-bleeding.yml` for every Pax change on `main`; not a release to build or publish.
+      # Moved by `pax-bleeding.yml` for every Pax change on `main`; not a release to build or publish.
       - "!clai2-bleeding"
   pull_request: {}
   # The merge queue: a pull request reaches `main` only through a merge group that passed this
@@ -16,6 +16,8 @@ on:
   # collects coverage or carries a check no other leg runs stays on it, so coverage and the
   # coverage gate come out identical under both events. `.github/scripts/test_ci_matrix.py`
   # checks that.
+  # A `push` to `main` reuses those results instead of testing the same commit again: `classify`
+  # outputs `reuse`, and the test jobs skip.
   merge_group:
     types: [checks_requested]
 
@@ -64,9 +66,12 @@ jobs:
     name: classify changes
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
+      # `actions: read` is for finding the merge group's run on a `main` push.
+      actions: read
       contents: read
       pull-requests: read
     outputs:
+      reuse: ${{ steps.reuse.outputs.reuse }}
       content_only: ${{ steps.classify.outputs.content_only }}
       docs_changed: ${{ steps.classify.outputs.docs_changed }}
       clai2_only: ${{ steps.classify.outputs.clai2_only }}
@@ -180,17 +185,20 @@ jobs:
             is_harness "$1" || is_clai2 "$1" || is_non_test_content "$1"
           }
 
-          # `test-clai2-clipboard` runs on macOS and Windows runners, so only for a change that reaches
+          # `test-pax-clipboard` runs on macOS and Windows runners, so only for a change that reaches
           # `pydantic-ai-pax` or the job itself.
           is_clai2_input() {
-            is_clai2 "$1" || [ "$1" = .github/workflows/ci.yml ]
+            is_clai2 "$1" || case "$1" in
+              .github/workflows/ci.yml|.github/actions/setup-uv/*) return 0 ;;
+              *) return 1 ;;
+            esac
           }
 
           # The Linux web job follows its reusable workflow, the action that builds the web UI, and the
           # Python environment it syncs.
           is_clai2_web_input() {
             is_clai2_input "$1" || case "$1" in
-              .github/workflows/clai2-web.yml|.github/actions/build-clai2-web-ui/*|pyproject.toml|uv.lock) return 0 ;;
+              .github/workflows/pax-web.yml|.github/actions/build-pax-web-ui/*|pyproject.toml|uv.lock) return 0 ;;
               *) return 1 ;;
             esac
           }
@@ -255,11 +263,60 @@ jobs:
           echo "harness_only=$harness_only" >> "$GITHUB_OUTPUT"
           echo "pyright_changed=$pyright_changed" >> "$GITHUB_OUTPUT"
 
+      # A `main` push runs the whole matrix only when the merge group did not pass on this commit, or when
+      # something only `main` produces may be stale: a run on `main` is what saves the uv caches and the
+      # test-durations baseline. So it runs in full when the push changes what keys those caches, and on
+      # the first push of each six hours, to restore evicted ones. Any failed lookup runs in full.
+      # `quality` runs either way: `pyright_trend.py` reads its Pyright step's timing from `main` runs.
+      - name: Reuse the merge group's test results
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          run_full_matrix() {
+            echo "Running the full matrix: $1"
+            exit 0
+          }
+
+          if ! green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success&per_page=1" --jq '.total_count'); then
+            run_full_matrix 'could not list the merge group runs'
+          fi
+          [[ "$green" =~ ^[1-9][0-9]*$ ]] || run_full_matrix 'no successful merge group run on this commit'
+
+          if ! compare=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE_SHA...$GITHUB_SHA" \
+            --jq '.base_commit.commit.committer.date, .commits[-1].commit.committer.date, (.files | length), (.files[] | .filename, (.previous_filename // empty))'); then
+            run_full_matrix 'could not compare with the previous push'
+          fi
+          mapfile -t lines <<< "$compare"
+          # The API lists at most 300 files.
+          if ! [[ "${lines[2]:-}" =~ ^[0-9]+$ ]] || [ "${lines[2]}" -ge 300 ]; then
+            run_full_matrix 'cannot see every changed file'
+          fi
+          for file in "${lines[@]:3}"; do
+            case "$file" in
+              uv.lock|uv.toml|*/uv.toml|pyproject.toml|*/pyproject.toml|*requirements*.txt|*requirements*.in|*constraints*.txt|*constraints*.in|.github/workflows/ci.yml|.github/actions/*|src/pydantic_ai_pax/web-ui/package-lock.json)
+                run_full_matrix "$file changes what the caches hold" ;;
+            esac
+          done
+          if ! before=$(date -d "${lines[0]}" +%s) || ! head=$(date -d "${lines[1]}" +%s); then
+            run_full_matrix 'unreadable commit times'
+          fi
+          [ $((before / 21600)) -eq $((head / 21600)) ] || run_full_matrix 'first push of this six-hour window'
+          echo 'reuse=true' >> "$GITHUB_OUTPUT"
+
   quality:
     name: quality checks
     needs: classify
     if: needs.classify.outputs.content_only != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
+    # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
+    # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
+    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    timeout-minutes: 30
     # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
     # it works today on `contents: read` alone only because this repo is public; declaring
     # it keeps the step working on a private fork or mirror.
@@ -271,11 +328,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: lint
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install dependencies
         id: install
@@ -285,7 +344,7 @@ jobs:
         env:
           UV_NO_SYNC: "1"
         run: >-
-          uv run pytest
+          uv run pytest -n logical
           .github/scripts/test_pydantic_ai_runner.py
           .github/scripts/test_workflow_agent.py
           .github/scripts/test_review_lifecycle.py
@@ -295,6 +354,7 @@ jobs:
           .github/scripts/test_issue_pr_attention_monitor.py
           .github/scripts/test_latest_versions_canary_report.py
           .github/scripts/test_community_demand.py
+          .github/scripts/test_triage_chain.py
           .github/scripts/test_triage_telemetry.py
           .github/scripts/test_feature_digest.py
           .github/scripts/test_agentic_workflow_guard.py
@@ -306,6 +366,7 @@ jobs:
           .github/scripts/test_pr_guard_sweep.py
           .github/scripts/test_lint_exemptions.py
           .github/scripts/test_pr_gates.py
+          .github/scripts/test_pr_readiness.py
           .github/scripts/test_douwebot_config_approval.py
           .github/scripts/test_douwebot_usage_limit.py
           .github/scripts/test_douwebot_opencode_run.py
@@ -313,13 +374,20 @@ jobs:
           .github/scripts/test_pr_review_checks.py
           .github/scripts/test_run_pr_review_check.py
           .github/scripts/test_publish_pr_review_checks.py
+          .github/scripts/test_sparse_checkout_imports.py
+          .github/scripts/test_review_areas.py
           .github/scripts/test_gh_aw_opencode_detect.py
           .github/scripts/test_size_label.py
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
-          .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_pax_web_bundle.py
+          .github/scripts/test_release_path_caches.py
+          .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
+          .github/scripts/test_pyright_trend.py
           .github/scripts/test_ci_matrix.py
+          .github/scripts/test_harness_integration_paths.py
+          .github/scripts/test_uv_caches.py
           scripts/test_gather_pydantic_ai_review_context.py
 
       - name: Test threat detector telemetry
@@ -368,9 +436,14 @@ jobs:
       # classic case being one that bumps the gh-aw compiler while another adds a lock
       # at the old version — and without this the drift first surfaces as a red `quality checks`
       # on whichever contributor next opens a PR, about workflows they never touched.
+      #
+      # The fetch retries every 10 s for 2 minutes, so a runner that cannot resolve the host
+      # for about a minute still gets the file. A host that stays unreachable still fails the
+      # step, so the policy check never runs without the file.
       - name: Fetch gh-aw compatibility policy
         run: >-
-          curl --fail --silent --show-error --location --retry 3 --retry-all-errors
+          curl --fail --silent --show-error --location
+          --retry 12 --retry-delay 10 --retry-max-time 120 --retry-all-errors
           https://raw.githubusercontent.com/github/gh-aw/main/.github/aw/compat.json
           --output /tmp/gh-aw-compat.json
 
@@ -424,9 +497,9 @@ jobs:
           UV_NO_SYNC: "1"
 
       # The full Pyright check runs here, not in pre-commit. With `CI` set, `make typecheck-changed`
-      # hands the whole project to `make typecheck-pyright`, under the `PYRIGHT_TIME_BUDGET` that only
-      # that script enforces. The check runs whenever the install succeeded, so a failing pre-commit
-      # hook or policy check does not hide type errors.
+      # hands the whole project to `make typecheck-pyright`. The check runs whenever the install
+      # succeeded, so a failing pre-commit hook or policy check does not hide type errors.
+      # `pyright-trend.yml` watches how long Pyright takes on `main`.
       #
       # A pull request checks with pyright-rs first: a Rust port of pyright's command-line check
       # that prints pyright's output and exit code for the same command line and configuration, in
@@ -440,6 +513,9 @@ jobs:
         id: pyright-rs
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         continue-on-error: true
+        # A step that times out fails, so a stalled download hands the check to pyright like any other
+        # failure here. From 2026-11-28 to 30 this step took at most 2 s on pull requests.
+        timeout-minutes: 2
         env:
           PYRIGHT_RS_RELEASE: v1.1.414-1
           PYRIGHT_RS_SHA256: 8eacc246abfabff2bfc1d2735b756050047471b1468cb29a7ddcf42c56ae3cdc
@@ -465,70 +541,40 @@ jobs:
         id: pyright-rs-check
         if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
         continue-on-error: true
+        # As above: a stall hands the check to pyright instead of failing the pull request at the job's
+        # limit. From 2026-11-28 to 30 this step took at most 58 s on pull requests.
+        timeout-minutes: 5
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
-          # A failure here only hands the check to pyright and its own budget below, so a slowdown
-          # fails the pull request only when pyright shows it too. On 2026-11-12 eight runners each
-          # checked one pull request with both (https://github.com/pydantic/pydantic-ai/actions/runs/43321752660):
-          # pyright-rs took 35.3 to 47.6 s (median 40.0 s), and pyright 6.0 to 6.6 times as long. 55
-          # is pyright's 370 s budget divided by the highest of those ratios, so a pyright-rs run that
-          # points to a pyright run over that budget hands the check to pyright. It is about 1.15x the
-          # slowest of those pyright-rs runs, and a run 1.5x their median exceeds it.
-          PYRIGHT_TIME_BUDGET: "55"
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
       - name: Type-check with Pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
-        # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
-        # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
-        # step passed in 4.1 to 8.8 minutes over 32 merge-group runs and 4.2 to 11.1 over 30 `main`
-        # pushes; 20 is about 1.8x that maximum.
+        # Fail a pyright run that stalls. A stalled pyright held this step for over 44 minutes
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
+        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
+        # on #15641, and 20 minutes is about 3x the slowest.
         timeout-minutes: 20
         env:
-          # The `Makefile` leaves pyright single-process by default, for laptops where a worker
-          # per core swaps. A runner has the memory, and this step is the longest in the job, so
-          # CI opts back in. Each worker is its own Node process holding most of the project's
-          # types, and empties its whole type cache whenever its heap passes 90% of Node's default
-          # limit (about 4 GB here), then re-evaluates everything it still needs. Four workers at
-          # that limit emptied it 7 to 33 times a run by 2026-10-28; three workers with a 6 GB heap
-          # never do and still fit in the runner's 16 GB, which took 9 to 14% (18 to 32 s) off
-          # every one of six paired runs on the same runner (see #8182).
-          PYRIGHT_THREADS: "3"
-          NODE_OPTIONS: --max-old-space-size=6144
-          # Fail a passing pyright run that outlasts this many seconds, so a change that makes
-          # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
-          # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
-          # between those two. The budget was 110 (1.1x the p99 of 60 main runs, derived in
-          # https://github.com/pydantic/pydantic-ai/issues/8182#issuecomment-5575016259), but by
-          # 2026-09-23 pyright ran 66 to 111 s on the same day's main runs (runner variance alone
-          # spans about 30 s); the pyright 1.1.414 bump (#8690) and type-checking docs examples (#8646)
-          # probably lifted the baseline to about 105 to 111 s, and a 110.6 s passing run failed main;
-          # 150 leaves room for that variance while still failing a regression like #8077's 328 to
-          # 490 s. Type-checking `pydantic-ai-harness` and `pydantic-ai-pax` took a passing run to
-          # 156 s, so 200 kept the same headroom. By 2026-10-16 the step ran 117 to 206 s over 98 `main`
-          # runs (median 184 s, p90 197 s) and failed four of them; 260 is about 1.25x that maximum and
-          # still fails a regression like #8077's.
-          # Only pull requests enforce it: that is where a slowdown has to fail, and by 2026-10-26 runner
-          # variance alone spread 18 merge-queue and `main` runs over 149 to 279 s, so enforcing it there
-          # bounced queued PRs and reddened `main` without catching anything their PR had not.
-          # On 2026-10-27 the step ran 127 to 292 s over 375 pull request runs (median 236 s, p90 259 s),
-          # and 23 of them failed only on the budget, with zero type errors, on diffs as small as a
-          # docstring; 320 is about 1.1x that maximum and still fails a regression like #8077's.
-          # After #11806 set the worker count and heap above, 181 passing runs from 2026-10-29 to 30
-          # (146 pull request, 20 merge queue, 15 `main`) ran 145 to 288 s (median 231 s, p95 254 s,
-          # p99 274 s); 280 keeps about 10% above that p95, and 1 of the 146 pull request runs
-          # exceeded it.
-          # From 2026-11-09 to 12 the step ran 169 to 335 s over 100 `main` push runs (median 249 s,
-          # p95 300 s), and three pull request runs failed on the 280 s budget at 291 to 307 s with
-          # zero type errors. No change is known to explain the rise from the 2026-10-29 to 30 median
-          # of 231 s. 370 is about 1.1x the `main` maximum. Passing `main` runs now reach the 328 s of
-          # #8077's fastest regressed run, so the budget no longer fails that absolute range; #8077 took
-          # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
-          # A pull request reaches this step only when pyright-rs did not run or did not pass. The
-          # budget times this step alone, so a pyright-rs run before it never counts against it.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
+          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
+          # even in the middle of a file, and can then report a used `import a.b` as unused or a
+          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
+          # single-process runs, one after the other, each over half of pyright's file list, with a
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
+          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
+          #
+          #   layout                              cache flushes  heap                      runner peak      wall
+          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
+          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
+          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
+          #
+          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
+          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
+          # running out of memory and of flushing.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
+          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
+          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
@@ -540,12 +586,29 @@ jobs:
         run: |
           # Exclude the tag being built: once its GitHub release exists, `gh release view`
           # would otherwise compare the release to itself and make this gate a no-op.
-          # Take the highest version, not the newest: a V1 maintenance release can be published last.
-          release_tag=$(gh release list --repo pydantic/pydantic-ai --limit 20 \
+          # Try the highest versions first, not the newest: a V1 maintenance release can be published last.
+          candidates=$(gh release list --repo pydantic/pydantic-ai --limit 1000 \
             --exclude-drafts --exclude-pre-releases --json tagName \
             | jq -r --arg current "$GITHUB_REF_NAME" \
               'map(select(.tagName != $current and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
-               | max_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)).tagName // empty')
+               | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[].tagName')
+          # Compare against the highest release this commit contains. A release tagged at main's head is
+          # not in a branch cut before it, or in an older main commit re-run afterwards, and comparing
+          # those against it reports everything it added as removed. The shallow checkout lacks the
+          # history to answer that, so fetch just the commits (no trees or blobs) into a separate bare
+          # repository. Fetching them into the checkout would make it a partial clone, and the tag's
+          # trees that `check_api_compatibility.py` reads would then arrive one lazy fetch at a time.
+          ancestry="$RUNNER_TEMP/release-ancestry"
+          git init --quiet --bare "$ancestry"
+          git -C "$ancestry" fetch --quiet --filter=tree:0 --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          release_tag=
+          for tag in $candidates; do
+            if git -C "$ancestry" merge-base --is-ancestor "$tag" "$GITHUB_SHA"; then
+              release_tag=$tag
+              break
+            fi
+          done
           if [ -z "$release_tag" ]; then
             echo '::error::Could not find a prior stable release for the API compatibility baseline.'
             exit 1
@@ -557,6 +620,8 @@ jobs:
       # from the default branch, so nothing downstream re-checks it. `--published` refuses an
       # `engine.version` PyPI does not serve.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py --published
+      # The definition installs its runtime from `gh-aw/requirements.txt` at the blob id and sha256 it names.
+      - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py check
 
       - run: uv build --all-packages --no-sources
       - run: uv run python .github/scripts/check_http_dependencies.py
@@ -575,34 +640,45 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The published engine definition's install, in an environment of its own. `--no-deps` skips
+      # pip's dependency check, so `pip check` fails a lock that leaves out a dependency.
+      - name: Install the published gh-aw engine runtime from its lock
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/engine-runtime"
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -m pip install --quiet --disable-pip-version-check \
+            --require-hashes --no-deps --only-binary :all: -r src/pydantic_ai_harness/gh-aw/requirements.txt
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -m pip check
+          "$RUNNER_TEMP/engine-runtime/bin/pax" --help
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -c 'from pydantic_ai_harness import Coder'
+
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
-          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
-          # checkout's lock rather than the default branch's.
+          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # which can be older than this checkout's.
+          revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
+            .github/workflows/shared/engine-zai.md)
+          git fetch --quiet --depth=1 origin "$revision"
+          git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
+          # The install of that definition's "Preinstall Pydantic AI coder agent" step.
           python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
           "$HOME/.local/bin/rg" --version
-          # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
-          # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
-          # leaves out a package it would install.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
-            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
-            "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
           # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
             python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+          # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
+          python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 
   # Fails when a change makes a function's cognitive complexity exceed the limit, or grow while above it.
   complexity:
     name: cognitive complexity
     needs: classify
-    if: needs.classify.outputs.content_only != 'true'
+    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -612,7 +688,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -632,13 +708,14 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -652,14 +729,16 @@ jobs:
   # Keep this source-repository check for assets that live alongside Pydantic AI docs.
   docs-assets:
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true'
+    if: >-
+      (needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true')
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -694,13 +773,15 @@ jobs:
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
   # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests.
+  # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
     needs: classify
     if: >-
       (needs.classify.outputs.content_only == 'true' || needs.classify.outputs.harness_only == 'true')
       && needs.classify.outputs.docs_changed == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     env:
       CI: true
@@ -712,11 +793,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: docs-only
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install documentation test dependencies
         run: uv sync --all-extras --all-packages
@@ -740,6 +823,7 @@ jobs:
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
           tests/pax/test_docs_parity.py
+          tests/test_skill_examples.py
           -n logical --dist=loadgroup
 
   content-checks:
@@ -762,11 +846,13 @@ jobs:
   test:
     name: test on ${{ matrix.python-version }} (${{ matrix.install.name }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true'
+    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # `latest-versions-canary.yml` runs the endpoints of this list; update it alongside.
         # Growing this or any other test matrix grows the tracked-job count that
@@ -778,7 +864,7 @@ jobs:
         # 3.14 collects coverage and 3.13 detects blocking calls, so both run every install; 3.11 and
         # 3.15, the oldest and newest, run only `standard`; 3.12 goes. A `pydantic-ai-pax`-only change
         # keeps its 3.11 leg too, which collects coverage there (see `COLLECT_COVERAGE`). The merge
-        # queue and `main` run every leg (see `merge_group` in `on:`). The value is the string
+        # queue runs every leg, as does a `main` push that doesn't reuse its results (see `merge_group` in `on:`). The value is the string
         # `'true'`, not the boolean `==` yields: `exclude` doesn't match `"true"` to `true`.
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         install:
@@ -864,7 +950,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -956,16 +1042,17 @@ jobs:
           include-hidden-files: true
 
   # The sharded jobs below assign whole test modules to shards by the per-test durations their
-  # shards uploaded on the latest `main` run (see `.github/scripts/shard_durations.py`). Fetching
+  # shards uploaded on the latest `main` run that ran them (see `.github/scripts/shard_durations.py`). Fetching
   # that baseline once here means every shard of this run splits from the same file, so each module
   # runs exactly once even if the API fails (the files are then empty and the split falls back to
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
+  # plus one per newer `main` run that reused the merge group's results and so has no durations,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
   # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
   # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
-  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs a
-  # few API calls; don't add `needs: classify` to save them.
+  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs
+  # a few API calls; don't add `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -1017,7 +1104,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
+            # 3.11 runs four shards. `fetch` skips a run that has not uploaded all of them, such as
+            # one whose fourth shard is still going.
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1050,38 +1139,51 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
+  # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
+  # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 for its legacy coverage tracer and one shard on every other version.
+  # three shards on 3.11 and one shard on every other version.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
-        # 3.11 and 3.14 collect coverage, 3.13 enforces the per-test budget and 3.15 is the newest,
-        # so a pull request skips only 3.12 (see the `test` job's matrix).
+        # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
+        # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
+        # Python on a pull request, but not for that route, where this one-shard leg is the only 3.15
+        # run of `tests/harness` and `tests/pax`. The merge queue runs every version here, as does a
+        # `main` push that doesn't reuse its results (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
+        harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
+          - pull_request: "true"
+            harness_only: "false"
+            python-version: "3.15"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs a third shard to stay within the job timeout.
+      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1095,12 +1197,16 @@ jobs:
       # instrumentation noise. 8s sits above the fresh-interpreter tests (4-6s on these runners) with headroom for runner
       # jitter; the per-test report on the same cells surfaces anything new over 1s. List the tests over a budget from a
       # run's `--durations` with `scripts/list_over_budget_tests.py`.
-      PYTEST_TEST_BUDGET_SECONDS: ${{ matrix.python-version == '3.13' && '8' || '' }}
+      # Only pull requests enforce it and the collection budget below: a slow test or module has to fail its own pull
+      # request, and in the merge queue or on `main` one slow runner reading would only eject or redden code a pull
+      # request run already passed.
+      PYTEST_TEST_BUDGET_SECONDS: ${{ github.event_name == 'pull_request' && matrix.python-version == '3.13' && '8' || '' }}
       # Per-module collection budget, also enforced by `tests/cost_guards.py`. With it set, the guard imports the
       # dependencies in its `SHARED_DEPENDENCIES` before collection, so each module is charged only for its own
-      # imports, not for being the first in its shard to import a shared one. 8s leaves headroom for runner jitter,
-      # and sits well below the 11-16s a module paid for importing `torch` at collection.
-      PYTEST_COLLECT_BUDGET_SECONDS: ${{ matrix.python-version == '3.13' && '8' || '' }}
+      # imports, not for being the first in its shard to import a shared one. Every pytest-xdist worker collects every
+      # module in its shard, and the guard judges each module by its fastest worker. 8s leaves headroom for runner
+      # jitter, and sits well below the 11-16s a module paid for importing `torch` at collection.
+      PYTEST_COLLECT_BUDGET_SECONDS: ${{ github.event_name == 'pull_request' && matrix.python-version == '3.13' && '8' || '' }}
       # `tests/harness/absurd` runs on Absurd's schema; an unreachable server fails rather than skips.
       ABSURD_REQUIRE_LIVE: "1"
       ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
@@ -1149,7 +1255,13 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
+      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
+      # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
+      # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
+      # job saves the key, and the cache holds this whole environment. The key includes the runner's
+      # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1220,8 +1332,9 @@ jobs:
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use three
-      # shards; every test module runs in exactly one shard per version.
+      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
+      # shards (three on a harness-only change); every test module runs in exactly one shard per
+      # version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
@@ -1303,10 +1416,12 @@ jobs:
           include-hidden-files: true
 
   # The durable-execution suites pin their tests to xdist groups sharing a real local server --
-  # one group per core Temporal test module, one shared harness Temporal group, one for DBOS, and
-  # one for Prefect -- so inside the main matrix those groups dominate its critical path. Running
-  # them in their own job takes them off that path entirely; `--dist=loadgroup` still spreads the
-  # groups across this job's workers, and only the tests within one group run in sequence.
+  # one group per core Temporal test module but `test_durability.py`, whose tests spread over every
+  # worker (see `temporal_env` in `tests/durable_exec/temporal/conftest.py`), one shared harness
+  # Temporal group, one for DBOS, and one for Prefect -- so inside the main matrix those groups
+  # dominate its critical path. Running them in their own job takes them off that path entirely;
+  # `--dist=loadgroup` still spreads the groups across this job's workers, and only the tests
+  # within one group run in sequence.
   # New durable-exec tests land anywhere under `tests/durable_exec` and are picked up
   # automatically. Harness tests that start or connect to a Temporal dev server use the
   # registered `temporal` marker. Both sets run only in this job, which sets
@@ -1319,11 +1434,15 @@ jobs:
   test-durable-exec:
     name: test ${{ matrix.suite }} on ${{ matrix.python-version }} (${{ matrix.resolution }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         resolution: [locked, lowest]
@@ -1393,7 +1512,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1401,9 +1520,9 @@ jobs:
 
       - run: mkdir .coverage
 
-      # The Temporal tests download the dev-server binary on first use, to the directory that
-      # `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache it so a CDN
-      # hiccup can't fail the suite at setup (#5399).
+      # `download Temporal binaries` below downloads the dev-server and test-server binaries to the
+      # directory that `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache them
+      # so a run that restores them needs no download (#5399).
       # Separate key per resolution: the lowest leg may resolve a different temporalio version
       # wanting a different binary. A stale restored dir is safe because the SDK names the
       # binary by its own version and re-downloads on a miss.
@@ -1420,6 +1539,88 @@ jobs:
         run: uv sync --all-packages --all-extras --no-extra sentence-transformers --resolution lowest-direct
         env:
           UV_FROZEN: "0"
+
+      # The SDK downloads a missing binary with no timeout and no retry, so a stalled download in a
+      # test fixture hangs the job until `timeout-minutes` (#15745). Starting each server once
+      # downloads its binary here instead, with a timeout and retries, unless the cache restored it. A
+      # killed attempt leaves a `.downloading` file that the next attempt would wait on for a minute,
+      # so each attempt deletes it first. `timeout` runs inside `uv run`, so syncing the environment
+      # doesn't count against it. The `durable-exec` leg of a `pydantic-ai-harness`-only change starts
+      # no server.
+      - name: download Temporal binaries
+        if: matrix.suite == 'harness-temporal' || needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          import asyncio
+          from temporalio.testing import WorkflowEnvironment
+          from tests.temporal_utils import temporal_dev_server_cache_dir
+
+          async def main():
+              for start in WorkflowEnvironment.start_local, WorkflowEnvironment.start_time_skipping:
+                  async with await start(download_dest_dir=temporal_dev_server_cache_dir()):
+                      pass
+
+          asyncio.run(main())
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.cache/temporal-dev-server/*.downloading
+            if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Temporal binary download attempt $i failed."
+          done
+          exit 1
+
+      # Without a database URL, the embedded Hatchet engine that `tests/durable_exec/test_hatchet.py`
+      # starts downloads a bundled PostgreSQL from Maven Central, and any answer but 200 fails every
+      # test in the module at setup (https://github.com/pydantic/pydantic-ai/issues/15947). The
+      # `run tests` step points it at the image's PostgreSQL instead, through
+      # `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
+      # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
+      # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
+      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
+      # covers the pinned version and checksums.
+      - name: cache the embedded Hatchet engine
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.hatchet/embedded
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+
+      - name: download the embedded Hatchet engine
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          from hatchet_sdk import embedded
+          from tests.hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
+
+          checksum = EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()]
+          embedded._ensure_sidecar_binary(EMBEDDED_ENGINE_VERSION, checksum)
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.hatchet/embedded/*/*.download
+            if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Hatchet engine download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
 
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
@@ -1460,6 +1661,12 @@ jobs:
           SUITE: ${{ matrix.suite }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      # The engine creates `~/.embedded-postgres-go` only when it downloads its bundled PostgreSQL.
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # The Render Workflows integration runs nested agents in separate worker processes on the
       # keyless local runtime from the Render CLI. It adds about a minute, so one leg runs it; the
@@ -1468,7 +1675,7 @@ jobs:
         if: env.RENDER_LOCAL_RUNTIME == 'true'
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/render-cli.zip" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
             "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
           echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
           unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
@@ -1507,11 +1714,15 @@ jobs:
         needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
@@ -1546,7 +1757,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1657,6 +1868,7 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -1664,7 +1876,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1686,10 +1898,14 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+      && needs.classify.outputs.reuse != 'true'
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # No 3.15: the examples need duckdb and datasets, which are skipped there (see `examples/pyproject.toml`).
         python-version: ["3.11", "3.12", "3.13", "3.14"]
@@ -1708,11 +1924,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-          cache-suffix: examples
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: uv run --all-extras python tests/import_examples.py
 
@@ -1723,9 +1941,13 @@ jobs:
   test-harness-browser-use:
     name: test harness browser-use
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # The Temporal replay suite starts a dev server, which may first download its binary.
+    timeout-minutes: 15
     env:
       CI: true
       # No other job installs `browser-use`, so the `coverage` job sees `BrowserUse` only from here.
@@ -1736,13 +1958,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: harness-browser-use
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: mkdir .coverage
+
+      # See the matching step in `test-durable-exec`: the Temporal replay suite below downloads the dev-server binary.
+      # Restore-only: this job installs `browser-use` outside `uv.lock`, so it never saves the shared cache.
+      - name: restore Temporal dev-server binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/temporal-dev-server
+          key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-
 
       - run: uv sync --all-packages --all-extras --group lint
       # `--no-config`: the project's `exclude-dependencies` would otherwise drop the package too.
@@ -1752,6 +1986,13 @@ jobs:
       - run: uv run --no-sync coverage run -m pytest -rs tests/harness/browser_use tests/harness/test_spec_conformance.py
       # The capability contracts skip `BrowserUse` on every other job.
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_capability_contracts.py -k BrowserUse
+      # Likewise the durable conformance suites, which `--all-extras` gives DBOS and Temporal (#14802).
+      - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_tool_io.py -k BrowserUse
+      - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_temporal_replay.py -k BrowserUse
+        env:
+          # As in `test-durable-exec`, which runs this suite for every other case.
+          BLOCKBUSTER_ENABLED: false
+          TEMPORAL_DEBUG: '1'
       - run: uv run --no-sync pyright -p tests/harness/browser_use
         env:
           PYRIGHT_PYTHON_IGNORE_WARNINGS: 1
@@ -1770,18 +2011,22 @@ jobs:
   # Pax pastes images through Pillow's native macOS and Windows clipboard readers and through
   # `xclip` on Linux. Every other job runs on Linux and skips the opt-in native clipboard test, which
   # replaces the system clipboard: safe here, where each runner's clipboard belongs to this job alone.
-  # Skipped on tags: a clipboard regression is caught on its PR and on `main`, and must not hold a release.
-  test-clai2-clipboard:
-    name: test clai2 clipboard on ${{ matrix.os }}
+  # Skipped on tags: a change to Pax runs it on its PR and in the merge queue, which catch a clipboard regression
+  # there, and it must not hold a release.
+  test-pax-clipboard:
+    name: test Pax clipboard on ${{ matrix.os }}
     needs: classify
     if: >-
       github.ref_type != 'tag'
       && needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_changed == 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_LINUX_RUNNER || matrix.os }}
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     env:
@@ -1798,7 +2043,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1824,13 +2069,15 @@ jobs:
   test-windows-workspace:
     name: test Windows workspace
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
       CI: true
       COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.windows-workspace
-      # See `test-clai2-clipboard`: no Git-sourced dependency is installed here.
+      # See `test-pax-clipboard`: no Git-sourced dependency is installed here.
       GIT_CONFIG_COUNT: "0"
       GIT_CONFIG_KEY_0: ""
       GIT_CONFIG_VALUE_0: ""
@@ -1839,7 +2086,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1875,27 +2122,32 @@ jobs:
           path: .coverage
           include-hidden-files: true
 
-  test-clai2-web:
-    name: test clai2 web UI
+  test-pax-web:
+    name: test Pax web UI
     needs: classify
     if: >-
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_web_changed == 'true'
-    uses: ./.github/workflows/clai2-web.yml
+      && needs.classify.outputs.reuse != 'true'
+    uses: ./.github/workflows/pax-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
-      npm-cache: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
+      use-caches: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
 
   # The workspace locks FastMCP 4 / MCP SDK v2; `[mcp]` still allows FastMCP 3 (MCP SDK v1), so the
   # tests whose behavior depends on the generation run here on its floor and on its newest release.
   test-fastmcp-3:
     name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         fastmcp:
           # The `[mcp]` extra's floor. `pydantic-ai-pax` requires FastMCP 3.4.0 or later.
@@ -1915,7 +2167,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1931,6 +2183,80 @@ jobs:
             temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-
 
       - run: mkdir .coverage
+
+      # See the matching step in `test-durable-exec`. This job sets `COVERAGE_PROCESS_START` for its
+      # tests; the download runs no tests, so it records no coverage.
+      - name: download Temporal binaries
+        shell: bash
+        run: |
+          script='
+          import asyncio
+          from temporalio.testing import WorkflowEnvironment
+          from tests.temporal_utils import temporal_dev_server_cache_dir
+
+          async def main():
+              for start in WorkflowEnvironment.start_local, WorkflowEnvironment.start_time_skipping:
+                  async with await start(download_dest_dir=temporal_dev_server_cache_dir()):
+                      pass
+
+          asyncio.run(main())
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.cache/temporal-dev-server/*.downloading
+            if uv run --all-extras --no-extra mcp-tasks --no-extra sentence-transformers --all-packages \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Temporal binary download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
+
+      # `tests/durable_exec/test_hatchet.py` runs here too. See the matching step in `test-durable-exec`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
+      # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
+      # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
+      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
+      # covers the pinned version and checksums.
+      - name: cache the embedded Hatchet engine
+        if: needs.classify.outputs.harness_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.hatchet/embedded
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+
+      - name: download the embedded Hatchet engine
+        if: needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          from hatchet_sdk import embedded
+          from tests.hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
+
+          checksum = EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()]
+          embedded._ensure_sidecar_binary(EMBEDDED_ENGINE_VERSION, checksum)
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.hatchet/embedded/*/*.download
+            if uv run --all-extras --no-extra mcp-tasks --no-extra sentence-transformers --all-packages \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Hatchet engine download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
 
       # `--with` layers FastMCP 3 and the MCP SDK v1 it pins over the locked environment without
       # mutating it. `--no-extra mcp-tasks`: that extra is FastMCP 4's tasks extension, which FastMCP 3
@@ -1981,6 +2307,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           SKIP: ${{ matrix.fastmcp.skip }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # See the matching step in the `test` job. No `--with`: combining is
       # environment-independent, so the FastMCP 3 overlay isn't needed.
@@ -2003,7 +2334,12 @@ jobs:
   # tags shortly before the usual release time.
   harness-integration-changes:
     name: classify harness integration changes
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch'
+    needs: classify
+    if: >-
+      needs.classify.outputs.content_only != 'true'
+      && needs.classify.outputs.clai2_only != 'true'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch')
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       localstack: ${{ steps.detect.outputs.localstack }}
@@ -2017,23 +2353,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # `diff-tree` compares tree entries, so the history needs no file contents.
+          filter: blob:none
           persist-credentials: false
 
       - id: detect
         env:
+          # A pull request's `base.sha` can predate the base its merge commit was built on, and then every base
+          # change since counts as the PR's: diff the merge commit against its first parent, that base.
           # A merge group has no `before`: diff it against the `main` commit it was built on.
           BASE_SHA: >-
-            ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha
+            ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha)
                 || github.event_name == 'merge_group' && github.event.merge_group.base_sha
                 || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           H=src/pydantic_ai_harness
           # `Makefile` because the jobs below run its `integration-*` targets.
-          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml)
+          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml .github/actions/setup-uv)
           detect() {
             local name=$1; shift
-            if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
+            if git diff-tree -r --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
               echo "$name=false" >> "$GITHUB_OUTPUT"
             else
               status=$?
@@ -2042,19 +2382,29 @@ jobs:
             fi
           }
           detect localstack "$H/pydantic_ai_harness/localstack" tests/harness/localstack "$H/integration_tests/localstack"
+          # `.github/scripts/test_harness_integration_paths.py` checks each line against the packages and
+          # `tests/` helpers its suite imports. The modules a store or backend imports, such as
+          # `_mongo_driver_info.py`, are listed by hand.
           detect mongodb "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            tests/harness/step_persistence tests/harness/media "$H/integration_tests/mongodb"
+            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_mongo_driver_info.py" \
+            tests/harness/step_persistence tests/harness/media \
+            tests/harness/conversation_store "$H/integration_tests/mongodb"
           detect postgres "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            "$H/pydantic_ai_harness/spend_limits" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
-            tests/harness/_postgres_sqlite.py "$H/integration_tests/postgres"
+            "$H/pydantic_ai_harness/spend_limits" "$H/pydantic_ai_harness/conversation_store" \
+            "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
+            tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
+            tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
+            tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"
           detect azure_durable_task "$H/pydantic_ai_harness/azure_durable_task" tests/harness/azure_durable_task \
-            "$H/integration_tests/azure_durable_task"
+            "$H/pydantic_ai_harness/_retry_after.py" "$H/integration_tests/azure_durable_task"
           detect kubernetes "$H/pydantic_ai_harness/kubernetes_sandbox" tests/harness/kubernetes_sandbox \
             "$H/pydantic_ai_harness/_workspace_provider.py" "$H/pydantic_ai_harness/_workspace.py" \
             "$H/integration_tests/kubernetes" pydantic_ai_slim/pydantic_ai/workspaces
           detect bubblewrap "$H/pydantic_ai_harness/bubblewrap_sandbox" tests/harness/bubblewrap_sandbox \
-            tests/harness/_fake_remote_tools.py .github/actions/install-subprocess-isolation-deps
+            "$H/pydantic_ai_harness/ssh_workspace" tests/harness/ssh_workspace "$H/pydantic_ai_harness/_workspace_provider.py" \
+            tests/harness/_fake_remote_tools.py pydantic_ai_slim/pydantic_ai/workspaces \
+            .github/actions/install-subprocess-isolation-deps
 
   harness-localstack-integration:
     name: harness LocalStack integration tests
@@ -2082,7 +2432,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2129,7 +2479,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2168,7 +2518,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2206,7 +2556,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2251,7 +2601,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2289,7 +2639,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2319,7 +2669,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2363,7 +2713,7 @@ jobs:
     if: >-
       ${{
         !failure() && !cancelled() && !contains(needs.*.result, 'cancelled')
-        && needs.classify.outputs.content_only != 'true'
+        && needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
       }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2377,7 +2727,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: dev
@@ -2385,18 +2735,18 @@ jobs:
       - run: uv sync --group dev --group coverage
       - run: uv run --no-sync coverage combine
       # Only the `pydantic-ai-pax` cells ran for a change confined to it, so they can only vouch
-      # for its own tests; a `pydantic-ai-harness`-only change ran the harness and Pax suites,
-      # which vouch for those and the harness source. The rest of the workspace is covered on the
-      # full path. (`pydantic-ai-pax`'s source is not measured: see `[tool.coverage.run]`.)
+      # for its source and tests; a `pydantic-ai-harness`-only change ran the harness and Pax suites,
+      # which vouch for those and the harness and Pax source. The rest of the workspace is covered on
+      # the full path.
       - name: coverage report
         env:
           CLAI2_ONLY: ${{ needs.classify.outputs.clai2_only }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
         run: |
           if [ "$CLAI2_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='tests/pax/*'
+            uv run --no-sync coverage report --include='src/pydantic_ai_pax/*,tests/pax/*'
           elif [ "$HARNESS_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='src/pydantic_ai_harness/*,tests/harness/*,tests/pax/*'
+            uv run --no-sync coverage report --include='src/pydantic_ai_harness/*,src/pydantic_ai_pax/*,tests/harness/*,tests/pax/*'
           else
             uv run --no-sync coverage report
           fi
@@ -2405,7 +2755,212 @@ jobs:
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage
 
+  # A merge group's `check` waits for every job it needs, so a failure would otherwise hold the queue
+  # until the slowest job ends, and the queue keeps every build slot until then. Each job `check`
+  # needs, directly or through another job, has a `cancel-after-` job that cancels the run once it
+  # fails or times out in a merge group. `check` runs `if: always()`, so it then reports the failure
+  # at once and the queue rebuilds the groups behind it. A failed job's dependents end skipped, which
+  # their own companions don't act on, so the jobs they need get companions too. Only `classify` has
+  # none: its failure skips every other job. Each matrix job fails fast in a merge group, so its
+  # companion acts on the first failed leg, so a second failure elsewhere shows only on a re-run.
+  # These jobs run no repository code, so they alone hold `actions: write`.
+  # A run that is already cancelled skips them. Pull requests skip them and run every job.
+
+  cancel-after-quality:
+    needs: quality
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.quality.result == 'failure' || needs.quality.result == 'cancelled') }}
+    runs-on: &cancel-runner ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    permissions: &cancel-permissions
+      actions: write
+    steps: &cancel-steps
+      - name: Cancel the merge group run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-complexity:
+    needs: complexity
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.complexity.result == 'failure' || needs.complexity.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-mypy:
+    needs: mypy
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.mypy.result == 'failure' || needs.mypy.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-docs-assets:
+    needs: docs-assets
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.docs-assets.result == 'failure' || needs.docs-assets.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-docs-only:
+    needs: docs-only
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.docs-only.result == 'failure' || needs.docs-only.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-content-checks:
+    needs: content-checks
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.content-checks.result == 'failure' || needs.content-checks.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test:
+    needs: test
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test.result == 'failure' || needs.test.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-all-extras:
+    needs: test-all-extras
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-all-extras.result == 'failure' || needs.test-all-extras.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-durable-exec:
+    needs: test-durable-exec
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-durable-exec.result == 'failure' || needs.test-durable-exec.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-lowest-versions:
+    needs: test-lowest-versions
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-lowest-versions.result == 'failure' || needs.test-lowest-versions.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-temporal-latest:
+    needs: test-temporal-latest
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-temporal-latest.result == 'failure' || needs.test-temporal-latest.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-examples:
+    needs: test-examples
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-examples.result == 'failure' || needs.test-examples.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-fastmcp-3:
+    needs: test-fastmcp-3
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-fastmcp-3.result == 'failure' || needs.test-fastmcp-3.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-harness-browser-use:
+    needs: test-harness-browser-use
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-harness-browser-use.result == 'failure' || needs.test-harness-browser-use.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-pax-clipboard:
+    needs: test-pax-clipboard
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-pax-clipboard.result == 'failure' || needs.test-pax-clipboard.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-windows-workspace:
+    needs: test-windows-workspace
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-windows-workspace.result == 'failure' || needs.test-windows-workspace.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-pax-web:
+    needs: test-pax-web
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-pax-web.result == 'failure' || needs.test-pax-web.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-localstack-integration:
+    needs: harness-localstack-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-localstack-integration.result == 'failure' || needs.harness-localstack-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-mongodb-integration:
+    needs: harness-mongodb-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-mongodb-integration.result == 'failure' || needs.harness-mongodb-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-postgres-integration:
+    needs: harness-postgres-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-postgres-integration.result == 'failure' || needs.harness-postgres-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-redis-integration:
+    needs: harness-redis-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-redis-integration.result == 'failure' || needs.harness-redis-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-azure-durable-task-integration:
+    needs: harness-azure-durable-task-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-azure-durable-task-integration.result == 'failure' || needs.harness-azure-durable-task-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-kubernetes-integration:
+    needs: harness-kubernetes-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-kubernetes-integration.result == 'failure' || needs.harness-kubernetes-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-bubblewrap-integration:
+    needs: harness-bubblewrap-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-bubblewrap-integration.result == 'failure' || needs.harness-bubblewrap-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
   # https://github.com/marketplace/actions/alls-green#why used for branch protection checks
+  cancel-after-test-durations-baseline:
+    needs: test-durations-baseline
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-durations-baseline.result == 'failure' || needs.test-durations-baseline.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-integration-changes:
+    needs: harness-integration-changes
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-integration-changes.result == 'failure' || needs.harness-integration-changes.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-coverage:
+    needs: coverage
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.coverage.result == 'failure' || needs.coverage.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
   check:
     if: always()
     needs:
@@ -2424,9 +2979,9 @@ jobs:
       - test-examples
       - test-fastmcp-3
       - test-harness-browser-use
-      - test-clai2-clipboard
+      - test-pax-clipboard
       - test-windows-workspace
-      - test-clai2-web
+      - test-pax-web
       - harness-integration-changes
       - harness-localstack-integration
       - harness-mongodb-integration
@@ -2446,28 +3001,31 @@ jobs:
           # non-test content. Workflow and configuration changes keep the full test matrix.
           # Each reduced path must run its selected checks.
           # The harness integration jobs run only when their paths change (always on tags), and
-          # LocalStack also skips where its secret is unreadable. `test-clai2-clipboard` runs only when
-          # a change reaches `pydantic-ai-pax` (always on pushes to `main`), and never on tags.
-          # `test-clai2-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
+          # LocalStack also skips where its secret is unreadable. `test-pax-clipboard` runs only when
+          # a change reaches `pydantic-ai-pax` (on every `main` push that runs the matrix), and never on tags.
+          # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
+          # A `main` push that reuses the merge group's results skips the jobs gated on `reuse`.
           allowed-skips: >-
             ${{
               needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-clai2-clipboard,test-windows-workspace,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
+              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
               || needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed != 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-clai2-clipboard,test-windows-workspace,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
+              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
               && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'content-checks,mypy,test-temporal-latest,test-examples,test-clai2-clipboard,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
-              && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-clai2-clipboard,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || github.ref_type == 'tag'
-              && 'docs-only,content-checks,test-clai2-clipboard,harness-integration-changes,harness-localstack-integration'
-              || 'docs-only,content-checks,test-clai2-clipboard,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,test-pax-clipboard,harness-integration-changes,harness-localstack-integration'
+              || needs.classify.outputs.reuse == 'true'
+              && 'complexity,mypy,docs-assets,docs-only,content-checks,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage'
+              || 'docs-only,content-checks,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
             }}
           jobs: ${{ toJSON(needs) }}
 
@@ -2505,13 +3063,14 @@ jobs:
   # `pypi-publish` against the already-built artifacts.
   release-build:
     name: build release artifacts
-    needs: [check]
+    needs: [check, test-pax-web]
     if: ${{ !cancelled() && github.repository == 'pydantic/pydantic-ai' && github.ref_type == 'tag' && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
 
     outputs:
       package-version: ${{ steps.inspect_package.outputs.version }}
       harness-version: ${{ steps.inspect_package.outputs.harness-version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2522,15 +3081,16 @@ jobs:
         with:
           enable-cache: false
 
-      # The committed bundle lags a web UI change until `clai2-web-bundle.yml` lands its rebuild, so
-      # ship the bundle `test-clai2-web` built and tested from this commit. Building it here would run
+      # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
+      # ship the bundle `test-pax-web` built and tested from this commit. Building it here would run
       # the web UI's npm dependencies in the job that builds every wheel. Replaced rather than
       # overlaid, so a file the build no longer writes goes too.
       - run: rm -rf src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: clai2-web-static
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.test-pax-web.outputs.artifact-id || 'none' }}
           path: src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - run: uv build --all-packages --no-sources
@@ -2557,6 +3117,7 @@ jobs:
           echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
 
       - name: Upload distribution artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
@@ -2582,7 +3143,8 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.release-build.outputs.artifact-id || 'none' }}
           path: dist/
 
       - name: Publish to PyPI
@@ -2592,15 +3154,20 @@ jobs:
 
   gh-aw-engine-pin:
     name: gh-aw engine / read pin
-    needs: [release]
+    needs: [release, release-build]
     if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # `uv run --script` resolves the guard script's dependencies from PyPI without a lockfile, so it
-    # runs in its own job, on its own runner, with no write token: a step can extend `GITHUB_PATH`
-    # for the steps after it, so a separate step would not keep a dependency away from the token.
+    # `uv run --script` resolves the guard scripts' dependencies, and `gh_aw_engine_lock.py` the
+    # engine runtime, from PyPI, so this runs in its own job, on its own runner, with no write token:
+    # a step can extend `GITHUB_PATH` for the steps after it, so a separate step would not keep a
+    # dependency away from the token.
     permissions:
       contents: read
+    outputs:
+      lock-blob: ${{ steps.lock.outputs.blob }}
+      lock-sha256: ${{ steps.lock.outputs.sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     # The workflow-level `GIT_CONFIG_*` would otherwise carry the token here. Nothing here installs
     # from git.
     env:
@@ -2622,12 +3189,40 @@ jobs:
         run: |
           version=$(uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py)
 
+      # The pin bump below also moves the definition to a runtime lock compiled for the release.
+      - name: Compile the engine runtime lock for the release
+        id: lock
+        env:
+          RELEASED: ${{ needs.release-build.outputs.harness-version }}
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "${GITHUB_REF_NAME} is not a final release."
+            exit 0
+          fi
+          uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile "$RELEASED"
+          lock=src/pydantic_ai_harness/gh-aw/requirements.txt
+          {
+            echo "blob=$(git hash-object "$lock")"
+            echo "sha256=$(sha256sum "$lock" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: upload
+        if: steps.lock.outputs.blob != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gh-aw-engine-lock
+          path: |
+            src/pydantic_ai_harness/gh-aw/requirements.in
+            src/pydantic_ai_harness/gh-aw/requirements.txt
+          if-no-files-found: error
+
   # `src/pydantic_ai_harness/gh-aw/pydantic.md` pins the `pydantic-ai-harness` release a generated
   # gh-aw workflow installs, and consumers compile the definition straight from the default branch.
-  # Shipping a bump is therefore an ordinary pull request against that file, and this job publishes
-  # nothing: when the harness release just cut is not the release the definition names, it opens
-  # that pull request for a maintainer to merge when the released version is newer than the pin,
-  # and closes the pin bumps it opened for earlier releases.
+  # Shipping a bump is therefore an ordinary pull request against that file and the runtime lock
+  # next to it, and this job publishes nothing: when the harness release just cut is not the release
+  # the definition names, it opens that pull request for a maintainer to merge when the released
+  # version is newer than the pin, and closes the pin bumps it opened for earlier releases. It writes
+  # only `pydantic.md`, `requirements.in` and `requirements.txt`.
   #
   # The writes use a `pydantic-docs` App installation token, not GITHUB_TOKEN: GitHub starts no
   # workflow runs for a pull request opened with GITHUB_TOKEN, so the pull request would arrive
@@ -2644,6 +3239,8 @@ jobs:
       # The harness releases as `0.<minor>.<patch>` with every tag, so the tag name is not
       # the version the engine installs.
       RELEASED: ${{ needs.release-build.outputs.harness-version }}
+      LOCK_BLOB: ${{ needs.gh-aw-engine-pin.outputs.lock-blob }}
+      LOCK_SHA256: ${{ needs.gh-aw-engine-pin.outputs.lock-sha256 }}
     steps:
       - name: Check whether the release moved past the definition
         id: guard
@@ -2667,6 +3264,14 @@ jobs:
           repositories: pydantic-ai
           permission-contents: write
           permission-pull-requests: write
+
+      # `requirements.in` and `requirements.txt`, compiled by `gh-aw-engine-pin` for this release.
+      - if: steps.guard.outputs.bump == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.gh-aw-engine-pin.outputs.artifact-id || 'none' }}
+          path: ${{ runner.temp }}/gh-aw-engine-lock
 
       - name: Open the pin bump pull request
         if: steps.guard.outputs.bump == 'true'
@@ -2732,15 +3337,23 @@ jobs:
             echo "${definition} on ${DEFAULT_BRANCH} already pins ${PINNED} or a newer version."
             exit 0
           fi
-          if ! awk -v released="$RELEASED" '
+          if ! [[ "$LOCK_BLOB" =~ ^[0-9a-f]{40}$ && "$LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::gh-aw-engine-pin compiled no engine runtime lock for ${RELEASED}."
+            exit 1
+          fi
+          # `engine.version`, and the preinstall step's values that name the runtime lock.
+          if ! awk -v released="$RELEASED" -v blob="$LOCK_BLOB" -v digest="$LOCK_SHA256" '
             NR == 1 { frontmatter = ($0 == "---") }
             NR > 1 && frontmatter && $0 == "---" { frontmatter = 0 }
             frontmatter && /^[^ #]/ { engine = ($0 == "engine:") }
-            frontmatter && engine && /^  version:/ { $0 = "  version: \"" released "\""; found = 1 }
+            frontmatter && engine && /^  version:/ { $0 = "  version: \"" released "\""; found++ }
+            frontmatter && /^ +lock_version=/ { sub(/=.*/, "=" released); found++ }
+            frontmatter && /^ +lock_blob=/ { sub(/=.*/, "=" blob); found++ }
+            frontmatter && /^ +lock_sha256=/ { sub(/=.*/, "=" digest); found++ }
             { print }
-            END { exit !found }
+            END { exit found != 4 }
           ' "$current" > "$bumped"; then
-            echo "::error::${definition} on ${DEFAULT_BRANCH} has no engine.version line in its frontmatter."
+            echo "::error::${definition} on ${DEFAULT_BRANCH} needs one engine.version line and one lock_version, lock_blob and lock_sha256 line in its frontmatter."
             exit 1
           fi
           if cmp -s "$current" "$bumped"; then
@@ -2753,6 +3366,25 @@ jobs:
           if ! gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --silent 2>/dev/null; then
             gh api "repos/${GH_REPO}/git/refs" -f ref="refs/heads/${branch}" -f sha="${base_sha}" --silent
           fi
+          for name in requirements.in requirements.txt; do
+            path="src/pydantic_ai_harness/gh-aw/${name}"
+            compiled="${RUNNER_TEMP}/gh-aw-engine-lock/${name}"
+            on_branch="${RUNNER_TEMP}/${name}.branch"
+            gh api "repos/${GH_REPO}/contents/${path}?ref=${branch}" \
+              -H 'Accept: application/vnd.github.raw' > "$on_branch"
+            if ! cmp -s "$on_branch" "$compiled"; then
+              file_sha=$(gh api "repos/${GH_REPO}/contents/${path}?ref=${branch}" --jq .sha)
+              # The lock's base64 is longer than a command-line argument may be, so the body goes in a file.
+              request="${RUNNER_TEMP}/${name}.put.json"
+              {
+                printf '{"branch":"%s","sha":"%s","message":"%s","content":"' "$branch" "$file_sha" \
+                  "chore: compile the gh-aw engine runtime lock for ${RELEASED}"
+                base64 -w0 "$compiled"
+                printf '"}'
+              } > "$request"
+              gh api -X PUT "repos/${GH_REPO}/contents/${path}" --input "$request" --silent
+            fi
+          done
           on_branch="${RUNNER_TEMP}/pydantic.branch.md"
           gh api "repos/${GH_REPO}/contents/${definition}?ref=${branch}" \
             -H 'Accept: application/vnd.github.raw' > "$on_branch"
@@ -2771,7 +3403,9 @@ jobs:
           cat > "${RUNNER_TEMP}/pin-bump.md" <<EOF
           \`engine.version\` in \`${definition}\` is the \`pydantic-ai-harness\` release that generated gh-aw workflows install. This bumps it from \`${PINNED}\` to \`${RELEASED}\`, which the [\`${GITHUB_REF_NAME}\` release run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) that opened this pull request just published.
 
-          Consumers compile the definition from the default branch, so merging this ships the new pin on their next recompile. CI's \`gh_aw_engine_version.py --published\` check confirms PyPI serves \`${RELEASED}\`.
+          It also moves the definition to \`requirements.txt\` compiled for \`${RELEASED}\`, the hash-locked runtime the definition installs. The compile applies the root project's exclude-newer window.
+
+          Consumers compile the definition from the default branch, so merging this ships the new pin on their next recompile. CI's \`gh_aw_engine_version.py --published\` check confirms PyPI serves \`${RELEASED}\`, and \`gh_aw_engine_lock.py check\` confirms the definition names the committed lock.
           EOF
 
           gh pr create --head "${branch}" --base "${DEFAULT_BRANCH}" --title "${title}" \

@@ -9,6 +9,25 @@ End a run with a final answer when a [usage limit](../agent.md#usage-limits) wou
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Wrap Up At Limits: turn the last allowed request into a final answer
+    accDescr: Before each model request, WrapUpAtLimits checks whether the run's UsageLimits and timeout leave room for another request after this one. If yes, the request goes to the model for a normal turn, whose tool calls loop back to the next request. If no, WrapUpAtLimits adds a WrapUpPart instruction and disallows function tools while keeping any output tools, so the model returns a final answer and wrapped_up_by reports the triggering limit.
+    req["before model request"]
+    check{"WrapUpAtLimits()<br/>room for another request<br/>after this one?"}:::capability
+    normal["model<br/>normal turn"]:::external
+    wrap["add WrapUpPart,<br/>no function tools<br/>(keep output tools)"]:::capability
+    final["model<br/>final answer"]:::external
+    out["run returns output<br/>wrapped_up_by() gives limit"]
+    req --> check
+    check -->|"yes"| normal
+    normal -->|"tool calls"| req
+    check -->|"no, limit or timeout"| wrap --> final --> out
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 ```bash
@@ -40,6 +59,8 @@ When the run's [`UsageLimits`][pydantic_ai.usage.UsageLimits] leave room for one
 | `timeout_margin` | `0.0` | Seconds to keep in reserve before the run's `timeout=` deadline, on top of the projected time; `None` doesn't wrap up for time |
 
 `WrapUpAtLimits` is opt-in: a run without it raises at its limits as before.
+
+Two `WrapUpAtLimits` on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win, so neither reserve is cut short. A `WrapUpAtLimits` passed to a run replaces the agent's instead of combining with it. Pass a distinct `id` to keep them apart.
 
 ## When the final request is made
 
@@ -89,8 +110,9 @@ The span carries no prompt text. The final request itself shows as an ordinary m
 
 ## Composition
 
+- [`Coder`](coder.md) already bundles `WrapUpAtLimits()`. Another `WrapUpAtLimits` on the same agent [combines with it](#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `Coder(wrap_up_at_limits=False)` to configure it directly (including `timeout_margin=None`, which combining with `Coder`'s default `0.0` would override) or turn it off. It runs inside compactions that make model requests, such as `SummarizingCompaction`, wherever they are listed, so it counts what they spent.
 - [`WarnNearLimits`](compaction.md#warnnearlimits-warn-instead-of-rewrite) warns the model as limits approach. `WrapUpAtLimits` acts on the last request. Use both to have the model wind down first.
-- It decides on the usage when its hook runs. List it after capabilities that spend from the run's usage before a request, such as `SummarizingCompaction`, so it sees what they spent.
+- It decides on the usage when its hook runs. It already runs inside the harness compactions that make model requests; list it after any other capability that spends from the run's usage in `before_model_request`, so it sees what that spent.
 - [Compaction](compaction.md) still runs on the final request. A strategy that makes a model request of its own, such as `SummarizingCompaction`, has no request left there and raises `UsageLimitExceeded`; wrap it in `FallbackCompaction(fallback_on=(UnexpectedModelBehavior, UsageLimitExceeded))` with a strategy that makes no model requests. Skipping compaction on the final request needs a core ordering hook ([#11454](https://github.com/pydantic/pydantic-ai/pull/11454)).
 - In [Subagents](subagents.md), give a sub-agent its own `SubAgent.usage_limits` and add `WrapUpAtLimits` to its capabilities: it returns a wrapped-up answer to the parent instead of reaching its budget. A sub-agent that shares the parent's budget (no `usage_limits` of its own) would spend the parent's last request on its answer, so the parent then raises.
 

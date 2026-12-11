@@ -15,6 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
+from .._file_input import files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -43,6 +44,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -83,6 +85,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
@@ -91,7 +94,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
@@ -188,6 +190,8 @@ LatestGoogleModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini models: per line, the newest model of the newest generation and of the previous one."""
 
@@ -224,10 +228,16 @@ _FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     GoogleFinishReason.NO_IMAGE.value: 'error',
     GoogleFinishReason.IMAGE_RECITATION.value: 'content_filter',
     GoogleFinishReason.IMAGE_OTHER.value: None,
+    # Keyed by string: google-genai lists `MALFORMED_RESPONSE` from 3.0 and the rest from 3.3. Per the SDK, only Google
+    # Cloud sends `MODEL_ARMOR`, and only the Gemini API the last three.
     'MODEL_ARMOR': 'content_filter',
+    'MALFORMED_RESPONSE': 'error',
+    'MISSING_THOUGHT_SIGNATURE': 'error',
+    'ESCALATION': 'content_filter',
+    'PUP_LIMITED_DISABLED': 'content_filter',
 }
 
-_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K']
+_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K', '8K']
 _GOOGLE_IMAGE_SIZES: tuple[_GOOGLE_IMAGE_SIZE, ...] = get_args(_GOOGLE_IMAGE_SIZE)
 
 _GOOGLE_IMAGE_OUTPUT_FORMAT = Literal['png', 'jpeg', 'webp']
@@ -545,8 +555,9 @@ def _move_caller_user_agent(headers: dict[str, str], client_headers: Mapping[str
 
     The SDK merges per-request headers into the client's by exact name, and adds its label only to a lowercase
     `user-agent`. So the caller's value, with several spellings joined into one, goes under `user-agent`, the one
-    line on a client that has no other spelling, and under each other spelling the client has. aiohttp folds those
-    into the last one, the SDK's `user-agent`.
+    line on a client that has no other spelling, and under each other spelling the client has (only before
+    google-genai 3.4, which folds every spelling into `user-agent`). aiohttp folds those into the last one, the SDK's
+    `user-agent`.
 
     The value is stripped because h11 rejects surrounding whitespace, and only the `user-agent` line gets the SDK's
     label in front of it. An empty value sends the client's `user-agent` without our label instead, because the SDK
@@ -576,9 +587,12 @@ def _request_http_options(client: Client, model_settings: ModelSettings, headers
     if not _move_caller_user_agent(headers, client_headers) and get_user_agent() not in client_user_agent:
         headers['user-agent'] = f'{client_user_agent} {get_user_agent()}'.strip()
     http_options: HttpOptionsDict = {'headers': headers}
+    if (api_version := _google_common.caller_api_version(client)) is not None:
+        http_options['api_version'] = api_version
     if (timeout := model_settings.get('timeout')) is not None:
         if isinstance(timeout, int | float):
-            http_options['timeout'] = int(1000 * timeout)
+            # google-genai reads `0` as no timeout, so a timeout under 1 ms must not truncate to it.
+            http_options['timeout'] = int(1000 * timeout) or 1
         else:
             raise UserError('Google does not support setting ModelSettings.timeout to a httpx.Timeout')
     if (max_retries := model_settings.get('max_retries')) is not None:
@@ -786,9 +800,9 @@ class GoogleModel(Model[Client]):
         """The model profile.
 
         When the client talks to the Gemini API, `gemini-3.1-flash-image` models default to
-        `google_thinking_levels` of `MINIMAL` and `HIGH`, and `gemini-4-neon` models to `LOW`, `MEDIUM`, `HIGH` and
-        `XHIGH`; on Vertex AI both keep the default levels. A `google_thinking_levels` set by the provider or the
-        `profile=` argument takes precedence.
+        `google_thinking_levels` of `MINIMAL` and `HIGH`, and `gemini-nano-banana-2.1` to `MINIMAL`, `MEDIUM` and
+        `HIGH`; on Vertex AI they keep the default levels. `gemini-nano-banana-3` takes `MINIMAL`, `MEDIUM` and `HIGH`
+        on both. A `google_thinking_levels` set by the provider or the `profile=` argument takes precedence.
 
         On Vertex AI, `gemini-3.1-pro-preview` can turn thinking off with `thinking_budget=0`, so it isn't
         marked always-on there and gets `google_disables_thinking_with_zero_budget`, unless the provider or
@@ -1295,8 +1309,6 @@ class GoogleModel(Model[Client]):
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[list[ContentUnionDict], GenerateContentConfigDict]:
         tools, tool_config, image_config = self._get_tool_config(model_request_parameters, model_settings)
-        if model_request_parameters.function_tools and not self.profile.get('supports_tools', True):
-            raise UserError('Tools are not supported by this model.')
 
         # `google_cached_content` will strip `tools` (and `tool_config` / `system_instruction`)
         # below — resolve it up front so `prompted` output-mode sees the post-strip tool set
@@ -1574,6 +1586,11 @@ class GoogleModel(Model[Client]):
 
         return _split_function_responses(message_parts)
 
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return files_outside_media_types(
+            part.files, self.profile.get('google_supported_mime_types_in_tool_returns', ())
+        )
+
     async def _map_tool_return(
         self, part: ToolReturnPart, computer_call: _google_computer.GeminiFunctionCall | None = None
     ) -> tuple[PartDict, list[PartDict]]:
@@ -1679,7 +1696,7 @@ class GoogleModel(Model[Client]):
             return ('file', file.url, file.media_type)
         elif isinstance(file, FileUrl):
             if file.force_download or (not self._is_google_cloud and not _utils.is_google_files_api_url(file.url)):
-                downloaded_item = await download_item(file, data_format='bytes')
+                downloaded_item = await _download_item(file, data_format='bytes')
                 return ('inline', downloaded_item['data'], downloaded_item['data_type'])
             else:
                 return ('file', file.url, file.media_type)  # pragma: lax no cover
@@ -1705,7 +1722,12 @@ class GoogleModel(Model[Client]):
                 # Processing mode is independent of the source, including YouTube's native URI route.
                 part_dict['media_processing'] = vendor_metadata.pop('media_processing')
             # The remaining keys map to `video_metadata`, which only applies to video parts.
-            if vendor_metadata and isinstance(file, (BinaryContent, VideoUrl, UploadedFile)):
+            # An unknown media type (e.g. a Google file URI passed without `media_type`) may be a video.
+            is_video = isinstance(file, VideoUrl) or (
+                isinstance(file, (BinaryContent, UploadedFile))
+                and (file.media_type.startswith('video/') or file.media_type == 'application/octet-stream')
+            )
+            if vendor_metadata and is_video:
                 part_dict['video_metadata'] = VideoMetadataDict(**vendor_metadata)
         return part_dict
 

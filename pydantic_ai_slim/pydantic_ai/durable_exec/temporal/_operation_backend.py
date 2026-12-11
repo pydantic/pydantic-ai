@@ -6,7 +6,7 @@ from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
 from temporalio import activity, workflow
 from temporalio.exceptions import ApplicationError, TemporalError
-from temporalio.workflow import ActivityConfig
+from temporalio.workflow import ActivityCancellationType, ActivityConfig
 
 from pydantic_ai.durable_exec._operation import (
     CapabilityOperationId,
@@ -14,6 +14,7 @@ from pydantic_ai.durable_exec._operation import (
     DurableOperationConfig,
     DurableOperationId,
     EventStreamHandlerId,
+    EventStreamHandlerParams,
     ModelCancelSuspendedResponseId,
     ModelCompactMessagesId,
     ModelCountTokensId,
@@ -22,14 +23,20 @@ from pydantic_ai.durable_exec._operation import (
     ParameterTransport,
     ParameterTransports,
     ToolsetCallToolId,
+    ToolsetCallToolParams,
     ToolsetGetInstructionsId,
     ToolsetGetToolsId,
     ToolsetValidateToolArgumentsId,
+    handled_events,
 )
 from pydantic_ai.durable_exec._operation_backend import BoundDurableOperation, RegisteredOperationBackend
+from pydantic_ai.durable_exec._toolset import CallToolResult, record_child_workflow_usage
+from pydantic_ai.durable_exec._utils import ResolvedOutputModeResult
 from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models._streamed_before_failing import mark_streamed_before_failing
 
-from ._activity_execution import execute_activity, execute_child_workflow
+from ._activity_execution import CancelledResultHandler, execute_activity, execute_child_workflow
 from ._model_errors import (
     model_errors_as_application_errors,
     rebuilt_model_errors,
@@ -38,9 +45,9 @@ from ._model_errors import (
 )
 from ._operation_names import TemporalOperationNamer
 from ._toolset import (
-    NON_RETRYABLE_ERRORS,
     ChildWorkflowOperationConfig,
     heartbeating,
+    is_non_retryable,
     model_response_payload_errors,
     non_retryable_subclasses_as_application_errors,
 )
@@ -59,6 +66,27 @@ re-created agents whose backends never saw the worker being configured.
 """
 
 TemporalOperationConfigValue = ActivityConfig | ChildWorkflowOperationConfig
+
+_STREAM_CANCEL_PARTIAL_PATCH = 'pydantic_ai:stream_cancel_partial'
+"""`workflow.patched()` ID marking histories in which a cancelled model stream's activity hands over what it streamed.
+
+Only a streamed model activity configured with `WAIT_CANCELLATION_COMPLETED` checks it, so a run with the default
+`TRY_CANCEL` issues the commands it always did. With the marker, the run records the result the activity returns for
+the cancellation; without it, the run waited for that result and discarded it.
+"""
+
+
+def _mark_streamed_before_cancelling(
+    cancellation: BaseException, result: ModelResponse | ResolvedOutputModeResult
+) -> None:
+    """Mark a run's cancellation with the response its stream's activity returned for it.
+
+    The activity of a model that answers through others, like a `FallbackModel`, returns the response with the output
+    mode it resolved `'auto'` to, which the cancellation doesn't need: the run records the response without replaying
+    it.
+    """
+    response = result.response if isinstance(result, ResolvedOutputModeResult) else result
+    mark_streamed_before_failing(cancellation, response)
 
 
 class TemporalParameterTransport(ParameterTransport[ParamsT, WireT], Protocol[ParamsT, WireT]):
@@ -162,9 +190,22 @@ class TemporalBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gen
         model_name, activity_config['summary'] = self._summary(params)
 
         if isinstance(operation_id, ModelRequestId | ModelCompactMessagesId):
+            on_cancelled_result: CancelledResultHandler | None = None
+            if (
+                isinstance(operation_id, ModelRequestId)
+                and operation_id.streaming
+                and activity_config.get('cancellation_type') == ActivityCancellationType.WAIT_CANCELLATION_COMPLETED
+                and workflow.patched(_STREAM_CANCEL_PARTIAL_PATCH)
+            ):
+                # The stream's activity returns what it streamed when the run cancels it, which the run waits for and
+                # records.
+                on_cancelled_result = _mark_streamed_before_cancelling
             with rebuilt_model_errors(), model_response_payload_errors(model_name):
                 return await execute_activity(
-                    activity=self.registration, args=cast(Sequence[Any], payload), **activity_config
+                    activity=self.registration,
+                    args=cast(Sequence[Any], payload),
+                    on_cancelled_result=on_cancelled_result,
+                    **activity_config,
                 )
         if isinstance(operation_id, ModelCancelSuspendedResponseId | ModelCountTokensId):
             with rebuilt_model_errors():
@@ -176,6 +217,8 @@ class TemporalBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gen
                 return await execute_activity(
                     activity=self.registration, args=cast(Sequence[Any], payload), **activity_config
                 )
+        if isinstance(operation_id, EventStreamHandlerId):
+            _scale_timeouts(activity_config, len(handled_events(cast(EventStreamHandlerParams, params))))
         return await execute_activity(activity=self.registration, args=cast(Sequence[Any], payload), **activity_config)
 
     def _summary(self, params: ParamsT) -> tuple[str, str]:
@@ -205,7 +248,10 @@ class TemporalBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gen
             case CapabilityOperationId(capability_id=capability_id, operation=operation):
                 return '', f'capability: {capability_id}.{operation}'
             case EventStreamHandlerId():
-                return '', f'handle event: {cast(_EventParams, params).event.event_kind}'
+                events = handled_events(cast(EventStreamHandlerParams, params))
+                if len(events) == 1:
+                    return '', f'handle event: {cast(_EventParams, params).event.event_kind}'
+                return '', f'handle events: {len(events)}'
             case _:
                 # New operation ids use their stable activity name as the default summary. Their
                 # parameter transport must implement `TemporalParameterTransport`, including
@@ -271,7 +317,9 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
         async def activity_handler(params: Any, deps: Any = None) -> ResultT:
             semantic_params = transport.load(cast(WireT, (params, deps)), runtime=self._runtime)
             async with heartbeating():
-                with non_retryable_subclasses_as_application_errors():
+                with non_retryable_subclasses_as_application_errors(
+                    self._non_retryable_model_errors if model_operation else ()
+                ):
                     if model_operation:
                         with model_errors_as_application_errors(self._non_retryable_model_errors):
                             return await operation.handler(semantic_params)
@@ -303,17 +351,24 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                         'Pydantic AI tool-call workflows must be started as child workflows.', non_retryable=True
                     )
                 semantic_params = transport.load(cast(WireT, (params, deps)), runtime=runtime)
+                call = cast(ToolsetCallToolParams, semantic_params)
                 try:
-                    return await operation.handler(semantic_params)
+                    result = cast(Awaitable[CallToolResult], operation.handler(semantic_params))
+                    return cast(ResultT, await record_child_workflow_usage(call.ctx, result))
                 except TemporalError:
                     raise
                 except Exception as e:
                     # Like an exception in an activity, fail this child workflow (subject to its retry policy) so
                     # the error reaches the parent's tool call, instead of failing the workflow task, which
                     # Temporal would retry forever. The retry policy names the non-retryable classes, but not their
-                    # subclasses, which are marked here.
+                    # subclasses, which are marked here. A `FallbackExceptionGroup`'s members are matched against
+                    # the retry policy by their class name, the type each would report here on its own.
                     raise ApplicationError(
-                        str(e), type=type(e).__name__, non_retryable=isinstance(e, NON_RETRYABLE_ERRORS)
+                        str(e),
+                        type=type(e).__name__,
+                        non_retryable=is_non_retryable(
+                            e, retry_policy=workflow.info().retry_policy, policy_type=lambda error: type(error).__name__
+                        ),
                     ) from e
 
             # UTF-8 hex preserves the full operation name while using only Python identifier characters.
@@ -336,3 +391,10 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
             config=config,
         )
         return bound, tuple(registrations)
+
+
+def _scale_timeouts(config: ActivityConfig, events: int) -> None:
+    """Give a burst's activity each event's timeout once per event, as the handler runs once per event in it."""
+    for key in ('start_to_close_timeout', 'schedule_to_close_timeout'):
+        if (timeout := config.get(key)) is not None:
+            config[key] = timeout * events

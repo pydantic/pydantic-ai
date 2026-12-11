@@ -314,6 +314,7 @@ async def test_output_type(
                     tool_name='final_result',
                     args={'urgent': True, 'area': 'billing'},
                     tool_call_id=IsStr(),
+                    tool_kind='output',
                 )
             ],
             usage=RequestUsage(input_tokens=312, output_reasoning_tokens=0, cost=Decimal('0.0000312')),
@@ -1448,7 +1449,7 @@ async def test_image_urls_in_tool_returns_are_downloaded_and_labeled(allow_model
     agent = Agent(mock_model(captured), output_type=bool, instructions='Does the lookup contain an image?')
 
     with patch(
-        'pydantic_ai.models.decision.download_item',
+        'pydantic_ai.models.decision._download_item',
         new_callable=AsyncMock,
         return_value={'data': b'tool-image', 'data_type': 'image/png'},
     ) as download:
@@ -1680,7 +1681,7 @@ async def test_image_is_prepared_once_for_route_then_fill(allow_model_requests: 
     long_prompt = 'The receipt is attached. ' + 'Some detail nobody asked about. ' * 3000
     agent = Agent(mock_model(captured), output_type=[Ticket, Mood])
 
-    with patch('pydantic_ai.models.decision.download_item', new_callable=AsyncMock) as download:
+    with patch('pydantic_ai.models.decision._download_item', new_callable=AsyncMock) as download:
         download.return_value = {'data': b'picture', 'data_type': 'image/png'}
         result = await agent.run([long_prompt, image_url])
 
@@ -1821,7 +1822,7 @@ async def test_image_download_error_prevents_a_decisions_request(allow_model_req
 
     with (
         patch(
-            'pydantic_ai.models.decision.download_item',
+            'pydantic_ai.models.decision._download_item',
             new_callable=AsyncMock,
             side_effect=httpx2.ConnectError('image download failed'),
         ),
@@ -1841,7 +1842,7 @@ async def test_image_url_with_non_image_content_is_rejected_before_a_decisions_r
 
     with (
         patch(
-            'pydantic_ai.models.decision.download_item',
+            'pydantic_ai.models.decision._download_item',
             new_callable=AsyncMock,
             return_value={'data': b'%PDF', 'data_type': 'application/pdf'},
         ) as download,
@@ -2016,7 +2017,7 @@ class FreeTextOutput(BaseModel):
 async def test_preflight_errors_prevent_image_download(case: PreflightCase, allow_model_requests: None):
     captured: Captured = Captured(boolean_answers)
     with patch(
-        'pydantic_ai.models.decision.download_item',
+        'pydantic_ai.models.decision._download_item',
         new_callable=AsyncMock,
         side_effect=AssertionError('image download should not start'),
     ) as download:
@@ -2061,7 +2062,7 @@ async def test_overfull_speculation_picks_then_fills_under_question_limit(allow_
     with (
         patch.object(OpenAIDecisionsModel, 'max_questions', 1),
         patch(
-            'pydantic_ai.models.decision.download_item',
+            'pydantic_ai.models.decision._download_item',
             new_callable=AsyncMock,
             return_value={'data': b'picture', 'data_type': 'image/png'},
         ) as download,
@@ -2317,7 +2318,7 @@ async def test_exact_question_limit_route_then_fill_stays_under_cap(
     with (
         patch.object(OpenAIDecisionsModel, 'max_questions', 200),
         patch(
-            'pydantic_ai.models.decision.download_item',
+            'pydantic_ai.models.decision._download_item',
             new_callable=AsyncMock,
             return_value={'data': b'picture', 'data_type': 'image/png'},
         ) as download,
@@ -2365,7 +2366,7 @@ async def test_forced_argumentless_tool_skips_image_preparation(allow_model_requ
     model = mock_model(captured)
 
     with patch(
-        'pydantic_ai.models.decision.download_item',
+        'pydantic_ai.models.decision._download_item',
         new_callable=AsyncMock,
         side_effect=httpx2.ConnectError('image download failed'),
     ) as download:
@@ -2408,7 +2409,7 @@ async def test_concurrent_image_requests_keep_their_own_inputs(allow_model_reque
         result = await agent.run([prompt, ImageUrl(url)])
         outputs.append(result.output)
 
-    with patch('pydantic_ai.models.decision.download_item', new_callable=AsyncMock, side_effect=download):
+    with patch('pydantic_ai.models.decision._download_item', new_callable=AsyncMock, side_effect=download):
         async with anyio.create_task_group() as task_group:
             task_group.start_soon(run, 'first concurrent prompt', first_url)
             task_group.start_soon(run, 'second concurrent prompt', second_url)

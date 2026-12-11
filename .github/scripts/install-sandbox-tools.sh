@@ -16,8 +16,8 @@ toolcache_bin="/opt/hostedtoolcache/gh-aw-tools/current/x64/bin"
 sudo mkdir -p "$toolcache_bin"
 
 # --- ripgrep ---
-# The agent's native Grep tool wraps `rg` for fast code search. The `ripgrep` wheel in
-# `.github/workflows/shared/engine-zai-requirements.txt` installs the binary to the user scripts directory.
+# The agent's native Grep tool wraps `rg` for fast code search. The `ripgrep` wheel in the runtime lock of the
+# engine definition `shared/engine-zai.md` imports installs the binary to the user scripts directory.
 rg_path="$HOME/.local/bin/rg"
 if [ -x "$rg_path" ]; then
   sudo ln -sf "$rg_path" "$toolcache_bin/rg"

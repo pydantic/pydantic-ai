@@ -23,14 +23,17 @@ from collections.abc import Awaitable, Callable, Container, Coroutine, Iterator,
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, TypeVar, assert_never
+from typing import Any, Literal, TypeAlias, TypeVar, assert_never
+from urllib.parse import urlsplit
 
 import anyio
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from opentelemetry import context as otel_context
-from typing_extensions import TypeVarTuple, Unpack
+from typing_extensions import TypeIs, TypeVarTuple, Unpack
 
 from pydantic_ai._utils import is_async_callable, run_in_executor
+from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._typeguards import is_object_tuple, is_str_keyed_dict
 
 try:
@@ -75,6 +78,9 @@ except ImportError as _import_error:  # pragma: no cover
         'pip install "pydantic-ai-harness[code-mode]" or "pydantic-ai-harness[dynamic-workflow]"'
     ) from _import_error
 
+MontySandbox = str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]]
+"""Where sandboxed code runs: a Monty server URL, or a sync or async function that returns the remote pool."""
+
 DispatchFn = Callable[[str, dict[str, Any]], Coroutine[Any, Any, Any]]
 """Given a sandbox function name and its keyword arguments, do the host-side work (a tool call or sub-agent run)."""
 
@@ -91,15 +97,51 @@ def in_temporal_workflow() -> bool:
     return workflow is not None and workflow.in_workflow()
 
 
-# Running Monty inside a Temporal workflow
-# ----------------------------------------
+def in_durable_task_orchestration() -> bool:
+    """Whether this code runs in an Azure Durable Task orchestration, where Code Mode turns run as activities.
+
+    Reads `sys.modules` so the optional extra is never imported.
+    """
+    bridge = sys.modules.get('pydantic_ai_harness.azure_durable_task._bridge')
+    return bridge is not None and bridge.current_loop() is not None
+
+
+def unbounded_replay_engine() -> DurabilityEngineSpec | None:
+    """The engine running this code, when it's Azure Durable Task, which replays code on a loop that can't be stopped.
+
+    The Azure Durable Task SDK replays the orchestrator on a loop of its own, and nothing stops orchestrator
+    code that blocks without yielding. Sandboxed code there can't have an elapsed-time limit, since every
+    replay must take the recorded path, so a snippet that computes forever must not run there.
+
+    Only Azure Durable Task is gated for now. Every other engine keeps its current behavior until Monty has
+    a deterministic step budget (https://github.com/pydantic/monty/issues/1457), which every engine will then apply.
+    """
+    if not in_durable_task_orchestration():
+        return None
+    # In an orchestration the bridge is loaded, so the optional extra is imported.
+    azure = sys.modules['pydantic_ai_harness.azure_durable_task']
+    azure_spec: DurabilityEngineSpec = azure.AzureDurableTaskDurability.engine_spec
+    return azure_spec
+
+
+def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
+    """`configured` without the elapsed-time limit when sandboxed code runs in code a durable engine replays.
+
+    An elapsed timer may fire on the original run but not on its replay, and engines match recorded
+    units by position and type, not input, so the replay would silently take another branch.
+    """
+    return configured | {'max_feed_duration_secs': None} if replayed else configured
+
+
+# Running Monty on a loop that can't be woken from another thread
+# ---------------------------------------------------------------
 # Monty's bindings are async and complete each awaited call from Monty's own I/O thread by waking
 # the event loop the `await` started on (`loop.call_soon_threadsafe`). A Temporal workflow's event
-# loop cannot be woken that way, so the call would never complete. Inside a workflow, the
+# loop cannot be woken that way, so the call would never complete. On such a loop, the
 # helpers below therefore route every Monty call through an `anyio` blocking portal: a helper
 # thread running a normal asyncio loop. The workflow thread blocks until the sandbox suspends or
 # completes, exactly as it did with Monty's former sync bindings, and control is back in the
-# workflow between calls, where nested tools run as activities. Outside a workflow the portal is
+# workflow between calls, where nested tools run as activities. On any other loop the portal is
 # `None` and every helper is a plain `await`.
 
 
@@ -151,6 +193,56 @@ def _remote_turn_timeout(limits: ResourceLimits) -> float | None:
     return None if max_feed_duration_seconds is None else max_feed_duration_seconds + _REMOTE_TURN_SLACK_SECONDS
 
 
+# Monty stores each limit as an unsigned 64-bit integer, or seconds for the duration; anything else fails
+# every snippet. `bool` is an `int` subclass, so the exact type is checked.
+def _is_positive_u64(value: object) -> TypeIs[int]:
+    return type(value) is int and 0 < value < 2**64
+
+
+def _is_positive_seconds(value: object) -> TypeIs[float]:
+    return (type(value) is int or isinstance(value, float)) and 0 < value < 2.0**64
+
+
+def resolve_limits(
+    limits: Mapping[str, object] | Literal['unlimited'] | None,
+    *,
+    keys: frozenset[str],
+    defaults: Mapping[str, object],
+) -> ResourceLimits:
+    """A capability's `resource_limits` merged onto its `defaults`, as the limits Monty takes.
+
+    `keys` are the public names the capability accepts. A `total=False` TypedDict checks no keys or
+    values at runtime, so an unknown key or a value Monty can't store raises `UserError` here rather
+    than disabling a limit or failing every snippet. `'unlimited'` sets no limits.
+    """
+    if limits == 'unlimited':
+        return {}
+    overrides: Mapping[str, object] = {} if limits is None else limits
+    unknown = set(overrides) - keys
+    if unknown:
+        raise UserError(f'Unknown `resource_limits` key(s): {sorted(unknown)}. Valid keys are {sorted(keys)}.')
+    merged = {**defaults, **overrides}
+    resolved: ResourceLimits = {}
+    # An explicit `None` for memory or duration keeps reaching Monty, which reads it as no limit.
+    if 'max_suspensions' in merged:
+        max_suspensions = merged['max_suspensions']
+        if not _is_positive_u64(max_suspensions):
+            raise UserError('`max_suspensions` must be an integer of at least 1 and below 2**64')
+        resolved['max_suspensions'] = max_suspensions
+    if 'max_duration_seconds' in merged:
+        max_duration_seconds = merged['max_duration_seconds']
+        if not (max_duration_seconds is None or _is_positive_seconds(max_duration_seconds)):
+            raise UserError('`max_duration_seconds` must be a positive number of seconds below 2**64')
+        resolved['max_feed_duration_secs'] = max_duration_seconds
+    # Both capabilities default `max_memory`, so only `'unlimited'`, returned above, leaves it unset.
+    if 'max_memory' in merged:  # pragma: no branch
+        max_memory = merged['max_memory']
+        if not (max_memory is None or _is_positive_u64(max_memory)):
+            raise UserError('`max_memory` must be a positive integer number of bytes below 2**64')
+        resolved['max_memory'] = max_memory
+    return resolved
+
+
 def session_os_policy(os_policy: OSPolicy | None) -> OSPolicy:
     """The policies a session is checked out with: `os_policy` merged over `_OS_POLICY`, key by key."""
     return _OS_POLICY | (os_policy or {})
@@ -186,9 +278,27 @@ def module_functions(modules: Mapping[str, ExternalModule]) -> dict[str, Callabl
     }
 
 
-async def build_remote_pool(
-    sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]], limits: ResourceLimits
-) -> AsyncMontyRemote:
+def check_monty_sandbox(sandbox: MontySandbox | None) -> None:
+    """Reject a `monty_sandbox` Monty's remote client cannot use, before the first script fails on it.
+
+    The errors leave the URL out, because it may carry credentials.
+    """
+    if isinstance(sandbox, str):
+        parts = urlsplit(sandbox)
+        # Monty reads `ws://` and `wss://`, its schemes before 1.5, as `http://` and `https://`.
+        if parts.scheme not in ('http', 'https', 'ws', 'wss'):
+            raise UserError('`monty_sandbox` must be an `http://`, `https://`, `ws://`, or `wss://` URL.')
+        # The client calls one fixed gRPC method at the server root, so it rejects anything after the host.
+        if parts.path not in ('', '/') or '?' in sandbox or '#' in sandbox:
+            raise UserError(
+                '`monty_sandbox` must be the server root, such as `https://sandbox.example.com`, '
+                'without a path, query, or fragment.'
+            )
+    elif sandbox is not None and not callable(sandbox):
+        raise UserError('`monty_sandbox` takes a URL or a function that returns the pool, not the pool itself.')
+
+
+async def build_remote_pool(sandbox: MontySandbox, limits: ResourceLimits) -> AsyncMontyRemote:
     """The remote pool `sandbox` names: dialed from a URL, or built by a sync or async factory."""
     if isinstance(sandbox, str):
         return AsyncMontyRemote(sandbox, request_timeout=_remote_turn_timeout(limits))
@@ -200,19 +310,17 @@ async def build_remote_pool(
 class MontyRunState:
     """A Monty worker pool and its checked-out REPL session, opened lazily and closed together.
 
-    Workers are local subprocesses from `AsyncMonty`, or remote ones dialed through
-    `AsyncMontyRemote` when `monty_sandbox_url` or `pool_factory` is set. Inside a Temporal workflow
-    every Monty call goes through `portal`, opened with the pool and closed after it.
+    Workers are local subprocesses from `AsyncMonty`, or remote ones from `sandbox` when it is set
+    (see `build_remote_pool`). Inside a Temporal workflow every Monty call goes through `portal`,
+    opened with the pool and closed after it.
     """
 
-    monty_sandbox_url: str | None = field(default=None, repr=False)
-    """May carry credentials, so it stays out of `repr`."""
+    sandbox: MontySandbox | None = field(default=None, repr=False)
+    """The remote pool's URL or factory, checked by `check_monty_sandbox`. A URL may carry credentials, so it stays out of `repr`."""
     os_policy: OSPolicy | None = None
     """Session policies merged over `_OS_POLICY` at checkout, key by key."""
     external_modules: Mapping[str, ExternalModule] | None = None
     """Host modules the session may import; `MontyExecutor.module_functions` answers calls into them."""
-    pool_factory: Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None = None
-    """Builds the remote pool, sync or async, in place of `monty_sandbox_url`, with its own URL, metadata, and timeouts."""
     pool: AsyncMonty | AsyncMontyRemote | None = None
     session: AsyncMontySession | None = None
     portal: BlockingPortal | None = None
@@ -223,6 +331,8 @@ class MontyRunState:
     """False once a turn found that the server stores no sessions; the run's turns then stay in the workflow."""
     suspensions: int = 0
     """The pauses the session's turns made, which count toward its `max_suspensions` (see `TurnFeed`)."""
+    file_digests: set[str] = field(default_factory=set[str])
+    """The digests of the typed file items tool results handed the session, which Code Mode rebuilds from a result."""
     _pool_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
     _session_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
 
@@ -232,7 +342,7 @@ class MontyRunState:
         type_check: bool,
         type_check_stubs: str | None,
         limits: ResourceLimits,
-        in_temporal_workflow: bool = False,
+        use_portal: bool = False,
     ) -> AsyncMontySession:
         """Return the live REPL session, spawning or dialing the pool on first use.
 
@@ -240,10 +350,9 @@ class MontyRunState:
         """
         if self.pool is None:
             try:
-                if in_temporal_workflow:
+                if use_portal:
                     self.portal = self._pool_stack.enter_context(start_blocking_portal())
-                remote = self.pool_factory if self.pool_factory is not None else self.monty_sandbox_url
-                pool = AsyncMonty() if remote is None else await build_remote_pool(remote, limits)
+                pool = AsyncMonty() if self.sandbox is None else await build_remote_pool(self.sandbox, limits)
                 self.pool = await _enter_monty(self._pool_stack, pool, self.portal)
             except BaseException:
                 await self._release_pool()  # a failed spawn or dial must not leave the portal thread behind
@@ -279,6 +388,7 @@ class MontyRunState:
         self.stored_state = None
         self.suspensions = 0
         self.has_executed_feed = False
+        self.file_digests = set()
         await _release_monty(stack)
 
     async def aclose(self) -> None:
@@ -335,6 +445,25 @@ class PrintCapture:
         if not printed:
             return error_message
         return f'[stdout before error]\n{printed}\n[/stdout before error]\n{error_message}'
+
+
+WorkerFailure: TypeAlias = Literal['time_limit', 'crashed', 'session_ended', 'connection_lost', 'other', 'aborted']
+"""What failed when the sandbox worker, its connection, or the host failed rather than the code."""
+
+
+def worker_failure(failure: MontyFailure) -> WorkerFailure:
+    """Classify a `crashed`, `disconnected`, `other`, or `panic` failure; each capability words its own advice."""
+    match failure.kind:
+        case 'crashed':
+            return 'time_limit' if failure.timed_out else 'crashed'
+        case 'disconnected':
+            if failure.cause == 'turn_timeout':
+                return 'time_limit'
+            return 'session_ended' if failure.cause in ('session_timeout', 'idle_timeout') else 'connection_lost'
+        case 'other':
+            return 'other'
+        case _:
+            return 'aborted'
 
 
 class MontyTurnFailed(Exception):
@@ -398,11 +527,22 @@ class TurnFeed:
     run_state: MontyRunState
     capture: PrintCapture
     limits: ResourceLimits
+    read_only_mounts: bool = False
+    escaped: bool = False
+    """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
         limits = self._limits(restored_pauses=0)
-        request = TurnRequest(state, limits, self.capture.unused_bytes, code=code, type_check_stubs=type_check_stubs)
+        request = TurnRequest(
+            state,
+            limits,
+            self.capture.unused_bytes,
+            code=code,
+            type_check_stubs=type_check_stubs,
+            read_only_mounts=self.read_only_mounts,
+            escaped=self.escaped,
+        )
         return await self._turn(request)
 
     async def resume(self, encode: Callable[[], TurnResume]) -> TurnSnapshot:
@@ -414,7 +554,14 @@ class TurnFeed:
         except TypeError as error:  # pragma: lax no cover
             raise _unsendable_turn('TypeError', str(error), resuming=True) from None
         limits = self._limits(restored_pauses=1)
-        request = TurnRequest(self.run_state.stored_state, limits, self.capture.unused_bytes, resume=resume)
+        request = TurnRequest(
+            self.run_state.stored_state,
+            limits,
+            self.capture.unused_bytes,
+            resume=resume,
+            read_only_mounts=self.read_only_mounts,
+            escaped=self.escaped,
+        )
         return await self._turn(request)
 
     def _limits(self, *, restored_pauses: int) -> ResourceLimits:
@@ -550,6 +697,8 @@ class MontyExecutor:
     # a host can run the calls it collected from them as one batch, in dispatch order. That holds for
     # parallel dispatch only: under `global_sequential`, calls start after this.
     flush: Callable[[], Awaitable[None]] | None = None
+    # Errors from dispatched calls that end the feed instead of being raised at the sandbox call site.
+    reraise: tuple[type[BaseException], ...] = ()
 
     _slept_seconds: float = field(default=0.0, init=False)
     # Parallel calls deferred but not yet resolved, keyed by Monty call id.
@@ -561,6 +710,7 @@ class MontyExecutor:
 
     async def run(self, feed_start: Callable[[], Awaitable[Snapshot]]) -> MontyComplete | TurnComplete:
         """Drive the REPL from `feed_start` (a bound `AsyncMontySession.feed_start` or `TurnFeed.start`) until it completes."""
+        failure: BaseException | None = None
         try:
             state = await call_monty(self.portal, feed_start)
             while not isinstance(state, MontyComplete | TurnComplete):
@@ -571,30 +721,43 @@ class MontyExecutor:
                     state = await self._handle_function(state)
                 else:
                     state = await self._resolve_futures(state)
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            cancelled: list[asyncio.Task[Any]] = []
-            for pending in self._pending.values():
-                call = pending.call
-                if isinstance(call, asyncio.Task):
-                    call.cancel()
-                    cancelled.append(call)
-                else:
-                    call.close()
-            if cancelled:
-                # `cancel()` only schedules a `CancelledError` at each task's next suspension
-                # point; await them so dispatched work (e.g. sub-agent runs mutating shared
-                # usage) has fully unwound before this returns. `return_exceptions=True` keeps
-                # one task's teardown error from masking the original exception, and the
-                # results are deliberately discarded. Shielded: run cancellation can land here
-                # with an enclosing anyio scope already cancelled, and that scope re-cancels
-                # its tasks on every event-loop cycle -- each delivery either aborts this await
-                # outright (abandoning the tasks mid-unwind) or is forwarded through the
-                # `gather` into every task, breaking any await their cleanup performs. The
-                # shield holds for anyio-scope cancellation; a raw second `Task.cancel()` can
-                # still pierce it.
-                with anyio.CancelScope(shield=True):
-                    await asyncio.gather(*cancelled, return_exceptions=True)
+            await self._close_pending(failure)
         return state
+
+    async def _close_pending(self, failure: BaseException | None) -> None:
+        """Cancel and drain the calls the snippet left unresolved, as the feed ends with `failure` or cleanly."""
+        cancelled: list[asyncio.Task[Any]] = []
+        for pending in self._pending.values():
+            call = pending.call
+            if isinstance(call, asyncio.Task):
+                call.cancel()
+                cancelled.append(call)
+            else:
+                call.close()
+        if not cancelled:
+            return
+        # `cancel()` only schedules a `CancelledError` at each task's next suspension
+        # point; await them so dispatched work (e.g. sub-agent runs mutating shared
+        # usage) has fully unwound before this returns. `return_exceptions=True` keeps
+        # one task's teardown error from masking the original exception, and the
+        # results are discarded except a `reraise` error. Shielded: run cancellation can land here
+        # with an enclosing anyio scope already cancelled, and that scope re-cancels
+        # its tasks on every event-loop cycle -- each delivery either aborts this await
+        # outright (abandoning the tasks mid-unwind) or is forwarded through the
+        # `gather` into every task, breaking any await their cleanup performs. The
+        # shield holds for anyio-scope cancellation; a raw second `Task.cancel()` can
+        # still pierce it.
+        with anyio.CancelScope(shield=True):
+            outcomes = await asyncio.gather(*cancelled, return_exceptions=True)
+            # A call the snippet never awaited must still end the feed with a `reraise` error,
+            # but not in place of a cancellation or another exit that is not an `Exception`.
+            fatal = next((outcome for outcome in outcomes if isinstance(outcome, self.reraise)), None)
+            if fatal is not None and (failure is None or isinstance(failure, Exception)):
+                raise fatal
 
     async def _handle_function(self, snapshot: FunctionSnapshot) -> Snapshot:
         """Dispatch (or defer) a single external function call."""
@@ -638,14 +801,14 @@ class MontyExecutor:
             # `_pending`, so if it existed while the barrier awaits and we were cancelled
             # there, `run`'s cleanup would never close it.
             for cid in list(self._pending):
-                self._pre_resolved[cid] = await _await_external(self._pending.pop(cid))
+                self._pre_resolved[cid] = await _await_external(self._pending.pop(cid), self.reraise)
             try:
                 call = self._dispatch(snapshot, start, parallel=False)
             except Exception as exc:
                 return await self._raise_in_sandbox(snapshot, exc)
             # The wrapped outcome (`{'return_value': ...}` / `{'exception': ...}`) is already
             # exactly the payload `resume` expects.
-            return await call_monty(self.portal, snapshot.resume, await _await_external(call))
+            return await call_monty(self.portal, snapshot.resume, await _await_external(call, self.reraise))
 
         # Deferred execution -- resolved later at FutureSnapshot.
         try:
@@ -751,7 +914,7 @@ class MontyExecutor:
         # insertion-ordered, but `pending_call_ids` may list the ids in any order.
         if self.global_sequential:
             for cid in [cid for cid in self._pending if cid in pending_ids]:
-                results[cid] = await _await_external(self._pending.pop(cid))
+                results[cid] = await _await_external(self._pending.pop(cid), self.reraise)
 
         # Gather any remaining parallel tasks concurrently. They stay in `_pending` until
         # gather returns, so the cleanup in `run` can still cancel them if this is cancelled.
@@ -760,16 +923,20 @@ class MontyExecutor:
             settled = await asyncio.gather(*(self._pending[cid].call for cid in gather_ids), return_exceptions=True)
             for cid, outcome in zip(gather_ids, settled):
                 del self._pending[cid]
-                results[cid] = _wrap_gathered(outcome)
+                results[cid] = _wrap_gathered(outcome, self.reraise)
 
         return await call_monty(self.portal, snapshot.resume, results)
 
 
-async def _await_external(call: PendingCall) -> ExternalReturnValue | ExternalException:
+async def _await_external(
+    call: PendingCall, reraise: tuple[type[BaseException], ...]
+) -> ExternalReturnValue | ExternalException:
     """Await a single deferred call and wrap its outcome for Monty."""
     token = otel_context.attach(call.context)
     try:
         result = await call.call
+    except reraise:
+        raise
     except Exception as exc:
         return ExternalException(exception=exc)
     finally:
@@ -777,10 +944,10 @@ async def _await_external(call: PendingCall) -> ExternalReturnValue | ExternalEx
     return ExternalReturnValue(return_value=result)
 
 
-def _wrap_gathered(outcome: Any) -> ExternalReturnValue | ExternalException:
+def _wrap_gathered(outcome: Any, reraise: tuple[type[BaseException], ...]) -> ExternalReturnValue | ExternalException:
     """Wrap an `asyncio.gather(return_exceptions=True)` outcome for Monty."""
+    if isinstance(outcome, BaseException) and (isinstance(outcome, reraise) or not isinstance(outcome, Exception)):
+        raise outcome
     if isinstance(outcome, Exception):
         return ExternalException(exception=outcome)
-    if isinstance(outcome, BaseException):
-        raise outcome
     return ExternalReturnValue(return_value=outcome)

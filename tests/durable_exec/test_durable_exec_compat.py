@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import ast
 import inspect
+import io
+import pickle
 import sys
 import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Discriminator, TypeAdapter, ValidationError
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     AgentStreamEvent,
     DeferredToolRequests,
     DeferredToolResults,
@@ -26,9 +29,10 @@ from pydantic_ai import (
     Tool,
     durable_exec,
 )
+from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, WrapperCapability, durable_operation
 from pydantic_ai.durable_exec import (
     IDENTITY_CODEC,
     JSON_CODEC,
@@ -61,6 +65,7 @@ from pydantic_ai.durable_exec._toolset import (
     _CallDeferred,  # pyright: ignore[reportPrivateUsage]
     _ModelRetry,  # pyright: ignore[reportPrivateUsage]
     _RunCancelled,  # pyright: ignore[reportPrivateUsage]
+    _ToolContentResult,  # pyright: ignore[reportPrivateUsage]
     _ToolFailed,  # pyright: ignore[reportPrivateUsage]
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
     _ValidationError,  # pyright: ignore[reportPrivateUsage]
@@ -73,7 +78,7 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.durable_exec._utils import unwrap_model
 from pydantic_ai.durable_exec._workspace import WORKSPACE_OPERATION_ID
-from pydantic_ai.exceptions import RunCancelled, RunTimedOut
+from pydantic_ai.exceptions import RunCancelled, RunTimedOut, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CapabilityEvent,
@@ -86,13 +91,17 @@ from pydantic_ai.messages import (
     CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
+    DocumentUrl,
     EnqueuedMessagesEvent,
     FilePart,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -136,9 +145,11 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolReturn,
     ToolReturnPart,
     ToolSearchCallPart,
     ToolSearchReturnPart,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -146,7 +157,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import RunDurability, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -215,8 +226,19 @@ def test_public_engine_builder_exports() -> None:
         'record_durable_unit',
         'replay_scope',
         'model_error_retry_after',
+        'NON_RETRYABLE_ERRORS',
+        'is_non_retryable',
     ]
     assert all(getattr(durable_exec, name) is not None for name in durable_exec.__all__)
+
+
+def test_engine_spec_orchestrator_code_defaults() -> None:
+    """An engine that declares nothing is assumed to replay container code, on an ordinary loop.
+
+    Not a VCR test: these are static declared defaults that involve no provider request for a cassette to cover.
+    """
+    spec = DurabilityEngineSpec(engine_name='Defaults', durable_unit_noun='unit', durable_container_noun='container')
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
 
 def test_unwrap_model_removes_nested_wrappers() -> None:
@@ -294,6 +316,29 @@ TEMPORAL_ACTIVITY_NAMES = {
 TEMPORAL_CHILD_WORKFLOW_NAMES = {
     'agent__compat__toolset__<agent>__call_tool__child_workflow',
     'agent__compat__toolset__functions__call_tool__child_workflow',
+}
+
+HATCHET_OPERATION_NAMES = {
+    'compat__model.request',
+    'compat__model.request.registered',
+    'compat__model.request_stream',
+    'compat__model.request_stream.registered',
+    'compat__model.cancel_suspended_response',
+    'compat__model.cancel_suspended_response.registered',
+    'compat__model.compact_messages',
+    'compat__model.compact_messages.registered',
+    'compat__model.count_tokens',
+    'compat__model.count_tokens.registered',
+    'compat__event_stream_handler',
+    'compat__function_toolset__functions.call_tool',
+    'compat__function_toolset__functions.validate_args',
+    'compat__mcp_server__mcp.get_tools',
+    'compat__mcp_server__mcp.get_instructions',
+    'compat__mcp_server__mcp.call_tool',
+    'compat__dynamic_toolset__dynamic.get_tools',
+    'compat__dynamic_toolset__dynamic.call_tool',
+    'compat__dynamic_toolset__dynamic.validate_args',
+    'compat__capability__compat.operation',
 }
 
 DBOS_OPERATION_NAMES = {
@@ -533,6 +578,20 @@ def test_prefect_operation_name_assembly_completeness() -> None:
     assert assembled_names == PREFECT_OPERATION_NAMES
 
 
+def test_hatchet_task_name_matrix() -> None:
+    """Hatchet registers each operation as a task under this name, so a renamed task strands the runs in flight."""
+    pytest.importorskip('hatchet_sdk')
+    from pydantic_ai.durable_exec.hatchet._operation_backend import HatchetOperationNamer
+
+    namer = HatchetOperationNamer('compat')
+    names = {
+        namer.invocation_name(operation_id, label=_operation_label(operation_id)).operation_name
+        for operation_id in _operation_ids()
+    }
+    assert names == HATCHET_OPERATION_NAMES
+    assert {namer.operation_name(WORKSPACE_OPERATION_ID)} == JOURNAL_WORKSPACE_NAMES
+
+
 def test_dbos_operation_name_matrix_and_assembly_completeness() -> None:
     pytest.importorskip('dbos')
     from pydantic_ai.durable_exec._toolset import DurableDynamicToolset, DurableMCPToolset
@@ -682,6 +741,36 @@ def test_temporal_activity_name_matrix_and_assembly_completeness() -> None:
     assert workspace_names - TEMPORAL_ACTIVITY_NAMES == TEMPORAL_WORKSPACE_NAMES
 
 
+def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -> None:
+    """A token handler with an `id` runs its wait's `ask` as the capability's `ask` operation, whose name is persisted."""
+    pytest.importorskip('temporalio')
+    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+
+    from pydantic_ai.capabilities import HandleDeferredToolCalls
+    from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+    def handler(ctx: RunContext[Any], requests: DeferredToolRequests, token: str) -> None: ...  # pragma: no cover
+
+    agent = Agent(
+        TestModel(),
+        name='compat',
+        capabilities=[HandleDeferredToolCalls(handler, id='approvals'), TemporalDurability()],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    names = {
+        ActivityDefinition.must_from_callable(item).name  # pyright: ignore[reportUnknownMemberType]
+        for item in durability.temporal_activities
+    }
+    assert 'agent__compat__capability__approvals__ask' in names
+    assert 'agent__compat__external_event_ask' in names
+
+    # Both names are persisted: the Temporal activity name above (`__ask`), and the step name the journal engines
+    # (DBOS, Absurd, pgtask, Prefect) record for the same operation (`.ask`).
+    operation_id = CapabilityOperationId('approvals', operation='ask')
+    assert JournalOperationNamer('compat').operation_name(operation_id) == 'compat__capability__approvals.ask'
+
+
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
@@ -822,9 +911,12 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                 'model_name': None,
                 'model_id': None,
                 'timestamp': '2020-01-01T00:00:00Z',
+                'request_timestamp': None,
+                'duration': None,
                 'kind': 'response',
                 'provider_name': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_details': None,
                 'provider_response_id': None,
@@ -851,6 +943,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                     'sequential': False,
                     'kind': 'function',
                     'metadata': None,
+                    'annotations': None,
                     'timeout': None,
                     'durable': None,
                     'ui_visibility': None,
@@ -967,9 +1060,15 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The live wrapper a capability's `get_wrapper_model` built around `model`, with the model it wraps; the
         # durable unit re-applies the hook to the model it rebuilds, so it's never carried across.
         '_serving_wrapper',
+        # The live model a `RetryModelRequest`'s string was resolved to, which tells caller-side whether `model_id`
+        # still names `model`; only that string crosses.
+        '_model_id_resolved_to',
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
+        # Set by `ModelFallback.prepare_model_request` for the first attempt of a new pass and read by
+        # `RetryOnModelErrors.prepare_model_request` right after it, both caller-side; a durable hook never sees it.
+        '_new_fallback_pass',
     }
     projected = {field.name for field in fields(ModelRequestContextProjection)}
     context_fields = {field.name for field in fields(ModelRequestContext)}
@@ -1126,6 +1225,11 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')]),
+            name='deferred_tool_calls',
+        ),
+        DeferredToolCallsWaitEndEvent(name='deferred_tool_calls', tool_call_ids=['call'], error='timed out'),
         ModelResponseRejectedEvent(
             response=ModelResponse(parts=[TextPart('rejected')]),
             reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),
@@ -1285,6 +1389,469 @@ async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[Ru
     assert type(exc_info.value) is exc_type
 
 
+class _StartOrderJournalDurability(JournalDurability):
+    engine_spec = DurabilityEngineSpec(
+        engine_name='Start-order journal stub',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+        _steps_identified_by_start_order=True,
+    )
+
+
+@pytest.mark.parametrize('start_order', [False, True])
+async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(start_order: bool) -> None:
+    """Choosing sequential tool execution yourself doesn't refuse `ctx.in_flight`; only the engine's start order does.
+
+    Not a VCR test: the outcome comes from a stub engine's spec flag, decided in a run hook before any model request,
+    so no provider exchange takes part.
+    """
+    outcomes: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            try:
+                outcomes.append(f'live work: {len(ctx.in_flight.live())}')
+            except UserError as error:
+                outcomes.append(str(error))
+
+    durability = _StartOrderJournalDurability() if start_order else JournalDurability()
+    agent = Agent(
+        TestModel(), name='in_flight_sequential', deps_type=type(None), capabilities=[StartsWork(), durability]
+    )
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        await agent.run('go')
+
+    assert outcomes == [
+        '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
+        'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
+        'units in a different order and read the recorded result of another unit '
+        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        if start_order
+        else 'live work: 0'
+    ]
+
+
+async def test_in_flight_follows_an_engine_passed_per_run() -> None:
+    """An engine passed to `run(capabilities=...)` refuses `ctx.in_flight` as one on the agent does.
+
+    Not a VCR test: the outcome comes from a stub engine's spec flag, decided in a run hook before any model request,
+    so no provider exchange takes part.
+    """
+    outcomes: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            try:
+                outcomes.append(f'live work: {len(ctx.in_flight.live())}')
+            except UserError as error:
+                outcomes.append(str(error))
+
+    agent = Agent(TestModel(), name='in_flight_per_run', deps_type=type(None), capabilities=[StartsWork()])
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        await agent.run('go', capabilities=[_StartOrderJournalDurability()])
+
+    assert outcomes == [
+        '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
+        'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
+        'units in a different order and read the recorded result of another unit '
+        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+    ]
+
+
+async def test_run_context_durability_is_the_engine_on_the_agent_or_the_run() -> None:
+    """`ctx.durability` describes the run's engine, from the agent or passed per run, and is inactive without one.
+
+    It's found through a `WrapperCapability` around the engine too, wherever the wrapper is attached.
+
+    Not a VCR test: the outcome comes from which stub engine a run hook finds, before any model request, so no provider
+    exchange takes part.
+    """
+    seen: list[tuple[bool, str | None]] = []
+
+    class ReadsDurability(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append((ctx.durability.active, ctx.durability.name))
+
+    agent = Agent(TestModel(), name='durability_lookup', deps_type=type(None), capabilities=[ReadsDurability()])
+    await agent.run('go')
+    await agent.run('go', capabilities=[JournalDurability()])
+    on_agent = Agent(
+        TestModel(),
+        name='durability_on_agent',
+        deps_type=type(None),
+        capabilities=[ReadsDurability(), _StartOrderJournalDurability()],
+    )
+    await on_agent.run('go')
+    await agent.run('go', capabilities=[WrapperCapability[None](wrapped=JournalDurability())])
+    wrapped_on_agent = Agent(
+        TestModel(),
+        name='wrapped_durability_on_agent',
+        deps_type=type(None),
+        capabilities=[ReadsDurability(), WrapperCapability[None](wrapped=_StartOrderJournalDurability())],
+    )
+    await wrapped_on_agent.run('go')
+
+    assert seen == [
+        (False, None),
+        (True, 'Journal compatibility stub'),
+        (True, 'Start-order journal stub'),
+        (True, 'Journal compatibility stub'),
+        (True, 'Start-order journal stub'),
+    ]
+
+
+def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it() -> None:
+    """`RunDurability` reads the engine spec only while its container runs this code, and is neutral otherwise.
+
+    Not a VCR test: it reads properties of a stub engine, with no model request.
+    """
+    outside = RunDurability(None)
+    assert (
+        outside.active,
+        outside.replays_code,
+        outside.thread_wakeable_loop,
+        outside.suspends_by_ending_run,
+        outside.runs_function_tools_inline,
+        outside.nondeterminism_error_types,
+        outside.name,
+        outside.container_noun,
+    ) == (False, False, True, False, False, (), None, None)
+
+    class Suspended(Exception):
+        pass
+
+    class Diverged(Exception):
+        pass
+
+    class UnusualJournalDurability(JournalDurability):
+        """Every spec field `RunDurability` reads set away from its default, so each property's mapping is pinned."""
+
+        engine_spec = replace(
+            JournalDurability.engine_spec,
+            engine_name='Unusual journal stub',
+            durable_container_noun='ledger',
+            replays_orchestrator_code=False,
+            thread_wakeable_loop=False,
+            control_flow_error_types=(Suspended,),
+            wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+            nondeterminism_error_types=(Diverged,),
+        )
+
+    durability = RunDurability(UnusualJournalDurability())
+    assert (
+        durability.active,
+        durability.replays_code,
+        durability.thread_wakeable_loop,
+        durability.suspends_by_ending_run,
+        durability.runs_function_tools_inline,
+        durability.nondeterminism_error_types,
+        durability.name,
+        durability.container_noun,
+    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
+
+
+_NON_USER_CONTENT_ITEMS = [
+    pytest.param({'kind': 'image-url', 'url': 'https://example.com/a.png'}, id='image-url'),
+    pytest.param(
+        {'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': True}, id='image-url-download'
+    ),
+    pytest.param(
+        {'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': False}, id='image-url-no-download'
+    ),
+    pytest.param({'kind': 'document-url', 'url': 'https://example.com/a.pdf'}, id='document-url'),
+    pytest.param({'kind': 'uploaded-file', 'file_id': 'file-abc', 'provider_name': 'openai'}, id='uploaded-file'),
+]
+
+
+@pytest.mark.parametrize('item', _NON_USER_CONTENT_ITEMS)
+async def test_durable_run_rejects_non_user_content_tool_return_content_like_plain_run(item: dict[str, Any]) -> None:
+    """A durable run rejects a `ToolReturn.content` item that isn't `UserContent` the same way a plain run does.
+
+    The recorded result keeps the item as the tool returned it, so the run checks the same `content`. Not a VCR
+    test: `TestModel` and an in-process journal pin journal and validation behavior no provider request carries.
+    """
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=[cast(Any, item)])
+
+    with pytest.raises(ValueError) as plain:
+        await Agent(TestModel(), name='compat', toolsets=[FunctionToolset([tool], id='functions')]).run('go')
+
+    durability = JournalDurability()
+    with pytest.raises(ValueError) as durable:
+        await Agent(
+            TestModel(), name='compat', toolsets=[FunctionToolset([tool], id='functions')], capabilities=[durability]
+        ).run('go')
+
+    assert type(durable.value) is type(plain.value) is ValueError
+    assert str(durable.value) == str(plain.value)
+    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
+
+
+async def test_valid_tool_return_content_payload_is_unchanged() -> None:
+    """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before raw items were kept.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+
+    async def tool() -> ToolReturn:
+        return ToolReturn(
+            'ok',
+            content=[
+                'text',
+                ImageUrl('https://example.com/a.png', force_download=True),
+                DocumentUrl('https://example.com/a.pdf'),
+                UploadedFile(file_id='file-abc', provider_name='openai'),
+            ],
+        )
+
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(tool()))
+
+    assert payload == {
+        'result': {
+            'return_value': 'ok',
+            'content': [
+                'text',
+                {
+                    'url': 'https://example.com/a.png',
+                    'force_download': True,
+                    'vendor_metadata': None,
+                    'kind': 'image-url',
+                    'media_type': 'image/png',
+                    'identifier': 'b86daf',
+                },
+                {
+                    'url': 'https://example.com/a.pdf',
+                    'force_download': False,
+                    'vendor_metadata': None,
+                    'kind': 'document-url',
+                    'media_type': 'application/pdf',
+                    'identifier': '390e3c',
+                },
+                {
+                    'file_id': 'file-abc',
+                    'provider_name': 'openai',
+                    'vendor_metadata': None,
+                    'kind': 'uploaded-file',
+                    'media_type': 'application/octet-stream',
+                    'identifier': 'a40aeb',
+                },
+            ],
+            'metadata': None,
+            'tools': None,
+            'kind': 'tool-return',
+        },
+        'kind': 'tool_return',
+        'content_file_digests': [
+            '2291a684072cc7df0374fd268a33c1bbd709bb1baa9dfcc7c2ed0549ef081190',
+            'cf02548c20cb09be0ba635500d901345ee3216a54282a4a945acd7d625272639',
+            'd3de7927d7c91630bdc6c64d48402fe9425e5286a16af0c6af005984b50759ad',
+        ],
+    }
+    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == await tool()
+
+
+def test_recorded_tool_return_content_loads_unchanged() -> None:
+    """A `tool_return` result recorded before raw content items were kept still loads as it did.
+
+    Not a VCR test: it loads a recorded journal payload, which no provider request carries.
+    """
+    recorded: dict[str, Any] = {
+        'result': {
+            'return_value': 'ok',
+            'content': [{'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': True}],
+            'metadata': None,
+            'tools': None,
+            'kind': 'tool-return',
+        },
+        'kind': 'tool_return',
+        'content_file_digests': [],
+    }
+
+    loaded = JSON_CODEC.load(CallToolResult, recorded)
+
+    expected = ToolReturn('ok', content=[ImageUrl('https://example.com/a.png', force_download=True)])
+    assert unwrap_tool_call_result(loaded) == expected
+    assert unwrap_recorded_tool_call_result(loaded) == expected
+
+
+class _RepairToolReturnContent(AbstractCapability[Any]):
+    """Replaces each dict in a `ToolReturn`'s `content` with the `ImageUrl` it names."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    async def after_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+    ) -> Any:
+        assert isinstance(result, ToolReturn)
+        tool_return = cast(ToolReturn[Any], result)
+        content = cast(list[ImageUrl | dict[str, str]], tool_return.content)
+        self.seen.extend(type(item).__name__ for item in content)
+        return replace(
+            tool_return, content=[ImageUrl(item['url']) if isinstance(item, dict) else item for item in content]
+        )
+
+
+class _RecoverFromToolError(AbstractCapability[Any]):
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+
+    async def on_tool_execute_error(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Exception
+    ) -> Any:
+        # The tests using this assert the hook is never called.
+        self.errors.append(type(error).__name__)  # pragma: no cover
+        return 'recovered'  # pragma: no cover
+
+
+def _mixed_content_tool() -> ToolReturn:
+    return ToolReturn(
+        'ok',
+        content=[
+            ImageUrl('https://example.com/kept.png'),
+            cast(Any, {'kind': 'image-url', 'url': 'https://example.com/a.png'}),
+        ],
+    )
+
+
+async def test_after_tool_execute_sees_tool_return_content_as_returned_in_durable_run() -> None:
+    """A durable run hands the tool-execution hooks the `ToolReturn.content` the tool returned, as a plain run does.
+
+    Not a VCR test: `TestModel` and an in-process journal pin hook behavior no provider request carries.
+    """
+
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[list[str], list[ModelMessage]]:
+        repair = _RepairToolReturnContent()
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([_mixed_content_tool], id='functions')],
+            capabilities=[repair, *capabilities],
+        )
+        result = await agent.run('go')
+        return repair.seen, result.all_messages()
+
+    plain_seen, plain_messages = await run()
+    durable_seen, durable_messages = await run(JournalDurability())
+
+    assert plain_seen == durable_seen == ['ImageUrl', 'dict']
+    user_parts = [
+        [part.content for part in message.parts if isinstance(part, UserPromptPart)]
+        for messages in (plain_messages, durable_messages)
+        for message in messages
+        if isinstance(message, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in message.parts)
+    ]
+    expected = [[ImageUrl('https://example.com/kept.png'), ImageUrl('https://example.com/a.png')]]
+    assert user_parts == [expected, expected]
+
+
+async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_durable_run() -> None:
+    """`content` that isn't `UserContent` is rejected after the tool-execution hooks in both runs, so none sees it.
+
+    Not a VCR test: `TestModel` and an in-process journal pin hook behavior no provider request carries.
+    """
+
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[list[str], str]:
+        recover = _RecoverFromToolError()
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([_mixed_content_tool], id='functions')],
+            capabilities=[recover, *capabilities],
+        )
+        with pytest.raises(ValueError) as exc_info:
+            await agent.run('go')
+        return recover.errors, str(exc_info.value)
+
+    plain_errors, plain_message = await run()
+    durable_errors, durable_message = await run(JournalDurability())
+
+    assert plain_errors == durable_errors == []
+    assert durable_message == plain_message
+    assert plain_message.startswith('`UserPromptPart.content[1]` must be a `UserContent` item, got `dict`.')
+
+
+async def test_tool_return_with_non_user_content_payload_golden() -> None:
+    """A `ToolReturn` whose `content` holds an item that isn't `UserContent` records it as returned.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))
+
+    assert payload == {
+        'result': {
+            'return_value': 'ok',
+            'content': [
+                {
+                    'url': 'https://example.com/kept.png',
+                    'force_download': False,
+                    'vendor_metadata': None,
+                    'kind': 'image-url',
+                    'media_type': 'image/png',
+                    'identifier': '4845bf',
+                },
+                {'value': {'kind': 'image-url', 'url': 'https://example.com/a.png'}, 'kind': 'raw_content_item'},
+            ],
+            'metadata': None,
+            'tools': None,
+        },
+        'kind': 'tool_return_with_raw_content',
+        'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
+    }
+    # A payload recorded without side effects loads as carrying none.
+    assert JSON_CODEC.load(CallToolResult, payload).side_effects is None
+    for codec in (JSON_CODEC, IDENTITY_CODEC):
+        recorded = codec.load(
+            CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))
+        )
+        assert unwrap_tool_call_result(recorded) == _mixed_content_tool()
+        assert unwrap_recorded_tool_call_result(recorded) == _mixed_content_tool()
+
+    # A worker predating this variant fails to decode it rather than reading it as something else.
+    earlier_call_tool_result = Annotated[
+        _ApprovalRequired
+        | _CallDeferred
+        | _ModelRetry
+        | _ValidationError
+        | _ToolReturn
+        | _ToolContentResult
+        | _ToolFailed
+        | _RunCancelled,
+        Discriminator('kind'),
+    ]
+    with pytest.raises(ValidationError):
+        JSON_CODEC.load(earlier_call_tool_result, payload)
+
+
+async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value_held() -> None:
+    """A mapping in `return_value` shaped like a file in `content` or `metadata` loads as the mapping, as on `ToolReturn`.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    file = UploadedFile(file_id='file-abc', provider_name='openai', media_type='image/png')
+    file_shaped = JSON_CODEC.dump(UploadedFile, file)
+    returned = ToolReturn(file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file})
+
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned)))
+
+    assert payload['kind'] == 'tool_return_with_raw_content'
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == ToolReturn(
+        file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file_shaped}
+    )
+
+
+async def _async_value(value: Any) -> Any:
+    return value
+
+
 def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
     """A JSON-mode durable operation crosses its boundary through `JSON_CODEC`, which leaves out `replaced`.
 
@@ -1310,3 +1877,50 @@ def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
     loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
     assert isinstance(loaded, CompactionEndEvent)
     assert loaded.record == record and loaded.record.replaced is None
+
+
+def _legacy_pickle(obj: object, missing: dict[type, set[str]]) -> bytes:
+    """Pickle `obj` as a version from before the `missing` fields of each class existed."""
+
+    class Pickler(pickle.Pickler):
+        def reducer_override(self, o: object) -> Any:
+            if (names := missing.get(type(o))) is None:
+                return NotImplemented
+            return object.__new__, (type(o),), {k: v for k, v in o.__dict__.items() if k not in names}
+
+    buffer = io.BytesIO()
+    Pickler(buffer).dump(obj)
+    return buffer.getvalue()
+
+
+def test_agent_run_result_from_before_state_fields():
+    result = Agent(TestModel()).run_sync('Hello')
+    legacy: AgentRunResult[str] = pickle.loads(
+        _legacy_pickle(result, {GraphAgentState: {'appended_messages', 'compactions', 'conversation_id'}})
+    )
+
+    assert legacy.compactions == []
+    assert legacy.conversation.messages == result.all_messages()
+    assert legacy.conversation_id == legacy.conversation.conversation_id
+    assert TypeAdapter(AgentRunResult[str]).validate_json(TypeAdapter(AgentRunResult[str]).dump_json(legacy)).output
+    assert pickle.loads(pickle.dumps(legacy)).conversation.messages == result.all_messages()
+
+
+def test_deferred_tools_from_before_kinds_and_answered_by():
+    external = ToolCallPart('external', tool_call_id='external')
+    approval = ToolCallPart('approval', tool_call_id='approval')
+    requests: DeferredToolRequests = pickle.loads(
+        _legacy_pickle(DeferredToolRequests(calls=[external], approvals=[approval]), {DeferredToolRequests: {'_kinds'}})
+    )
+    results: DeferredToolResults = pickle.loads(
+        _legacy_pickle(DeferredToolResults(approvals={'approval': True}), {DeferredToolResults: {'answered_by'}})
+    )
+
+    assert requests.kind('external') == 'external'
+    assert requests.remaining(results) == DeferredToolRequests(calls=[external])
+    results.update(DeferredToolResults(calls={'external': 1}, answered_by={'external': 'bot'}))
+    assert results == DeferredToolResults(
+        calls={'external': 1}, approvals={'approval': True}, answered_by={'external': 'bot'}
+    )
+    assert pickle.loads(pickle.dumps(requests)) == requests
+    assert pickle.loads(pickle.dumps(results)) == results
