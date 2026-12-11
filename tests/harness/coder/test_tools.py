@@ -928,8 +928,8 @@ Available sub-agents:
         run_guidance = await guidance.for_run(ctx)
         assert calls == []
         instructions = run_guidance.get_instructions()
-        assert isinstance(instructions, list) and instructions
-        text: object = instructions[0]
+        assert isinstance(instructions, Sequence) and not isinstance(instructions, str) and instructions
+        text = instructions[0]
         assert isinstance(text, str)
         assert "if any, that it loads as instructions are already in your context; don't search for them." in text
 
