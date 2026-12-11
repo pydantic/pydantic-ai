@@ -1,7 +1,7 @@
 """Tests for the unified thinking/reasoning feature.
 
-Tests the base Model.prepare_request() thinking resolution, per-provider translation,
-the Thinking capability, and end-to-end integration via FunctionModel.
+Tests the `thinking` a model receives from settings and the `Thinking` capability, what each provider sends for
+it and for `thinking_summary`, and the cross-scope override warnings.
 """
 
 # pyright: reportPrivateUsage=false, reportArgumentType=false
@@ -11,16 +11,17 @@ import json
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, get_args
+from typing import Any, get_args
 from unittest.mock import MagicMock
 
+import httpx
 import httpx2
 import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, DeprecatedModelWarning, ModelHTTPError, ModelRetry, RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, SelectModel, Thinking
+from pydantic_ai.capabilities import AbstractCapability, SelectModel, Thinking
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
@@ -31,9 +32,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import resolve_anthropic_effort
 from pydantic_ai.profiles.cohere import cohere_model_profile
-from pydantic_ai.profiles.google import GoogleModelProfile, google_model_profile
-from pydantic_ai.profiles.grok import GrokModelProfile, grok_model_profile
-from pydantic_ai.profiles.groq import GROQ_GPT_OSS_REASONING_EFFORT_MAP, groq_model_profile
+from pydantic_ai.profiles.google import GoogleModelProfile
 from pydantic_ai.profiles.mistral import mistral_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import ModelSettings, ThinkingEffort, ThinkingLevel
@@ -84,10 +83,9 @@ with try_import() as google_imports:
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 with try_import() as groq_imports:
-    from groq import NOT_GIVEN as groq_NOT_GIVEN
-
     from pydantic_ai.models.groq import GroqModel, GroqModelSettings
     from pydantic_ai.providers.groq import GroqProvider
 
@@ -96,8 +94,10 @@ with try_import() as bedrock_imports:
     from pydantic_ai.providers.bedrock import BedrockModelProfile, BedrockProvider
 
 with try_import() as xai_imports:
-    from pydantic_ai.models.xai import XaiModel, XaiModelSettings, _map_reasoning_effort
+    from pydantic_ai.models.xai import XaiModel, XaiModelSettings
     from pydantic_ai.providers.xai import XaiProvider
+
+    from .models.mock_xai import MockXai, create_response, get_mock_chat_create_kwargs
 
 with try_import() as mistral_imports:
     from pydantic_ai.models.mistral import _MISTRAL_REASONING_EFFORT_MAP
@@ -120,84 +120,119 @@ def _echo(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart(content='ok')])
 
 
-def _make_model(
-    *,
-    supports_thinking: bool = False,
-    thinking_always_enabled: bool = False,
-) -> FunctionModel:
-    """Create a FunctionModel with a specific thinking profile."""
-    return FunctionModel(
-        _echo,
-        profile=ModelProfile(
-            supports_thinking=supports_thinking,
-            thinking_always_enabled=thinking_always_enabled,
+# ---------------------------------------------------------------------------
+# 1. What a model receives
+# ---------------------------------------------------------------------------
+
+
+async def test_thinking_gate():
+    """The `thinking` and settings a model receives, per profile and per way of setting `thinking`.
+
+    Not a VCR test: this is what the model is handed, before any provider request exists.
+    """
+    seen: list[tuple[ThinkingLevel | None, ModelSettings | None]] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((info.model_request_parameters.thinking, info.model_settings))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    supports = FunctionModel(capture, profile=ModelProfile(supports_thinking=True))
+    unsupported = FunctionModel(capture, profile=ModelProfile(supports_thinking=False))
+    always_on = FunctionModel(capture, profile=ModelProfile(thinking_always_enabled=True))
+    sent: dict[str, tuple[ThinkingLevel | None, ModelSettings | None]] = {}
+    for name, model in {'supports': supports, 'unsupported': unsupported, 'always on': always_on}.items():
+        for label, settings in _THINKING_SETTINGS.items():
+            await Agent(model).run('hi', model_settings=settings)
+            sent[f'{name} {label}'] = seen[-1]
+
+    cases: dict[str, tuple[Agent, ModelSettings | None]] = {
+        'Thinking()': (Agent(supports, capabilities=[Thinking()]), None),
+        "Thinking('high')": (Agent(supports, capabilities=[Thinking(effort='high')]), None),
+        "Thinking('high'), unsupported": (Agent(unsupported, capabilities=[Thinking(effort='high')]), None),
+        'Thinking(False), always on': (Agent(always_on, capabilities=[Thinking(effort=False)]), None),
+        "run 'high' over Thinking('low')": (
+            Agent(supports, capabilities=[Thinking(effort='low')]),
+            ModelSettings(thinking='high'),
         ),
+        'summary=True': (Agent(supports, capabilities=[Thinking(effort='high', summary=True)]), None),
+        'summary=False': (Agent(supports, capabilities=[Thinking(effort='high', summary=False)]), None),
+        'other settings survive': (Agent(supports), ModelSettings(thinking='high', max_tokens=500)),
+    }
+    for label, (agent, settings) in cases.items():
+        await agent.run('hi', model_settings=settings)
+        sent[label] = seen[-1]
+    specs: dict[str, str | dict[str, JsonValue]] = {
+        'spec with arguments': {'Thinking': {'effort': 'high', 'summary': True}},
+        'spec shorthand': 'Thinking',
+    }
+    for label, spec in specs.items():
+        await Agent.from_spec({'model': 'test', 'capabilities': [spec]}).run('hi', model=supports)
+        sent[label] = seen[-1]
+
+    assert sent == snapshot(
+        {
+            'supports unset': (None, None),
+            'supports False': (False, None),
+            'supports True': (True, None),
+            "supports 'minimal'": ('minimal', None),
+            "supports 'low'": ('low', None),
+            "supports 'medium'": ('medium', None),
+            "supports 'high'": ('high', None),
+            "supports 'xhigh'": ('xhigh', None),
+            "supports 'max'": ('max', None),
+            'unsupported unset': (None, None),
+            'unsupported False': (None, None),
+            'unsupported True': (None, None),
+            "unsupported 'minimal'": (None, None),
+            "unsupported 'low'": (None, None),
+            "unsupported 'medium'": (None, None),
+            "unsupported 'high'": (None, None),
+            "unsupported 'xhigh'": (None, None),
+            "unsupported 'max'": (None, None),
+            'always on unset': (None, None),
+            'always on False': (False, None),
+            'always on True': (True, None),
+            "always on 'minimal'": ('minimal', None),
+            "always on 'low'": ('low', None),
+            "always on 'medium'": ('medium', None),
+            "always on 'high'": ('high', None),
+            "always on 'xhigh'": ('xhigh', None),
+            "always on 'max'": ('max', None),
+            'Thinking()': (True, None),
+            "Thinking('high')": ('high', None),
+            "Thinking('high'), unsupported": (None, None),
+            'Thinking(False), always on': (False, None),
+            "run 'high' over Thinking('low')": ('high', None),
+            'summary=True': ('high', {'thinking_summary': True}),
+            'summary=False': ('high', {'thinking_summary': False}),
+            'other settings survive': ('high', {'max_tokens': 500}),
+            'spec with arguments': ('high', {'thinking_summary': True}),
+            'spec shorthand': (True, None),
+        }
     )
 
 
-def _resolve_thinking(
-    model: FunctionModel,
-    thinking: ThinkingLevel | None = None,
-) -> ThinkingLevel | None:
-    """Call prepare_request and return the resolved params.thinking value."""
-    settings: ModelSettings | None = ModelSettings(thinking=thinking) if thinking is not None else None
-    params = ModelRequestParameters()
-    _settings, resolved = model.prepare_request(settings, params)
-    return resolved.thinking
+async def test_direct_request_leaves_settings_alone():
+    """A settings dict reused across direct requests keeps its `thinking`, and no request leaks into the next.
+
+    Not a VCR test: no provider is involved.
+    """
+    seen: list[ThinkingLevel | None] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_request_parameters.thinking)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    model = FunctionModel(capture, profile=ModelProfile(supports_thinking=True))
+    settings = ModelSettings(thinking='high')
+    for model_settings in (settings, settings, ModelSettings(thinking=False), None):
+        await model_request(model, [ModelRequest.user_text_prompt('hi')], model_settings=model_settings)
+    assert settings == {'thinking': 'high'}
+    assert seen == ['high', 'high', False, None]
 
 
 # ---------------------------------------------------------------------------
-# 1. Base class thinking resolution tests (in prepare_request())
-# ---------------------------------------------------------------------------
-
-
-class TestPrepareRequestThinkingResolution:
-    def test_thinking_true_with_supports_thinking(self):
-        model = _make_model(supports_thinking=True)
-        assert _resolve_thinking(model, thinking=True) is True
-
-    def test_thinking_effort_level_with_supports_thinking(self):
-        model = _make_model(supports_thinking=True)
-        assert _resolve_thinking(model, thinking='high') == 'high'
-
-    def test_thinking_true_without_supports_thinking(self):
-        """Models that don't support thinking silently ignore the setting."""
-        model = _make_model(supports_thinking=False)
-        assert _resolve_thinking(model, thinking=True) is None
-
-    def test_thinking_false_with_always_enabled(self):
-        """`False` reaches the adapter on always-on models, which sends the least thinking the model accepts."""
-        model = _make_model(thinking_always_enabled=True)
-        assert _resolve_thinking(model, thinking=False) is False
-
-    def test_thinking_effort_with_always_enabled(self):
-        """Effort levels pass through even on always-on models."""
-        model = _make_model(thinking_always_enabled=True)
-        assert _resolve_thinking(model, thinking='medium') == 'medium'
-
-    def test_no_thinking_in_settings(self):
-        """When thinking is not set in settings, params.thinking stays None."""
-        model = _make_model(supports_thinking=True)
-        assert _resolve_thinking(model, thinking=None) is None
-
-    @pytest.mark.parametrize('effort', ['low', 'medium', 'high'])
-    def test_all_effort_levels_pass_through(self, effort: Literal['low', 'medium', 'high']):
-        model = _make_model(supports_thinking=True)
-        assert _resolve_thinking(model, thinking=effort) == effort
-
-    def test_thinking_true_with_always_enabled(self):
-        """thinking=True also passes through on always-on models."""
-        model = _make_model(thinking_always_enabled=True)
-        assert _resolve_thinking(model, thinking=True) is True
-
-    def test_thinking_false_without_supports_thinking(self):
-        """thinking=False on unsupported model -> silently ignored."""
-        model = _make_model(supports_thinking=False)
-        assert _resolve_thinking(model, thinking=False) is None
-
-
-# ---------------------------------------------------------------------------
-# 2. Per-provider translation tests
+# 2. What each provider sends
 # ---------------------------------------------------------------------------
 
 
@@ -212,15 +247,16 @@ def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
     """Answers every request with an error, for tests that only read the request.
 
     Not VCR tests: cassettes match on method and URI only, so a request body that changed would still replay. These
-    assert on the request the code builds, which is decided before any response.
+    assert on the request the code builds, which is decided before any response. The explicit `timeout` is there
+    because `GoogleProvider` warns about a client left on HTTPX's 5-second default.
     """
     reject = httpx2.MockTransport(lambda _: httpx2.Response(400, json={'error': {'message': 'no'}}))
-    return capture.http_client(transport=reject)
+    return capture.http_client(timeout=600, transport=reject)
 
 
 def _request_fields(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """Everything but the conversation, so that a field no test expects fails it too."""
-    return {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
+    return {k: v for k, v in body.items() if k not in ('contents', 'input', 'messages', 'model', 'stream')}
 
 
 async def _sent(capture: RequestCapture, model: Model, settings: ModelSettings) -> dict[str, JsonValue]:
@@ -529,6 +565,9 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
     for route in routes:
         body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking=False))
         sent[f'{route} False'] = _request_fields(body)
+    for route in ('openai/o3', 'openai/gpt-5', 'mistralai/magistral-medium-2509', 'deepseek/deepseek-r1'):
+        body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking='high'))
+        sent[f"{route} 'high'"] = _request_fields(body)
 
     cases: dict[str, ModelSettings] = {
         'summary false, no thinking': ModelSettings(thinking_summary=False),
@@ -564,6 +603,10 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
             'mistralai/magistral-medium-2509 False': {'reasoning': {'effort': 'low'}},
             'deepseek/deepseek-r1 False': {'reasoning': {'effort': 'low'}},
             'openai/gpt-oss-120b False': {'reasoning': {'effort': 'minimal'}},
+            "openai/o3 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "openai/gpt-5 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "mistralai/magistral-medium-2509 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "deepseek/deepseek-r1 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
             'summary false, no thinking': {'reasoning': {'exclude': True}},
             'summary false, high': {'reasoning': {'effort': 'high', 'enabled': True, 'exclude': True}},
             'summary true': {},
@@ -815,646 +858,427 @@ async def test_openrouter_summary_false_does_not_read_as_reasoning(
 
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
-class TestGoogleThinkingTranslation:
-    """Test Google model _translate_thinking translation.
+# `google-genai` releases before 3.3 don't list `XHIGH`: they warn and send the value anyway.
+@pytest.mark.filterwarnings('ignore:XHIGH is not a valid ThinkingLevel')
+async def test_google_thinking_config(allow_model_requests: None, request_capture: RequestCapture):
+    """The `thinkingConfig` each Gemini model sends for `thinking`, `thinking_summary` and `google_thinking_config`.
 
-    Unit-pinned because cassette matchers aren't sensitive to the request body — asserting the
-    translated config directly is what catches resolution drift; wire-level cases live in
-    `tests/test_thinking_wire_contract.py`.
+    Not a VCR test for the reason `_rejecting_client` gives. Inputs that a body-matched case of
+    `test_thinking_wire_contract.py` records are left to it.
     """
+    client = _rejecting_client(request_capture)
+    google = GoogleProvider(api_key='key', http_client=client)
+    cloud = GoogleCloudProvider(api_key='key', http_client=client)
 
-    @pytest.fixture
-    def default_google_model(self):
-        """A model with unspecified thinking_level support (should default to Gemini 3+ behaviour)."""
-        return FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-            ),
-        )
-
-    def test_thinking_default_uses_thinking_level(self, default_google_model: FunctionModel):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(default_google_model, settings, params)
-        assert result == {'include_thoughts': True, 'thinking_level': 'HIGH'}
-
-    def test_thinking_false_default_uses_minimal_level(self, default_google_model: FunctionModel):
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(default_google_model, settings, params)
-        assert result == {'thinking_level': 'MINIMAL'}
-
-    @pytest.fixture
-    def gemini_3_model(self):
-        """A model with thinking_level support (Gemini 3+)."""
-        return FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=True,
-            ),
-        )
-
-    @pytest.fixture
-    def gemini_25_model(self):
-        """A model with thinking_budget support (Gemini 2.5)."""
-        return FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=False,
-            ),
-        )
-
-    @pytest.fixture
-    def gemini_3_no_minimal_model(self):
-        """A Gemini 3+ model without `minimal` thinking-level support (e.g. `gemini-3.7-flash`)."""
-        return FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=True,
-                google_supports_minimal_thinking_level=False,
-            ),
-        )
-
-    @pytest.fixture
-    def flash_lite_image_model(self):
-        """`gemini-3.1-flash-lite-image`: documented levels are only `minimal` and `high`."""
-        return FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=True,
-                google_thinking_levels=frozenset({'MINIMAL', 'HIGH'}),
-            ),
-        )
-
-    @pytest.fixture
-    def low_high_model(self):
-        """A model with a non-contiguous level set that skips `medium` (e.g. `gemini-3-pro-preview`)."""
-        return FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=True,
-                google_thinking_levels=frozenset({'LOW', 'HIGH'}),
-            ),
-        )
-
-    def test_thinking_true_gemini_3(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result == snapshot({'include_thoughts': True})
-
-    def test_thinking_high_gemini_3(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'HIGH'})
-
-    def test_thinking_low_gemini_3(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'LOW'})
-
-    def test_thinking_minimal_gemini_3(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'MINIMAL'})
-
-    def test_thinking_minimal_maps_to_low_when_unsupported(self, gemini_3_no_minimal_model: FunctionModel):
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_no_minimal_model, settings, params)
-        assert result is not None
-        assert result.get('thinking_level') == 'LOW'
-
-    def test_thinking_true_gemini_25(self, gemini_25_model: FunctionModel):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_25_model, settings, params)
-        assert result == snapshot({'include_thoughts': True})
-
-    def test_thinking_high_gemini_25(self, gemini_25_model: FunctionModel):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_25_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_budget': 24576})
-
-    def test_thinking_low_gemini_25(self, gemini_25_model: FunctionModel):
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_25_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_budget': 2048})
-
-    def test_thinking_false(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result == snapshot({'thinking_level': 'MINIMAL'})
-
-    def test_thinking_false_maps_to_low_when_minimal_unsupported(self, gemini_3_no_minimal_model: FunctionModel):
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_no_minimal_model, settings, params)
-        assert result == snapshot({'thinking_level': 'LOW'})
-
-    def test_thinking_low_snaps_to_minimal(self, flash_lite_image_model: FunctionModel):
-        """`gemini-3.1-flash-lite-image` documents only `minimal`/`high`, so `low` snaps down."""
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(flash_lite_image_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'MINIMAL'})
-
-    def test_thinking_medium_snaps_to_high(self, flash_lite_image_model: FunctionModel):
-        """`medium` is unsupported on `gemini-3.1-flash-lite-image` and snaps up to `high`."""
-        params = ModelRequestParameters(thinking='medium')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(flash_lite_image_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'HIGH'})
-
-    def test_thinking_xhigh_snaps_to_high(self, flash_lite_image_model: FunctionModel):
-        params = ModelRequestParameters(thinking='xhigh')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(flash_lite_image_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'HIGH'})
-
-    @pytest.mark.parametrize(
-        ('model_name', 'effort', 'expected'),
-        [
-            ('gemini-3-flash-preview', 'xhigh', 'HIGH'),
-            ('gemini-3-flash-preview', 'max', 'HIGH'),
-            ('gemini-4-hydrogen', 'high', 'HIGH'),
-            ('gemini-4-hydrogen', 'xhigh', 'XHIGH'),
-            ('gemini-4-hydrogen', 'max', 'XHIGH'),
-            ('gemini-4-neon', 'high', 'HIGH'),
-            ('gemini-4-neon', 'xhigh', 'XHIGH'),
-            ('gemini-4-neon', 'max', 'XHIGH'),
-        ],
+    flash_3 = GoogleModel('gemini-3-flash-preview', provider=google)
+    flash_25 = GoogleModel('gemini-2.5-flash', provider=cloud)
+    cases: dict[str, tuple[GoogleModel, ModelSettings]] = {}
+    for label, settings in _THINKING_SETTINGS.items():
+        if label != "'xhigh'":
+            cases[f'3-flash {label}'] = (flash_3, settings)
+        cases[f'2.5-flash cloud {label}'] = (flash_25, settings)
+    no_minimal = GoogleModel(
+        'gemini-3-flash-preview',
+        provider=google,
+        profile=GoogleModelProfile(google_supports_minimal_thinking_level=False),
     )
-    def test_thinking_xhigh_reaches_only_models_that_list_it(
-        self, model_name: str, effort: ThinkingEffort, expected: str
+    pro_25 = GoogleModel('gemini-2.5-pro', provider=google)
+    cases |= {
+        '3-flash True, config wins': (
+            flash_3,
+            GoogleModelSettings(thinking=True, google_thinking_config={'include_thoughts': False}),
+        ),
+        '3-flash True, config wins over summary': (
+            flash_3,
+            GoogleModelSettings(
+                thinking=True, thinking_summary=False, google_thinking_config={'include_thoughts': True}
+            ),
+        ),
+        '3-flash False, summary': (flash_3, ModelSettings(thinking=False, thinking_summary=True)),
+        "3-flash 'high', no summary": (flash_3, ModelSettings(thinking='high', thinking_summary=False)),
+        '3-flash True, no summary': (flash_3, ModelSettings(thinking=True, thinking_summary=False)),
+        '3-flash summary': (flash_3, ModelSettings(thinking_summary=True)),
+        '3-flash no summary': (flash_3, ModelSettings(thinking_summary=False)),
+        "no minimal level, 'minimal'": (no_minimal, ModelSettings(thinking='minimal')),
+        'no minimal level, False': (no_minimal, ModelSettings(thinking=False)),
+        '2.5-flash cloud False, summary': (flash_25, ModelSettings(thinking=False, thinking_summary=True)),
+        "2.5-flash cloud 'high', no summary": (flash_25, ModelSettings(thinking='high', thinking_summary=False)),
+        '2.5-pro False, summary': (pro_25, ModelSettings(thinking=False, thinking_summary=True)),
+        '3.1-pro-cloud False, summary': (
+            GoogleModel('gemini-3.1-pro-preview', provider=cloud),
+            ModelSettings(thinking=False, thinking_summary=True),
+        ),
+    }
+    by_name: dict[str, tuple[ThinkingLevel, ...]] = {
+        'gemini-3.1-flash-lite-image': ('xhigh', False),
+        'gemini-3-pro-preview': ('medium',),
+        'gemini-3.7-flash': ('minimal', False),
+        'gemini-4-hydrogen': ('high', 'max'),
+        'gemini-4-neon': ('high', 'max'),
+        'gemini-2.0-flash': (False, 'low'),
+        'gemini-1.5-flash': (False, 'low'),
+        'gemini-3.0-pro': (False, 'low'),
+        'gemini-9-flash': (False, 'low'),
+        'gemini-flash-latest': (False, 'low'),
+        'gemini-pro-latest': (False, 'low'),
+    }
+    for name, levels in by_name.items():
+        model = GoogleModel(name, provider=google)
+        cases |= {f'{name} {level!r}': (model, ModelSettings(thinking=level)) for level in levels}
+    # `thinking_summary` alone asks for thoughts only from a model that thinks without being asked.
+    for name in (
+        'gemini-2.5-flash',
+        'gemini-2.5-pro',
+        'gemini-3.8-flash',
+        'gemini-3-pro-image-preview',
+        'gemini-2.5-flash-lite',
+        'gemini-3.1-flash-lite',
+        'gemini-2.5-flash-image',
+        'gemini-3.1-flash-image',
+        'gemini-2.0-flash',
     ):
-        """Only a model that lists `XHIGH` gets it: Gemini 3 models reject it, so they snap to `HIGH`."""
-        model = FunctionModel(_echo, profile=google_model_profile(model_name))
-        params = ModelRequestParameters(thinking=effort)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(model, settings, params)
-        assert result == {'include_thoughts': True, 'thinking_level': expected}
+        cases[f'{name} summary'] = (GoogleModel(name, provider=google), ModelSettings(thinking_summary=True))
 
-    def test_thinking_false_maps_to_lowest_supported_level(self, flash_lite_image_model: FunctionModel):
-        """`thinking=False` resolves through the lowest supported level, here `MINIMAL`."""
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(flash_lite_image_model, settings, params)
-        assert result == snapshot({'thinking_level': 'MINIMAL'})
+    sent: dict[str, JsonValue] = {}
+    for label, (model, settings) in cases.items():
+        body = _request_fields(await _sent(request_capture, model, settings))
+        generation_config = body['generationConfig']
+        assert isinstance(generation_config, dict)
+        sent[label] = generation_config.pop('thinkingConfig', None)
+        modalities = ['TEXT', 'IMAGE'] if '-image' in model.model_name else ['TEXT']
+        assert body == {'generationConfig': {'responseModalities': modalities}}
+    assert sent == snapshot(
+        {
+            '3-flash unset': None,
+            '2.5-flash cloud unset': None,
+            '3-flash False': {'thinking_level': 'MINIMAL'},
+            '2.5-flash cloud False': {'thinking_budget': 0},
+            '3-flash True': {'include_thoughts': True},
+            '2.5-flash cloud True': {'include_thoughts': True},
+            "3-flash 'minimal'": {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
+            "2.5-flash cloud 'minimal'": {'include_thoughts': True, 'thinking_budget': 128},
+            "3-flash 'low'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            "2.5-flash cloud 'low'": {'include_thoughts': True, 'thinking_budget': 2048},
+            "3-flash 'medium'": {'include_thoughts': True, 'thinking_level': 'MEDIUM'},
+            "2.5-flash cloud 'medium'": {'include_thoughts': True, 'thinking_budget': 8192},
+            "3-flash 'high'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
+            "2.5-flash cloud 'high'": {'include_thoughts': True, 'thinking_budget': 24576},
+            "2.5-flash cloud 'xhigh'": {'include_thoughts': True, 'thinking_budget': 24576},
+            "3-flash 'max'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
+            "2.5-flash cloud 'max'": {'include_thoughts': True, 'thinking_budget': 24576},
+            '3-flash True, config wins': {'include_thoughts': False},
+            '3-flash True, config wins over summary': {'include_thoughts': True},
+            '3-flash False, summary': {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
+            "3-flash 'high', no summary": {'include_thoughts': False, 'thinking_level': 'HIGH'},
+            '3-flash True, no summary': {'include_thoughts': False},
+            '3-flash summary': {'include_thoughts': True},
+            '3-flash no summary': None,
+            "no minimal level, 'minimal'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            'no minimal level, False': {'thinking_level': 'LOW'},
+            '2.5-flash cloud False, summary': {'thinking_budget': 0},
+            "2.5-flash cloud 'high', no summary": {'include_thoughts': False, 'thinking_budget': 24576},
+            '2.5-pro False, summary': {'include_thoughts': True, 'thinking_budget': 128},
+            '3.1-pro-cloud False, summary': {'thinking_budget': 0},
+            "gemini-3.1-flash-lite-image 'xhigh'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
+            'gemini-3.1-flash-lite-image False': {'thinking_level': 'MINIMAL'},
+            "gemini-3-pro-preview 'medium'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            "gemini-3.7-flash 'minimal'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            'gemini-3.7-flash False': {'thinking_level': 'LOW'},
+            "gemini-4-hydrogen 'high'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
+            "gemini-4-hydrogen 'max'": {'include_thoughts': True, 'thinking_level': 'XHIGH'},
+            "gemini-4-neon 'high'": {'include_thoughts': True, 'thinking_level': 'HIGH'},
+            "gemini-4-neon 'max'": {'include_thoughts': True, 'thinking_level': 'XHIGH'},
+            'gemini-2.0-flash False': None,
+            "gemini-2.0-flash 'low'": None,
+            'gemini-1.5-flash False': None,
+            "gemini-1.5-flash 'low'": None,
+            'gemini-3.0-pro False': {'thinking_level': 'MINIMAL'},
+            "gemini-3.0-pro 'low'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            'gemini-9-flash False': {'thinking_level': 'MINIMAL'},
+            "gemini-9-flash 'low'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            'gemini-flash-latest False': {'thinking_level': 'MINIMAL'},
+            "gemini-flash-latest 'low'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            'gemini-pro-latest False': {'thinking_level': 'MINIMAL'},
+            "gemini-pro-latest 'low'": {'include_thoughts': True, 'thinking_level': 'LOW'},
+            'gemini-2.5-flash summary': {'include_thoughts': True},
+            'gemini-2.5-pro summary': {'include_thoughts': True},
+            'gemini-3.8-flash summary': {'include_thoughts': True},
+            'gemini-3-pro-image-preview summary': {'include_thoughts': True},
+            'gemini-2.5-flash-lite summary': None,
+            'gemini-3.1-flash-lite summary': None,
+            'gemini-2.5-flash-image summary': None,
+            'gemini-3.1-flash-image summary': None,
+            'gemini-2.0-flash summary': None,
+        }
+    )
 
-    def test_thinking_medium_tie_rounds_down(self, low_high_model: FunctionModel):
-        """Equidistant supported levels round down to the cheaper one."""
-        params = ModelRequestParameters(thinking='medium')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(low_high_model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'LOW'})
 
-    def test_thinking_empty_levels_rejected(self):
-        """An explicitly empty `google_thinking_levels` is malformed config, not 'no levels'."""
-        model = FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=True,
-                google_thinking_levels=frozenset(),
-            ),
+@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+async def test_google_malformed_thinking_levels(allow_model_requests: None, request_capture: RequestCapture):
+    """A `google_thinking_levels` profile that is empty or can't be ordered fails before any request.
+
+    Not a VCR test: there is no request to record.
+    """
+    provider = GoogleProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    cases: dict[str, frozenset[str]] = {
+        'must contain at least one level': frozenset(),
+        'unknown levels': frozenset({'minimal'}),
+    }
+    for match, levels in cases.items():
+        model = GoogleModel(
+            'gemini-3-flash-preview', provider=provider, profile=GoogleModelProfile(google_thinking_levels=levels)
         )
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        with pytest.raises(UserError, match='must contain at least one level'):
-            GoogleModel._translate_thinking(model, settings, params)
+        with pytest.raises(UserError, match=match):
+            await Agent(model).run('hi', model_settings=ModelSettings(thinking='low'))
+    assert request_capture.paths == []
 
-    def test_thinking_snaps_table_derived_levels(self):
-        """The snap applies to a level set derived by `google_model_profile`, not just hand-built ones."""
-        model = FunctionModel(_echo, profile=google_model_profile('gemini-3.7-flash'))
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'include_thoughts': True, 'thinking_level': 'LOW'})
 
-        params_false = ModelRequestParameters(thinking=False)
-        assert GoogleModel._translate_thinking(model, settings, params_false) == snapshot({'thinking_level': 'LOW'})
+@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+async def test_google_interactions_thinking(allow_model_requests: None, request_capture: RequestCapture):
+    """The Interactions API's `generation_config` for the effort levels `test_thinking_wire_contract.py` doesn't record.
 
-    def test_thinking_unknown_levels_rejected(self):
-        """Levels the resolver can't order (e.g. lowercase misspellings) are rejected as config errors."""
-        model = FunctionModel(
-            _echo,
-            profile=GoogleModelProfile(
-                supports_thinking=True,
-                google_supports_thinking_level=True,
-                google_thinking_levels=frozenset({'minimal'}),
-            ),
-        )
-        params = ModelRequestParameters(thinking='low')
-        settings: ModelSettings = {}
-        with pytest.raises(UserError, match='unknown levels'):
-            GoogleModel._translate_thinking(model, settings, params)
-
-    def test_thinking_false_gemini_25(self, gemini_25_model: FunctionModel):
-        """thinking=False on Gemini 2.5 uses thinking_budget=0."""
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_25_model, settings, params)
-        assert result == snapshot({'thinking_budget': 0})
-
-    def test_thinking_false_gemini_25_pro_uses_min_budget(self):
-        """Gemini 2.5 Pro rejects `thinking_budget=0`, so `thinking=False` sends its minimum budget, without
-        asking for the thoughts back so it stays distinct from `'minimal'`."""
-        model = FunctionModel(_echo, profile=google_model_profile('gemini-2.5-pro'))
-        params = ModelRequestParameters(thinking=False)
-        result = GoogleModel._translate_thinking(model, {}, params)
-        assert result == snapshot({'thinking_budget': 128})
-
-    def test_thinking_false_always_on_gemini_3_uses_lowest_level(self):
-        """Gemini 3.1 Pro can't turn thinking off and rejects `MINIMAL`, so `thinking=False` sends `LOW`."""
-        model = FunctionModel(_echo, profile=google_model_profile('gemini-3.1-pro-preview'))
-        params = ModelRequestParameters(thinking=False)
-        result = GoogleModel._translate_thinking(model, {}, params)
-        assert result == snapshot({'thinking_level': 'LOW'})
-
-    def test_thinking_none(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking=None)
-        settings: ModelSettings = {}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result is None
-
-    def test_provider_specific_takes_precedence(self, gemini_3_model: FunctionModel):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'google_thinking_config': {'include_thoughts': False}}
-        result = GoogleModel._translate_thinking(gemini_3_model, settings, params)
-        assert result == snapshot({'include_thoughts': False})
+    Not a VCR test for the reason `_rejecting_client` gives.
+    """
+    provider = GoogleProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
+    sent: dict[str, JsonValue] = {}
+    for label, settings in _THINKING_SETTINGS.items():
+        if label not in ('unset', 'False', 'True', "'high'"):
+            sent[label] = _request_fields(await _sent(request_capture, model, settings))
+    assert sent == snapshot(
+        {
+            "'minimal'": {'generation_config': {'thinking_level': 'low', 'thinking_summaries': 'auto'}, 'store': False},
+            "'low'": {'generation_config': {'thinking_level': 'low', 'thinking_summaries': 'auto'}, 'store': False},
+            "'medium'": {
+                'generation_config': {'thinking_level': 'medium', 'thinking_summaries': 'auto'},
+                'store': False,
+            },
+            "'xhigh'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
+            "'max'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
+        }
+    )
 
 
 @pytest.mark.skipif(not groq_imports(), reason='groq not installed')
-class TestGroqThinkingTranslation:
-    """Test Groq model _translate_thinking translation."""
+async def test_groq_reasoning_fields(allow_model_requests: None):
+    """The `reasoning_format` and `reasoning_effort` each Groq model sends.
 
-    def test_thinking_true(self):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
+    Not a VCR test for the reason `_rejecting_client` gives. `GroqProvider` takes a legacy `httpx` client, so it
+    can't share that client.
+    """
+    bodies: list[dict[str, JsonValue]] = []
 
-        model = FunctionModel(_echo)
-        result = GroqModel._translate_thinking(model, settings, params, False)
-        assert result == 'parsed'
+    def reject(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.read()))
+        return httpx.Response(400, json={'error': {'message': 'no'}})
 
-    def test_thinking_high(self):
-        """Effort levels also translate to 'parsed' for Groq."""
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
+    sent: dict[str, JsonValue] = {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+        provider = GroqProvider(api_key='key', http_client=client)
+        qwen = GroqModel('qwen/qwen3-32b', provider=provider)
+        gpt_oss = GroqModel('openai/gpt-oss-120b', provider=provider)
+        deepseek = GroqModel('deepseek-r1-distill-llama-70b', provider=provider)
+        llama = GroqModel('llama-3.1-8b-instant', provider=provider)
+        cases: dict[str, tuple[GroqModel, ModelSettings]] = {}
+        for label, settings in _THINKING_SETTINGS.items():
+            cases[f'qwen3 {label}'] = (qwen, settings)
+            if label != 'False':  # recorded and body-matched in `test_thinking_wire_contract.py`
+                cases[f'gpt-oss {label}'] = (gpt_oss, settings)
+        cases |= {
+            'qwen3 True, format wins': (qwen, GroqModelSettings(thinking=True, groq_reasoning_format='raw')),
+            'qwen3 False, summary': (qwen, ModelSettings(thinking=False, thinking_summary=True)),
+            'deepseek-r1 False': (deepseek, ModelSettings(thinking=False)),
+            'deepseek-r1 summary': (deepseek, ModelSettings(thinking_summary=True)),
+            'deepseek-r1 no summary': (deepseek, ModelSettings(thinking_summary=False)),
+            "deepseek-r1 'high', no summary": (deepseek, ModelSettings(thinking='high', thinking_summary=False)),
+            'deepseek-r1 format wins': (
+                deepseek,
+                GroqModelSettings(thinking_summary=False, groq_reasoning_format='raw'),
+            ),
+            'llama no summary': (llama, ModelSettings(thinking_summary=False)),
+            "llama 'high'": (llama, ModelSettings(thinking='high')),
+        }
+        for label, (model, settings) in cases.items():
+            with pytest.raises(ModelHTTPError):
+                await Agent(model).run('hi', model_settings=settings)
+            body = _request_fields(bodies[-1])
+            assert body.pop('n') == 1
+            sent[label] = body
+    assert sent == snapshot(
+        {
+            'qwen3 unset': {},
+            'gpt-oss unset': {},
+            'qwen3 False': {'reasoning_effort': 'none'},
+            'qwen3 True': {'reasoning_format': 'parsed'},
+            'gpt-oss True': {'reasoning_format': 'parsed', 'reasoning_effort': 'medium'},
+            "qwen3 'minimal'": {'reasoning_format': 'parsed'},
+            "gpt-oss 'minimal'": {'reasoning_format': 'parsed', 'reasoning_effort': 'low'},
+            "qwen3 'low'": {'reasoning_format': 'parsed'},
+            "gpt-oss 'low'": {'reasoning_format': 'parsed', 'reasoning_effort': 'low'},
+            "qwen3 'medium'": {'reasoning_format': 'parsed'},
+            "gpt-oss 'medium'": {'reasoning_format': 'parsed', 'reasoning_effort': 'medium'},
+            "qwen3 'high'": {'reasoning_format': 'parsed'},
+            "gpt-oss 'high'": {'reasoning_format': 'parsed', 'reasoning_effort': 'high'},
+            "qwen3 'xhigh'": {'reasoning_format': 'parsed'},
+            "gpt-oss 'xhigh'": {'reasoning_format': 'parsed', 'reasoning_effort': 'high'},
+            "qwen3 'max'": {'reasoning_format': 'parsed'},
+            "gpt-oss 'max'": {'reasoning_format': 'parsed', 'reasoning_effort': 'high'},
+            'qwen3 True, format wins': {'reasoning_format': 'raw'},
+            'qwen3 False, summary': {'reasoning_effort': 'none'},
+            'deepseek-r1 False': {},
+            'deepseek-r1 summary': {'reasoning_format': 'parsed'},
+            'deepseek-r1 no summary': {'reasoning_format': 'hidden'},
+            "deepseek-r1 'high', no summary": {'reasoning_format': 'hidden'},
+            'deepseek-r1 format wins': {'reasoning_format': 'raw'},
+            'llama no summary': {},
+            "llama 'high'": {},
+        }
+    )
 
-        model = FunctionModel(_echo)
-        result = GroqModel._translate_thinking(model, settings, params, False)
-        assert result == 'parsed'
 
-    def test_thinking_false(self):
-        """thinking=False -> 'hidden' (Groq has no true disable; 'hidden' suppresses output)."""
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
+@pytest.mark.skipif(not xai_imports(), reason='xai_sdk not installed')
+async def test_xai_reasoning_effort(allow_model_requests: None):
+    """The `reasoning_effort` each Grok model sends. xAI is gRPC, so this reads the SDK call.
 
-        model = FunctionModel(_echo)
-        result = GroqModel._translate_thinking(model, settings, params, False)
-        assert result == 'hidden'
-
-    def test_thinking_false_always_on_without_effort_sends_nothing(self):
-        """An always-on model with no effort knob (e.g. the legacy `deepseek-r1-distill`) has nothing to turn down."""
-        params = ModelRequestParameters(thinking=False)
-        model = FunctionModel(_echo, profile=groq_model_profile('deepseek-r1-distill-llama-70b'))
-        result = GroqModel._translate_thinking(model, {}, params, False)
-        assert result is groq_NOT_GIVEN
-
-    def test_thinking_false_gpt_oss_hides_reasoning(self):
-        """gpt-oss reasons at its lowest effort for `thinking=False`, with the reasoning kept out of the response."""
-        params = ModelRequestParameters(thinking=False)
-        model = FunctionModel(_echo, profile=groq_model_profile('openai/gpt-oss-120b'))
-        result = GroqModel._translate_thinking(model, {}, params, False)
-        assert result == 'hidden'
-
-    def test_thinking_none(self):
-        params = ModelRequestParameters(thinking=None)
-        settings: ModelSettings = {}
-
-        model = FunctionModel(_echo)
-        result = GroqModel._translate_thinking(model, settings, params, False)
-        assert result is groq_NOT_GIVEN
-
-    def test_provider_specific_takes_precedence(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'groq_reasoning_format': 'raw'}
-
-        model = FunctionModel(_echo)
-        result = GroqModel._translate_thinking(model, settings, params, False)
-        assert result == 'raw'
+    Not a VCR test: an HTTP cassette can't record gRPC, and this asserts on the arguments the code builds.
+    """
+    sent: dict[str, JsonValue] = {}
+    for name in (
+        'grok-4.3',
+        'grok-4.3-latest',
+        'grok-latest',
+        'grok-4-1-fast-reasoning',
+        'grok-4-fast-non-reasoning',
+        'grok-3',
+        'grok-4.5',
+        'grok-3-mini',
+        'grok-3-mini-fast-latest',
+        'grok-3-fast',
+        'grok-4',
+    ):
+        client = MockXai.create_mock([create_response(content='ok')] * len(_THINKING_SETTINGS))
+        agent = Agent(XaiModel(name, provider=XaiProvider(xai_client=client)))
+        for settings in _THINKING_SETTINGS.values():
+            await agent.run('hi', model_settings=settings)
+        for label, kwargs in zip(_THINKING_SETTINGS, get_mock_chat_create_kwargs(client), strict=True):
+            sent[f'{name} {label}'] = kwargs.pop('reasoning_effort', None)
+            del kwargs['messages'], kwargs['model']
+            assert kwargs == {
+                'tools': None,
+                'tool_choice': None,
+                'response_format': None,
+                'use_encrypted_content': False,
+                'include': [],
+            }
+    assert sent == snapshot(
+        {
+            'grok-4.3 unset': None,
+            'grok-4.3 False': 'none',
+            'grok-4.3 True': None,
+            "grok-4.3 'minimal'": 'low',
+            "grok-4.3 'low'": 'low',
+            "grok-4.3 'medium'": 'medium',
+            "grok-4.3 'high'": 'high',
+            "grok-4.3 'xhigh'": 'high',
+            "grok-4.3 'max'": 'high',
+            'grok-4.3-latest unset': None,
+            'grok-4.3-latest False': 'none',
+            'grok-4.3-latest True': None,
+            "grok-4.3-latest 'minimal'": 'low',
+            "grok-4.3-latest 'low'": 'low',
+            "grok-4.3-latest 'medium'": 'medium',
+            "grok-4.3-latest 'high'": 'high',
+            "grok-4.3-latest 'xhigh'": 'high',
+            "grok-4.3-latest 'max'": 'high',
+            'grok-latest unset': None,
+            'grok-latest False': 'none',
+            'grok-latest True': None,
+            "grok-latest 'minimal'": 'low',
+            "grok-latest 'low'": 'low',
+            "grok-latest 'medium'": 'medium',
+            "grok-latest 'high'": 'high',
+            "grok-latest 'xhigh'": 'high',
+            "grok-latest 'max'": 'high',
+            'grok-4-1-fast-reasoning unset': None,
+            'grok-4-1-fast-reasoning False': 'none',
+            'grok-4-1-fast-reasoning True': None,
+            "grok-4-1-fast-reasoning 'minimal'": 'low',
+            "grok-4-1-fast-reasoning 'low'": 'low',
+            "grok-4-1-fast-reasoning 'medium'": 'medium',
+            "grok-4-1-fast-reasoning 'high'": 'high',
+            "grok-4-1-fast-reasoning 'xhigh'": 'high',
+            "grok-4-1-fast-reasoning 'max'": 'high',
+            'grok-4-fast-non-reasoning unset': None,
+            'grok-4-fast-non-reasoning False': 'none',
+            'grok-4-fast-non-reasoning True': None,
+            "grok-4-fast-non-reasoning 'minimal'": 'low',
+            "grok-4-fast-non-reasoning 'low'": 'low',
+            "grok-4-fast-non-reasoning 'medium'": 'medium',
+            "grok-4-fast-non-reasoning 'high'": 'high',
+            "grok-4-fast-non-reasoning 'xhigh'": 'high',
+            "grok-4-fast-non-reasoning 'max'": 'high',
+            'grok-3 unset': None,
+            'grok-3 False': 'none',
+            'grok-3 True': None,
+            "grok-3 'minimal'": 'low',
+            "grok-3 'low'": 'low',
+            "grok-3 'medium'": 'medium',
+            "grok-3 'high'": 'high',
+            "grok-3 'xhigh'": 'high',
+            "grok-3 'max'": 'high',
+            'grok-4.5 unset': None,
+            'grok-4.5 False': 'low',
+            'grok-4.5 True': 'medium',
+            "grok-4.5 'minimal'": 'low',
+            "grok-4.5 'low'": 'low',
+            "grok-4.5 'medium'": 'medium',
+            "grok-4.5 'high'": 'high',
+            "grok-4.5 'xhigh'": 'high',
+            "grok-4.5 'max'": 'high',
+            'grok-3-mini unset': None,
+            'grok-3-mini False': 'none',
+            'grok-3-mini True': 'high',
+            "grok-3-mini 'minimal'": 'low',
+            "grok-3-mini 'low'": 'low',
+            "grok-3-mini 'medium'": 'high',
+            "grok-3-mini 'high'": 'high',
+            "grok-3-mini 'xhigh'": 'high',
+            "grok-3-mini 'max'": 'high',
+            'grok-3-mini-fast-latest unset': None,
+            'grok-3-mini-fast-latest False': 'low',
+            'grok-3-mini-fast-latest True': 'high',
+            "grok-3-mini-fast-latest 'minimal'": 'low',
+            "grok-3-mini-fast-latest 'low'": 'low',
+            "grok-3-mini-fast-latest 'medium'": 'high',
+            "grok-3-mini-fast-latest 'high'": 'high',
+            "grok-3-mini-fast-latest 'xhigh'": 'high',
+            "grok-3-mini-fast-latest 'max'": 'high',
+            'grok-3-fast unset': None,
+            'grok-3-fast False': None,
+            'grok-3-fast True': None,
+            "grok-3-fast 'minimal'": None,
+            "grok-3-fast 'low'": None,
+            "grok-3-fast 'medium'": None,
+            "grok-3-fast 'high'": None,
+            "grok-3-fast 'xhigh'": None,
+            "grok-3-fast 'max'": None,
+            'grok-4 unset': None,
+            'grok-4 False': None,
+            'grok-4 True': None,
+            "grok-4 'minimal'": None,
+            "grok-4 'low'": None,
+            "grok-4 'medium'": None,
+            "grok-4 'high'": None,
+            "grok-4 'xhigh'": None,
+            "grok-4 'max'": None,
+        }
+    )
 
 
 def _bedrock_model(profile: ModelProfile) -> BedrockConverseModel:
     client = MagicMock()
     client.meta.endpoint_url = 'https://bedrock-runtime.us-east-1.amazonaws.com'
     return BedrockConverseModel('test-model', provider=BedrockProvider(bedrock_client=client), profile=profile)
-
-
-@pytest.mark.skipif(not xai_imports(), reason='xai_sdk not installed')
-class TestXaiThinkingTranslation:
-    """Test xAI unified thinking fallback."""
-
-    def test_thinking_high(self):
-        model = XaiModel(
-            'grok-4', provider=XaiProvider(api_key='mock-api-key'), profile=ModelProfile(supports_thinking=True)
-        )
-
-        settings = XaiModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        # We can't call _create_chat directly, but we can verify prepare_request resolves
-        _, resolved_params = model.prepare_request(settings, params)
-        assert resolved_params.thinking == 'high'
-
-    def test_thinking_true(self):
-        model = XaiModel(
-            'grok-4', provider=XaiProvider(api_key='mock-api-key'), profile=ModelProfile(supports_thinking=True)
-        )
-
-        settings = XaiModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        _, resolved_params = model.prepare_request(settings, params)
-        assert resolved_params.thinking is True
-
-    @pytest.mark.parametrize('model_name', ['grok-3-mini', 'grok-4.5'])
-    def test_thinking_false_reaches_the_adapter(self, model_name: str):
-        """`thinking=False` survives the gate on both a model that can turn reasoning off (grok-3-mini) and
-        one that can't (grok-4.5), where the adapter sends its lowest effort instead."""
-        model = XaiModel(
-            model_name, provider=XaiProvider(api_key='mock-api-key'), profile=grok_model_profile(model_name)
-        )
-        _, resolved = model.prepare_request(XaiModelSettings(thinking=False), ModelRequestParameters())
-        assert resolved.thinking is False
-
-
-# ---------------------------------------------------------------------------
-# 3. Thinking capability tests
-# ---------------------------------------------------------------------------
-
-
-class TestThinkingCapability:
-    def test_default_effort(self):
-        cap = Thinking()
-        assert cap.effort is True
-
-    def test_get_model_settings_default(self):
-        cap = Thinking()
-        assert cap.get_model_settings() == snapshot(ModelSettings(thinking=True))
-
-    def test_get_model_settings_high(self):
-        cap = Thinking(effort='high')
-        assert cap.get_model_settings() == snapshot(ModelSettings(thinking='high'))
-
-    def test_get_model_settings_false(self):
-        cap = Thinking(effort=False)
-        assert cap.get_model_settings() == snapshot(ModelSettings(thinking=False))
-
-    def test_get_model_settings_low(self):
-        cap = Thinking(effort='low')
-        assert cap.get_model_settings() == snapshot(ModelSettings(thinking='low'))
-
-    @pytest.mark.parametrize('summary', [True, False])
-    def test_get_model_settings_summary(self, summary: bool):
-        cap = Thinking(effort='high', summary=summary)
-        assert cap.get_model_settings() == ModelSettings(thinking='high', thinking_summary=summary)
-
-    def test_summary_unset_leaves_thinking_summary_out(self):
-        assert 'thinking_summary' not in (Thinking().get_model_settings() or {})
-
-    def test_from_spec_with_summary(self):
-        cap = Thinking.from_spec(summary=True)
-        assert isinstance(cap, Thinking)
-        assert cap.summary is True
-
-    def test_serialization_name(self):
-        assert Thinking.get_serialization_name() == 'Thinking'
-
-    def test_in_capability_types(self):
-        assert 'Thinking' in CAPABILITY_TYPES
-        assert CAPABILITY_TYPES['Thinking'] is Thinking
-
-    def test_from_spec_default(self):
-        cap = Thinking.from_spec()
-        assert isinstance(cap, Thinking)
-        assert cap.effort is True
-
-    def test_from_spec_with_effort(self):
-        cap = Thinking.from_spec(effort='high')
-        assert isinstance(cap, Thinking)
-        assert cap.effort == 'high'
-
-    def test_agent_from_spec_with_thinking(self):
-        agent = Agent.from_spec(
-            {
-                'model': 'test',
-                'capabilities': [
-                    {'Thinking': {'effort': 'high'}},
-                ],
-            }
-        )
-        assert agent.model is not None
-
-    def test_agent_from_spec_with_thinking_shorthand(self):
-        """Thinking with no args can be specified as a bare string."""
-        agent = Agent.from_spec(
-            {
-                'model': 'test',
-                'capabilities': ['Thinking'],
-            }
-        )
-        assert agent.model is not None
-
-
-# ---------------------------------------------------------------------------
-# 4. Integration tests
-# ---------------------------------------------------------------------------
-
-
-class TestThinkingIntegration:
-    async def test_thinking_setting_produces_output(self):
-        """Basic smoke test: agent with thinking=True runs successfully."""
-        model = _make_model(supports_thinking=True)
-        agent = Agent(model, model_settings=ModelSettings(thinking=True))
-        result = await agent.run('test')
-        assert result.output == 'ok'
-
-    async def test_capability_flows_through_to_model(self):
-        """Thinking capability's model settings flow through to resolved params."""
-        captured_params: list[ModelRequestParameters] = []
-
-        def _capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            captured_params.append(info.model_request_parameters)
-            return ModelResponse(parts=[TextPart(content='done')])
-
-        model = FunctionModel(
-            _capture,
-            profile=ModelProfile(supports_thinking=True),
-        )
-        agent = Agent(model, capabilities=[Thinking(effort='high')])
-        result = await agent.run('test')
-        assert result.output == 'done'
-        assert len(captured_params) == 1
-        assert captured_params[0].thinking == 'high'
-
-    async def test_capability_default_effort_flows_through(self):
-        """Thinking() with default effort=True flows through."""
-        captured_params: list[ModelRequestParameters] = []
-
-        def _capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            captured_params.append(info.model_request_parameters)
-            return ModelResponse(parts=[TextPart(content='done')])
-
-        model = FunctionModel(
-            _capture,
-            profile=ModelProfile(supports_thinking=True),
-        )
-        agent = Agent(model, capabilities=[Thinking()])
-        result = await agent.run('test')
-        assert result.output == 'done'
-        assert captured_params[0].thinking is True
-
-    async def test_capability_silently_ignored_on_unsupported_model(self):
-        """Thinking capability on unsupported model -> params.thinking stays None."""
-        captured_params: list[ModelRequestParameters] = []
-
-        def _capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            captured_params.append(info.model_request_parameters)
-            return ModelResponse(parts=[TextPart(content='done')])
-
-        model = FunctionModel(
-            _capture,
-            profile=ModelProfile(supports_thinking=False),
-        )
-        agent = Agent(model, capabilities=[Thinking(effort='high')])
-        result = await agent.run('test')
-        assert result.output == 'done'
-        assert captured_params[0].thinking is None
-
-    async def test_model_settings_override_with_thinking(self):
-        """run-level model_settings with thinking override agent-level capability."""
-        captured_params: list[ModelRequestParameters] = []
-        captured_settings: list[ModelSettings | None] = []
-
-        def _capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            captured_params.append(info.model_request_parameters)
-            captured_settings.append(info.model_settings)
-            return ModelResponse(parts=[TextPart(content='done')])
-
-        model = FunctionModel(
-            _capture,
-            profile=ModelProfile(supports_thinking=True),
-        )
-        agent = Agent(model, capabilities=[Thinking(effort='low')])
-        result = await agent.run('test', model_settings=ModelSettings(thinking='high'))
-        assert result.output == 'done'
-        # Run-level settings override capability settings via merge_model_settings
-        assert captured_params[0].thinking == 'high'
-
-    async def test_thinking_false_capability_on_always_enabled(self):
-        """Thinking(effort=False) on always-on model -> passed to the adapter, which maps it to its lowest setting."""
-        captured_params: list[ModelRequestParameters] = []
-
-        def _capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            captured_params.append(info.model_request_parameters)
-            return ModelResponse(parts=[TextPart(content='done')])
-
-        model = FunctionModel(
-            _capture,
-            profile=ModelProfile(thinking_always_enabled=True),
-        )
-        agent = Agent(model, capabilities=[Thinking(effort=False)])
-        result = await agent.run('test')
-        assert result.output == 'done'
-        assert captured_params[0].thinking is False
-
-    async def test_prepare_request_does_not_mutate_model_settings(self):
-        """Regression: prepare_request() must not mutate the original model_settings dict."""
-        model = _make_model(supports_thinking=True)
-        settings = ModelSettings(thinking='high')
-        original_keys = set(settings.keys())
-        params = ModelRequestParameters()
-        model.prepare_request(settings, params)
-        assert set(settings.keys()) == original_keys
-        assert 'thinking' in settings
-
-    async def test_thinking_stripped_from_model_settings(self):
-        """After prepare_request(), returned model_settings should not contain 'thinking'."""
-        model = _make_model(supports_thinking=True)
-        settings: ModelSettings = {'thinking': 'high', 'max_tokens': 500}
-        returned_settings, resolved_params = model.prepare_request(settings, ModelRequestParameters())
-        assert returned_settings is not None
-        assert 'thinking' not in returned_settings
-        assert returned_settings.get('max_tokens') == 500
-        assert resolved_params.thinking == 'high'
-
-    async def test_thinking_only_setting_returns_none(self):
-        """When thinking is the only model setting, stripping it should return None."""
-        model = _make_model(supports_thinking=True)
-        settings: ModelSettings = {'thinking': 'high'}
-        returned_settings, resolved_params = model.prepare_request(settings, ModelRequestParameters())
-        assert returned_settings is None
-        assert resolved_params.thinking == 'high'
-
-
-@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
-class TestGoogleBudgetApiConstraints:
-    """Budget values respect the Google API's documented limits."""
-
-    def test_all_budgets_within_flash_range(self):
-        """Every effort budget must be within Gemini 2.5 Flash's [0, 24576] range."""
-        model = FunctionModel(
-            _echo, profile=GoogleModelProfile(supports_thinking=True, google_supports_thinking_level=False)
-        )
-        for effort in ('minimal', 'low', 'medium', 'high', 'xhigh'):
-            params = ModelRequestParameters(thinking=effort)
-            result = GoogleModel._translate_thinking(model, {}, params)
-            assert result is not None
-            budget = result.get('thinking_budget')
-            assert budget is not None, f"effort='{effort}' should produce a thinking_budget"
-            assert 0 <= budget <= 24576, f"effort='{effort}' budget={budget} exceeds Flash max 24576"
-
-    def test_all_budgets_within_pro_range(self):
-        """Every effort budget must be within Gemini 2.5 Pro's [128, 32768] range."""
-        model = FunctionModel(
-            _echo, profile=GoogleModelProfile(supports_thinking=True, google_supports_thinking_level=False)
-        )
-        for effort in ('minimal', 'low', 'medium', 'high', 'xhigh'):
-            params = ModelRequestParameters(thinking=effort)
-            result = GoogleModel._translate_thinking(model, {}, params)
-            assert result is not None
-            budget = result.get('thinking_budget')
-            assert budget is not None, f"effort='{effort}' should produce a thinking_budget"
-            assert 128 <= budget <= 32768, f"effort='{effort}' budget={budget} outside Pro range [128, 32768]"
-
-    def test_budgets_are_monotonically_increasing(self):
-        """low < medium < high — effort levels should map to increasing budgets."""
-        model = FunctionModel(
-            _echo, profile=GoogleModelProfile(supports_thinking=True, google_supports_thinking_level=False)
-        )
-        budgets = {}
-        for effort in ('low', 'medium', 'high'):
-            params = ModelRequestParameters(thinking=effort)
-            result = GoogleModel._translate_thinking(model, {}, params)
-            assert result is not None
-            budgets[effort] = result.get('thinking_budget')
-
-        assert budgets['low'] is not None
-        assert budgets['medium'] is not None
-        assert budgets['high'] is not None
-        assert budgets['low'] < budgets['medium'] < budgets['high']
 
 
 class TestProfileThinkingCapabilities:
@@ -1490,47 +1314,6 @@ class TestProfileThinkingCapabilities:
         assert profile.get('anthropic_disallows_budget_thinking', False) is True
         assert profile.get('anthropic_supports_task_budgets', False) is True
 
-    def test_google_profile_thinking_support(self):
-        profile = google_model_profile('gemini-2.5-flash')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('thinking_always_enabled', False) is False
-        assert profile.get('google_supports_thinking_level') is False
-
-        profile = google_model_profile('gemini-2.5-pro')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('thinking_always_enabled', False) is True
-        assert profile.get('google_supports_thinking_level') is False
-
-        profile = google_model_profile('gemini-2.0-flash')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is False
-        assert profile.get('google_supports_thinking_level') is False
-
-        profile = google_model_profile('gemini-1.5-flash')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is False
-        assert profile.get('google_supports_thinking_level') is False
-
-        profile = google_model_profile('gemini-3.0-pro')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('thinking_always_enabled', False) is True
-        assert profile.get('google_supports_thinking_level') is True
-
-        profile = google_model_profile('gemini-3-flash-preview')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('google_supports_thinking_level') is True
-
-        # Future/unversioned and -latest alias models default to Gemini 3 behaviour
-        for name in ('gemini-9-flash', 'gemini-flash-latest', 'gemini-pro-latest'):
-            profile = google_model_profile(name)
-            assert profile is not None
-            assert profile.get('supports_thinking', False) is True
-            assert profile.get('google_supports_thinking_level') is True
-
     def test_openai_profile_thinking_support(self):
         profile = openai_model_profile('o3')
         assert profile is not None
@@ -1540,56 +1323,6 @@ class TestProfileThinkingCapabilities:
         profile = openai_model_profile('gpt-4o')
         assert profile is not None
         assert profile.get('supports_thinking', False) is False
-
-    def test_groq_profile_thinking_support(self):
-        profile = groq_model_profile('deepseek-r1-distill-llama-70b')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-
-        profile = groq_model_profile('llama-3.1-8b-instant')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is False
-
-    @pytest.mark.parametrize(
-        'model_name',
-        [
-            'grok-4.3',
-            'grok-4.3-latest',
-            # Floating alias for the newest Grok, currently 4.3.
-            'grok-latest',
-            'grok-4-1-fast-reasoning',
-            'grok-4-fast-non-reasoning',
-            'grok-3',
-        ],
-    )
-    def test_grok_43_profile_thinking_support(self, model_name: str):
-        profile = grok_model_profile(model_name)
-        assert profile is not None
-        assert isinstance(profile, dict)
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('grok_reasoning_efforts') == frozenset({'none', 'low', 'medium', 'high'})
-
-    def test_grok_3_mini_profile_thinking_support(self):
-        profile = grok_model_profile('grok-3-mini')
-        assert profile is not None
-        assert isinstance(profile, dict)
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('grok_reasoning_efforts') == frozenset({'none', 'low', 'high'})
-        assert profile.get('thinking_enabled_by_default', False) is True
-
-    def test_grok_3_mini_latest_profile_keeps_basic_efforts(self):
-        """Only the `grok-3-mini` ids verified to take Grok 4.3's efforts get them; other ids keep `low`/`high`."""
-        profile = grok_model_profile('grok-3-mini-fast-latest')
-        assert profile is not None
-        assert profile.get('grok_reasoning_efforts') == frozenset({'low', 'high'})
-        assert profile.get('thinking_always_enabled', False) is True
-
-    def test_grok_3_fast_profile_thinking_support(self):
-        profile = grok_model_profile('grok-3-fast')
-        assert profile is not None
-        assert isinstance(profile, dict)
-        assert profile.get('supports_thinking', False) is False
-        assert profile.get('grok_reasoning_efforts') == frozenset()
 
     def test_cohere_profile_thinking_support(self):
         profile = cohere_model_profile('command-a-reasoning')
@@ -1601,25 +1334,6 @@ class TestProfileThinkingCapabilities:
         assert profile is not None
         assert profile.get('supports_thinking', False) is True
         assert profile.get('thinking_always_enabled', False) is True
-
-    def test_grok_profile_thinking_always_enabled(self):
-        """grok-4.5's `reasoning_effort` has no `'none'` value, so the profile is marked always-on and
-        `thinking=False` sends its lowest effort; grok-3-mini accepts `'none'`, so it isn't."""
-        profile = grok_model_profile('grok-4.5')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('thinking_always_enabled', False) is True
-
-        profile = grok_model_profile('grok-3-mini')
-        assert profile is not None
-        assert profile.get('thinking_always_enabled', False) is False
-
-        # grok-4 reasoning models reject `reasoning_effort` outright, so the profile
-        # leaves thinking unsupported — guarding against accidental promotion to always-on.
-        profile = grok_model_profile('grok-4')
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is False
-        assert profile.get('thinking_always_enabled', False) is False
 
     @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
     def test_bedrock_openai_variant_thinking_always_enabled(self):
@@ -1651,258 +1365,6 @@ class TestProfileThinkingCapabilities:
         assert profile is not None
         assert profile.get('supports_thinking', False) is supports_thinking
         assert profile.get('thinking_always_enabled', False) is False
-
-
-class TestCrossProviderPortability:
-    """Same unified settings produce sensible results across providers."""
-
-    @pytest.mark.skipif(
-        not (anthropic_imports() and openai_imports() and groq_imports()),
-        reason='anthropic, openai, and groq must all be installed',
-    )
-    def test_same_settings_all_main_providers(self):
-        """The same thinking=True + effort='high' should produce non-None results
-        on supported models across all providers."""
-        thinking_profile = ModelProfile(supports_thinking=True)
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
-
-        # Anthropic: budget-based
-        result = AnthropicModel._translate_thinking(FunctionModel(_echo, profile=thinking_profile), settings, params)
-        assert result is not None
-
-        # OpenAI Chat: direct effort mapping
-        result = OpenAIChatModel._translate_thinking(FunctionModel(_echo, profile=thinking_profile), settings, params)
-        assert result == 'high'
-
-        # Groq: effort silently ignored, just enables
-        result = GroqModel._translate_thinking(FunctionModel(_echo, profile=thinking_profile), settings, params, False)
-        assert result == 'parsed'
-
-    def test_unsupported_models_silently_dropped_via_prepare_request(self):
-        """thinking settings on unsupported models → not resolved by prepare_request."""
-        model = _make_model(supports_thinking=False)
-        settings: ModelSettings = {'thinking': 'high'}
-        _merged, params = model.prepare_request(settings, ModelRequestParameters())
-        assert params.thinking is None
-
-    def test_thinking_false_reaches_adapter_on_always_enabled_models(self):
-        """`thinking=False` stays on the params of always-on profiles, so the adapter can send the least thinking
-        the model accepts rather than ignoring it. Other values flow through unchanged."""
-        model = _make_model(supports_thinking=True, thinking_always_enabled=True)
-        _merged, params = model.prepare_request({'thinking': False}, ModelRequestParameters())
-        assert params.thinking is False
-
-        _merged, params = model.prepare_request({'thinking': 'high'}, ModelRequestParameters())
-        assert params.thinking == 'high'
-
-    @pytest.mark.parametrize(
-        'model_name',
-        [
-            'openai/o3',
-            'openai/gpt-5',
-            'mistralai/magistral-medium-2509',
-            'deepseek/deepseek-r1',
-        ],
-    )
-    def test_thinking_false_sends_lowest_effort_on_always_on_openrouter_routes(self, model_name: str):
-        """Aggregator-route consistency: OpenRouter routes to always-on upstream models send their lowest
-        effort for `thinking=False`, as the direct route to the same model does, since OpenRouter rejects
-        `effort='none'` on them ("Reasoning is mandatory"). `thinking_always_enabled` propagates from the
-        sub-profile, no aggregator-specific override required."""
-        model = OpenRouterModel(model_name, provider=OpenRouterProvider(api_key='mock-api-key'))
-        settings, _params = model.prepare_request({'thinking': False}, ModelRequestParameters())
-        extra_body: dict[str, Any] = (settings or {}).get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'low'}
-
-        settings, _params = model.prepare_request({'thinking': 'high'}, ModelRequestParameters())
-        extra_body = (settings or {}).get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'high', 'enabled': True}
-
-
-class TestPrepareRequestNoMutationDetailed:
-    """prepare_request doesn't leak state across sequential calls."""
-
-    def test_sequential_calls_no_leakage(self):
-        """Sequential prepare_request calls don't leak thinking into model._settings."""
-        model = _make_model(supports_thinking=True)
-
-        # First call with thinking
-        settings1: ModelSettings = {'thinking': True}
-        _merged1, params1 = model.prepare_request(settings1, ModelRequestParameters())
-        assert params1.thinking is True
-
-        # Second call with False should not see True
-        settings2: ModelSettings = {'thinking': False}
-        _merged2, params2 = model.prepare_request(settings2, ModelRequestParameters())
-        assert params2.thinking is False
-
-    def test_no_settings_after_thinking_call(self):
-        """Calling without settings after a thinking call should not carry state."""
-        model = _make_model(supports_thinking=True)
-
-        settings1: ModelSettings = {'thinking': 'high'}
-        _merged1, params1 = model.prepare_request(settings1, ModelRequestParameters())
-        assert params1.thinking == 'high'
-
-        _merged2, params2 = model.prepare_request(None, ModelRequestParameters())
-        assert params2.thinking is None
-
-
-# ---------------------------------------------------------------------------
-# Unified `thinking_summary`
-# ---------------------------------------------------------------------------
-# Unit-pinned like the translation tests above: the cassette matchers don't read the body, so asserting the
-# translated field directly is what catches drift. The headline paths are recorded in
-# `tests/test_thinking_summary.py`.
-
-
-@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
-class TestGoogleThinkingSummary:
-    """`thinking_summary` as Gemini's `include_thoughts`."""
-
-    @staticmethod
-    def _model(**profile: Any) -> FunctionModel:
-        return FunctionModel(_echo, profile=GoogleModelProfile(supports_thinking=True, **profile))
-
-    @pytest.mark.parametrize(
-        ('profile', 'thinking_summary', 'expected'),
-        [
-            pytest.param(
-                {'google_supports_thinking_level': False, 'thinking_always_enabled': True},
-                True,
-                {'include_thoughts': True, 'thinking_budget': 128},
-                id='2.5-pro-min-budget-true',
-            ),
-            pytest.param(
-                {'google_supports_thinking_level': False, 'thinking_always_enabled': True},
-                None,
-                {'thinking_budget': 128},
-                id='2.5-pro-min-budget-unset',
-            ),
-            pytest.param(
-                {'google_supports_thinking_level': False}, True, {'thinking_budget': 0}, id='2.5-zero-budget-true'
-            ),
-            pytest.param({}, True, {'include_thoughts': True, 'thinking_level': 'MINIMAL'}, id='3-lowest-level-true'),
-            pytest.param({}, None, {'thinking_level': 'MINIMAL'}, id='3-lowest-level-unset'),
-            pytest.param(
-                {'google_disables_thinking_with_zero_budget': True},
-                True,
-                {'thinking_budget': 0},
-                id='3-zero-budget-true',
-            ),
-        ],
-    )
-    def test_thinking_false(self, profile: dict[str, Any], thinking_summary: bool | None, expected: dict[str, Any]):
-        """`thinking=False` configs that leave the model thinking include thoughts when asked; a zero budget doesn't."""
-        settings: dict[str, Any] = {} if thinking_summary is None else {'thinking_summary': thinking_summary}
-        result = GoogleModel._translate_thinking(
-            self._model(**profile), settings, ModelRequestParameters(thinking=False)
-        )
-        assert result == expected
-
-    def test_false_keeps_the_level(self):
-        result = GoogleModel._translate_thinking(
-            self._model(), {'thinking_summary': False}, ModelRequestParameters(thinking='high')
-        )
-        assert result == {'include_thoughts': False, 'thinking_level': 'HIGH'}
-
-    def test_false_keeps_the_budget(self):
-        result = GoogleModel._translate_thinking(
-            self._model(google_supports_thinking_level=False),
-            {'thinking_summary': False},
-            ModelRequestParameters(thinking='high'),
-        )
-        assert result == {'include_thoughts': False, 'thinking_budget': 24576}
-
-    def test_false_with_bare_thinking(self):
-        result = GoogleModel._translate_thinking(
-            self._model(), {'thinking_summary': False}, ModelRequestParameters(thinking=True)
-        )
-        assert result == {'include_thoughts': False}
-
-    def test_true_on_a_model_that_thinks_by_default(self):
-        result = GoogleModel._translate_thinking(
-            self._model(thinking_enabled_by_default=True), {'thinking_summary': True}, ModelRequestParameters()
-        )
-        assert result == {'include_thoughts': True}
-
-    def test_true_on_a_model_that_does_not_think_by_default(self):
-        """`gemini-2.5-flash-image` 400s on any thinking config, so nothing is sent where the model doesn't think."""
-        result = GoogleModel._translate_thinking(self._model(), {'thinking_summary': True}, ModelRequestParameters())
-        assert result is None
-
-    def test_false_without_thinking_sends_nothing(self):
-        """Thoughts are left out by default, so there is nothing to ask for."""
-        result = GoogleModel._translate_thinking(
-            self._model(thinking_enabled_by_default=True), {'thinking_summary': False}, ModelRequestParameters()
-        )
-        assert result is None
-
-    def test_google_thinking_config_wins(self):
-        settings: dict[str, Any] = {'thinking_summary': False, 'google_thinking_config': {'include_thoughts': True}}
-        result = GoogleModel._translate_thinking(self._model(), settings, ModelRequestParameters(thinking=True))
-        assert result == {'include_thoughts': True}
-
-    @pytest.mark.parametrize(
-        ('model_name', 'thinks_by_default'),
-        [
-            ('gemini-2.5-flash', True),
-            ('gemini-2.5-pro', True),
-            ('gemini-3.8-flash', True),
-            ('gemini-3-pro-image-preview', True),
-            ('gemini-2.5-flash-lite', False),
-            ('gemini-3.1-flash-lite', False),
-            ('gemini-2.5-flash-image', False),
-            ('gemini-3.1-flash-image', False),
-            ('gemini-2.0-flash', False),
-        ],
-    )
-    def test_profile_thinks_by_default(self, model_name: str, thinks_by_default: bool):
-        """Verified live by the thinking tokens a request without a thinking config reports."""
-        profile = google_model_profile(model_name)
-        assert profile is not None
-        assert profile.get('thinking_enabled_by_default', False) is thinks_by_default
-
-
-@pytest.mark.skipif(not groq_imports(), reason='groq not installed')
-class TestGroqThinkingSummary:
-    """`thinking_summary` as Groq's `reasoning_format`."""
-
-    @pytest.fixture
-    def reasoning_model(self):
-        return FunctionModel(_echo, profile=ModelProfile(supports_thinking=True, thinking_always_enabled=True))
-
-    @pytest.mark.parametrize(('thinking_summary', 'fmt'), [(True, 'parsed'), (False, 'hidden')], ids=['true', 'false'])
-    def test_without_thinking(self, reasoning_model: FunctionModel, thinking_summary: bool, fmt: str):
-        """Groq's reasoning models all reason by default."""
-        result = GroqModel._translate_thinking(
-            reasoning_model, {'thinking_summary': thinking_summary}, ModelRequestParameters(), False
-        )
-        assert result == fmt
-
-    def test_false_with_thinking(self, reasoning_model: FunctionModel):
-        result = GroqModel._translate_thinking(
-            reasoning_model, {'thinking_summary': False}, ModelRequestParameters(thinking='high'), False
-        )
-        assert result == 'hidden'
-
-    def test_non_reasoning_model_sends_nothing(self):
-        """Groq rejects `reasoning_format` on models that don't reason."""
-        result = GroqModel._translate_thinking(
-            FunctionModel(_echo), {'thinking_summary': False}, ModelRequestParameters(), False
-        )
-        assert result is groq_NOT_GIVEN
-
-    def test_disabled_reasoning_sends_nothing(self, reasoning_model: FunctionModel):
-        result = GroqModel._translate_thinking(
-            reasoning_model, {'thinking_summary': True}, ModelRequestParameters(thinking=False), True
-        )
-        assert result is groq_NOT_GIVEN
-
-    def test_groq_reasoning_format_wins(self, reasoning_model: FunctionModel):
-        settings: dict[str, Any] = {'thinking_summary': False, 'groq_reasoning_format': 'raw'}
-        assert GroqModel._translate_thinking(reasoning_model, settings, ModelRequestParameters(), False) == 'raw'
 
 
 # ---------------------------------------------------------------------------
@@ -1953,53 +1415,6 @@ EFFORT_MAPPINGS = [
     ),
     pytest.param(
         EffortMapping(
-            lambda level: GoogleModel._translate_thinking(
-                FunctionModel(_echo, profile=GoogleModelProfile(supports_thinking=True)),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {
-                'minimal': {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
-                'low': {'include_thoughts': True, 'thinking_level': 'LOW'},
-                'medium': {'include_thoughts': True, 'thinking_level': 'MEDIUM'},
-                'high': {'include_thoughts': True, 'thinking_level': 'HIGH'},
-                'xhigh': {'include_thoughts': True, 'thinking_level': 'HIGH'},
-                'max': {'include_thoughts': True, 'thinking_level': 'HIGH'},
-            },
-        ),
-        id='google',
-        marks=_SKIP_WITHOUT_GOOGLE,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: GoogleModel._translate_thinking(
-                FunctionModel(
-                    _echo, profile=GoogleModelProfile(supports_thinking=True, google_supports_thinking_level=False)
-                ),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {
-                'minimal': {'include_thoughts': True, 'thinking_budget': 128},
-                'low': {'include_thoughts': True, 'thinking_budget': 2048},
-                'medium': {'include_thoughts': True, 'thinking_budget': 8192},
-                'high': {'include_thoughts': True, 'thinking_budget': 24576},
-                'xhigh': {'include_thoughts': True, 'thinking_budget': 24576},
-                'max': {'include_thoughts': True, 'thinking_budget': 24576},
-            },
-        ),
-        id='google-budget',
-        marks=_SKIP_WITHOUT_GOOGLE,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: GROQ_GPT_OSS_REASONING_EFFORT_MAP[level],
-            {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'high', 'max': 'high'},
-        ),
-        id='groq-gpt-oss',
-    ),
-    pytest.param(
-        EffortMapping(
             lambda level: _MISTRAL_REASONING_EFFORT_MAP[level],
             {'minimal': 'high', 'low': 'high', 'medium': 'high', 'high': 'high', 'xhigh': 'high', 'max': 'high'},
         ),
@@ -2013,32 +1428,6 @@ EFFORT_MAPPINGS = [
         ),
         id='cohere',
         marks=pytest.mark.skipif(not cohere_imports(), reason='cohere not installed'),
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _map_reasoning_effort(
-                level, GrokModelProfile(grok_reasoning_efforts=frozenset({'low', 'medium', 'high'}))
-            ),
-            {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'high', 'max': 'high'},
-        ),
-        id='xai',
-        marks=pytest.mark.skipif(not xai_imports(), reason='xai_sdk not installed'),
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: GoogleInteractionsModel(
-                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY)
-            )._generation_config({}, ModelRequestParameters(thinking=level)),
-            {
-                level: {
-                    'thinking_level': 'high' if level in ('xhigh', 'max') else 'low' if level == 'minimal' else level,
-                    'thinking_summaries': 'auto',
-                }
-                for level in get_args(ThinkingEffort)
-            },
-        ),
-        id='google-interactions',
-        marks=_SKIP_WITHOUT_GOOGLE,
     ),
 ]
 
