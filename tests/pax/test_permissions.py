@@ -816,6 +816,8 @@ async def test_a_write_through_a_link_to_a_rule_file_asks_as_one(tmp_path: Path,
         ('truncate -s 0 AGENTS.md', '`AGENTS.md`'),
         ('rm .agents/skills/x/SKILL.md', '`.agents/skills/x/SKILL.md`'),
         ('mv notes.md AGENTS.md', '`AGENTS.md`'),
+        ('mv AGENTS.md backup.md', '`AGENTS.md`'),
+        ('cp AGENTS.md sub/', '`AGENTS.md`'),
         ('cp notes.md AGENTS.md .claude/agents/reviewer.md', '`AGENTS.md`, `.claude/agents/reviewer.md`'),
         ('echo "x > AGENTS.md', '`AGENTS.md`'),
         ('echo x > AGENT?.md', '`AGENT?.md`'),
@@ -877,8 +879,6 @@ async def test_reads_of_a_rule_file_run(tmp_path: Path, config_home: Path) -> No
         ('run_command', {'command': 'git commit -a -- AGENTS.md'}),
         ('run_command', {'command': "rg -g '*.md' AGENTS.md"}),
         ('run_command', {'command': 'sed -n 1p AGENTS.md'}),
-        ('run_command', {'command': 'cp AGENTS.md sub/'}),
-        ('run_command', {'command': 'mv AGENTS.md backup.md'}),
     )
     assert person.asked == []
     assert RAN == [
@@ -888,8 +888,6 @@ async def test_reads_of_a_rule_file_run(tmp_path: Path, config_home: Path) -> No
         'git commit -a -- AGENTS.md',
         "rg -g '*.md' AGENTS.md",
         'sed -n 1p AGENTS.md',
-        'cp AGENTS.md sub/',
-        'mv AGENTS.md backup.md',
     ]
 
 

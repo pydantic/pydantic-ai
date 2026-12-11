@@ -325,6 +325,8 @@ def _command_note(
     if any(_matched(word, others) for word in targets):
         return None
     matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in targets if (kind := _kind(word, globs))]
+    # List in command order, as the destination came first among the targets for a copy into a folder.
+    matched.sort(key=lambda item: command.find(item[0]))
     return _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched[:_LISTED_LIMIT]]) if matched else None
 
 
@@ -358,11 +360,20 @@ def _matched(path: str, globs: Sequence[str]) -> str | None:
     Matched as `Permissions.protected_paths` is, case-insensitively with `*` crossing `/`; a `path` with wildcards,
     as a command's word may be, also matches a glob it could expand to, by its last name.
     """
-    location = path.replace('\\', '/').lower()
+    location = path.replace('\\', '/').lower().rstrip('/') or '/'
     names = (location, location.rpartition('/')[2]) if any(char in location for char in '*?[') else ()
     for pattern in globs:
         folded = pattern.lower().rstrip('/')
-        forms = (folded, f'{folded}/*', f'*/{folded}', f'*/{folded}/*')
+        # A folder holding a glob, as `.claude/` holds `.claude/skills`, counts too: a copy into it may land there.
+        parents = [folded.rpartition('/')[0]] if '/' in folded else []
+        forms = (
+            folded,
+            f'{folded}/*',
+            f'*/{folded}',
+            f'*/{folded}/*',
+            *parents,
+            *(f'*/{parent}' for parent in parents),
+        )
         if any(fnmatchcase(location, form) for form in forms) or any(fnmatchcase(folded, name) for name in names):
             return folded
     return None

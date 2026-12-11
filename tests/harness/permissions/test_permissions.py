@@ -1047,8 +1047,6 @@ class TestProtectedPaths:
             "rg -g '*.md' AGENTS.md",
             'sed -n 1p AGENTS.md',
             'cat AGENTS.md',
-            'cp AGENTS.md sub/',
-            'mv AGENTS.md backup.md',
             'grep x AGENTS.md',
         ],
     )
@@ -1074,6 +1072,8 @@ class TestProtectedPaths:
             'cp x AGENTS.md',
             'cp x sub/AGENTS.md',
             'mv x AGENTS.md',
+            'mv AGENTS.md backup.md',
+            'cp AGENTS.md sub/',
             'install x AGENTS.md',
             'ln x AGENTS.md',
         ],
@@ -1087,6 +1087,17 @@ class TestProtectedPaths:
         )
         [asked] = person.asked
         assert asked.person_only and asked.action == 'command' and asked.subject == command
+
+    async def test_an_unsplittable_command_writing_a_write_protected_path_asks(self, tmp_path: Path) -> None:
+        """A command too complex to split still holds on a protected word among its loose words."""
+        person = await _protected_run(
+            tmp_path,
+            ('run_command', {'command': 'echo $(cat AGENTS.md)'}),
+            protected_paths=(),
+            protected_write_paths=['AGENTS.md'],
+        )
+        [asked] = person.asked
+        assert asked.person_only and asked.action == 'command' and asked.subject == 'echo $(cat AGENTS.md)'
 
     async def test_a_write_to_a_write_protected_path_asks(self, tmp_path: Path) -> None:
         person = await _protected_run(

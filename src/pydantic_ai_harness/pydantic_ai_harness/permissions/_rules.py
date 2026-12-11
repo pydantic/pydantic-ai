@@ -483,11 +483,10 @@ def _program_targets(words: list[str]) -> list[str]:
         return []
     program = words[0].replace('\\', '/').rsplit('/', 1)[-1].lower()
     operands = [word for word in words[1:] if word != '--' and not word.startswith(('-', '+'))]
-    if program in {'cp', 'mv'} and len(operands) > 2:
-        # `cp a b dest`, `mv a b dir`: with more than one source, every argument after the first is a destination.
-        return operands[1:]
     if program in _DESTINATION_PROGRAMS:
-        return operands[-1:] if operands else []
+        # Every argument writes: a move removes each source, and a copy's sources land under a folder
+        # destination, where the caller checks what they name. The destination lands last.
+        return operands
     if program in _FILE_PROGRAMS:
         return operands
     if program in _IN_PLACE_PROGRAMS and any(_in_place(word) for word in words[1:]):

@@ -11,7 +11,11 @@ from functools import cache
 from typing import NamedTuple
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
-from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments, command_write_targets
+from pydantic_ai_harness.permissions._rules import (
+    COMMAND_LIMIT,
+    command_segments,
+    command_write_targets,
+)
 
 _OPERATORS = ';&|()<>'
 """Characters the shell reads as operators outside quotes, which split words like whitespace does."""
@@ -159,7 +163,7 @@ def matches(
     """
     if _too_long(location, pattern=pattern):
         return True
-    location = (location if posix else _windows_path(location)).lower()
+    location = (location if posix else _windows_path(location)).lower().rstrip('/') or '/'
     shell = _shell_pattern(location, posix=posix) if pattern else []
     if shell is None or sum(part.char is None for part in shell) > _WILDCARD_LIMIT:
         return True
@@ -209,7 +213,7 @@ def _home(*, posix: bool) -> str:
 
 def _folded(location: str, *, posix: bool) -> str:
     """`location` as `matches` compares locations."""
-    return (location if posix else _windows_path(location)).lower()
+    return (location if posix else _windows_path(location)).lower().rstrip('/') or '/'
 
 
 def _windows_path(location: str) -> str:
@@ -463,7 +467,11 @@ async def command_write_locations(
         return await _locations_for_words(workspace, command, every_word, cwd=cwd, posix=posix, expand=expand)
     targets = command_write_targets(command)
     if targets is None:
-        return None
+        # Too complex to split, as a command substitution is: every loose word counts, so a write still holds.
+        loose = _words(command, posix=posix)
+        if loose is None:
+            return None
+        return await _locations_for_words(workspace, command, loose, cwd=cwd, posix=posix, expand=expand)
     words: list[str] = []
     for target in targets:
         words += _word_parts(target, posix=posix) or [target]
@@ -491,8 +499,17 @@ async def _locations_for_words(
         return None
     folders = [_home(posix=posix) if expand else None, cwd and _folded(cwd, posix=posix)]
     # A destination that is a folder, as in `cp x sub/`, may land on a protected file under it, so the folder
-    # itself is matched against the globs by `matches(pattern=True)`; a copy into the working directory or
-    # home folder lands on the source's name there, added by `_into` below.
+    # itself is matched against the globs by `matches(pattern=True)`; a folder destination written with a
+    # trailing slash also lands each source there under its name, added by `_into` below.
+    folder_words = [
+        operands[-1]
+        for segment_words, _redirected in command_segments(command) or []
+        if segment_words
+        and segment_words[0].replace('\\', '/').rsplit('/', 1)[-1].lower() in {'cp', 'mv', 'install', 'ln'}
+        and (operands := [w for w in segment_words[1:] if w != '--' and not w.startswith(('-', '+'))])
+        and operands[-1].endswith('/')
+    ]
+    folders += [_folded(location, posix=posix) for location in _locations(folder_words, paths, cwd, posix=posix) or []]
     return locations + [
         joined for folder in folders if folder for joined in _into(locations, folder, paths, posix=posix)
     ]
@@ -505,7 +522,15 @@ def _into(locations: list[str], folder: str, paths: WorkspacePaths, *, posix: bo
     or move into them would name is.
     """
     into = [location for location in locations if _folded(location, posix=posix) == folder]
-    return [paths.join(into[0], paths.basename(location)) for location in locations] if into else []
+    return (
+        [
+            paths.join(into[0], paths.basename(location))
+            for location in locations
+            if _folded(location, posix=posix) != folder
+        ]
+        if into
+        else []
+    )
 
 
 def _locations(words: list[str], paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
