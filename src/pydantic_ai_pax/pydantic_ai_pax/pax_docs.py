@@ -98,6 +98,7 @@ _HARNESS_DOCS = (
     'tool_call_judge',
     'tool_output_limits',
     'warn_on_cache_busts',
+    'work_log',
     'wrap_up_at_limits',
 )
 """The harness capabilities Pax uses, `Coder`'s included, whose READMEs ship in the `pydantic-ai-harness` package."""
