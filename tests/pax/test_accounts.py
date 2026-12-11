@@ -38,11 +38,13 @@ from pydantic_ai_pax.models.accounts import (
 )
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
+from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import accounts_menu
 from pydantic_ai_pax.ui.menus.accounts_menu import (
     AccountsMenu,
     account_options,
+    accounts_settings_menu,
     choose_account,
     new_account,
     open_accounts_menu,
@@ -612,6 +614,7 @@ def test_listed_accounts_are_validated() -> None:
     )
     assert later.accounts[0].account == 'openai'
     assert account_settings(later.accounts, 'openai:gpt-5') == {'max_tokens': 5, 'future_field': 1}
+    assert Settings.model_validate({'accounts': [{'account': 'openai', 'settings': {}}]}).accounts[0].settings == {}
     for bad, message in [
         ({'account': 'openai@*'}, 'name one account'),
         ({'account': 'openai@Work'}, 'Profile'),
@@ -830,3 +833,23 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
     assert alias[0].account == 'openai-codex@work'
     with pytest.raises(ValidationError, match='listed more than once: openai-codex@work'):
         Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
+
+
+async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    for name in ('openai-codex@work', 'openai-codex@home', 'openai-codex@side'):
+        save_codex_credentials(account=name, value=CODEX)
+
+    async def sign_in(target: str, dialogs: Dialogs) -> str:
+        raise AssertionError(target)  # pragma: no cover
+
+    menu = accounts_settings_menu(store, sign_in=sign_in, plugins=dict, forget=print, listed=LISTED.accounts)
+    offered: dict[str, list[str]] = {}
+    for key in ('openai-codex@work', 'openai-codex@home'):
+        dialogs = ScriptedDialogs([Back()])
+        assert await menu.actions[key](dialogs) == []
+        offered[key] = [option.value for option in dialogs.asked[0].options]
+    assert offered == {
+        'openai-codex@work': ['sign-in', 'rename', 'sign-out'],
+        'openai-codex@home': ['sign-in', 'rename', 'later', 'sign-out'],
+    }

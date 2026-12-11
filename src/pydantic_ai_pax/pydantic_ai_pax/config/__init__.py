@@ -59,6 +59,9 @@ DEFAULT_FOOTER_FIELDS: tuple[FooterField, ...] = tuple(name for name in FOOTER_F
 PermissionMode = Literal['full', 'auto', 'read-only']
 """harness `PermissionMode`, spelled out so reading settings imports no harness code."""
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
+CodeModeBackend = Literal['monty', 'ipython']
+"""Code mode runner: the Monty sandbox or a local persistent IPython kernel."""
+CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
@@ -238,8 +241,15 @@ class Settings(BaseModel):
     code_mode: bool = Field(
         default=True,
         description=(
-            'Fold tools into a sandboxed run_code that runs each statement while the model writes. '
-            'Off, every tool is called natively.'
+            'Fold tools into a run_code tool, running in the Monty sandbox or a local IPython kernel per '
+            'run.code_mode_backend. Off, every tool is called natively.'
+        ),
+    )
+    code_mode_backend: CodeModeBackend = Field(
+        default='monty',
+        description=(
+            'Code mode runner: monty runs inside the Monty sandbox with eager execution; '
+            'ipython runs full CPython in a persistent local IPython kernel (requires pydantic-ai-pax[ipython]).'
         ),
     )
     speculative_code_mode: bool = Field(
@@ -402,6 +412,14 @@ class Settings(BaseModel):
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description=(
+            'Let Coder delegate tasks to itself in pax acp. Delegated tasks cannot ask the ACP client for '
+            'approval, so a delegated file write or command fails instead of running, and named sub-agents '
+            'are refused.'
+        ),
+    )
 
     @field_validator('accounts')
     @classmethod
@@ -485,6 +503,7 @@ SETTING_FIELDS = {
     'display.smooth_seconds': 'smooth_seconds',
     'run.tool_retries': 'tool_retries',
     'run.code_mode': 'code_mode',
+    'run.code_mode_backend': 'code_mode_backend',
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
@@ -506,6 +525,7 @@ SETTING_FIELDS = {
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.sub_agents': 'acp_sub_agents',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -524,6 +544,7 @@ USER_ONLY_SETTINGS = frozenset(
         'workspace_untrusted_paths',
         'worktree_remove_commands',
         'update_channel',
+        'acp_sub_agents',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""
@@ -536,6 +557,7 @@ STRING_SETTINGS = frozenset(
         'input.question_submit',
         'input.questions',
         'input.busy_delivery',
+        'run.code_mode_backend',
         'run.permissions',
         'display.theme',
         'display.spinner',

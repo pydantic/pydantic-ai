@@ -1,6 +1,9 @@
 """Bounded transcript replay preserves text, wrapping, and styling, not controls."""
 
+import gc
 import io
+import re
+import weakref
 from collections import deque
 from collections.abc import Iterable
 from typing import cast
@@ -20,8 +23,10 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     TranscriptBuffer,
     TranscriptDecoder,
     render_ansi,
+    replay_osc,
     style_prefix,
 )
+from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.branding import print_banner
 from pydantic_ai_pax.ui.rendering.recolor import recolor
@@ -98,6 +103,9 @@ def test_hyperlinks_survive_wrapping_and_replay(*, terminator: str, split: bool)
 
 @pytest.mark.parametrize('payload', ['52;c;Y2xpcGJvYXJk', '0;title', '8;malformed', '8;;https://bad\x01url'])
 def test_replay_drops_other_or_malformed_osc(*, payload: str) -> None:
+    match = re.fullmatch(r'\x1b\]([^\x07\x1b]*)\x1b\\', f'\x1b]{payload}\x1b\\')
+    assert match is not None
+    assert replay_osc(match) == ''
     buffer = TranscriptBuffer()
     buffer.write(f'before\x1b]{payload}\x1b\\after')
     snapshot = buffer.frame(width=80, height=10)
@@ -638,3 +646,304 @@ def test_branding_keeps_its_colours_when_the_theme_changes() -> None:
             (theme.LITHIUM.lower(), None),
             (PALETTES['tokyo_night'].ansi[12], None),
         ]
+
+
+def test_transcript_drops_tmux_passthrough_and_title_stack_controls() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('hello \x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\\x1b[22;0t\x1b]0;Tab\x07\x1b[23;0tworld\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['hello world', '']
+
+
+def test_transcript_split_tmux_passthrough_preserves_following_text() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('before \x1bPtmux;\x1b\x1b]9;Task finished.\x07')
+    buffer.write('\x1b\\after\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['before after', '']
+
+    block = _block(buffer)
+    block.write('part \x1bPtmux;\x1b\x1b]9;4;3\x07')
+    block.write('\x1b\\done\n')
+    block.freeze()
+    assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=80)] == ['part done']
+
+
+def _cached_rows(buffer: TranscriptBuffer) -> int:
+    return buffer._cached_rows  # pyright: ignore[reportPrivateUsage]
+
+
+def _expandable_block(
+    buffer: TranscriptBuffer,
+    *,
+    summary: str,
+    expanded_text: str,
+    calls: list[int],
+    index: int,
+    width: int = 40,
+) -> MarkdownBlock:
+    def render(*, source: str, width: int) -> str:
+        del source, width
+        calls.append(-1 - index)
+        return summary
+
+    def expanded(*, source: str, width: int) -> str:
+        del width
+        calls.append(index)
+        return source
+
+    block = buffer.markdown(render=render, width=width, expanded=expanded)
+    block.extend(expanded_text)
+    block.write(summary)
+    return block
+
+
+def test_expanded_markdown_row_caches_stay_within_line_budget() -> None:
+    buffer = TranscriptBuffer(max_lines=12, max_chars=10_000)
+    calls: list[int] = []
+    blocks: list[MarkdownBlock] = []
+    for index in range(6):
+        body = '\n'.join(f'b{index}-line-{line}' for line in range(5)) + '\n'
+        blocks.append(
+            _expandable_block(buffer, summary=f'summary {index}\n', expanded_text=body, calls=calls, index=index)
+        )
+
+    assert buffer.toggle_details() is True
+    for index in range(len(blocks)):
+        rows = buffer.rows(index, width=40)
+        flags = buffer.continued(index, width=40)
+        assert [Text.from_ansi(row).plain for row in rows] == [f'b{index}-line-{line}' for line in range(5)]
+        assert flags == (False,) * 5
+        assert _cached_rows(buffer) <= buffer.max_lines
+
+    # Most recently used blocks hit cache without re-rendering; evicted older blocks re-render identically.
+    calls_before = len(calls)
+    assert [Text.from_ansi(row).plain for row in buffer.rows(5, width=40)] == [f'b5-line-{line}' for line in range(5)]
+    assert len(calls) == calls_before
+
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == [f'b0-line-{line}' for line in range(5)]
+    assert calls[-1] == 0
+    assert _cached_rows(buffer) <= buffer.max_lines
+
+    # Scrolling through evicted blocks via TranscriptView preserves rows, wrap joins, and cache budget.
+    view = TranscriptView(buffer)
+    bottom = [Text.from_ansi(row).plain for row in view.window(width=40, height=5)]
+    assert bottom == ['b5-line-1', 'b5-line-2', 'b5-line-3', 'b5-line-4', '']
+    assert view.joins() == (False,) * 6
+    view.scroll(26)
+    top = [Text.from_ansi(row).plain for row in view.window(width=40, height=5)]
+    assert top == ['b0-line-0', 'b0-line-1', 'b0-line-2', 'b0-line-3', 'b0-line-4']
+    assert view.joins() == (False,) * 6
+    assert _cached_rows(buffer) <= buffer.max_lines
+
+
+def test_frame_only_caches_blocks_needed_for_painted_height() -> None:
+    buffer = TranscriptBuffer(max_lines=20, max_chars=10_000)
+    calls: list[int] = []
+    blocks: list[MarkdownBlock] = []
+    for index in range(6):
+        body = '\n'.join(f'b{index}-r{line}' for line in range(4)) + '\n'
+        blocks.append(
+            _expandable_block(buffer, summary=f'summary {index}\n', expanded_text=body, calls=calls, index=index)
+        )
+
+    assert buffer.toggle_details() is True
+
+    # height=1 only needs the trailing pending line; no Markdown block should render or cache rows.
+    assert plain(buffer, width=40, height=1) == ['']
+    assert calls == []
+
+    # height=3 only needs a tail slice of the last block plus the trailing pending line.
+    assert plain(buffer, width=40, height=3) == ['b5-r2', 'b5-r3', '']
+    assert calls == [5]
+    assert all(index not in calls for index in range(len(blocks) - 1))
+
+    # height=5 paints all of the last block + trailing line, still skipping blocks 0..4.
+    assert plain(buffer, width=40, height=5) == ['b5-r0', 'b5-r1', 'b5-r2', 'b5-r3', '']
+    assert calls == [5]
+    assert all(index not in calls for index in range(len(blocks) - 1))
+
+
+def test_row_cache_keeps_the_block_just_read_while_evicting_older_blocks() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='s\n', expanded_text='ok1\nok2\n', calls=calls, index=0, width=40)
+    _expandable_block(
+        buffer,
+        summary='b\n',
+        expanded_text='0123456789ab\ncdefghijklmn\n',
+        calls=calls,
+        index=1,
+        width=40,
+    )
+    assert buffer.toggle_details() is True
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=4)] == ['ok1', 'ok2']
+
+    big_rows = buffer.rows(1, width=4)
+    big_flags = buffer.continued(1, width=4)
+    assert [Text.from_ansi(row).plain for row in big_rows] == ['0123', '4567', '89ab', 'cdef', 'ghij', 'klmn']
+    assert big_flags == (False, True, True, False, True, True)
+
+    # The oversized block stays cached across the rows()/continued() pair, so neither
+    # re-renders; the older block was evicted to keep only the just-read block's rows.
+    assert calls == [0, 1]
+    assert buffer.rows(1, width=4) == tuple(big_rows)
+    assert buffer.continued(1, width=4) == big_flags
+    assert calls == [0, 1]
+    assert _cached_rows(buffer) == 6
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=4)] == ['ok1', 'ok2']
+    assert calls[-1] == 0
+
+
+def test_row_cache_drops_expandable_blocks_when_details_toggle_off() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='s\n', expanded_text='ok1\nok2\n', calls=calls, index=0, width=40)
+    plain_block = _block(buffer, width=40)
+    plain_block.extend('note')
+    plain_block.write('note\n')
+
+    assert buffer.toggle_details() is True
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=4)] == ['ok1', 'ok2']
+    assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=40)] == ['note']
+
+    assert buffer.toggle_details() is False
+    # The non-expandable block keeps its cache; the expandable one renders again and equally.
+    assert _cached_rows(buffer) == 1
+    assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=40)] == ['note']
+    # The expandable block re-renders collapsed, exactly once (marker -1 - index).
+    seen = len(calls)
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['s']
+    assert calls[seen:] == [-1]
+
+
+def test_row_cache_drops_a_cleared_blocks_cache() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    plain_block = _block(buffer, width=40)
+    plain_block.extend('note')
+    plain_block.write('note\n')
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['note']
+
+    plain_block.clear()
+    assert _cached_rows(buffer) == 0
+    assert buffer.rows(0, width=40) == ()
+
+
+def test_clear_drops_earlier_caches_and_keeps_the_current_block() -> None:
+    keep_buf = TranscriptBuffer(max_lines=10, max_chars=10_000)
+    _block(keep_buf, width=40).write('first\n')
+    _block(keep_buf, width=40).write('last\ntail\n')
+    assert [Text.from_ansi(row).plain for row in keep_buf.rows(0, width=40)] == ['first']
+    assert [Text.from_ansi(row).plain for row in keep_buf.rows(1, width=40)] == ['last', 'tail']
+
+    keep_buf.clear(keep_current=True)
+    # Only the kept block's two rows remain; keeping the evicted block instead would leave one.
+    assert _cached_rows(keep_buf) == 2
+    assert [Text.from_ansi(row).plain for row in keep_buf.rows(keep_buf.end - 1, width=40)] == ['last', 'tail']
+    keep_buf.clear()
+    assert _cached_rows(keep_buf) == 0
+
+
+def test_paint_reads_do_not_evict_each_other_and_trim_after_the_paint() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='old\n', expanded_text='o1\no2\no3\n', calls=calls, index=0, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='a1\na2\na3\n', calls=calls, index=1, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='b1\nb2\nb3\n', calls=calls, index=2, width=40)
+    assert buffer.toggle_details() is True
+    # Cache the oldest block first, so it is the LRU victim if a paint evicts mid-paint.
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['o1', 'o2', 'o3']
+    assert calls == [0]
+
+    view = TranscriptView(buffer)
+    window = view.window(width=40, height=7)
+    joins = view.joins()
+    # Both visible blocks rendered once each: the rows()/continued() pair neither
+    # evicted a block the same paint still needed nor re-rendered it.
+    assert calls == [0, 2, 1]
+    assert window == ['a1', 'a2', 'a3', 'b1', 'b2', 'b3', '']
+    assert joins == (False,) * 8
+    # Visible blocks are cache hits on later paints. Walking up still probes
+    # item 0 once per paint, so the block trimmed after the first paint renders
+    # once per following paint; the visible blocks never re-render.
+    assert view.window(width=40, height=7) == window
+    assert view.joins() == joins
+    assert calls == [0, 2, 1, 0]
+    assert _cached_rows(buffer) == 6
+
+
+def test_nested_paint_reads_survive_the_outer_trim() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='old\n', expanded_text='o1\no2\no3\n', calls=calls, index=0, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='a1\na2\na3\n', calls=calls, index=1, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='b1\nb2\nb3\n', calls=calls, index=2, width=40)
+    assert buffer.toggle_details() is True
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['o1', 'o2', 'o3']
+    assert calls == [0]
+
+    view = TranscriptView(buffer)
+    # The surface wraps the whole paint; `window()`/`joins()` nest inside it. Their
+    # reads must survive the outer trim, or every following paint re-renders.
+    for _ in range(2):
+        with buffer.painting():
+            window = view.window(width=40, height=7)
+            joins = view.joins()
+        assert window == ['a1', 'a2', 'a3', 'b1', 'b2', 'b3', '']
+        assert joins == (False,) * 8
+    # Nested reads survive the outer trim: all three blocks, including the one
+    # the view only probes while walking up, stay cached across both paints.
+    assert calls == [0, 2, 1]
+    assert _cached_rows(buffer) == 9
+
+
+def test_paint_keeps_an_oversized_visible_block_cached_across_paints() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='old\n', expanded_text='o1\no2\no3\n', calls=calls, index=0, width=40)
+    _expandable_block(
+        buffer,
+        summary='s\n',
+        expanded_text='b1\nb2\nb3\nb4\nb5\nb6\n',
+        calls=calls,
+        index=1,
+        width=40,
+    )
+    assert buffer.toggle_details() is True
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['o1', 'o2', 'o3']
+    assert calls == [0]
+
+    view = TranscriptView(buffer)
+    for _ in range(2):
+        with buffer.painting():
+            window = view.window(width=40, height=3)
+            view.joins()
+        assert window == ['b5', 'b6', '']
+        assert calls == [0, 1]
+
+
+def test_transcript_eviction_releases_an_evicted_blocks_cache() -> None:
+    evict_buf = TranscriptBuffer(max_lines=2, max_chars=10_000)
+    evicted = _block(evict_buf, width=40)
+    evicted.write('old\n')
+    assert [Text.from_ansi(row).plain for row in evict_buf.rows(0, width=40)] == ['old']
+    evicted_ref = weakref.ref(evicted)
+    evict_buf.write('line1\nline2\n')
+    assert _cached_rows(evict_buf) == 0
+    del evicted
+    gc.collect()
+    assert evicted_ref() is None
+
+
+def test_rebind_restores_row_cache_budget_enforcement() -> None:
+    rebind_buf = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    rebind_calls: list[int] = []
+    _expandable_block(rebind_buf, summary='s0\n', expanded_text='a0\nb0\nc0\n', calls=rebind_calls, index=0)
+    _expandable_block(rebind_buf, summary='s1\n', expanded_text='a1\nb1\nc1\n', calls=rebind_calls, index=1)
+    _expandable_block(rebind_buf, summary='s2\n', expanded_text='a2\nb2\nc2\n', calls=rebind_calls, index=2)
+    rebind_buf.write('plain\n')
+    vars(rebind_buf).pop('_row_cache', None)
+    vars(rebind_buf).pop('_cached_rows', None)
+    TranscriptBuffer.rebind(rebind_buf)
+    rebind_buf.toggle_details()
+    for index in range(3):
+        rebind_buf.rows(index, width=40)
+    assert _cached_rows(rebind_buf) <= rebind_buf.max_lines
