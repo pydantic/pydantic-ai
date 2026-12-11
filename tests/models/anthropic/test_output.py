@@ -34,6 +34,7 @@ from pydantic_ai.settings import ModelSettings
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+from .conftest import reject_request
 
 with try_import() as imports_successful:
     from anthropic import (
@@ -1150,10 +1151,7 @@ async def test_structured_output_mode_on_the_wire_when_the_request_thinks(
     an error.
     """
 
-    def reject(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'no'}})
-
-    client = request_capture.http_client(transport=httpx2.MockTransport(reject))
+    client = request_capture.http_client(transport=httpx2.MockTransport(reject_request))
     provider = AnthropicProvider(api_key='key', http_client=client)
     budget: AnthropicModelSettings = {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}}
     cases: dict[str, tuple[str, AnthropicModelSettings, type[CityInfo] | ToolOutput[CityInfo]]] = {

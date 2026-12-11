@@ -17,6 +17,7 @@ from pydantic_ai import Agent, ModelHTTPError
 from pydantic_ai.settings import ThinkingEffort
 
 from ...conftest import RequestCapture, try_import
+from .conftest import reject_request
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
@@ -25,14 +26,9 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
 
-def _reject(request: httpx2.Request) -> httpx2.Response:
-    """Only the request is under test, so no response has to be built."""
-    return httpx2.Response(400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'no'}})
-
-
 @pytest.fixture
 def provider(request_capture: RequestCapture) -> AnthropicProvider:
-    client = request_capture.http_client(transport=httpx2.MockTransport(_reject))
+    client = request_capture.http_client(transport=httpx2.MockTransport(reject_request))
     return AnthropicProvider(api_key='key', http_client=client)
 
 
