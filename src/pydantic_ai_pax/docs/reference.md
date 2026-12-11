@@ -572,32 +572,40 @@ saves nothing; in the terminal, the menu shows the reason and stays open.
 
 ### Environment variables
 
-Pax loads the nearest `.env` file with `python-dotenv` once you trust its folder, before it
-reads settings, imports agents and plugins, or starts a model. It searches the launch directory
-first, then its parents, and loads only the first file found, provided it lies within the same
-repository as the launch directory: a `.env` above the repository is skipped with a notice, as
-trusting the folder does not cover it. For a folder already saved as trusted, loading happens at
-startup, before `--worktree` switches directories. For a folder you first trust at the prompt, it
-happens right after your Yes, which with `--worktree` is after entering the worktree, so the search
-starts there and finds the repository's `.env` above it. Missing files, named pipes and
-`PYTHON_DOTENV_DISABLED` leave it unloaded. Unreadable or non-UTF-8 files are skipped with a
-diagnostic on stderr.
+A `.env` in the launch directory is Pax's own configuration, such as provider API keys for its models
+and `PAX_MODEL`. Pax loads it once with `python-dotenv`, from the launch directory only: a parent
+directory's `.env` is never read, nor is one in the directory `--worktree`, `--resume` or `/update`
+moves the session to. To use another `.env`, source it in your shell before starting Pax. Missing
+files, named pipes and `PYTHON_DOTENV_DISABLED` leave it unloaded. Unreadable or non-UTF-8 files are
+skipped with a diagnostic on stderr.
 
-A folder counts as trusted when you saved that decision (see `/trust`), or when you answer
-**Yes** at the question Pax asks the first time you start it there. The question names the
-variables the `.env` sets (names only, never values, and none from a `.env` that is a link), and the `.env` loads right after your Yes. A headless run (`pax -p`) or `pax --web` has nobody to ask, so it loads the
-`.env` only for a folder already saved as trusted. For any other folder Pax skips the `.env`
-and prints a one-line notice saying how to trust the folder. A value that only the `.env` sets,
-such as `CLAI_MODEL`, applies from the next start after you first trust the folder.
+Pax loads it at startup, before it reads settings, starts a model or, mostly, imports agents and
+plugins, wherever the session's workspace is: a sandbox, a folder an `--agent` agent's workspace is
+pinned to, a `--worktree` checkout, a resumed session's folder, or no workspace at all (`pax config`,
+`pax plugins`, `--login`, `pax update`). An `--agent` agent is imported first when the launch
+directory is not trusted, as its capabilities say where the session's workspace is.
 
-A `.env` never moves Pax's own folders: values it sets for `XDG_CONFIG_HOME`,
-`XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH` are ignored, with a notice on stderr. Set them in
-your environment instead.
+The one exception is a launch directory that is itself the session's workspace on your machine, the
+folder the trust question is about:
 
-Use `.env` for provider API keys and settings such as `PAX_MODEL` or
-`PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values, and `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing
-credentials out of version control.
+- saved as trusted (see `/trust`): the `.env` loads at startup;
+- not decided yet: the question names the variables the `.env` sets (names only, never values, and
+  none from a `.env` that is a link), and the `.env` loads right after your **Yes**. After **No**, or
+  when you dismiss the question, it stays unloaded, with a notice. A value that is read at startup,
+  such as `PAX_MODEL`, applies from the next start;
+- saved as not trusted: the `.env` stays unloaded, with a one-line notice.
+
+A headless run (`pax -p`), `pax --web`, `pax acp` and a run without a terminal have nobody to ask,
+so there an undecided launch directory's `.env` stays unloaded too, with the notice.
+
+The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
+`.env` never moves Pax's own folders: values it sets for `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`,
+`USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH` are ignored, with a notice on stderr. Set them in your
+environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
+
+Existing environment variables take precedence, including empty values, and
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
+of version control.
 
 ### Settings and commands
 

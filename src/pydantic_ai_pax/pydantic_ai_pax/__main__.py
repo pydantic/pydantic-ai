@@ -34,7 +34,7 @@ def quiet_telemetry_logs() -> Generator[None]:
 def main() -> None:
     """Cover heavyweight imports with the splash.
 
-    A folder's `.env` is not loaded here: `cli.cli` loads it once the folder is trusted (`dotenv_loading.py`).
+    The launch folder's `.env` is not loaded here: `cli.cli` loads it once the trust decision is read (`dotenv_loading.py`).
     """
     from pydantic_ai_pax.cli.config_env import launcher_env_vars
 

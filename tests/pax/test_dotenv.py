@@ -1,4 +1,4 @@
-"""A folder's `.env` loads only once the folder is trusted, and never moves Pax's own folders."""
+"""The launch folder's `.env`, Pax's own configuration, loads once, unless that folder is an untrusted local workspace."""
 
 import argparse
 import io
@@ -18,7 +18,8 @@ from rich.text import Text
 
 import pydantic_ai_pax.__main__ as entry_point
 import pydantic_ai_pax.cli.cli as cli
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
@@ -26,7 +27,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
-    load_project_dotenv,
+    load_launch_dotenv,
     loading_after_trust,
     loads_after_trust,
     pending_variables,
@@ -34,7 +35,7 @@ from pydantic_ai_pax.dotenv_loading import (
 )
 from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -54,23 +55,13 @@ def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
 
 
-@pytest.mark.parametrize('nested', [False, True])
 @pytest.mark.parametrize('existing', [None, '', 'from shell'])
-def test_loads_nearest_dotenv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, nested: bool, existing: str | None
-) -> None:
-    project = tmp_path / 'project'
-    directory = project / 'nested' if nested else project
-    directory.mkdir(parents=True)
-    (project / '.git').mkdir()
-    (tmp_path / '.env').write_text('CLAI_DOTENV_PARENT_ONLY=ignored\n')
-    (project / '.env').write_text("CLAI_DOTENV_TEST='from dotenv'\n")
-    monkeypatch.chdir(directory)
+def test_loads_the_folders_own_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, existing: str | None) -> None:
+    (tmp_path / '.env').write_text("CLAI_DOTENV_TEST='from dotenv'\n")
     if existing is not None:
         monkeypatch.setenv('CLAI_DOTENV_TEST', existing)
-    load_project_dotenv()
+    load_launch_dotenv(tmp_path)
     assert os.environ['CLAI_DOTENV_TEST'] == ('from dotenv' if existing is None else existing)
-    assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
 
 
 def test_a_dotenv_does_not_decide_the_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,19 +86,6 @@ def test_a_dotenv_does_not_decide_the_splash(tmp_path: Path, monkeypatch: pytest
     entry_point.main()
     assert at_splash == [None]
     assert after_load == ['1']  # The trusted folder's `.env` did load, once the splash was decided.
-
-
-def test_dotenv_above_the_repository_is_not_loaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The folder's trust covers its repository, so a parent's own `.env` is a different folder's, however trusted."""
-    checkout = tmp_path / 'checkout'
-    (checkout / '.git').mkdir(parents=True)
-    (tmp_path / '.env').write_text('CLAI_DOTENV_PARENT_ONLY=from parent\n')
-    monkeypatch.chdir(checkout)
-    load_project_dotenv()
-    assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
-    assert "is outside the folder's trust" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -138,8 +116,7 @@ def test_dotenv_cannot_move_pax_folders(
     original = os.environ.get(name)
     before = folder()
     (tmp_path / '.env').write_text(f'{name}={tmp_path / "elsewhere"}\nCLAI_DOTENV_TEST=kept\n')
-    monkeypatch.chdir(tmp_path)
-    load_project_dotenv()
+    load_launch_dotenv(tmp_path)
     assert folder() == before
     assert os.environ.get(name) == original
     assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
@@ -150,8 +127,7 @@ def test_dotenv_cannot_move_pax_folders(
 def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / '.env').write_text('XDG_CONFIG_HOME=/from/dotenv\n')
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'real'))
-    monkeypatch.chdir(tmp_path)
-    load_project_dotenv()
+    load_launch_dotenv(tmp_path)
     assert config_dir() == tmp_path / 'real' / 'pydantic-ai-pax'
 
 
@@ -170,7 +146,33 @@ def launch(monkeypatch: pytest.MonkeyPatch, folder: Path, database: Path, *argv:
     return seen
 
 
-LAUNCHES = pytest.mark.parametrize('argv', [('config',), ('-p', 'hello'), ('--web',)], ids=['config', 'prompt', 'web'])
+class Started(Exception):
+    """Stops `cli.run` once the `.env` is decided, before the session it would start."""
+
+
+def start(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, database: Path, *argv: str, agent: Agent[None, str] | None = None
+) -> str | None:
+    """Run `pax` from `folder` up to where it picks the session's mode, returning the `.env` value it saw by then.
+
+    With `agent`, it is what `--agent` imports.
+    """
+    monkeypatch.chdir(folder)
+    if agent is not None:
+        monkeypatch.setattr(cli, '_import_agent', lambda args: (agent, None, None))
+        argv = ('--agent', 'stub:agent', *argv)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(database), *argv])
+    seen: list[str | None] = []
+
+    def stop(args: object, store: object) -> None:
+        seen.append(os.getenv('CLAI_DOTENV_TEST'))
+        raise Started
+
+    monkeypatch.setattr(cli, '_continue_session', stop)
+    with pytest.raises(Started):
+        cli.run(splash=None)
+    [value] = seen
+    return value
 
 
 def shell_in(directory: Path, store: SettingsStore) -> SessionRuntime[None, str]:
@@ -197,67 +199,37 @@ def folder(tmp_path: Path) -> Path:
     return project
 
 
-@LAUNCHES
-@pytest.mark.parametrize('decision', [None, False])
-def test_untrusted_folder_dotenv_is_not_loaded(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    folder: Path,
-    argv: tuple[str, ...],
-    decision: bool | None,
-) -> None:
-    database = tmp_path / 'config.db'
-    if decision is not None:
-        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
-    # A terminal to ask in: only the flag, not a missing tty, stops an undecided folder's notice from waiting for it.
+def as_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the test a terminal to ask in; called in the test, as `capsys` replaces `sys.stdout` once it runs."""
     monkeypatch.setattr('sys.stdin.isatty', lambda: True)
     monkeypatch.setattr('sys.stdout.isatty', lambda: True)
-    assert launch(monkeypatch, folder, database, *argv) == [None]
-    assert 'CLAI_DOTENV_TEST' not in os.environ
-    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
 
-def test_undecided_folder_dotenv_is_not_loaded_without_a_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+class Sandbox(AbstractCapability[None]):
+    """Supplies the run's workspace, as a sandbox or remote one does."""
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspace[None]:  # pragma: no cover
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize('where', ['sandbox', 'elsewhere'])
+def test_dotenv_loads_at_startup_when_the_workspace_is_not_the_launch_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path, where: str
 ) -> None:
-    """Piped input and no subcommand, prompt or web flag can't answer the trust prompt, so the notice is printed instead."""
-    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
-    monkeypatch.setattr('sys.stdout.isatty', lambda: False)
-    assert launch(monkeypatch, folder, tmp_path / 'config.db') == [None]
-    assert 'CLAI_DOTENV_TEST' not in os.environ
-    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
-
-
-@pytest.mark.parametrize('decision', [None, False], ids=['undecided', 'untrusted'])
-def test_untrusted_folder_dotenv_is_not_loaded_interactive(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    folder: Path,
-    decision: bool | None,
-) -> None:
-    """With a terminal to ask in, an undecided folder's `.env` waits for the trust prompt, which prints no notice here.
-
-    A folder you already said you don't trust is never asked about again, so its `.env` stays unloaded, with the notice.
-    """
+    """The `.env` is Pax's own configuration: with the workspace in a sandbox or another folder, no trust is involved."""
+    as_terminal(monkeypatch)
     database = tmp_path / 'config.db'
-    if decision is not None:
-        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
-    # `capsys` replaces `sys.stdout`, whose `isatty()` is `False`.
-    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
-    monkeypatch.setattr('sys.stdout.isatty', lambda: True)
-    assert launch(monkeypatch, folder, database) == [None]
-    assert 'CLAI_DOTENV_TEST' not in os.environ
-    err = capsys.readouterr().err
-    if decision is None:
-        assert err == ''
-    else:
-        assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in err
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=False)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    capability = Sandbox() if where == 'sandbox' else LocalWorkspace[None](elsewhere)
+    agent = Agent(TestModel(), deps_type=type(None), output_type=str, capabilities=[capability])
+    assert start(monkeypatch, folder, database, agent=agent) == 'from dotenv'
+    assert capsys.readouterr().err == ''
 
 
-@LAUNCHES
-def test_trusted_folder_dotenv_is_loaded_headless(
+@pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',), ('config',)], ids=['pax', 'prompt', 'web', 'config'])
+def test_trusted_local_workspace_dotenv_loads_at_startup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -270,24 +242,125 @@ def test_trusted_folder_dotenv_is_loaded_headless(
     assert capsys.readouterr().err == ''
 
 
-async def test_dotenv_loads_after_yes_at_the_trust_prompt(
+@pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',)], ids=['pax', 'prompt', 'web'])
+def test_untrusted_local_workspace_dotenv_is_not_loaded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    argv: tuple[str, ...],
+) -> None:
+    """A folder you said you don't trust is never asked about again, so its `.env` stays unloaded, with the notice."""
+    as_terminal(monkeypatch)
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=False)
+    assert start(monkeypatch, folder, database, *argv) is None
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
+def test_a_restart_after_update_does_not_read_the_folder_it_restarts_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
 ) -> None:
-    store = SettingsStore(tmp_path / 'config.db')
+    """The restart inherits the environment the first start loaded the launch folder's `.env` into."""
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
+    monkeypatch.setenv('PAX_RELAUNCH_LAUNCH_FOLDER', str(tmp_path))
+    assert start(monkeypatch, folder, database) is None
+
+
+def test_acp_in_an_untrusted_folder_does_not_load_its_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+) -> None:
+    """`pax acp` serves the launch folder as its workspace and has nobody to ask."""
+    assert launch(monkeypatch, folder, tmp_path / 'config.db', 'acp') == [None]
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('argv', [('-p', 'hello'), ('--web',)], ids=['prompt', 'web'])
+def test_undecided_local_workspace_dotenv_is_not_loaded_where_nobody_is_asked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    argv: tuple[str, ...],
+) -> None:
+    as_terminal(monkeypatch)
+    assert start(monkeypatch, folder, tmp_path / 'config.db', *argv) is None
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
+def test_undecided_local_workspace_dotenv_is_not_loaded_without_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+) -> None:
+    """Piped input can't answer the trust prompt, so the notice is printed instead."""
+    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
+    assert start(monkeypatch, folder, tmp_path / 'config.db') is None
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
+def test_undecided_local_workspace_dotenv_loads_only_after_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+) -> None:
+    """The `pax` command starts its session with the launch folder's `.env` unloaded, and a Yes there loads it."""
+    as_terminal(monkeypatch)
     monkeypatch.chdir(folder)
-    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(tmp_path / 'config.db'), '-m', 'test'])
+    during: list[Path | None] = []
 
     async def yes(target: str, details: str) -> bool:
         assert 'CLAI_DOTENV_TEST' not in os.environ, 'nothing is loaded before the answer'
         return True
 
-    shell = shell_in(folder, store)
-    try:
-        with loading_after_trust():
+    async def chat(*args: object, **kwargs: object) -> None:
+        during.append(loads_after_trust())
+        shell = shell_in(folder, SettingsStore(tmp_path / 'config.db'))
+        try:
             await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=yes)
-    finally:
-        await shell.close('exit')
+        finally:
+            await shell.close('exit')
+
+    monkeypatch.setattr(app, 'chat', chat)
+    cli.run()
+    assert during == [folder]
+    assert loads_after_trust() is None
     assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
+    assert capsys.readouterr().err == ''
+
+
+@pytest.mark.parametrize('trusted', [True, False])
+def test_a_parent_folders_dotenv_is_never_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path, trusted: bool
+) -> None:
+    """Only the launch folder's own `.env` loads; to use another, source it before starting Pax."""
+    sub = folder / 'sub'
+    sub.mkdir()
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(sub, trusted=trusted)
+    assert start(monkeypatch, sub, database) is None
+    assert capsys.readouterr().err == ''
+
+
+def test_after_worktree_only_the_launch_folders_dotenv_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """The launch folder is not the workspace of a session `--worktree` (or `--resume`) moved elsewhere, so it loads.
+
+    The folder moved to has a `.env` of its own, which is never read.
+    """
+    as_terminal(monkeypatch)
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=False)
+    checkout = tmp_path / 'checkout'
+    checkout.mkdir()
+    (checkout / '.env').write_text('CLAI_DOTENV_TEST=from the checkout\nCLAI_DOTENV_PARENT_ONLY=from the checkout\n')
+
+    def enter(args: object, *, store: object, moved_to: object) -> None:
+        os.chdir(checkout)
+
+    monkeypatch.setattr(cli, '_enter_launch_directory', enter)
+    assert start(monkeypatch, folder, database) == 'from dotenv'
+    assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
 
 
 @pytest.mark.parametrize('answer', [False, None])
@@ -307,7 +380,7 @@ async def test_declining_trust_without_a_dotenv_says_only_that_the_folder_is_unt
     output = io.StringIO()
     shell = shell_in(project, store)
     try:
-        with loading_after_trust():
+        with loading_after_trust(Path.cwd()):
             await _decide_trust(shell, console=Console(file=output, force_terminal=True), ask=decline)
     finally:
         await shell.close('exit')
@@ -315,21 +388,6 @@ async def test_declining_trust_without_a_dotenv_says_only_that_the_folder_is_unt
         'Untrusted. /trust changes it.',
         'Untrusted for this session. /trust changes it.',
     )
-
-
-def test_the_pax_command_lets_the_trust_question_load_a_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The interactive `pax` command runs its session with loading after trust on, so a Yes there loads the `.env`."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, 'argv', ['pax', '--database', 'config.db', '-m', 'test'])
-    during: list[bool] = []
-
-    async def chat(*args: object, **kwargs: object) -> None:
-        during.append(loads_after_trust())
-
-    monkeypatch.setattr(app, 'chat', chat)
-    cli.run()
-    assert during == [True]
-    assert not loads_after_trust()
 
 
 async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
@@ -351,7 +409,7 @@ async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
 
     shell = shell_in(project, store)
     try:
-        with loading_after_trust():
+        with loading_after_trust(Path.cwd()):
             await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=no)
     finally:
         await shell.close('exit')
@@ -380,35 +438,35 @@ async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
 def test_pending_variables(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: str | None
 ) -> None:
-    (tmp_path / '.git').mkdir()
     if content is not None:
         (tmp_path / '.env').write_text(content)
     monkeypatch.chdir(tmp_path)
-    assert pending_variables() == expected
+    assert pending_variables(tmp_path) == expected
 
 
 def test_pending_variables_skips_what_would_not_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     checkout = tmp_path / 'checkout'
-    (checkout / '.git').mkdir(parents=True)
+    checkout.mkdir()
     (tmp_path / '.env').write_text('ONE=1\n')
-    monkeypatch.chdir(checkout)
-    assert pending_variables() is None, 'a `.env` above the repository is not covered by its trust'
+    assert pending_variables(checkout) is None, "a parent's `.env` never loads"
     (checkout / '.env').write_text('ONE=1\n')
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
-    assert pending_variables() is None
+    assert pending_variables(checkout) is None
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     (checkout / '.env').write_bytes(b'ONE=\xff\n')
-    assert pending_variables() is None, 'an unreadable `.env` is reported when it loads, not at the prompt'
+    assert pending_variables(checkout) is None, 'an unreadable `.env` is reported when it loads, not at the prompt'
 
 
 def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     content = "# A=comment\nexport A=1\n  B = 'two words'\n\nC=\"3\" # note\nD='multi'\nE\nA=again\n"
-    (tmp_path / '.git').mkdir()
     (tmp_path / '.env').write_text(content)
     monkeypatch.chdir(tmp_path)
     expected = list(dotenv_values(tmp_path / '.env', interpolate=False))
     assert expected == ['A', 'B', 'C', 'D', 'E']
-    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C, D, E."
+    assert (
+        pending_variables(tmp_path)
+        == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C, D, E."
+    )
 
 
 def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
@@ -416,14 +474,13 @@ def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
 ) -> None:
     """python-dotenv's value parser is quadratic in a long run of spaces, and this runs before the folder is trusted."""
     monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.PREVIEW_BYTES', 8)
-    (tmp_path / '.git').mkdir()
     monkeypatch.chdir(tmp_path)
     (tmp_path / '.env').write_text('V=x' + ' ' * 20)
-    assert pending_variables() == (
+    assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. It sets V. The list may be incomplete."
     ), 'a file that runs past the budget as one line still names its variable'
     (tmp_path / '.env').write_text('FIRST=1\n' + 'X' * 8 + '=1\nLATE=1\n')
-    assert pending_variables() == (
+    assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. It sets FIRST. The list may be incomplete."
     ), 'what follows the budget is not read'
 
@@ -431,42 +488,44 @@ def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
 def test_pending_variables_do_not_list_what_a_multiline_value_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / '.git').mkdir()
     (tmp_path / '.env').write_text(
         'A="\nmy-secret-token\n"\nB=\'one\ntwo-secret\'\nC="say \\"hi\\"\nthree-secret"\nD=4\n'
     )
     monkeypatch.chdir(tmp_path)
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['A', 'B', 'C', 'D']
-    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C, D."
+    assert (
+        pending_variables(tmp_path) == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C, D."
+    )
     (tmp_path / '.env').write_text('\'QUOTED KEY\'="\nmy-secret-token\n"\nE=5\n')
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['QUOTED KEY', 'E']
-    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets QUOTED KEY, E."
+    assert (
+        pending_variables(tmp_path)
+        == "Answering Yes loads the folder's `.env` into this session. It sets QUOTED KEY, E."
+    )
     (tmp_path / '.env').write_text("''=value\nF=6\n")
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['F']
-    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets F."
+    assert pending_variables(tmp_path) == "Answering Yes loads the folder's `.env` into this session. It sets F."
 
 
 def test_a_malformed_line_does_not_hide_the_settings_below_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`HOME "` is rejected by python-dotenv, which reads on; it opens no quoted value that swallows what follows."""
-    (tmp_path / '.git').mkdir()
     (tmp_path / '.env').write_text('HOME "\nTOKEN=1\n')
     monkeypatch.chdir(tmp_path)
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['TOKEN']
-    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets TOKEN."
+    assert pending_variables(tmp_path) == "Answering Yes loads the folder's `.env` into this session. It sets TOKEN."
 
 
 def test_the_warning_stays_when_the_names_cannot_be_read_reliably(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Names that are all paths Pax ignores, beside a quoted value that never closes, still warn that Yes loads the file."""
-    (tmp_path / '.git').mkdir()
     (tmp_path / '.env').write_text('HOME=x\nSECRET="never closes\nmore\n')
     monkeypatch.chdir(tmp_path)
-    assert pending_variables() == (
+    assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. It sets SECRET. The list may be incomplete."
     )
     (tmp_path / '.env').write_text('HOME="never closes\nmore\n')
-    assert pending_variables() == (
+    assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. Which variables it sets could not be read reliably."
     )
 
@@ -476,20 +535,18 @@ def test_the_preview_does_not_follow_a_linked_dotenv(tmp_path: Path, monkeypatch
     elsewhere = tmp_path / 'elsewhere'
     elsewhere.write_text('standalone-secret-token\n')
     checkout = tmp_path / 'checkout'
-    (checkout / '.git').mkdir(parents=True)
+    checkout.mkdir()
     (checkout / '.env').symlink_to(elsewhere)
-    monkeypatch.chdir(checkout)
-    assert pending_variables() == (
+    assert pending_variables(checkout) == (
         "Answering Yes loads the folder's `.env` into this session. Which variables it sets could not be read reliably."
     )
 
 
 def test_a_file_of_many_short_lines_is_read_to_a_line_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.PREVIEW_LINES', 2)
-    (tmp_path / '.git').mkdir()
     (tmp_path / '.env').write_text('A=1\nB=2\nLATE=3\n')
     monkeypatch.chdir(tmp_path)
-    assert pending_variables() == (
+    assert pending_variables(tmp_path) == (
         "Answering Yes loads the folder's `.env` into this session. It sets A, B. The list may be incomplete."
     )
 
@@ -507,7 +564,7 @@ async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
     output = io.StringIO()
     shell = shell_in(folder, store)
     try:
-        with loading_after_trust():
+        with loading_after_trust(Path.cwd()):
             await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=no)
     finally:
         await shell.close('exit')
@@ -530,7 +587,7 @@ async def test_dotenv_stays_unloaded_with_a_notice_after_the_trust_prompt_is_dis
     output = io.StringIO()
     shell = shell_in(folder, store)
     try:
-        with loading_after_trust():
+        with loading_after_trust(Path.cwd()):
             await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=dismiss)
     finally:
         await shell.close('exit')
@@ -561,56 +618,17 @@ async def test_a_chat_called_from_code_never_loads_or_mentions_a_dotenv(
     assert '.env' not in asked[0] and '.env' not in output.getvalue()
 
 
-def test_a_decision_made_for_an_ancestor_covers_a_dotenv_in_it_outside_a_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Outside a repository, trusting `foo` covers `foo/sub`, so the `.env` in `foo` is the decision's own."""
-    foo = tmp_path / 'foo'
-    sub = foo / 'sub'
-    sub.mkdir(parents=True)
-    (foo / '.env').write_text('CLAI_DOTENV_TEST=from foo\n')
-    store = SettingsStore(tmp_path / 'config.db')
-    store.set_workspace_trust(foo, trusted=True)
-    trust = WorkspaceTrust.saved(store, sub)
-    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
-
-    assert trust.decided_for == foo
-    load_project_dotenv(trust=trust, folder=sub)
-
-    assert os.environ['CLAI_DOTENV_TEST'] == 'from foo'
-    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
-
-
-def test_a_parent_dotenv_outside_what_the_decision_covers_is_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    parent = tmp_path / 'parent'
-    sub = parent / 'sub'
-    sub.mkdir(parents=True)
-    (parent / '.env').write_text('CLAI_DOTENV_TEST=from parent\n')
-    store = SettingsStore(tmp_path / 'config.db')
-    store.set_workspace_trust(sub, trusted=True)
-    trust = WorkspaceTrust.saved(store, sub)
-    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
-
-    load_project_dotenv(trust=trust, folder=sub)
-
-    assert 'CLAI_DOTENV_TEST' not in os.environ
-    assert 'outside the folder' in capsys.readouterr().err
-
-
 def test_untrusted_notice_names_only_a_dotenv_that_trust_would_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checkout = tmp_path / 'checkout'
-    (checkout / '.git').mkdir(parents=True)
+    checkout.mkdir()
     (tmp_path / '.env').write_text('ONE=1\n')
-    monkeypatch.chdir(checkout)
-    assert untrusted_notice() is None, 'a `.env` above the repository is not covered by trusting the folder'
+    assert untrusted_notice(checkout) is None, "a parent's `.env` never loads"
     (checkout / '.env').write_text('ONE=1\n')
-    assert untrusted_notice() is not None
+    assert untrusted_notice(checkout) is not None
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
-    assert untrusted_notice() is None, 'trusting the folder would not load it'
+    assert untrusted_notice(checkout) is None, 'trusting the folder would not load it'
 
 
 @pytest.mark.parametrize(
@@ -652,7 +670,7 @@ def test_dotenv_without_values(
         monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.load_dotenv', pytest.fail)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1' if state == 'disabled' else '0')
-    load_project_dotenv()
+    load_launch_dotenv(tmp_path)
     assert os.getenv('CLAI_DOTENV_TEST') is None
     stderr = capsys.readouterr().err
     if error is None:
@@ -679,6 +697,10 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+    # Trusted in the launcher's settings, so the `.env` loads and its config-directory variables are what is ignored.
+    SettingsStore(launcher_home / '.config' / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(
+        trust_scope(tmp_path).key, trusted=True
+    )
 
     def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
         return None
