@@ -91,7 +91,7 @@ class ConversationStoreHistorySource:
 
     async def _load(self, conversation_id: str | None, run_id: str | None) -> _Loaded:
         if conversation_id is None:
-            records = await self._store.read_records(scope=self._conversation_scope)
+            records = await self._store.list_conversations(scope=self._conversation_scope)
             conversation_ids = [record.conversation_id for record in records]
         else:
             conversation_ids = [conversation_id]

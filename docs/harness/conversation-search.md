@@ -262,7 +262,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 
 ## Limitations
 
-- Search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
+- With `SnapshotHistorySource`, search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
 - With `SnapshotHistorySource`, recovering compaction-dropped originals needs the pre-compaction snapshots. A store with bounded snapshot retention (a per-run snapshot cap) can prune them; the search then returns what the surviving snapshots carry.
 - With `SnapshotHistorySource`, if a snapshot that dropped messages also repeats an earlier reply word for word, and the provider returned no response ID, the two can be indexed as one.
 - With `SnapshotHistorySource`, when compaction edits a message in place, what it wrote is indexed next to the original. `ClearToolResults` does this when it clears a tool result, and when it adds its note to a summary an application wrote: that summary is indexed again after each pass.
@@ -274,7 +274,8 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 ## Further reading
 
 - [Pydantic AI capabilities](../capabilities/overview.md)
-- [Step Persistence](step-persistence.md): stores the history this capability searches
+- [Conversation Store](conversation-store.md): stores the conversations `ConversationStoreHistorySource` searches
+- [Step Persistence](step-persistence.md): stores the history `SnapshotHistorySource` searches
 - [Compaction](compaction.md): the capabilities whose dropped messages this one recovers
 - [Work Log](work-log.md): a log of tool calls with their full results
 
