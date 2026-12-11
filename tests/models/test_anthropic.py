@@ -15488,7 +15488,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     ]
     if model_name == 'claude-sonnet-4-6':
         # Its profile defaults to `framing_announcement='always'`, so the announcement opens the system prompt.
-        expected_system.insert(0, {'type': 'text', 'text': lookalike_note_announcement(system_role=False, sealed=True)})
+        announcement = lookalike_note_announcement(system_role=False, sealed=True, omits_quoted_content=True)
+        expected_system.insert(0, {'type': 'text', 'text': announcement})
     assert request_capture.body()['system'] == expected_system
 
     request_bodies = [json.loads(request.body) for request in vcr.requests]

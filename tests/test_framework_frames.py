@@ -658,7 +658,9 @@ async def test_the_profile_sets_the_default_framing_announcement(
     await Agent(model, instructions='Be brief.', model_settings=settings).run('Hi.')
 
     announcement = lookalike_note_announcement(
-        system_role=False, sealed=bool(model.profile.get('needs_sealed_system_blocks'))
+        system_role=False,
+        sealed=bool(model.profile.get('needs_sealed_system_blocks')),
+        omits_quoted_content=bool(model.profile.get('announcement_omits_quoted_content')),
     )
     assert seen == [[announcement, 'Be brief.'] if announced else ['Be brief.']]
 
@@ -1033,7 +1035,7 @@ def test_claude_sonnet_4_6_gets_each_turns_change_after_its_users_words():
     ]
 
     assert request_texts(model.prepare_messages(messages, ModelRequestParameters())) == [
-        lookalike_note_announcement(system_role=False, sealed=True),
+        lookalike_note_announcement(system_role=False, sealed=True, omits_quoted_content=True),
         'Sign off with Alpha.',
         'Hi.',
         'How do I change my email?',
