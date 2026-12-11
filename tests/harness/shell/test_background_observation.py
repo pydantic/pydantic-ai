@@ -217,6 +217,13 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
             await anyio.sleep(0.02)
 
 
+async def _wait_alive(job: BackgroundShellJob) -> None:
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
+        while not await job.is_alive():
+            await anyio.sleep(0.02)
+
+
 class TestShellBackgroundEvents:
     """`Shell` emits `CommandBackgroundedEvent` and `CommandCollectedEvent` on the capability event stream."""
 
@@ -264,7 +271,7 @@ class TestShellBackgroundEvents:
             assert job.output_path == event.output_path
             assert job.status_path == event.status_path
             assert (await job.status()) == (True, None)
-            assert await job.is_alive() is True
+            await _wait_alive(job)
 
             # Serialization drops the live `job` handle while preserving the event's metadata.
             adapter = TypeAdapter(CapabilityEvent)
@@ -438,7 +445,7 @@ class TestShellBackgroundEvents:
             job = recorder.backgrounded[0].job
             assert job is not None
             assert await job.status() == (True, None)
-            assert await job.is_alive() is True
+            await _wait_alive(job)
 
             os.killpg(job.pid, signal.SIGKILL)
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):

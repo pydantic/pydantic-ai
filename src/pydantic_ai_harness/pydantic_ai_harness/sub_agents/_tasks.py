@@ -1559,6 +1559,8 @@ def enqueue_while_open(ctx: RunContext[object], part: ModelRequestPart, *, prior
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports."""
 
+    id: str | None = 'delegation_reports'
+
     def __init__(
         self,
         owner: DelegationTasks,
@@ -1571,7 +1573,6 @@ class DelegationReports(AbstractCapability[object]):
         self.owner = owner
         self.conversation_id = conversation_id
         self.task_id = task_id
-        self.id = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         with self.owner.receiving(
