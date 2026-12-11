@@ -504,9 +504,8 @@ the message sets. When the execution file is missing or unreadable, the error sa
 
 douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
 OpenCode run on `refuseless/deepseek-v4.1-flash-fast` with `REFUSELESS_API_KEY`.
-`PR Review Checks`, `Community Demand`, and `Feature Digest` start on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain. OpenCode
-threat detection holds no Refuseless key, so its default chain is `opencode-go/deepseek-v4.1-flash` alone.
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
 Every one of them requires `OPENCODE_API_KEY`, a Console key for the Go workspace.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
@@ -697,8 +696,7 @@ the `PR Review Checks` cases included:
   `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
   `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
   it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
-  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
-  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out, and its default chain is OpenCode Go alone. A Refuseless run sends Refuseless the same content a Go run
+  mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
   sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
@@ -916,7 +914,7 @@ The agent job runs every setup step before a step that checks out a PR:
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain, of which it has only the key for `opencode-go/deepseek-v4.1-flash`).
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
 The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.

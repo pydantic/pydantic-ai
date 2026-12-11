@@ -915,7 +915,7 @@ def run_with_fallback(
     keyed = _keyed_links(configured_chain) if configured_chain else []
     if not keyed:
         # Every workflow that runs the default chain passes Go's key, so an empty one is a broken secret binding.
-        # Not every one passes Refuseless's, which gh-aw threat detection lacks.
+        # Not every caller passes Refuseless's key, and a caller that passes none starts on Go.
         if not _has_key(OPENCODE_GO):
             raise ValueError(f'{OPENCODE_GO.secret_variable} is empty')
         keyed = [link for link in (REFUSELESS, OPENCODE_GO) if _has_key(link)]
