@@ -1,10 +1,10 @@
 """Loading the `.env` in the folder Pax is launched from, which holds Pax's own configuration.
 
 A `.env` there holds your settings for Pax itself, such as provider API keys for its models, `PAX_MODEL`, and
-endpoints. Pax loads `<launch folder>/.env` once, from that folder only (never a parent's, nor that of a folder
-`--worktree` or `--resume` moves to), wherever the session's workspace is. The one exception is a launch folder that is
-itself the session's local workspace, which you have not trusted: `cli/cli.py` loads its `.env` only once you trust
-it, at startup when it is saved as trusted, or after you answer Yes at the trust prompt (`app._decide_trust`).
+endpoints. Pax loads `<launch folder>/.env` once at startup, from that folder only (never a parent's, nor that of a
+folder `--worktree` or `--resume` moves to). The one exception is a session whose workspace is on the host, not in a
+sandbox or remote, while the launch folder's trust scope is not trusted: `cli/cli.py` then loads the `.env` only after
+you answer Yes at a trust question about that scope (`app._decide_trust`), and otherwise says it is not loaded.
 
 A `.env` never changes where Pax keeps its own files, so the variables that locate them (`PATH_VARIABLES`) are read
 from your environment only, and the trust decision is read before any `.env` loads.
@@ -81,10 +81,11 @@ def _launch_dotenv(folder: Path) -> str | None:
     return str(path) if path.is_file() else None
 
 
-def untrusted_notice(folder: Path, *, asked: bool = False) -> str | None:
+def untrusted_notice(folder: Path, *, undecided: bool) -> str | None:
     """Say that `folder`'s `.env` is not loaded because the folder is not trusted; `None` when it has none to load.
 
-    `asked` is for after the trust prompt, where `/trust` is the way to change the answer.
+    `undecided` is for a folder nobody was asked about yet, which the trust question in a terminal session decides.
+    Otherwise `/trust` is the way to change the decision.
     """
     try:
         path = _launch_dotenv(folder)
@@ -93,12 +94,9 @@ def untrusted_notice(folder: Path, *, asked: bool = False) -> str | None:
         return None
     if path is None:
         return None
-    how = (
-        'Run `/trust` to trust it; the `.env` loads from the next start.'
-        if asked
-        else 'Start `pax` there and answer Yes to trust it.'
-    )
-    return f'Not loading the `.env` at {path!r}, as its folder is not trusted. {how}'
+    if undecided:
+        return f'Not loading the `.env` at {path!r}, as its folder is not trusted. Start `pax` there and answer Yes to trust it.'
+    return f"Not loading the `.env` at {path!r}, as its folder isn't trusted: `/trust` changes it from the next start."
 
 
 def _preview_names(path: str) -> tuple[list[str], bool]:

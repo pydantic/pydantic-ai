@@ -515,10 +515,11 @@ A task Pax delegates to another model falls back the same way. Chains are built 
 
 For providers that use an API key, set the usual environment variable before you start
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
-file in the folder you start Pax in: it is Pax's own configuration, so Pax loads it once at startup, wherever
-the session's workspace is. The one exception is when that folder is also the session's workspace on your
-machine and you have not trusted it: then the `.env` loads right after you answer **Yes** at the trust question
-(which lists the `.env`'s variable names, never their values), and not at all for a folder you said you don't trust.
+file in the folder you start Pax in: it is Pax's own configuration. When the session's workspace is in a
+sandbox or remote, or there is none, Pax loads it once at startup. When the workspace is on your machine, wherever
+it is rooted, the `.env` follows the start folder's trust decision (for a repository, its main checkout's): it loads
+at startup for a trusted folder, right after you answer **Yes** at the trust question for an undecided one (which
+lists the `.env`'s variable names, never their values), and not at all otherwise, with a notice.
 Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
 use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
 move Pax's own folders, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE` and

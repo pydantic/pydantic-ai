@@ -348,7 +348,7 @@ def _launch(
         agent, deps, spec_model = _import_agent(args)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         dotenv_after_trust = _load_dotenv_for_workspace(
-            args, dotenv_folder, launch_trust, loaded=dotenv_loaded, agent=agent, agent_folder=agent_folder
+            args, dotenv_folder, launch_trust, loaded=dotenv_loaded, agent=agent
         )
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
@@ -543,7 +543,7 @@ def _load_dotenv_at_startup(args: argparse.Namespace, launch: Path, trust: 'Work
     """Load the launch folder's `.env` before anything reads the environment, when nothing waits on trust; whether it did.
 
     It loads for a folder saved as trusted, and for a launch with no workspace (`--login`, `pax config`, `pax plugins`,
-    `--update`). `pax acp` serves the launch folder as its workspace and asks nobody, so an untrusted one gets a notice.
+    `--update`). `pax acp` serves folders on the host and asks nobody, so for an untrusted launch folder it says so.
     Any other launch is decided by `_load_dotenv_for_workspace`, once it knows where the session's workspace is. A
     restart after `/update` runs where the session moved to, with the environment the first start loaded, so it loads
     nothing.
@@ -553,7 +553,7 @@ def _load_dotenv_at_startup(args: argparse.Namespace, launch: Path, trust: 'Work
     if trust.trusted or args.login is not None or args.command in ('config', 'plugins') or args.update:
         load_launch_dotenv(launch)
         return True
-    if args.command == 'acp' and (notice := untrusted_notice(launch)) is not None:
+    if args.command == 'acp' and (notice := untrusted_notice(launch, undecided=not trust.decided)) is not None:
         print(notice, file=sys.stderr)
     return False
 
@@ -565,48 +565,29 @@ def _load_dotenv_for_workspace(
     *,
     loaded: bool,
     agent: 'AbstractAgent[object, object] | None',
-    agent_folder: Path | None,
 ) -> Path | None:
-    """Load the untrusted launch folder's `.env` unless it is the session's local workspace; `launch` if a Yes loads it.
+    """Load the untrusted launch folder's `.env` when the workspace is not on the host; `launch` if a Yes may load it.
 
-    Run once `--worktree` or `--resume` moved Pax, so the session's folder is the current one. The terminal session
-    asks about an undecided launch folder, and loads its `.env` on Yes; nowhere else is anyone asked, so there, and
-    for a folder you said you don't trust, the `.env` stays unloaded, with a notice. Nothing to do when `loaded`.
+    A workspace the agent supplies (`supplies_workspace`) with no `LocalWorkspace` among its capabilities, such as a
+    sandbox or a remote one, is not on the host. Any other is, wherever it is rooted and whatever its authority,
+    including a `--worktree` checkout, a resumed session's folder, or a root the agent pins. Plugins are not loaded
+    yet, so only the agent's own capabilities count. With the workspace on the host, the terminal session asks about
+    an undecided launch folder, and loads its `.env` on Yes; nowhere else is anyone asked, so there, and for a folder
+    you said you don't trust, the `.env` stays unloaded, with a notice. Nothing to do when `loaded`.
     """
+    from pydantic_ai_pax.runtime.session import agent_capabilities, supplies_workspace
+    from pydantic_ai_pax.runtime.workspace_trust import registered_local_workspaces
+
     if loaded:
         return None
-    if not _launch_folder_is_workspace(launch, agent=agent, agent_folder=agent_folder):
+    capabilities = [] if agent is None else agent_capabilities(agent) or []
+    if supplies_workspace(capabilities, include_dynamic=False) and not registered_local_workspaces(capabilities):
         load_launch_dotenv(launch)
         return None
     asked = not trust.decided and args.prompt is None and not args.web and sys.stdin.isatty() and sys.stdout.isatty()
-    if not asked and (notice := untrusted_notice(launch)) is not None:
+    if not asked and (notice := untrusted_notice(launch, undecided=not trust.decided)) is not None:
         print(notice, file=sys.stderr)
     return launch if asked else None
-
-
-def _launch_folder_is_workspace(
-    launch: Path, *, agent: 'AbstractAgent[object, object] | None', agent_folder: Path | None
-) -> bool:
-    """Whether the session's local workspace is the launch folder, which its trust question is about.
-
-    Not when the agent supplies a workspace of its own, such as a sandbox (`supplies_workspace`), nor when the
-    question, as `session_runtime._attach_trust` decides it (`needs_folder_trust`, `trust_folder`), is about another
-    folder: a `--worktree` checkout, a resumed session's folder, or a root the agent pins. Plugins are not loaded yet,
-    so only the agent's own capabilities count.
-    """
-    from pydantic_ai_pax.runtime.session import agent_capabilities, supplies_workspace
-    from pydantic_ai_pax.runtime.workspace_trust import folder_pax_picked, needs_folder_trust, trust_folder
-
-    capabilities = [] if agent is None else agent_capabilities(agent) or []
-    if supplies_workspace(capabilities, include_dynamic=False):
-        return False
-    session = Path.cwd()
-    workspaceless = agent_folder is not None and not supplies_workspace(capabilities)
-    if not needs_folder_trust(
-        capabilities, folder_pax_picked(session, agent_folder=agent_folder), workspaceless=workspaceless
-    ):
-        return False
-    return trust_folder(capabilities, session, agent_folder=agent_folder).resolve() == launch.resolve()
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

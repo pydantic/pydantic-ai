@@ -35,7 +35,13 @@ from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    display_path,
+    prompt_detail,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -417,6 +423,8 @@ async def _decide_trust(
     """
     trust = shell.session.trust
     if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+        # No question about the launch folder here; without a question at all (a pinned workspace), `/trust` is the way.
+        await _say_dotenv_untrusted(console, loads_after_trust(), undecided=trust is not None)
         return
     target, detail = await to_thread.run_sync(
         lambda: (
@@ -431,8 +439,8 @@ async def _decide_trust(
             ),
         )
     )
-    # The launch folder, when it is the one asked about and its `.env` waits for a Yes; only the `pax` command sets it.
-    dotenv = loads_after_trust()
+    # The launch folder whose `.env` waits for a Yes, when this question is about its trust scope.
+    dotenv = await _dotenv_for_question(console, trust)
     if dotenv is not None:
         detail = await _with_dotenv_variables(detail, dotenv)
     if ask is None:
@@ -442,8 +450,7 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
-        if dotenv is not None:
-            await _say_dotenv_untrusted(console, dotenv)
+        await _say_dotenv_untrusted(console, dotenv)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -455,8 +462,7 @@ async def _decide_trust(
         if dotenv is not None:
             await to_thread.run_sync(lambda: load_launch_dotenv(dotenv))
         return
-    if dotenv is not None:
-        await _say_dotenv_untrusted(console, dotenv)
+    await _say_dotenv_untrusted(console, dotenv)
     held = '' if trust.scope.remembered else ' for this session'
     console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
 
@@ -467,9 +473,24 @@ async def _with_dotenv_variables(detail: str, folder: Path) -> str:
     return detail if dotenv is None else f'{detail}\n{dotenv}'
 
 
-async def _say_dotenv_untrusted(console: Console, folder: Path) -> None:
-    """Say that `folder`'s `.env` is not loaded because the folder isn't trusted, when trusting it would load one."""
-    notice = await to_thread.run_sync(lambda: untrusted_notice(folder, asked=True))
+async def _dotenv_for_question(console: Console, trust: WorkspaceTrust) -> Path | None:
+    """The launch folder whose `.env` a Yes to `trust`'s question loads, saying why when the question is about another.
+
+    Only the `pax` command sets a launch folder (`loads_after_trust`); a `chat()` called from code never touches a
+    `.env`. A session that `--resume` moved into another repository is asked about that one, which doesn't cover it.
+    """
+    dotenv = loads_after_trust()
+    if dotenv is None or await to_thread.run_sync(lambda: trust_scope(dotenv).key == trust.scope.key):
+        return dotenv
+    await _say_dotenv_untrusted(console, dotenv, undecided=True)
+    return None
+
+
+async def _say_dotenv_untrusted(console: Console, folder: Path | None, *, undecided: bool = False) -> None:
+    """Say that `folder`'s `.env` is not loaded because the folder isn't trusted, when there is one; `None` says nothing."""
+    if folder is None:
+        return
+    notice = await to_thread.run_sync(lambda: untrusted_notice(folder, undecided=undecided))
     if notice is not None:
         console.print(notice, style=theme.color(theme.INFO), markup=False)
 
