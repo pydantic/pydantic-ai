@@ -131,7 +131,7 @@ from ..capability_cases import (
     Rejected,
     Unbuildable,
 )
-from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
+from ..function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
@@ -632,6 +632,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_summarizing,
         ),
         build=lambda _: SummarizingCompaction(TestModel(), keep_messages=2),
+        calls=CALLS['SummarizingCompaction'],
+        moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
+        durable_steps=DurableSteps(
+            dbos=('capability__summarizing_compaction.summarize',),
+            temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
+            requests=('model.unprompted_request',),
+        ),
     ),
     'InContextCompaction': CapabilityCase(
         Combines(
@@ -679,6 +686,10 @@ CASES: dict[str, CapabilityCase] = {
             _check_system_reminders,
         ),
         build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        calls=CALLS['SystemReminders'],
+        durable_steps=ECHO_STEPS,
+        # A route that makes a request past the reminder's drops it from that request.
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
@@ -932,12 +943,20 @@ CASES: dict[str, CapabilityCase] = {
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
+    '_StandaloneSubAgents': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
     '_CompleteSummary': CapabilityCase(
         Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
         build=lambda _: ClearToolResults(keep_pairs=1),
+        calls=CALLS['ClearToolResults'],
+        moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
+        durable_steps=ECHO_STEPS,
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -1094,6 +1113,12 @@ CASES: dict[str, CapabilityCase] = {
     'TrajectoryJudge': CapabilityCase(
         Anonymous('each judge independently evaluates and steers the run'),
         build=lambda _: TrajectoryJudge(model=TestModel()),
+        calls=CALLS['TrajectoryJudge'],
+        durable_steps=DurableSteps(
+            dbos=('capability__trajectory_judge.evaluate',),
+            temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
+            requests=('trajectory_judge.evaluate',),
+        ),
     ),
     'DetectLoops': CapabilityCase(
         Anonymous('only hooks; several detectors with their own thresholds and actions compose')
