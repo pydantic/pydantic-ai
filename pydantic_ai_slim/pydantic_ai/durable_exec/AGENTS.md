@@ -63,10 +63,12 @@ engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
   `patch_taken`).
+- Absurd records the answer in a step named for the patch: a task with checkpoints ahead of the attempt was
+  recorded past this point without the patch (`pydantic_ai_harness.absurd`'s `_has_unreached_checkpoints`).
 - Prefect and Render need no gate. Prefect doesn't replay flow code: a unit's cache key comes from its
   inputs, plus an ordinal among identical inputs, so a new unit doesn't shift an earlier one's key. A
   retried Render run starts over with no recorded progress.
-- Absurd, AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
+- AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
   now: a run they recorded before a gated change replays along the new path.
 
 Persisted operation names are compatibility data, independent of Python class names. Prefer

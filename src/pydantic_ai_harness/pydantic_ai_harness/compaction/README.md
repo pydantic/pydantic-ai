@@ -1014,6 +1014,19 @@ from the first request rather than past a threshold, use [Report Remaining Budge
 
 ## Cost: why summarization is the last resort
 
+Compacting early isn't free on a model with prompt caching. A stable history prefix is read
+from the cache at a fraction of the input price, and every compaction rewrites that prefix,
+so the next request pays for it in full, on top of any summary call. Until the context window
+actually fills, keeping the full history is usually cheaper than compacting it. So compact
+near the limit, which is what `CompactionThreshold`'s default of 85% of the model's context
+window does. Run the zero-LLM tiers first, and give `SummarizingCompaction` a cheaper `model=`
+than the conversation's own.
+
+A summary keeps the gist of what it replaces, not the details: exact paths, values and quoted
+output are often gone after it, and the model can't get them back. Prefer the zero-LLM
+strategies, which keep recent messages verbatim, and keep `SummarizingCompaction` as the last
+tier of a `TieredCompaction`, for when they aren't enough.
+
 Summarization turns input tokens into output tokens, which cost more and are generated serially; the
 zero-LLM strategies touch only the cheaper input side. `TieredCompaction` runs its tiers in order,
 re-measures after each, and stops once the history fits `target_tokens`, so order tiers cheap to

@@ -224,7 +224,7 @@ namespace, named after the tool: `read_file` has the kind
 `FIND_FILES_KIND`, `CREATE_DIRECTORY_KIND`, `FILE_INFO_KIND`, `LIST_FILES_KIND`,
 and `GREP_KIND`. The kind is part of the tool's definition rather than its name,
 so another capability or a history processor can recognize these tools by kind
-instead of comparing tool names. Each kind declares the shape of its tool's
+instead of comparing tool names. The ACP editor's `write_file` carries `WRITE_FILE_KIND` too. Each kind declares the shape of its tool's
 arguments (`ReadFileArgs`, `WriteFileArgs`, and so on), and a call whose
 arguments fit it is promoted to a typed part (`ReadFileCallPart`,
 `WriteFileCallPart`, and so on) in a run's messages and in a loaded history,

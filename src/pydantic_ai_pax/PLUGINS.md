@@ -97,18 +97,18 @@ separately.
   `Authorization` header. After saving, `/mcp auth NAME` signs in: FastMCP runs
   discovery, dynamic client registration, PKCE, and a browser sign-in through a
   loopback callback, behind a waiting screen that Esc cancels. On Windows, the
-  sign-in stops when the first browser is a program named without a folder, as
-  `BROWSER` can name one, and its file is in the folder Pax runs in: move it
-  out, or start Pax from another folder. Connecting never opens the browser. A
-  server that is not signed in shows as `error` with `Not signed in to NAME. Run
-  /mcp auth NAME to sign in.`, and the prompt goes on without it. The access and
-  refresh tokens and the registered client are saved encrypted in
-  `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring (service
-  `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when no
-  keyring exists, so restarting Pax reuses
-  or refreshes them instead of signing in again. Tokens belong to the URL they
-  were issued for: after changing the URL, sign in again. OAuth needs `https`,
-  except for loopback servers.
+  sign-in stops when any browser Python's `webbrowser` could try is a program
+  named without a folder, such as `firefox` or `C:firefox`, as `BROWSER` can
+  name one, and its file is in the folder Pax runs in: move it out, or start Pax
+  from another folder. Connecting
+  never opens the browser. A server that is not signed in shows as `error` with
+  `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on
+  without it. The access and refresh tokens and the registered client are saved
+  encrypted in `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring
+  (service `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when
+  no keyring exists, so restarting Pax reuses or refreshes them instead of
+  signing in again. Tokens belong to the URL they were issued for: after changing
+  the URL, sign in again. OAuth needs `https`, except for loopback servers.
 - **On demand** is on by default, with a **Description** row for the line the
   agent reads about the server. Switching it off sets `"defer_loading": false`
   and puts the server's tools in every prompt; see
@@ -694,7 +694,7 @@ Each entry takes:
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
   it, so a value starting with `-` is not read as an option. On Windows, a
-  list's program without a folder, such as `ruff`, is looked for only in
+  list's program named without a folder, such as `ruff` or `C:ruff`, is looked for only in
   absolute `PATH` directories other than Pax's working directory, as
   `ruff.exe` unless it names an extension. A string command runs through
   `cmd.exe` there, which looks for its program in the session's folder before
@@ -3500,6 +3500,29 @@ The resume transcript preview displays at most 24,000 characters of the newest-f
 text, with a truncation notice for longer histories. Search is Unicode
 case-insensitive and includes text instructions in multimodal prompts.
 
+### Acting on selected text
+
+Override `on_transcript_selection` to hear when the user selects part of an answer with the mouse.
+`event.block.response` and `event.block.part_index` name the message part, and `event.start` and
+`event.end` give the selected range of its Markdown source, snapped to whole words; `event.text` is
+that source. A selection over several parts calls the method once per part.
+
+```python
+from pydantic_ai_pax.plugins import Plugin, TranscriptSelection
+
+
+class QuoteSelection(Plugin):
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.host.append_to_draft(f'> {event.text}\n')
+```
+
+`host.transcript_blocks()` lists the answers of this conversation that the transcript shows, each
+with its response, part index, and part. Both cover finished assistant text only: not thinking,
+tool output, or a part still streaming (a part counts once it ends, even while its response and the turn go on), and not text the compact view folded into its summary.
+`Session.locate_part(part)` finds the response and part index of a `TextPart`: the response holding that very part, else the latest holding an equal one (after a resume or compaction copy).
+A handler still running when the session closes is cancelled. Unloading a plugin while its handler runs ends the plugin after the handler finishes. Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
+the Markdown source is not reported, nor is one made while a question or a line prompt is open. The selection is copied to the clipboard either way.
+
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin
@@ -3565,7 +3588,7 @@ What does not apply under `pax acp`:
 - `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
   and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
-  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
   (skipped before loading and rejected via `-x project_hooks`)

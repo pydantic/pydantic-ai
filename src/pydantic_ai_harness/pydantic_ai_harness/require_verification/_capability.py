@@ -116,8 +116,8 @@ class VerificationRequiredPart(
 class RequireVerification(AbstractCapability[AgentDepsT]):
     """Send the agent back to verify its code edits before the run ends.
 
-    A successful `FileSystem` `write_file` or `edit_file` call, or a shell command matching
-    `edit_commands`, is an edit and makes earlier verification results stale. A shell command matching
+    A successful `FileSystem` `write_file` or `edit_file` call, an ACP editor `write_file` call, or a shell
+    command matching `edit_commands`, is an edit and makes earlier verification results stale. A shell command matching
     `verification_commands` records whether it passed. When the run would end after an edit and the
     latest run of every verification command since then did not pass, a
     [`VerificationRequiredPart`][pydantic_ai_harness.require_verification.VerificationRequiredPart] carrying
@@ -248,7 +248,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         )
 
     def _is_edit(self, call: ToolCallPart) -> bool:
-        """Whether a call from history was an edit: a `FileSystem` write, or a shell command matching `edit_commands`."""
+        """Whether a call from history was an edit: a `FileSystem` or ACP editor write, or a shell command matching `edit_commands`."""
         args = call.args_as_dict()
         if call.tool_kind in _FILE_EDIT_KINDS:
             return not self._exempt(args.get('path'))

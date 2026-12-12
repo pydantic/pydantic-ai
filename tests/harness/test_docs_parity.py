@@ -458,7 +458,6 @@ _TELEMETRY_PENDING = {
     'guardrails': '#14249',
     'playwright': '#13585',
     'spend_limits': '#14250',
-    'sub_agents': '#13153',
     'tool_call_judge': '#13585',
     'tool_output_limits': '#13151',
 }
