@@ -143,7 +143,8 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
                 # Raising would fail the prompt the user just answered while the store is down.
                 self.host.warn(f'Pending note not saved. {exc}')
                 return
-            await self._recount(conversation_id)
+            # Not `_recount`: its store count includes notes already sent into the running turn and awaiting its save.
+            self._counts[conversation_id] = self._counts.get(conversation_id, 0) + 1
         self.host.info(
             f'Saved your {"reaction" if reply is None else "reply"}. The model gets it with its next request.'
         )
