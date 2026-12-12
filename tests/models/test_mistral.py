@@ -3357,7 +3357,9 @@ async def test_model_transport_error(
 
 
 async def test_model_transport_error_redacts_echoed_header_value(allow_model_requests: None):
-    """The HTTP client echoes a rejected header value, such as a key with a trailing newline; it must not reach the message.
+    """The HTTP client echoes a rejected header value, such as a key with a trailing newline.
+
+    The value must not reach the message.
 
     A cassette can't replay a raised exception, so a mock transport raises it.
     """
