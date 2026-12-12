@@ -119,6 +119,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
+    from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.github import GitHubProvider  # pyright: ignore[reportDeprecated]
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.heroku import HerokuProvider
@@ -1382,6 +1383,36 @@ def test_gateway_gpt_oss_inline_defs():
         {
             'json_schema_transformer': _GptOssInlineDefsJsonSchemaTransformer,
             'may_tokenize_special_tokens_in_content': True,
+        }
+    )
+
+    # The `gateway/doubleword` route layers the shared family profile over `OpenAIProvider`'s.
+    doubleword = gateway_provider('doubleword', api_key='paig_test', base_url='https://gateway.example')
+    assert _normalize(doubleword.model_profile('openai/gpt-oss-120b')) == snapshot(
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'tool_addition_mode': 'with_definitions',
+            'tool_deferral_mode': 'with_tool_search',
+            'supports_cache': False,
+            'supported_cache_retentions': (),
+            'supports_audio_file_input': False,
+            'openai_responses_supports_max_reasoning_effort': False,
+            'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_supports_batch_api': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'rejects_unpaired_tool_calls': True,
+            'may_tokenize_special_tokens_in_content': True,
+            'default_framing_announcement': 'always',
+            'supports_forced_tool_choice': False,
+            'ignore_streamed_leading_whitespace': True,
         }
     )
 
