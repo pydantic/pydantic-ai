@@ -805,7 +805,7 @@ async def safe_download(
             # httpx2's automatic content decoder discards member boundaries.
             # Each original hostname gets its own jar while the network request uses
             # the verified IP. The jar still applies ordinary Path and Secure rules.
-            cookie_scope_request = httpx2.Request('GET', _build_url(resolved, resolved.hostname))
+            cookie_scope_request = _cookie_scope_request(resolved)
             cookies = cookie_jars.setdefault(cookie_scope_request.url.host, httpx2.Cookies())
             _apply_cookie_header(cookies, cookie_scope_request, request_headers)
 
@@ -836,6 +836,14 @@ async def safe_download(
                 return await _read_final_response(response, max_bytes)
             finally:
                 await response.aclose()
+
+
+def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
+    """Build the request that keys a hop's cookies on its original hostname, not the resolved IP."""
+    try:
+        return httpx2.Request('GET', _build_url(resolved, resolved.hostname))
+    except httpx2.InvalidURL as e:
+        raise ValueError(f'Invalid URL: "{resolved.hostname}" cannot be used as a request host.') from e
 
 
 def _hop_request_headers(

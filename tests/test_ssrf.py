@@ -2499,3 +2499,13 @@ class TestIpv6ZoneIdIsABareInterfaceName:
         resolved = ResolvedUrl(resolved_ip=f'fe80::1%{zone}', hostname='host', port=80, is_https=False, path='/')
         with pytest.raises(ValueError, match='does not name the address it resolved to'):
             build_url_with_ip(resolved)
+
+    async def test_a_host_that_cannot_be_used_as_a_request_host_raises_value_error(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stands in for a host that `urlparse` of some Python versions accepts but the request layer refuses."""
+        monkeypatch.setattr(_ssrf, '_build_url', lambda resolved, host: 'http://host:not-a-port/')  # pyright: ignore[reportUnknownLambdaType]
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        with pytest.raises(ValueError, match='cannot be used as a request host'):
+            await safe_download('http://example.com/')
+        mock_ssrf_client.return_value.get.assert_not_called()
