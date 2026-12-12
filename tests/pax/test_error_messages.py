@@ -9,9 +9,11 @@ import io
 from pathlib import Path
 
 import httpcore2
+import httpx
 import httpx2
 import pytest
 from anthropic import RateLimitError
+from botocore.exceptions import HTTPClientError
 from httpx2 import Request, Response
 from openai import APIConnectionError
 from rich.console import Console
@@ -29,6 +31,7 @@ from pydantic_ai.exceptions import (
     TransportPhase,
 )
 from pydantic_ai.models import override_allow_model_requests
+from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -280,3 +283,52 @@ async def test_connection_error_preserves_turn_end_exception(tmp_path: Path) -> 
     assert isinstance(ended.error, ModelConnectionError)
     assert str(ended.error) == 'Connection error.'
     assert isinstance(ended.error.__cause__, APIConnectionError)
+
+
+@pytest.mark.parametrize(
+    'echoed',
+    ["b'Bearer malformedVALUE9f3a2b'", '"Bearer malformedVALUE9f3a2b"', "b'Bearer malformedVALUE9f3a2b\\'x\"y'"],
+)
+def test_connection_error_redacts_header_value_in_transport_cause(echoed: str) -> None:
+    error = connection_error(OSError(f'Illegal header value {echoed}'))
+    rendered = error_message(error)
+    assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
+    assert 'malformedVALUE9f3a2b' not in rendered
+
+
+def test_connection_error_redacts_header_value_before_shortening() -> None:
+    secret = 'Bearer SI_SECRET_TOKEN_' + 'A' * 400
+    error = connection_error(OSError(f"Illegal header value b'{secret}'"))
+    rendered = error_message(error)
+    assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
+    assert 'SI_SECRET_TOKEN' not in rendered
+
+
+def test_raw_transport_error_redacts_header_value() -> None:
+    error = httpx2.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+    rendered = error_message(error)
+    assert rendered == "Illegal header value '[redacted]'"
+    assert 'malformedVALUE9f3a2b' not in rendered
+
+
+ECHO = "Illegal header value b'Bearer malformedVALUE9f3a2b'"
+BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid')))
+
+
+@pytest.mark.parametrize(
+    'provider, cause, message',
+    [
+        ('mistral', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
+        ('cohere', httpx.LocalProtocolError(ECHO), transport_error_message(httpx.LocalProtocolError(ECHO))),
+        ('huggingface', httpx.LocalProtocolError(ECHO), transport_error_message(httpx.LocalProtocolError(ECHO))),
+        ('bedrock', BEDROCK_ECHO, str(BEDROCK_ECHO)),
+    ],
+)
+def test_connection_error_redacts_header_value_in_its_own_message(
+    provider: str, cause: BaseException, message: str
+) -> None:
+    """Providers put the transport's text in the error's own message, where a chained cause is not the only copy."""
+    rendered = error_message(connection_error(cause, message=message))
+    assert 'malformedVALUE9f3a2b' not in rendered
+    assert "header value '[redacted]'" in rendered
+    assert rendered.startswith('An HTTP Client raised' if provider == 'bedrock' else 'Illegal header value')
