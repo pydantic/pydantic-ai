@@ -18,7 +18,12 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    CDPBrowserToolset,
+    check_extra_args,
+    check_keep_open,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -65,6 +70,21 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     headless: bool = True
     """Run Chrome without a window."""
+
+    allow_headless_override: bool = False
+    """Let the model pass `headless` to a tool call, to show the browser in a window or hide it again.
+
+    Switching restarts Chrome on a blank page. Without this, the tools' schemas leave `headless` out. A headed run
+    shares the desktop's clipboard, so this also lets the model, and any page text that steers it, paste and read it.
+    """
+
+    allow_keep_open: bool = False
+    """Let the model pass `keep_open=True`, to reopen its page's site in a plain window once its Chrome closes.
+
+    A person can then use it, for example to sign in, and the next run on the same `user_data_dir` keeps the sign-in.
+    The window has no DevTools port, so no run controls it. Needs `user_data_dir`. Without this, the tools' schemas
+    leave `keep_open` out.
+    """
 
     chrome_path: str | None = None
     """The Chrome or Chromium binary. Defaults to `CHROME_PATH`, then the usual install locations."""
@@ -168,6 +188,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
+        check_keep_open(self.allow_keep_open, self.user_data_dir)
         if self.overlay and self.headless:
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
@@ -206,6 +227,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             return self._shared
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
+            allow_headless_override=self.allow_headless_override,
+            allow_keep_open=self.allow_keep_open,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
@@ -241,6 +264,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         cls,
         *,
         headless: bool = True,
+        allow_headless_override: bool = False,
+        allow_keep_open: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | None = None,
@@ -258,6 +283,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
         return cls(
             headless=headless,
+            allow_headless_override=allow_headless_override,
+            allow_keep_open=allow_keep_open,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
             user_data_dir=user_data_dir,

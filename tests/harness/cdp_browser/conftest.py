@@ -62,5 +62,6 @@ if not collect_ignore:  # pragma: no branch
             # No test depends on a Chrome being installed; the ones about finding it unset this.
             monkeypatch.setenv('CHROME_PATH', '/fake/chrome')
             monkeypatch.setattr(client_module, 'start_process', fake.start)
+            monkeypatch.setattr(client_module, 'start_window', fake.start_window)
             monkeypatch.setattr(os, 'killpg', fake.killpg)
             yield fake
