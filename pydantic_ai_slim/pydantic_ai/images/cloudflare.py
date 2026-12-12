@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -87,6 +88,14 @@ class CloudflareImageGenerationModel(ImageGenerationModel):
             provider: Account configuration and HTTP client.
             settings: Default generation settings.
         """
+        if any(
+            segment in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9@._-]+', segment)
+            for segment in model_name.split('/')
+        ):
+            raise UserError(
+                f'Invalid Cloudflare image model name {model_name!r}: it must be `/`-separated segments of '
+                'letters, digits, `@`, `.`, `_` and `-`, such as `@cf/black-forest-labs/flux-1-schnell`.'
+            )
         self._model_name = model_name
         self._provider = CloudflareProvider() if isinstance(provider, str) else provider
         super().__init__(settings=settings)
