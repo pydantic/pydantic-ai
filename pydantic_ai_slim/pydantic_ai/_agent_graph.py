@@ -389,6 +389,33 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
         var.set(value)
 
 
+_AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
+"""Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
+
+`_interrupted_stream_response` sets it on a streamed response the consumer stopped, and
+`ModelRequestNode._keep_over_limit_response` on a continued response a usage limit stopped mid-request, which the run
+keeps for its history and billing. A run resumed from that history doesn't act on it (see `UserPromptNode._continue_from_response`),
+since the hooks never passed a verdict on it.
+"""
+
+
+def _mark_after_model_request_skipped(response: _messages.ModelResponse) -> None:
+    """Record that `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    metadata = dict(response.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if is_str_dict(namespace) else {}),
+        _AFTER_MODEL_REQUEST_SKIPPED_KEY: True,
+    }
+    response.metadata = metadata
+
+
+def _after_model_request_skipped(response: _messages.ModelResponse) -> bool:
+    """Whether `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return is_str_dict(namespace) and namespace.get(_AFTER_MODEL_REQUEST_SKIPPED_KEY) is True
+
+
 def _interrupted_stream_response(
     stream_error: BaseException, partial: _messages.ModelResponse
 ) -> _messages.ModelResponse:
@@ -405,6 +432,9 @@ def _interrupted_stream_response(
     """
     detached = isinstance(stream_error, GeneratorExit) and partial.state == 'suspended'
     response = replace(partial, state='suspended' if detached else 'interrupted')
+    if not detached:
+        # The run stopped before `after_model_request` saw it, so a run resumed from it must not act on it.
+        _mark_after_model_request_skipped(response)
     fill_response_cost(response)
     return response
 
@@ -1965,6 +1995,12 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 request=_messages.ModelRequest(parts=[]), _resume_suspended=response
             )
         response, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
+        if _after_model_request_skipped(response):
+            # The run stopped before the response reached `after_model_request` (`_interrupted_stream_response`), so
+            # the hooks never passed a verdict on it. `_repair_interrupted_tail` already closed out the tool calls of
+            # one that made any, so this one is text: keep it for its history and billing only, and send a request
+            # after it instead of taking it as output unchecked.
+            return await self._new_request_node(ctx, messages, run_context)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
@@ -2059,6 +2095,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 'Tool call results were provided, but the message history does not contain any unprocessed tool calls.'
             )
 
+        _check_results_can_answer(last_model_response)
+
         last_model_response = replace(last_model_response)
         messages[response_index] = last_model_response
 
@@ -2099,6 +2137,20 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         )
 
     __repr__ = dataclasses_no_defaults_repr
+
+
+def _check_results_can_answer(response: _messages.ModelResponse) -> None:
+    """Raise if `deferred_tool_results` are given to resume from a response `after_model_request` never saw.
+
+    The run stopped before it returned `DeferredToolRequests` for that response, so there is nothing to answer. Any
+    results raise, even empty ones or ones for other calls: resuming with them would act on the response unchecked.
+    """
+    if _after_model_request_skipped(response):
+        raise exceptions.UserError(
+            'Tool call results were provided for a response that was cut off before its checks ran, so its '
+            'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
+            'new prompt, instead.'
+        )
 
 
 def _with_system_prompt_statements(
@@ -2180,18 +2232,18 @@ def _repair_interrupted_tail(
     A trailing request interrupted during tool execution means the last response's still-unanswered
     calls will never be executed. A response that was itself cut off (e.g. a cancelled stream), or that
     the run stopped before acting on (e.g. one that crossed a token or cost usage limit), and is followed
-    by a new prompt won't have its calls executed either. Both get synthesized returns. A
-    'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`) is left alone:
-    its response's open calls may still receive `deferred_tool_results`.
+    by a new prompt won't have its calls executed either. Nor will a response the run stopped before
+    `after_model_request` saw, new prompt or not: the hooks never passed a verdict on it. All of these get
+    synthesized returns. A 'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`)
+    is left alone: its response's open calls may still receive `deferred_tool_results`.
     """
     if not messages:
         return messages
     last_message = messages[-1]
     if (isinstance(last_message, _messages.ModelRequest) and last_message.state == 'interrupted') or (
-        has_new_prompt
-        and isinstance(last_message, _messages.ModelResponse)
-        and last_message.state == 'interrupted'
+        isinstance(last_message, _messages.ModelResponse)
         and last_message.tool_calls
+        and ((has_new_prompt and last_message.state == 'interrupted') or _after_model_request_skipped(last_message))
     ):
         return _repair_dangling_tool_calls(messages, repair_last_response=True)
     return messages
@@ -4191,7 +4243,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         response = state.over_limit_response
         if response is not None and response is state.response:
-            self._append_response(ctx, replace(response, state='interrupted'), record_usage=False)
+            interrupted = replace(response, state='interrupted')
+            # The limit stopped the request before `after_model_request` saw the response.
+            _mark_after_model_request_skipped(interrupted)
+            self._append_response(ctx, interrupted, record_usage=False)
 
     async def _request_attempts(
         self,
