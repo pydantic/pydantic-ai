@@ -13,7 +13,7 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +23,6 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from playwright.async_api import Browser, Error, async_playwright
 
-import pydantic_ai_harness._browser_proxy as proxy_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai_harness.playwright import (
     CdpContextMode,
@@ -34,10 +33,9 @@ from pydantic_ai_harness.playwright import (
     RequestKind,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._socks_client import dial_public_on_loopback
 
 _installed: dict[str, bool] = {}
-_STUB_ADDRESS = '93.184.216.34'
-"""The address the suite's `no_real_dns` stub answers every name with."""
 
 
 @pytest.fixture(autouse=True)
@@ -148,12 +146,7 @@ async def _browser(
     # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
     # the `no_real_dns` stub answers. The proxy's policy check keeps the stub's public address, and only the dial
     # goes to loopback, as the rule does for the other policies.
-    dial_first = proxy_module.dial_first
-
-    async def dial_stub_as_loopback(addresses: Sequence[str], port: int) -> proxy_module.Connection:
-        return await dial_first(['127.0.0.1' if address == _STUB_ADDRESS else address for address in addresses], port)
-
-    monkeypatch.setattr(proxy_module, 'dial_first', dial_stub_as_loopback)
+    dial_public_on_loopback(monkeypatch)
     async with PlaywrightBrowserSession(policy=policy, chromium_sandbox=False) as session:
         yield PlaywrightBrowserToolset[None](session=session)
 

@@ -17,6 +17,7 @@ if not collect_ignore:  # pragma: no branch
     import pytest
 
     from pydantic_ai_harness import _browser_egress as egress_module
+    from tests.harness._socks_client import PUBLIC_ADDRESS
 
     @pytest.fixture(autouse=True)
     def no_real_dns(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,6 +35,6 @@ if not collect_ignore:  # pragma: no branch
         egress_module.resolution_cache.clear()
 
         async def public_address(host: str) -> tuple[str, ...]:
-            return ('93.184.216.34',)
+            return (PUBLIC_ADDRESS,)
 
         monkeypatch.setattr(egress_module, 'getaddrinfo', public_address)
