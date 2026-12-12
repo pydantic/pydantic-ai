@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal, cast, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
@@ -240,6 +240,22 @@ async def test_test_embedding_model_counts_blank_input_as_zero_tokens():
     assert await model.count_tokens('') == snapshot(0)
     result = await model.embed(['', 'hi there'], input_type='document')
     assert result.usage.input_tokens == snapshot(2)
+
+
+async def test_test_embedding_model_returns_independent_vectors_per_input():
+    """Each input gets its own vector, so a caller that edits one can't rewrite the others.
+
+    The batch used to be built with `[[1.0] * dimensions] * len(inputs)`, which repeats one inner
+    list, so post-processing a single returned vector in place silently changed every other one.
+    """
+    embedder = Embedder(TestEmbeddingModel(dimensions=3))
+
+    result = await embedder.embed_documents(['first document', 'second document'])
+    assert result.embeddings == [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+
+    first = cast('list[float]', result.embeddings[0])
+    first[0] = 99.0
+    assert result.embeddings[1] == [1.0, 1.0, 1.0]
 
 
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'
