@@ -1310,7 +1310,7 @@ warnings.filterwarnings('ignore', category=RequestLimitApproachingWarning)
 
 ##### Wrapping up before the request limit {#wrapping-up-before-the-request-limit}
 
-A run that reaches its `request_limit` raises instead of returning output, even when the model has already gathered what it needs. To have the model wrap up in time, a [capability](capabilities/custom.md) can compare the requests made so far with the limit, tell the model how many requests it has left, and take its function tools away on the last request, so the only thing left for it to do is produce its output:
+A run that needs another model request after reaching its `request_limit` raises instead of returning output, even when the model has already gathered what it needs. A final response on the last allowed request can still complete the run successfully. To have the model wrap up in time, a [capability](capabilities/custom.md) can compare the requests made so far with the limit, tell the model how many requests it has left, and take its function tools away on the last request, so the only thing left for it to do is produce its output:
 
 ```python {title="wrap_up_near_request_limit.py"}
 from dataclasses import dataclass
