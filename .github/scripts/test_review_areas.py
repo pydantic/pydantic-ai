@@ -26,10 +26,11 @@ EXPECTED = {
     'pax',
     'evals-graph',
     'ci-meta',
+    'security-boundary',
 }
 
 
-def test_the_table_has_exactly_the_fourteen_areas() -> None:
+def test_the_table_has_exactly_the_fifteen_areas() -> None:
     """The gate and the labeler read these ids, so the set is fixed."""
     assert AREA_IDS == EXPECTED and len(AREAS) == len(EXPECTED)
     assert all(label_for(area.id) == f'area-review:{area.id}' for area in AREAS)
@@ -121,3 +122,12 @@ def test_valid_claims_keep_only_table_ids_and_the_first_evidence() -> None:
     """A model id must equal a table id exactly."""
     claims = [('nope', 'a'), ('pax', 'first'), ('pax', 'second'), ('area-review:pax', 'c'), ('', 'd')]
     assert valid_claims(claims) == {'pax': 'first'}
+
+
+def test_security_boundary_has_no_path_floor() -> None:
+    """Only the labeler claims it: a path can't say whether a change widens a boundary."""
+    paths = ['THREAT_MODEL.md', 'pydantic_ai_slim/pydantic_ai/workspaces/local.py', 'src/pydantic_ai_pax/x.py', 'a']
+    assert 'security-boundary' not in floor_areas(paths)
+    assert valid_claims([('security-boundary', 'lets FileSystem write outside the workspace')]) == {
+        'security-boundary': 'lets FileSystem write outside the workspace'
+    }
