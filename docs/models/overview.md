@@ -324,7 +324,16 @@ When instrumentation is enabled, requests waiting for a concurrency slot appear 
 attributes showing the queue depth and configured limits. The `name` parameter on
 `ConcurrencyLimiter` helps identify shared limiters in traces.
 
-<!-- TODO(Marcelo): We need to create a section in the docs about reliability. -->
+## Reliability
+
+Requests to model providers fail in ways you can plan for: a rate limit, an outage, an attempt that takes too long, or a response that arrives but can't be used. The controls for them sit at different layers of the same request, and each is configured on its own:
+
+- **Concurrency:** [`ConcurrencyLimitedModel`](#http-request-concurrency) bounds how many requests are in flight to a model, and `max_concurrency` on an agent bounds how many runs are in flight, as [Concurrency Limiting](../agent.md#concurrency-limiting) describes.
+- **Timeouts:** [`ModelSettings.timeout`][pydantic_ai.settings.ModelSettings.timeout] bounds each attempt, [`request_timeout`][pydantic_ai.settings.ModelSettings.request_timeout] bounds all attempts of one request to a model, and [`first_event_timeout`][pydantic_ai.settings.ModelSettings.first_event_timeout] bounds a streamed request until its first output; see [Timeouts](../timeouts.md).
+- **Retries:** [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) attempts the same model again on a transient error; [Retries](../retries.md) maps that layer against the transport and provider SDK retries beneath it, and how their budgets multiply.
+- **Fallback:** [`ModelFallback`](../capabilities/model-fallback.md) moves the request to another model once the models before it have failed, and [`FallbackModel`](#fallback-model) does the same for a standalone model or a [direct request](../direct.md).
+
+The errors these decisions are made on are the same whichever provider raised them: [Handling Model API Errors](#handling-model-api-errors) below lists the categories and what each one means for retrying.
 
 ## Handling Model API Errors
 
