@@ -4148,7 +4148,9 @@ status row shows `N pending notes` until they are delivered.
 
 Pending notes are saved in `sessions.db` per conversation, so they survive quitting and `/resume`. A fork does not
 copy them. Rewinding keeps a note whose quoted text is still in the conversation and drops one whose text was cut,
-with a notice; compaction that removes the quoted text drops the note the same way. Delivered notes are part of the history, so a rewind past them removes them.
+with a notice; compaction that removes the quoted text drops the note the same way. A note on the running turn's own
+text can match other assistant text after a rewind, so it can survive a rewind that cut its turn. Delivered notes are
+part of the history, so a rewind past them removes them.
 
 ### Sandboxes: `/workspace`
 
