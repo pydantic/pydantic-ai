@@ -1,5 +1,11 @@
 """Shared helpers for model-visible tool output."""
 
+TRUNCATION_MARKER_START = '[... output truncated'
+"""The start of the marker `truncate_tail` puts before a tail it kept."""
+
+TRUNCATED_METADATA_KEY = 'truncated'
+"""The `ToolReturn.metadata` key a shell tool sets when its output limit cut the result without a marker."""
+
 
 def validated_budget(name: str, value: object, *, limit: int | None = None) -> int:
     """Reject a budget that is not a positive integer, or that is above `limit`.
@@ -55,7 +61,7 @@ def truncate_tail(text: str, max_chars: int, *, note: str = '') -> str:
         return text
 
     def marker(tail_chars: int) -> str:
-        return f'[... output truncated, showing last {tail_chars} chars{note}]\n'
+        return f'{TRUNCATION_MARKER_START}, showing last {tail_chars} chars{note}]\n'
 
     tail_chars = max(0, max_chars - len(marker(max_chars)))
     if tail_chars + 1 + len(marker(tail_chars + 1)) <= max_chars:

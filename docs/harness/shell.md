@@ -349,8 +349,23 @@ file tools and stops the command with the `kill` command the result names.
 
 - **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
   most 270) for the command to exit, then returns the tail of the log followed
-  by the handles, even if the command is still running.
+  by the handles, even if the command is still running. Its exit code comes
+  from the launcher's wait on the process, as `run_command`'s does, so a write
+  to the status file does not change it. A command still running when the wait
+  ends reports `exit_code` null, even if it exits a moment later. So does a call that a durable retry attached to a
+  job launched by an earlier attempt, since no launcher in that call waited on the command.
 - **Background** returns the handles at once.
+
+The exit code of a background command, and the one `check_command` and
+`stop_command` report, is read from the status file, a file in the workspace
+that the command itself can write. Do not treat it as a verification result:
+run a check whose outcome must be trusted with `run_command` or a foreground
+`shell` call. `RequireVerification` does not count a background `shell` call,
+`start_command`, `check_command` or `stop_command` as a passing check.
+
+A job that can ptrace the harness's own processes, or on Windows end them with
+an exit code of its choosing, is outside this protection. On POSIX a signal can
+only make the call fail, report no exit code, or report a non-zero one.
 
 The handles come last so that `max_output_chars`, which keeps the tail of an
 over-long result, can't drop them. The 270-second cap keeps a tool call shorter
@@ -392,11 +407,14 @@ deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
 `ShellToolset.shell` returns a [`ToolReturn[str]`][pydantic_ai.messages.ToolReturn] whose `metadata` is
-`{'exit_code': ...}`: the command's exit code, as `CommandFinishedEvent` reports it, or `None` while it is still
-running. It is kept on the saved [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] and not
+`{'exit_code': ...}`: the command's exit code, as `CommandFinishedEvent` reports it, or `None` while it is still running or when the call attached to a job it did not launch. It is kept on the saved [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] and not
 sent to the model, so a UI can show a reloaded command's outcome without parsing its text. Hooks (`after_tool_execute`,
 `wrap_tool_execute`) and result guards see the `ToolReturn[str]`; read the text from `.return_value`. For text result
 guards, wrap a text detector with [`for_tool_result_text`](guardrails.md#tool-calls) so `metadata` survives redaction.
+
+A result `max_output_chars` cut without leaving room for the `[... output truncated` marker is a bare tail that reads as
+the command's own output, so it comes back as a `ToolReturn` with `truncated: True` added to its `metadata` (alone, for the
+tools that return text). It is not the `truncated` of `CommandFinishedEvent`.
 
 ## Working directory
 
