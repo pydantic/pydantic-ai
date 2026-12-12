@@ -30,6 +30,7 @@ from pydantic_core import PydanticSerializationError, to_json
 
 from pydantic_graph._utils import get_traceparent
 
+from . import _run_user
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -292,7 +293,7 @@ unsupported (see `MessageHistoryMutatedWarning`).
 
 
 def get_agent_run_baggage_attributes() -> dict[str, Any]:
-    """Return the current agent run's name, run ID and conversation IDs as span attributes.
+    """Return the current agent run's name, run ID, conversation IDs and end user as span attributes.
 
     The name, run ID and `conversation_id` come from OTel baggage. The top-level run's
     `conversation_id` comes from `_top_level_conversation_id` instead (see there for why).
@@ -308,6 +309,9 @@ def get_agent_run_baggage_attributes() -> dict[str, Any]:
     if conversation_id is not None:
         attrs[CONVERSATION_ID_BAGGAGE_KEY] = conversation_id
     attrs.update(root_conversation_attributes(conversation_id))
+    # Not from baggage, which is also filled from the headers of incoming requests, so any HTTP client could set it.
+    if (user_id := _run_user.resolve_user_id(None)) is not None:
+        attrs['user.id'] = user_id
     return attrs
 
 

@@ -59,6 +59,7 @@ class SessionInstrumentation:
         provider_url: str | None = None,
         conversation_id: str | None = None,
         run_id: str | None = None,
+        user_id: str | None = None,
         instructions: str | None = None,
         metadata: dict[str, Any] | None = None,
         model_request_parameters: ModelRequestParameters | None = None,
@@ -73,6 +74,7 @@ class SessionInstrumentation:
         self.provider_url = provider_url
         self.conversation_id = conversation_id
         self.run_id = run_id
+        self.user_id = user_id
         self.instructions = instructions
         self.metadata = metadata
         self.model_request_parameters = model_request_parameters
@@ -140,6 +142,9 @@ class SessionInstrumentation:
             attributes['gen_ai.conversation.id'] = self.conversation_id
         if self.run_id:
             attributes['gen_ai.agent.call.id'] = self.run_id
+        if self.user_id is not None:
+            # Identity, not content, like the classic agent-run span's (see `capabilities/instrumentation.py`).
+            attributes['user.id'] = self.user_id
         # `model_request_parameters` / `model_settings` are sent once at connect (not per turn), so this
         # session span is their honest scope. They're also duplicated onto each per-turn span so
         # Logfire's per-step rendering (native tools, tool definitions) fires there too; see
@@ -293,6 +298,8 @@ class SessionInstrumentation:
         # `_request_config_attributes`). `end_chat_span`'s `handle_messages` redeclares
         # `model_request_parameters` in the span's `logfire.json_schema`, so it stays richly rendered.
         attributes.update(self._request_config_attributes(settings))
+        if self.user_id is not None:
+            attributes['user.id'] = self.user_id
         name = f'chat {self.model_name}' if self.model_name else 'chat'
         context = self.context
         assert context is not None

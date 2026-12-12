@@ -347,6 +347,8 @@ class Instrumentation(AbstractCapability[Any]):
         }
         span_attributes.update(root_conversation_attributes(ctx.conversation_id))
         span_attributes.update(run_metadata_span_attributes(settings, ctx.metadata))
+        if ctx.user_id is not None:
+            span_attributes['user.id'] = ctx.user_id
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider

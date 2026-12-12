@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import os
 import re
+import warnings
 import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -12,6 +13,7 @@ import httpx2
 from pydantic import SecretStr
 from typing_extensions import TypeVar
 
+from pydantic_ai import _run_user
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
 from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
@@ -334,10 +336,16 @@ def _set_google_ws_gateway_auth(client: GoogleClient, api_key: str) -> None:
     raw_headers['Authorization'] = f'Bearer {api_key}'
 
 
+# The Gateway's whole rule for `X-Pydantic-End-User-Id`, reserved prefix included: it rejects a request with any other
+# value. Published in `docs/gateway.md#end-user`; keep the two in step.
+_GATEWAY_END_USER_ID = re.compile(r'(?!pydantic:)[A-Za-z0-9._:@+=-]{1,128}')
+
+
 class _GatewayRequestHook:
     """Request hook for the gateway provider.
 
-    It adds the `"traceparent"` and `"Authorization"` headers to requests sent to the Gateway's scheme, host
+    It adds the `"traceparent"` and `"Authorization"` headers, and the active run's `user_id` as
+    `"X-Pydantic-End-User-Id"`, to requests sent to the Gateway's scheme, host
     and port, and leaves other requests on a shared client unchanged. Implemented as a typed callable
     class (rather than a closure with a marker attribute) so that `_add_request_hook` can dedupe the
     gateway's own hook via `isinstance` on repeated calls with the same client.
@@ -357,6 +365,9 @@ class _GatewayRequestHook:
 
     async def __call__(self, request: httpx.Request | httpx2.Request) -> httpx.Request | httpx2.Request:
         if (request.url.scheme, request.url.host, request.url.port) != self._scheme_host_port:
+            # A redirect away from the Gateway copies the earlier request's headers, and httpx only drops
+            # `Authorization`: the end user's ID is for the Gateway alone.
+            request.headers.pop('X-Pydantic-End-User-Id', None)
             return request
 
         from opentelemetry.propagate import inject
@@ -364,6 +375,17 @@ class _GatewayRequestHook:
         headers: dict[str, Any] = {}
         inject(headers)
         request.headers.update(headers)
+
+        # Read per request, so a client shared across runs sends each run's own end user.
+        if (user_id := _run_user.resolve_user_id(None)) is not None:
+            if _GATEWAY_END_USER_ID.fullmatch(user_id):
+                request.headers['X-Pydantic-End-User-Id'] = user_id
+            else:
+                warnings.warn(
+                    "The run's `user_id` isn't a valid Gateway end-user ID, so it isn't sent to the Gateway: "
+                    'it must be 1 to 128 of `A-Z a-z 0-9 . _ : @ + = -` and not start with `pydantic:`.',
+                    UserWarning,
+                )
 
         if 'Authorization' not in request.headers:
             request.headers['Authorization'] = f'Bearer {self._api_key}'

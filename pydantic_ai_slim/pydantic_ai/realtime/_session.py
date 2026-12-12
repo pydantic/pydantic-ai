@@ -897,6 +897,7 @@ class RealtimeSession:
             provider_url=self._provider_url,
             conversation_id=conversation_id,
             run_id=run_id,
+            user_id=None if tool_manager.ctx is None else tool_manager.ctx.user_id,
             instructions=instructions,
             metadata=metadata,
             model_request_parameters=model_request_parameters,
