@@ -18,6 +18,7 @@ from ._native_resolution import resolve_native_tool
 from ._native_restrictions import NativeRestriction, same_restriction
 from .abstract import (
     AbstractCapability,
+    DeferLoading,
 )
 
 _NativeToolT = TypeVar('_NativeToolT', bound=AbstractNativeTool)
@@ -77,7 +78,7 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
         native: AgentNativeTool[AgentDepsT] | bool = True,
         local: str | Tool[AgentDepsT] | Callable[..., Any] | AbstractToolset[AgentDepsT] | bool | None = None,
         id: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
     ) -> None:
         self.id = id

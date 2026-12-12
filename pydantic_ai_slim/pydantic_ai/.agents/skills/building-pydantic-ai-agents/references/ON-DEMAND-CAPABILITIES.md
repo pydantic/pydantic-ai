@@ -105,6 +105,8 @@ To defer existing capabilities together (built-in, harness, or custom ones), wra
 
 To keep a skill's tools hidden until the skill loads, wrap the skill's Markdown body in `Capability(id=..., description=..., instructions=body, toolsets=[...], defer_loading=True)`; no subclass is needed. The Pydantic AI Harness `Skills` capability delivers instructions only. A capability like this sits alongside `Skills` in the same catalog, but its `id` must differ from every skill name `Skills` exposes, or the run fails.
 
+To make the user approve a load (a browser, or an integration that acts on their accounts), use `defer_loading='require_approval'` instead of `True`. It defers the capability the same way, appends "(needs the user's approval to load)" to its catalog line, and pauses the model's `load_capability` call as a `DeferredToolRequests` approval (the `capability_id` is in `metadata`). Approving it loads the capability; denying it leaves the capability unloaded and gives the model the denial. A load from code (`ctx.load_capability()`) is not gated. It's for capabilities only; a tool's `defer_loading` stays a `bool`. It requires server-held history, since a client holding the history could forge the load's result: with a UI adapter, use a `conversation_store` or `manage_message_history='server'`, or the run refuses to start with a `UserError`.
+
 ## Runtime Semantics
 
 Initial request:

@@ -43,7 +43,6 @@ OPT_OUT: dict[str, dict[str, str]] = {
         'settings': 'Its serializable options are spec parameters of their own.',
         'id': 'An agent has one instrumentation configuration, so a spec has nothing to name.',
     },
-    'PrefixTools': {'wrapped': 'A spec gives the wrapped capability as a nested `capability` spec.'},
 }
 
 _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'

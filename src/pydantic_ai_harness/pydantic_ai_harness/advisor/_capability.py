@@ -14,6 +14,7 @@ from pydantic_ai import Agent
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, ModelSelection, NativeOrLocalTool, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
@@ -209,7 +210,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         caching: CacheSetting | None = None,
         forward_history: bool = False,
         id: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
         # TODO(harness 1.0, #12997): remove the deprecated `mode` parameter, its docstring entry and the block
         # that maps it below, and drop the `mode='auto'` comparison from the `local` docstring.
@@ -328,7 +329,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         caching: CacheSetting | None = None,
         forward_history: bool = False,
         id: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
         # TODO(harness 1.0, #12997): remove the deprecated `mode` spec field, its docstring mention
         # and `mode=mode` below.

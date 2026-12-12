@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
+from pydantic_ai._deferred_capabilities import (
+    DEFERRED_CAPABILITY_CATALOG_ID,
+    LOAD_APPROVAL_CATALOG_SUFFIX,
+    is_deferred,
+    requires_load_approval,
+)
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
@@ -27,6 +32,14 @@ DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH = (
 )
 
 
+def _catalog_line(ctx: RunContext[AgentDepsT], entry: DeferredCapabilityEntry) -> str:
+    line = f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}'
+    capability = ctx.capabilities.get(entry.id)
+    if capability is not None and requires_load_approval(capability):
+        line += LOAD_APPROVAL_CATALOG_SUFFIX
+    return line
+
+
 async def _render_deferred_capability_catalog(
     ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry]
 ) -> str:
@@ -46,9 +59,10 @@ async def _render_deferred_capability_catalog(
     # instructions and tools it can already see, and if it does, the loader tool answers the
     # redundant call with an "already active" no-op return. One occasional wasted call is
     # far cheaper than busting the prefix cache on every load.
-    entries = '\n'.join(
-        f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog
-    )
+    #
+    # A capability whose load needs the user's approval says so on its line, so the model can tell the user
+    # before asking. The suffix is static, so it keeps the prefix stable too.
+    entries = '\n'.join(_catalog_line(ctx, entry) for entry in catalog)
     # Steer the model away from tool search only when a search surface actually exists in the
     # run — mentioning searching in a run that has none invites hallucinated search calls. Two
     # signals cover the two ways a surface arises: the `search_tools` definition is registered
@@ -101,7 +115,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         active = ctx.active_capability_ids
         catalog: list[DeferredCapabilityEntry] = []
         for capability_id, capability in ctx.capabilities.items():
-            if capability.defer_loading is not True:
+            if not is_deferred(capability):
                 continue
             description = capability.get_description()
             if description is not None and not isinstance(description, str):

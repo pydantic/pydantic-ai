@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from pydantic_ai._deferred_capabilities import is_deferred
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, normalize_instructions
 from pydantic_ai._utils import aclose_all, replace_no_init
 from pydantic_ai.exceptions import ModelRetry
@@ -175,10 +176,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         wrapper that adopted it, so only the wrapper is registered for the pair.
         """
         return (
-            capability is self.wrapped
-            and capability.defer_loading is True
-            and self.id is not None
-            and capability.id == self.id
+            capability is self.wrapped and is_deferred(capability) and self.id is not None and capability.id == self.id
         )
 
     @classmethod
@@ -344,7 +342,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # A wrapper at operator authority passes its wrapped capability's instructions along, so any below it are the
         # wrapped tree's. One that took `get_instructions` over decides what they say instead, but not what their
         # toolsets say, which is still stated.
-        if self.defer_loading is True or self._effective_authority != 'operator':
+        if is_deferred(self) or self._effective_authority != 'operator':
             return super()._lowered_instruction_sources()
         sources = self.wrapped._lowered_instruction_sources()
         if type(self).get_instructions is WrapperCapability.get_instructions:

@@ -321,13 +321,18 @@ With `defer_loading=False` (default), Chrome launches at run start before the fi
 it cannot start; unlike Playwright Browser, runs that never call the tool still launch Chrome. With
 `defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
 capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
-`'run'` scope (the default), in both modes, when the run ends, Chrome is asked to close, its process group is killed,
+`'run'` scope (the default), whatever `defer_loading` is, when the run ends, Chrome is asked to close, its process group is killed,
 and a throwaway profile directory is removed once Chrome's processes release it. Concurrent runs each get their own
 Chrome, unless they share a `user_data_dir` (see [Keeping a profile](#keeping-a-profile)); for `'agent'` scope see
 [Session reuse](#session-reuse).
 
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.
+
+With `defer_loading='require_approval'`, Chrome launches lazily as with `True`, and the model's request to load the
+capability first needs the user's approval (see
+[Requiring approval to load](https://pydantic.dev/docs/ai/capabilities/on-demand/#requiring-approval-to-load)), so no
+browser starts until the user agrees.
 
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected

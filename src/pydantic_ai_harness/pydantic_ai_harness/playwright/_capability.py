@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
@@ -389,7 +390,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         cdp_context: CdpContextMode = 'new',
         id: str | None = 'playwright_browser',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> PlaywrightBrowser[AgentDepsT]:
         """Construct the capability from serializable spec options (all fields are plain scalars/lists).
 

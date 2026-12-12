@@ -1050,7 +1050,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             candidate: AbstractCapability[AgentDepsT] | None = registered
             while candidate is not None:
                 if candidate is owner:
-                    if registered.defer_loading is not True:
+                    if not registered.defer_loading:
                         return True
                     return capability_id in ctx.loaded_capability_ids
                 candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None

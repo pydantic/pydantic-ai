@@ -531,7 +531,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     ) -> list[ToolDefinition]:
         self._prepared_modes.clear()
         # Core skips a deferred capability's hooks until it is loaded, but not its wrapper toolset.
-        if self.defer_loading is True and self.id not in ctx.active_capability_ids:
+        if self.defer_loading and self.id not in ctx.active_capability_ids:
             return tool_defs
         sequential = _runs_tools_sequentially(ctx)
         foreground: list[str] = []

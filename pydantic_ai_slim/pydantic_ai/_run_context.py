@@ -25,6 +25,7 @@ from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
+from ._deferred_capabilities import is_deferred
 from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
@@ -835,7 +836,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # How often each object occurs beneath an unloaded deferred capability.
         hidden: Counter[int] = Counter()
         for capability_id, cap in registry.items():
-            if cap.defer_loading is True and capability_id not in loaded:
+            if is_deferred(cap) and capability_id not in loaded:
                 # `apply` visits the capability itself first, then what is registered beneath it.
                 beneath: list[AbstractCapability[RunContextAgentDepsT]] = []
                 cap.apply(beneath.append)
@@ -845,7 +846,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return {
             capability_id
             for capability_id, cap in registry.items()
-            if cap.defer_loading is not True and hidden[id(cap)] < occurrences[id(cap)]
+            if not is_deferred(cap) and hidden[id(cap)] < occurrences[id(cap)]
         } | loaded
 
     @property
@@ -909,7 +910,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `TemporalRunContext` with the snapshot serialized at activity dispatch, since the
         `capabilities` registry this reads does not cross that boundary.
         """
-        return {id for id, cap in self.capabilities.items() if cap.defer_loading is True}
+        return {id for id, cap in self.capabilities.items() if is_deferred(cap)}
 
     @property
     def _model_call_args(self) -> dict[str, Any]:

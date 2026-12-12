@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from pydantic_ai._deferred_capabilities import is_deferred
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
@@ -94,7 +95,7 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         # Forwarding this to the returned capability would be ambiguous: the factory
         # may return None, or a capability that deliberately chose its own loading state/id.
-        if self.defer_loading is True:
+        if is_deferred(self):
             raise UserError(
                 '`defer_loading` is not supported on `DynamicCapability` — '
                 'set it on the capability the factory returns instead.'
@@ -390,6 +391,13 @@ def _check_per_step_capability(capability: AbstractCapability[Any]) -> None:
     """
     for branch in _combination_roots(capability):
         name = f'{type(branch).__name__}(id={branch.id!r})'
+        if branch.defer_loading == 'require_approval':
+            # Whether a run can gate loads on the user's approval depends on who holds its history, which is checked
+            # when the run starts: a capability a factory returns at a later step would skip that check.
+            raise UserError(
+                f"A `DynamicCapability` with `per_run_step=True` can't return {name} with "
+                "`defer_loading='require_approval'`: list it on the agent instead."
+            )
         if branch.defer_loading is not True:
             raise UserError(
                 f'A `DynamicCapability` with `per_run_step=True` can only return on-demand capabilities, '

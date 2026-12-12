@@ -16,6 +16,7 @@ from pydantic_handlebars import HandlebarsError
 from pydantic_ai import TemplateStr
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 if TYPE_CHECKING:
@@ -159,7 +160,7 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         **kwargs: Any,
     ) -> ManagedPrompt[Any]:
         """Build from an agent spec, covering the fields a spec can express.

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
+from pydantic_ai._deferred_capabilities import is_deferred
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -130,6 +131,13 @@ WrapOutputValidateHandler: TypeAlias = Callable[[RawOutput], Awaitable[Any]]
 
 WrapOutputProcessHandler: TypeAlias = Callable[[Any], Awaitable[Any]]
 """Handler type for wrap_output_process."""
+
+DeferLoading: TypeAlias = bool | Literal['require_approval']
+"""The values of [`AbstractCapability.defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading].
+
+Annotate a `defer_loading` parameter of your own capability's `__init__` with it, and the field itself if your
+subclass redeclares it: a field annotated `bool` can't narrow this type.
+"""
 
 CapabilityPosition = Literal['outermost', 'innermost']
 """Position tier for a capability in the middleware chain.
@@ -405,7 +413,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     run — including the fresh instance a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run]
     override may return — rather than a specific object.
 
-    Required when `defer_loading=True`. If omitted for an always-on
+    Required when `defer_loading` is `True` or `'require_approval'`. If omitted for an always-on
     capability, the run derives a local id from the class name.
     """
 
@@ -418,9 +426,18 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     Not a constructor argument, so capabilities with their own `__init__` and their spec schemas are unaffected.
     """
 
-    defer_loading: bool = False
+    defer_loading: DeferLoading = False
     """If True, model-facing tools and instructions are hidden until the model explicitly
     loads the capability via the `load_capability` tool.
+
+    `'require_approval'` defers the capability the same way, and the model's `load_capability` call for it
+    also needs the user's approval: it pauses the run with a
+    [`DeferredToolRequests`][pydantic_ai.output.DeferredToolRequests] approval, and a denial leaves the
+    capability unloaded. The catalog line says so. A load from code, such as
+    [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability], is the application's own
+    decision and isn't gated.
+    It requires server-held message history: a client holding the history could forge the load's result, so a
+    UI adapter run on client-held history refuses to start with a `UserError`.
 
     Model settings and lifecycle hooks are registered during run setup, but only
     apply or fire once the capability is loaded.
@@ -749,7 +766,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         history as one block at its authority (see `LoweredInstructions`). A deferred capability's instructions are
         delivered when it's loaded instead.
         """
-        if self.defer_loading is True or self._effective_authority == 'operator':
+        if is_deferred(self) or self._effective_authority == 'operator':
             return []
         return [_LoweredInstructionSource(self)]
 
@@ -2219,7 +2236,7 @@ def _outside_discarded_subtrees(
     for duplicates in _occurrences_by_id(visited)[1].values():
         # Every occurrence but the last is removed. The last keeps its place, or `combine`'s result takes it.
         for duplicate in sorted(duplicates, key=lambda occurrence: occurrence.position)[:-1]:
-            if duplicate.capability.defer_loading is True:
+            if is_deferred(duplicate.capability):
                 start = visit_index[duplicate.position] + 1
                 discarded.update(range(start, start + len(leaf_capabilities(duplicate.capability)) - 1))
     return [visit for index, visit in enumerate(visited) if index not in discarded]

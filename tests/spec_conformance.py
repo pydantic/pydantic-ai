@@ -40,7 +40,11 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerationError, PydanticUserError
 from pydantic_core import PydanticOmit, SchemaError, ValidationError
 
-from pydantic_ai._spec import CapabilitySpec, filter_serializable_type
+from pydantic_ai._spec import (
+    CapabilitySpec,
+    _declaring_module,  # pyright: ignore[reportPrivateUsage]
+    filter_serializable_type,
+)
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
@@ -59,13 +63,28 @@ def _hinted(target: Callable[..., object]) -> Callable[..., object]:
     return target.__init__ if isinstance(target, type) else target
 
 
+def _hint(function: Callable[..., object], name: str, cls: type | None) -> dict[str, Any]:
+    """The resolved type hint of parameter `name` of `function`, in the module declaring its field if `cls` is given.
+
+    A `@dataclass`-generated `__init__` resolves every annotation in the module of `cls`, which doesn't have the names
+    an inherited field's annotation uses, as `DeferLoading` in `AbstractCapability.defer_loading`.
+    """
+    try:
+        return get_function_type_hints(function, include_keys={name})
+    except NameError:
+        module = None if cls is None else _declaring_module(function, cls, name)
+        if module is None:
+            raise
+        return get_function_type_hints(function, include_keys={name}, globalns=vars(module))
+
+
 def capability_loader_target(cls: type[AbstractCapability[None]]) -> Callable[..., object]:
     """What the loader calls with a capability spec's arguments: an overriding `from_spec`, or the class itself."""
     owner = next(klass for klass in cls.__mro__ if 'from_spec' in vars(klass))
     return cls if owner is AbstractCapability else cls.from_spec
 
 
-def spec_parameters(function: Callable[..., object]) -> dict[str, str]:
+def spec_parameters(function: Callable[..., object], cls: type | None = None) -> dict[str, str]:
     """The parameters of `function` a spec can set, each with why it counts.
 
     A parameter counts when its type, once callables and type variables are filtered out as the schema builder does,
@@ -77,7 +96,7 @@ def spec_parameters(function: Callable[..., object]) -> dict[str, str]:
         if parameter.name in ('self', 'cls') or parameter.kind in _VARIADIC:
             continue
         try:
-            hint: object = get_function_type_hints(function, include_keys={parameter.name}).get(parameter.name, Any)
+            hint: object = _hint(function, parameter.name, cls).get(parameter.name, Any)
         except (NameError, TypeError, AttributeError) as error:
             parameters[parameter.name] = f'its type hint does not resolve ({type(error).__name__}: {error})'
             continue
@@ -242,6 +261,7 @@ def argument_errors(target: Callable[..., object], args: Sequence[object], kwarg
     """
     signature = inspect.signature(target)
     hinted = _hinted(target)
+    owner = target if isinstance(target, type) else None
     try:
         bound = signature.bind(*args, **kwargs)
     except TypeError as error:
@@ -251,7 +271,7 @@ def argument_errors(target: Callable[..., object], args: Sequence[object], kwarg
         if signature.parameters[name].kind in _VARIADIC:
             continue
         try:
-            hint = filter_serializable_type(get_function_type_hints(hinted, include_keys={name}).get(name, Any))
+            hint = filter_serializable_type(_hint(hinted, name, owner).get(name, Any))
             if hint is None:
                 errors[name] = 'its type has no JSON form'
                 continue
@@ -288,12 +308,12 @@ def check_capability_parameters(cls: type[AbstractCapability[None]], schema: Jso
     """
     name = cls.get_serialization_name()
     assert name is not None
-    settable = spec_parameters(cls.__init__)
+    settable = spec_parameters(cls.__init__, cls)
     assert left_out.keys() <= settable.keys(), f'Remove the left-out entries `{name}` no longer takes'
     target = capability_loader_target(cls)
     forms = capability_forms(schema, name)
     if not forms:
-        target_settable = spec_parameters(_hinted(target))
+        target_settable = spec_parameters(_hinted(target), target if isinstance(target, type) else None)
         unspecifiable = [
             p.name
             for p in inspect.signature(target).parameters.values()

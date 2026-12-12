@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from .._deferred_capabilities import is_deferred
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
 from .abstract import AbstractToolset, ToolsetTool
@@ -32,7 +33,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await self.wrapped.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
         capability_id = resolve_capability_id(ctx, self.capability)
-        defer_loading = self.capability.defer_loading is True
+        defer_loading = is_deferred(self.capability)
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in tools.items():
             tool_def = tool.tool_def
@@ -54,7 +55,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
         # A deferred capability's instructions are delivered when it's loaded, and those of one below operator authority
         # are stated in history (see `LoweredInstructions`): neither enters the prefix.
-        if self.capability.defer_loading is True or self.capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
+        if is_deferred(self.capability) or self.capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
             return None
         return await super().get_instructions(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
 
@@ -93,7 +94,7 @@ def is_gated_by_deferred_capability(ctx: RunContext[Any], tool_def: ToolDefiniti
     return (
         (capability_id := tool_def.capability_id) is not None
         and (cap := ctx.capabilities.get(capability_id)) is not None
-        and cap.defer_loading is True
+        and is_deferred(cap)
     )
 
 
@@ -107,6 +108,6 @@ def tool_defs_from_pre_definition_load_returns(
         if capability_id is None or capability_id not in ctx.loaded_capability_ids:
             continue
         capability = ctx.capabilities.get(capability_id)
-        if capability is not None and capability.defer_loading is True:
+        if capability is not None and is_deferred(capability):
             result[tool_def.name] = tool_def
     return result

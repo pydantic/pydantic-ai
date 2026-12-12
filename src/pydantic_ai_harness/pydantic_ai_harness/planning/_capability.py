@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import (
     DataCapabilityPart,
     ModelMessage,
@@ -333,7 +334,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         tools: list[str] | None = None,
         id: str | None = 'planning',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> Planning[AgentDepsT]:
         """Construct a `Planning` capability from serializable options."""
         if backend != 'sqlite' and database != '.agent-plan.db':

@@ -12,6 +12,7 @@ from opentelemetry.trace import Span
 
 from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
@@ -557,7 +558,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         injection_errors: Literal['ignore', 'raise'] = 'ignore',
         id: str | None = 'memory',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> Memory[AgentDepsT]:
         """Construct a memory capability from serializable options."""
         if backend != 'file' and directory != '.agent-memory':

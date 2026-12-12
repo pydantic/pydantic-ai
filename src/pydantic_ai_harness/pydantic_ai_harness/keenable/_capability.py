@@ -8,6 +8,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
@@ -180,7 +181,7 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
         guidance: str | None = None,
         id: str | None = 'keenable_search',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         num_results: int | None = None,
     ) -> KeenableSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.

@@ -11,6 +11,7 @@ from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import (
@@ -272,7 +273,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         protected_commands: Sequence[str] = (),
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> Permissions[AgentDepsT]:
         """Build the serializable configuration: a fixed mode, and rules as mappings of `PermissionRule` fields."""
         return cls(

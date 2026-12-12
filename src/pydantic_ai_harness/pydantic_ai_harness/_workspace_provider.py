@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import anyio
 
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
@@ -66,7 +67,7 @@ def require_asyncio(message: str) -> None:
         raise UserError(message)
 
 
-def reject_defer_loading(owner: str, defer_loading: bool) -> None:
+def reject_defer_loading(owner: str, defer_loading: DeferLoading) -> None:
     """Raise `UserError` if the workspace capability `owner` is set to load deferred.
 
     Core picks the run's workspace from the always-on capabilities only.

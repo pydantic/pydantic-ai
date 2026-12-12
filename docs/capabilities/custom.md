@@ -71,7 +71,7 @@ class MyCapability(AbstractCapability):
 If you define a custom `__init__`, set only the metadata you want to expose. There is no `super().__init__()` or `__post_init__()` requirement:
 
 ```python {title="custom_capability_init.py"}
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DeferLoading
 
 
 class MyCapability(AbstractCapability):
@@ -81,7 +81,7 @@ class MyCapability(AbstractCapability):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> None:
         self.id = id
         self.description = description
