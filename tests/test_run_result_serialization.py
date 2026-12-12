@@ -23,6 +23,7 @@ from pydantic_ai import (
     RunCancelled,
     RunContext,
     RunUsage,
+    TextOutput,
     ToolCallPart,
     ToolReturnPart,
     UnexpectedModelBehavior,
@@ -313,6 +314,40 @@ async def test_cancelling_after_the_output_arrived_still_settles() -> None:
         await streamed.cancel()
 
         assert streamed.result.output == 'settled'
+
+
+async def test_cancelling_after_a_none_output_arrived_still_settles() -> None:
+    """A stream whose validated output is `None` still settles when cancelled after the output arrived."""
+
+    def to_none(text: str) -> None:
+        return None
+
+    agent = Agent(TestModel(custom_output_text='None'), output_type=TextOutput(to_none), instructions='Be helpful.')
+
+    async with agent.run_stream('Stream this') as streamed:
+        output = await streamed.get_output()
+        assert output is None
+        await streamed.cancel()
+
+        assert streamed.result.output is None
+
+
+async def test_cancelling_after_a_none_output_tool_commit_still_settles() -> None:
+    """A `None` output committed through a `final_result_None` tool call still settles after a later cancel."""
+
+    async def stream_final_result_none(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='final_result_None', json_args='{"response": null}', tool_call_id='call_1')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_final_result_none), output_type=int | None, instructions='Be helpful.'
+    )
+
+    async with agent.run_stream('Stream this') as streamed:
+        output = await streamed.get_output()
+        assert output is None
+        await streamed.cancel()
+
+        assert streamed.result.output is None
 
 
 @pytest.mark.parametrize('method', ['stream_text', 'stream_text_delta', 'stream_response'])

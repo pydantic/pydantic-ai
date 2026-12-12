@@ -323,11 +323,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """The validated output and the name of the output tool that produced it, if any.
 
         Every path that consumes a stream to the end validates the response and caches the result,
-        so by then `_cached_output` holds it. Cancelling an unfinished response does not: it marks the
-        stream complete without a final output, and there is no output to settle on. A response the provider had
-        already finished isn't affected.
+        so by then `_output_validated` is set, even when the output is `None`. Cancelling an unfinished
+        response does not: it marks the stream complete without a final output, and there is no output to settle
+        on. A response the provider had already finished isn't affected.
         """
-        if self._cached_output is None and self.cancelled:
+        if self.cancelled and not self._output_validated:
             raise _cancelled_stream_error()
         final_result_event = self._raw_stream_response.final_result_event
         return (
