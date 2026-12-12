@@ -44,6 +44,7 @@ CLASSES = {
 _RUNTIME_ONLY = 'An SDK object, which a spec has no form for.'
 _NO_DEFERRED_WORKSPACE = 'A workspace capability rejects `defer_loading=True`: its workspace is selected first.'
 OPT_OUT: dict[str, dict[str, str]] = {
+    'ApprovalReviewer': {'past_decisions': "A person's recorded decisions, which are run data, not configuration."},
     'BoxdSandbox': {'client': _RUNTIME_ONLY},
     'BrowserUse': dict.fromkeys(
         ('llm', 'browser_profile', 'output_schema'),
