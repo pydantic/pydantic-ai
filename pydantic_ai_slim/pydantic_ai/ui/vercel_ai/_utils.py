@@ -130,10 +130,11 @@ class _RunUsageReport(BaseModel):
 
 
 def dump_run_usage(run_id: str | None, responses: Sequence[ModelResponse]) -> dict[str, dict[str, Any]]:
-    """The `run_usage` entry for the model calls in `responses`, made by the run `run_id`, in the shape `dump_message_metadata` takes.
+    """The `run_usage` entry for the model calls in `responses`, made by the run `run_id`.
 
-    Empty when the run has no id to key its entry by, or when the responses report neither input nor
-    output tokens: a frontend can then tell usage that wasn't reported from usage that was zero.
+    It is in the shape `dump_message_metadata` takes. Empty when the run has no id to key its entry by,
+    or when the responses report neither input nor output tokens: a frontend can then tell usage that
+    wasn't reported from usage that was zero.
     """
     if run_id is None:
         return {}
