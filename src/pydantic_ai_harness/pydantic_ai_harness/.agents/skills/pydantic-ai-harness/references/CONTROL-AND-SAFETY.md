@@ -293,7 +293,8 @@ Gotchas: `defense` plus `block_high_risk` or `semantic_detection` raises `UserEr
 `ImportError`. Not scanned: provider-native tools, externally supplied deferred results,
 `ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. Pattern detection (the default) checks
 only StackOne's listed text fields, and a tool named `email_*`, `gmail_*`, `documents_*`, `crm_*`, `hris_*`, `ats_*`
-or `github_*` gets only that connector's fields (README, "What pattern detection checks"). A withheld result carries
+or `github_*` gets only that connector's fields (README, "What pattern detection checks"); `hris_*` and `ats_*` tools
+skip bare-string and `ToolReturn.content` results. A withheld result carries
 diagnostics in `ToolReturn.metadata['prompt_injection']` (not sent to the model). Every flagged verdict
 emits a zero-duration `prompt_injection flagged` span (`prompt_injection.action`, `.risk_level`,
 `.detections`; sanitized field names only with content tracing). With a custom ML
