@@ -738,8 +738,22 @@ def _declaration(
     ):
         raise UserError('ModelRequestContext cannot be used as a variadic positional parameter (`*args`)')
     # An override of a built-in hook returns what that hook returns, whatever its own annotation says: the response,
-    # for `after_model_request`. Any other operation on the request context returns the context.
+    # for `after_model_request`. A custom operation declares its own return: normally the request context itself.
     hook_return_hint = _hook_return_hint(capability, handler) if model_request_parameter is not None else None
+    declared_return = type_hints.get('return')
+    if (
+        model_request_parameter is not None
+        and hook_return_hint is None
+        and declared_return is not None
+        and declared_return is not Any
+        and declared_return is not ModelRequestContext
+    ):
+        raise UserError(
+            f'Durable operation {operation_name!r} takes a `ModelRequestContext`, so returning {declared_return!r} is '
+            'not supported: durable dispatch projects the context down to its serializable fields to send it across '
+            'the engine boundary, which discards any other value. Return the same `ModelRequestContext` you were '
+            'given, or annotate the return as `Any` to keep the declared type.'
+        )
     returns_model_request_context = model_request_parameter is not None and (
         hook_return_hint is None or hook_return_hint is ModelRequestContext
     )

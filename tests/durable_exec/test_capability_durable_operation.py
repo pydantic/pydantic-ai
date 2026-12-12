@@ -2800,6 +2800,61 @@ async def test_custom_model_request_operation_round_trips_request_only_projectio
     assert sent_request.parts[0].content == 'custom replacement'
 
 
+def test_custom_operation_dict_return_raises_user_error_at_bind() -> None:
+    class DictReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'dict_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> dict[str, Any]:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
+            return {}  # pragma: no cover
+
+    with pytest.raises(UserError, match=r'returning dict\[str, typing\.Any\] is not supported'):
+        Agent(
+            TestModel(call_tools=[]),
+            name='dict_return',
+            capabilities=[DictReturningCustomModelRequestOperation(), RecordingDurability()],
+        )
+
+
+def test_custom_operation_none_return_raises_user_error_at_bind() -> None:
+    class NoneReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'none_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> None:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
+
+    with pytest.raises(UserError, match=r"returning <class 'NoneType'> is not supported"):
+        Agent(
+            TestModel(call_tools=[]),
+            name='none_return',
+            capabilities=[NoneReturningCustomModelRequestOperation(), RecordingDurability()],
+        )
+
+
+def test_custom_operation_model_response_return_raises_user_error_at_bind() -> None:
+    class ModelResponseReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'model_response_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('not a request context')])  # pragma: no cover
+
+    with pytest.raises(UserError, match=r"returning <class 'pydantic_ai\.messages\.ModelResponse'> is not supported"):
+        Agent(
+            TestModel(call_tools=[]),
+            name='model_response_return',
+            capabilities=[ModelResponseReturningCustomModelRequestOperation(), RecordingDurability()],
+        )
+
+
 async def test_decorated_model_request_hook_round_trips_registered_model_replacement() -> None:
     original = TestModel(custom_output_text='original')
     restricted = TestModel(custom_output_text='restricted', model_name='restricted')
