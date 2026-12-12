@@ -45,7 +45,7 @@ from pydantic_ai import (
 from pydantic_ai._instrumentation import MessageJsonCache, has_stale_message_json
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import (
@@ -269,6 +269,7 @@ async def test_instrumented_model(capfire: CaptureLogfire):
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },
@@ -320,6 +321,7 @@ Fix the errors and try again.\
                             ],
                         }
                     ],
+                    'pydantic_ai.instructions': [{'source': None, 'name': None, 'dynamic': False}],
                     'logfire.span_type': 'span',
                     'gen_ai.response.model': 'gpt-4o-2024-11-20',
                     'gen_ai.response.id': 'response_id',
@@ -342,6 +344,67 @@ Fix the errors and try again.\
     )
 
     assert capfire.log_exporter.exported_logs_as_dicts() == snapshot([])
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_system_instructions_one_part_per_source(capfire: CaptureLogfire, include_content: bool):
+    agent = Agent(
+        TestModel(),
+        instructions='Be brief.',
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(include_content=include_content)),
+            Capability(id='planning', instructions='Plan first.'),
+        ],
+    )
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    identities = [
+        {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+        {'source': {'kind': 'capability', 'id': 'planning'}, 'name': None, 'dynamic': False},
+    ]
+    for span in (chat, run):
+        attributes = span['attributes']
+        assert attributes['pydantic_ai.instructions'] == identities
+        if include_content:
+            assert attributes['gen_ai.system_instructions'] == [
+                {'type': 'text', 'content': 'Be brief.'},
+                {'type': 'text', 'content': 'Plan first.'},
+            ]
+        else:
+            assert 'gen_ai.system_instructions' not in attributes
+    assert chat['attributes']['logfire.json_schema']['properties']['pydantic_ai.instructions'] == {'type': 'array'}
+
+
+async def test_system_instructions_skip_blank_parts(capfire: CaptureLogfire):
+    agent = Agent(TestModel(), instructions='Be brief.', capabilities=[Instrumentation()])
+
+    @agent.instructions
+    def nothing_to_add() -> str:
+        return '  \n'
+
+    @agent.instructions(name='plan')
+    def plan() -> str:
+        return 'Plan first.'
+
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    for span in (chat, run):
+        attributes = span['attributes']
+        # The blank part is left out of both attributes, so their indexes stay aligned.
+        assert attributes['gen_ai.system_instructions'] == [
+            {'type': 'text', 'content': 'Be brief.'},
+            {'type': 'text', 'content': 'Plan first.'},
+        ]
+        assert attributes['pydantic_ai.instructions'] == [
+            {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+            {'source': {'kind': 'agent'}, 'name': 'plan', 'dynamic': True},
+        ]
 
 
 async def test_instrumented_model_not_recording():
@@ -896,6 +959,7 @@ Fix the errors and try again.\
                             ],
                         }
                     ],
+                    'pydantic_ai.instructions': [{'source': None, 'name': None, 'dynamic': False}],
                     'gen_ai.response.model': 'gpt-4o-2024-11-20',
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'instructions'}],
                     'gen_ai.usage.input_tokens': 100,
@@ -915,6 +979,7 @@ Fix the errors and try again.\
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },

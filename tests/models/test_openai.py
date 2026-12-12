@@ -36,6 +36,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelRequestRejectedError,
     ModelResponse,
+    ModelResponsePart,
     ModelRetry,
     ModelServerError,
     PartDeltaEvent,
@@ -6477,6 +6478,38 @@ async def test_tool_choice_fallback(allow_model_requests: None) -> None:
     assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
 
 
+@pytest.mark.parametrize('model_name', ['muse-wonder-1.0', 'meta/muse-spark-open', 'muse-ember-1.0'])
+async def test_muse_tool_choice_falls_back_to_auto_on_openai_provider(allow_model_requests: None, model_name: str):
+    """Muse ids on an OpenAI-compatible route, such as the Gateway's, never force a tool.
+
+    Meta's API rejects a forced `tool_choice`, and Doubleword's vLLM answers one with the tool call written as text:
+    https://github.com/pydantic/pydantic-ai/issues/14996
+
+    Not a VCR test: OpenAI doesn't serve Muse ids, so there's no recording to make on this route, and the cassette
+    matchers don't compare request bodies, so a recording wouldn't catch a forced `tool_choice` coming back.
+    """
+    c = completion_message(
+        ChatCompletionMessage(
+            content=None,
+            role='assistant',
+            tool_calls=[
+                ChatCompletionMessageFunctionToolCall(
+                    id='1', function=Function(arguments='{"response": 42}', name='final_result'), type='function'
+                )
+            ],
+        )
+    )
+    mock_client = MockOpenAI.create_mock(c)
+    agent = Agent(
+        OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client)), output_type=ToolOutput(int)
+    )
+
+    result = await agent.run('What is the answer?')
+
+    assert result.output == 42
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
+
+
 async def test_tool_choice_fallback_response_api(allow_model_requests: None) -> None:
     """Ensure tool_choice falls back to 'auto' for Responses API when 'required' unsupported."""
     profile = merge_profile(OpenAIModelProfile(supports_forced_tool_choice=False), openai_model_profile('stub'))
@@ -7213,6 +7246,95 @@ response\
 """,
         }
     )
+
+
+@pytest.mark.parametrize(
+    'content, expected_output, expected_parts',
+    [
+        pytest.param(
+            'Reasoning</think>Answer',
+            'Answer',
+            snapshot(
+                [
+                    ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                    TextPart(content='Answer'),
+                ]
+            ),
+            id='with-close-tag',
+        ),
+        pytest.param(
+            'Direct answer',
+            'Direct answer',
+            snapshot([TextPart(content='Direct answer')]),
+            id='without-close-tag',
+        ),
+    ],
+)
+async def test_empty_start_thinking_tag_non_streaming(
+    allow_model_requests: None, content: str, expected_output: str, expected_parts: list[ModelResponsePart]
+):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock(
+                completion_message(ChatCompletionMessage(role='assistant', content=content))
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    result = await Agent(model).run('Question')
+    assert result.output == expected_output
+    assert result.all_messages()[1].parts == expected_parts
+
+
+@pytest.mark.parametrize(
+    'chunks',
+    [
+        pytest.param(['Reason', 'ing</th', 'ink>Answer'], id='without-initial-empty-delta'),
+        pytest.param(['', 'Reason', 'ing</th', 'ink>Answer'], id='with-initial-empty-delta'),
+    ],
+)
+async def test_empty_start_thinking_tag_streaming(allow_model_requests: None, chunks: list[str]):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [*(text_chunk(text) for text in chunks[:-1]), text_chunk(chunks[-1], finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    async with Agent(model).run_stream('Question') as result:
+        assert await result.get_output() == 'Answer'
+        assert result.all_messages()[1].parts == snapshot(
+            [
+                ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                TextPart(content='Answer'),
+            ]
+        )
+
+
+async def test_empty_start_thinking_tag_streaming_without_close_tag(allow_model_requests: None):
+    """Streaming without `</think>` keeps the already-started `ThinkingPart`, raising under default `str` output."""
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [text_chunk('Direct'), text_chunk(' answer', finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+        async with Agent(model).run_stream('Question'):
+            pass
+    async with Agent(model).run_stream('Question', output_type=str | None) as result:
+        assert await result.get_output() is None
+        assert result.all_messages()[1].parts == snapshot(
+            [
+                ThinkingPart(content='Direct answer', id='content', provider_name='openai'),
+            ]
+        )
 
 
 async def test_openai_auto_mode_reasoning_field_sends_back_in_field(allow_model_requests: None):

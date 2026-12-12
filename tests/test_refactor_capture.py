@@ -3121,7 +3121,7 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
                 3,
                 1,
                 {
-                    'type': 'pydantic_ai.exceptions.UnexpectedModelBehavior',
+                    'type': 'pydantic_ai.exceptions.ToolRetriesExceeded',
                     'message': "Tool 'retry' exceeded max retries count of 0. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries",
                     'cause': {'type': 'pydantic_ai.exceptions.ModelRetry', 'message': 'hello'},
                     'context': 'cause',
