@@ -206,9 +206,9 @@ async def test_task_started_after_the_run_ended_cancels_itself():
         iterator = _GraphIterator(graph, None, None, task_group, next_node_run_id, next_task_id)
         iterator.ended = True
         task_group.start_soon(iterator._run_tracked_task, GraphTask(produce.id, None, (), next_task_id()))  # pyright: ignore[reportPrivateUsage]
+        iterator.iter_stream_sender.close()
+        iterator.iter_stream_receiver.close()
 
-    iterator.iter_stream_sender.close()
-    iterator.iter_stream_receiver.close()
     assert not ran
 
 
