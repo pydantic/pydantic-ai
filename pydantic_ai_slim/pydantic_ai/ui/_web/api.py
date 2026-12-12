@@ -200,6 +200,8 @@ def create_api_app(
             deps=deps,
             model_settings=model_settings,
             instructions=instructions,
+            # For the chat UI's token usage display, which otherwise has to estimate the counts.
+            include_usage=True,
         )
         return streaming_response
 
