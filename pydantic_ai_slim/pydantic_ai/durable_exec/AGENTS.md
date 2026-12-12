@@ -69,7 +69,9 @@ engine stands:
   steps by name and occurrence: `True` when first asked in the task's first attempt, `False` in a later one,
   since only an earlier attempt can have run the code before the patch. Every claim of the task is a new
   attempt, including the resume after a sleep or signal, so a task that suspended before its first ask
-  keeps the old path (`pydantic_ai_harness.pgtask`'s `_record_patch_answer`).
+  keeps the old path (`pydantic_ai_harness.pgtask`'s `_record_patch_answer`). So a gate should ask for its
+  patch ID before the run can first suspend, in `before_run` or before the first wait: a task that waited
+  first never takes the patch.
 - Prefect and Render need no gate. Prefect doesn't replay flow code: a unit's cache key comes from its
   inputs, plus an ordinal among identical inputs, so a new unit doesn't shift an earlier one's key. A
   retried Render run starts over with no recorded progress.
