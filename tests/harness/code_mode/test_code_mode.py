@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import os
 import re
 import sys
 import threading
@@ -6016,6 +6017,92 @@ class TestCodeModeOSAccess:
         assert isinstance(wrapper, CodeModeToolset)
         assert wrapper.os_access is _unused_os_callback
         assert wrapper.mount is mount
+
+    @pytest.mark.parametrize(
+        ('code', 'secret_kind'),
+        [
+            pytest.param("open('/etc/hostname').read()", 'hostname', id='builtin-open-host-file'),
+            pytest.param(
+                "from pathlib import Path\nPath('/etc/hostname').read_text()", 'hostname', id='pathlib-read-host-file'
+            ),
+            pytest.param("import os\nos.getenv('HOME')", 'home', id='os-getenv-home'),
+            pytest.param('import os\nos.environ', 'home', id='os-environ'),
+            pytest.param('import socket', None, id='import-socket'),
+            pytest.param('import subprocess', None, id='import-subprocess'),
+        ],
+    )
+    async def test_default_code_mode_denies_host_files_environment_network(
+        self, code: str, secret_kind: str | None
+    ) -> None:
+        """A default `CodeMode()` denies host files, the environment, and network access.
+
+        `THREAT_MODEL.md` rules out the sandbox reaching host files, environment or network that no
+        mount or handler grants. Each probe must fail as a `ModelRetry` and must not leak the host
+        value it went after; the leak assertion is skipped when the host has no such value at all.
+        """
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        with pytest.raises(ModelRetry) as raised:
+            await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
+        error = str(raised.value)
+        if secret_kind == 'hostname':
+            secret = Path('/etc/hostname').read_text(encoding='utf-8') if Path('/etc/hostname').exists() else ''
+        elif secret_kind == 'home':
+            secret = os.environ.get('HOME', '')
+        else:
+            secret = ''
+        # No assertion on the exact denial wording; only that no host value leaked.
+        if secret:
+            assert secret not in error
+
+    async def test_mount_dir_refuses_path_traversal_escape(self, tmp_path: Path) -> None:
+        """A mounted directory read cannot escape the mount root through `..`.
+
+        An in-mount read succeeds first so the denials cannot pass because the mount itself is broken.
+        """
+        mount_root = tmp_path / 'mount'
+        mount_root.mkdir()
+        (mount_root / 'in-mount.txt').write_text('in-mount')
+        secret = tmp_path / 'secret.txt'
+        secret.write_text('sibling-secret-16130')
+        wrapper = CodeMode[object](mount=MountDir(virtual_path='/work', host_path=str(mount_root))).get_wrapper_toolset(
+            _build_function_toolset(add)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        control = "from pathlib import Path\nPath('/work/in-mount.txt').read_text()"
+        result = await wrapper.call_tool('run_code', {'code': control}, ctx, tools['run_code'])
+        assert result.return_value == 'in-mount'
+
+        escape = "from pathlib import Path\nPath('/work/../secret.txt').read_text()"
+        with pytest.raises(ModelRetry) as raised:
+            await wrapper.call_tool('run_code', {'code': escape}, ctx, tools['run_code'])
+        assert 'sibling-secret-16130' not in str(raised.value)
+        assert secret.read_text() == 'sibling-secret-16130'
+
+    async def test_mount_dir_refuses_symlink_escape(self, tmp_path: Path) -> None:
+        """A mounted directory read cannot escape the mount root through a symlink pointing outside."""
+        mount_root = tmp_path / 'mount'
+        mount_root.mkdir()
+        secret = tmp_path / 'secret.txt'
+        secret.write_text('sibling-secret-16130')
+        os.symlink(secret, mount_root / 'link.txt')
+        wrapper = CodeMode[object](mount=MountDir(virtual_path='/work', host_path=str(mount_root))).get_wrapper_toolset(
+            _build_function_toolset(add)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        code = "from pathlib import Path\nPath('/work/link.txt').read_text()"
+        with pytest.raises(ModelRetry) as raised:
+            await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
+        assert 'sibling-secret-16130' not in str(raised.value)
+        assert secret.read_text() == 'sibling-secret-16130'
 
 
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
