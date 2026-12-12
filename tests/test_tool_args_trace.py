@@ -435,10 +435,17 @@ def test_a_bytes_argument_is_never_encoded_while_tracing(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(_tool_args_trace, 'serialize_any', encode)
     payload = b'\xff' * 1024
-    trace = executed({'v': payload, 'content': Box('a', [])}, {'v': payload, 'content': Box('a', [])})
+    secret = SecretStr('a')
+    before = {'v': payload, 'content': Box('a', []), 'secret': secret}
+    trace = executed(before, {**before})
 
-    assert masked(trace, {'v': 'MODEL', 'content': 'MODEL'}) == {'v': 'MODEL', 'content': 'MODEL'}
-    assert encoded == []
+    assert masked(trace, {'v': 'MODEL', 'content': 'MODEL', 'secret': 'MODEL'}) == {
+        'v': 'MODEL',
+        'content': 'MODEL',
+        'secret': 'MODEL',
+    }
+    # The secret is encoded, so the counter runs; the payload is not.
+    assert encoded and all(value is secret for value in encoded)
 
 
 def test_a_bytes_argument_replaced_by_other_bytes_shows_the_marker():
