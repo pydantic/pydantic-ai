@@ -55,9 +55,10 @@ import anyio
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.history_signing import HMACHistorySigner
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
@@ -1173,6 +1174,10 @@ class Client(ABC):
         self.sent_ids.append([message['id'] for message in body['messages']])
         return json.dumps(body).encode()
 
+    def approve(self) -> bytes:
+        """Approve every tool call the last stream asked to have approved, and send the answers."""
+        return json.dumps(self.driver.request(f'{self.protocol}.approve', session=self.session)).encode()
+
     def receive(self, encoded: list[str]) -> dict[str, Any]:
         """Feed the server's stream to the client's pending request, returning what the client then holds."""
         result = self.driver.request(f'{self.protocol}.receive', session=self.session, **self.stream(encoded))
@@ -1606,6 +1611,52 @@ async def test_conversation_store_regenerate_after_reload(protocol: Protocol, js
     assert [type(message).__name__ for message in stored] == ['ModelRequest', 'ModelResponse']
     assert stored[-1].parts == [TextPart('Answer number 2.')]
     assert [len(messages) for messages in seen] == [1, 1]
+
+
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_signed_approval_round_trip(protocol: Protocol, js_driver: JSDriver) -> None:
+    """The real client sends an approval's ticket back unchanged with its answer, so the approved call runs.
+
+    With a `history_signer`, every approval is rejected if a client drops, renames or rewrites the field that
+    carries the ticket: the AI SDK's `approval.signature`, or the AG-UI interrupt's `id`.
+    """
+    deleted: list[str] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if _results_since_question(messages):
+            return ModelResponse(parts=[TextPart('Both deleted.')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='call-1'),
+                ToolCallPart('delete_file', {'path': 'b.txt'}, tool_call_id='call-2'),
+            ]
+        )
+
+    def setup(agent: Agent[None, str]) -> None:
+        @agent.tool_plain(requires_approval=True)
+        def delete_file(path: str) -> str:
+            deleted.append(path)
+            return f'Deleted {path}'
+
+    scenario = Scenario(
+        id='signed_approval', script=script, setup=setup, agent_kwargs={'output_type': [str, DeferredToolRequests]}
+    )
+    agent, _ = scenario.agent()
+    signer = HMACHistorySigner({'key-1': b'k' * 32})
+    client = CLIENTS[protocol](
+        js_driver, f'signed-approval-{protocol}', {'history_signer': signer, 'conversation_scope': 'alice'}
+    )
+
+    async def run_turn(body: bytes) -> dict[str, Any]:
+        adapter = client.adapter(agent, body)
+        return client.receive([chunk async for chunk in adapter.encode_stream(adapter.run_stream())])
+
+    await run_turn(client.submit('Delete both files', None))
+    assert deleted == []
+
+    answered = await run_turn(client.approve())
+    assert sorted(deleted) == ['a.txt', 'b.txt']
+    assert 'Both deleted.' in json.dumps(answered['messages'])
 
 
 REDACTED_CLIENT_TOOL_RESULTS: dict[Protocol, dict[str, str]] = {

@@ -8,6 +8,8 @@
 //   Passing `messages` first replaces the client's state, the way an app hydrates it from storage.
 // - `<protocol>.regenerate` does the same for the client's retry of its last response, instead of a new message,
 //   and takes `messages` the same way, for a retry from a client hydrated after a reload.
+// - `<protocol>.approve` approves every tool call the last stream asked to have approved, and returns the request
+//   body that sends the answers.
 // - `<protocol>.receive` feeds the server's stream to the pending request and returns the client's messages, and
 //   `data`: what it handed the app besides them, the transient data parts or custom events. For Vercel AI it also
 //   returns `toolCalls`, the ids of the tool calls the client handed `onToolCall` to run on the frontend.
@@ -17,7 +19,7 @@
 // `@ag-ui/client` (what `HttpAgent` extends), with `run()` replaced the same way.
 import { createInterface } from 'node:readline';
 
-import { AbstractAgent } from '@ag-ui/client';
+import { AbstractAgent, buildResumeArray } from '@ag-ui/client';
 import { AbstractChat } from 'ai';
 import { Subject } from 'rxjs';
 
@@ -114,6 +116,15 @@ class VercelSession {
     return await this.start(() => this.chat.regenerate());
   }
 
+  async approve() {
+    const parts = this.chat.messages.at(-1).parts.filter((part) => part.state === 'approval-requested');
+    for (const { approval } of parts) {
+      await this.chat.addToolApprovalResponse({ id: approval.id, approved: true });
+    }
+    // Without a message, it sends the conversation as it stands.
+    return await this.start(() => this.chat.sendMessage());
+  }
+
   async start(send) {
     this.turn = { sent: deferred(), data: [], toolCalls: [] };
     // `AbstractChat` keeps a failed request's error rather than rejecting.
@@ -166,11 +177,17 @@ class AGUISession {
     return await this.start();
   }
 
-  async start() {
+  async approve() {
+    const answer = { status: 'resolved', payload: { approved: true } };
+    const answers = Object.fromEntries(this.agent.pendingInterrupts.map(({ id }) => [id, answer]));
+    return await this.start({ resume: buildResumeArray(this.agent.pendingInterrupts, answers) });
+  }
+
+  async start(parameters = {}) {
     this.agent.turn = { sent: deferred(), events: new Subject(), data: [] };
     const { turn } = this.agent;
     const subscriber = { onCustomEvent: ({ event }) => void turn.data.push(event) };
-    turn.done = this.agent.runAgent({}, subscriber).then(
+    turn.done = this.agent.runAgent(parameters, subscriber).then(
       () => undefined,
       (error) => error,
     );
@@ -200,7 +217,7 @@ function session(protocol, id) {
 
 async function handle({ op, session: id, ...request }) {
   const [protocol, action] = op.split('.');
-  if (!['vercel', 'agui'].includes(protocol) || !['submit', 'regenerate', 'receive'].includes(action)) {
+  if (!['vercel', 'agui'].includes(protocol) || !['submit', 'regenerate', 'approve', 'receive'].includes(action)) {
     throw new Error(`unknown op ${op}`);
   }
   return await session(protocol, id)[action](request);
