@@ -149,6 +149,9 @@ async def test_host_env_does_not_reach_vm(
     assert (result.exit_code, result.stdout, result.stderr) == (0, 'configured-value:unset', '')
     _, options = fake_smol.commands[-1]
     assert options is not None and options.env == {'SMOL_SANDBOX_CONFIGURED': 'configured-value'}
+    # Nor does the machine config carry one at create.
+    (vm,) = fake_smol.vms.values()
+    assert not vm.config.env
 
 
 async def test_commands_get_the_working_dir_and_layered_env(fake_smol: FakeSmol, working_dir: str) -> None:
