@@ -4763,3 +4763,62 @@ def test_supersedes():
     assert not first.supersedes(first)
     assert not ModelResponseOrigin(run_id='run', run_step=2).supersedes(first)
     assert not ModelResponseOrigin(run_id='other', run_step=1, attempt=2).supersedes(first)
+
+
+CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
+REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
+
+
+@pytest.mark.parametrize(
+    ('url', 'recorded'),
+    [
+        pytest.param(CREDENTIAL_URL, REDACTED_URL, id='user-info-and-query'),
+        pytest.param('https://token@proxy.example:8443/v1', 'https://proxy.example:8443/v1', id='user-info'),
+        pytest.param(
+            'https://proxy.example/v1?api-version=1&&abc',
+            'https://proxy.example/v1?api-version=REDACTED-07d17b00&&REDACTED-4c3bf6ce',
+            id='query',
+        ),
+        pytest.param('HTTPS://Proxy.Example:443/v1/', 'HTTPS://Proxy.Example:443/v1/', id='no-credential'),
+        pytest.param(REDACTED_URL, REDACTED_URL, id='already-redacted'),
+        pytest.param('https://user:s3cret@[broken/v1', 'REDACTED', id='malformed'),
+        pytest.param('https://proxy.example/@scope/v1', 'https://proxy.example/@scope/v1', id='at-sign-in-path'),
+    ],
+)
+def test_model_response_records_provider_url_without_credentials(url: str, recorded: str):
+    """Unit test: no recording has a credential or query in its base URL; the end-to-end run is
+    `test_run_with_credential_in_base_url` in `tests/test_server_state.py`."""
+    assert ModelResponse(parts=[TextPart('hi')], provider_url=url).provider_url == recorded
+
+
+def test_model_response_provider_url_digests_equal_values_alike():
+    """Unit test: invalid UTF-8 and lone surrogates are defensive branches of `redact_url`.
+
+    No provider response reaches them.
+    """
+    assert ModelResponse(parts=[], provider_url='https://h/?k=%41').provider_url == (
+        ModelResponse(parts=[], provider_url='https://h/?k=A').provider_url
+    )
+    # Bytes that aren't valid UTF-8 stay apart, and a lone surrogate doesn't raise.
+    assert ModelResponse(parts=[], provider_url='https://h/?k=%fe').provider_url != (
+        ModelResponse(parts=[], provider_url='https://h/?k=%ff').provider_url
+    )
+    lone_surrogate = ModelResponse(parts=[], provider_url='https://h/?k=\ud800').provider_url
+    assert lone_surrogate is not None and lone_surrogate.startswith('https://h/?k=REDACTED-')
+    assert ModelResponse(parts=[], provider_url=lone_surrogate).provider_url == lone_surrogate
+
+
+def test_model_response_provider_url_is_redacted_when_history_is_loaded():
+    """Unit test: only history stored before redaction holds a raw credential URL, which no recording does.
+
+    Loading it redacts it.
+    """
+    stored = ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart('hi')], provider_url=REDACTED_URL)])
+    raw_history = stored.replace(REDACTED_URL.encode(), CREDENTIAL_URL.encode())
+    assert CREDENTIAL_URL.encode() in raw_history
+    loaded = ModelMessagesTypeAdapter.validate_json(raw_history)
+    assert isinstance(loaded[0], ModelResponse)
+    assert loaded[0].provider_url == REDACTED_URL
+    dumped = ModelMessagesTypeAdapter.dump_json(loaded)
+    assert b's3cret' not in dumped and b'key=abc' not in dumped
+    assert ModelMessagesTypeAdapter.validate_json(dumped) == loaded

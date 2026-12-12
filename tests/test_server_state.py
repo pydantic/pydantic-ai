@@ -16,7 +16,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFallback
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, TextPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
@@ -27,7 +27,7 @@ with try_import() as imports_successful:
     from openai import APIStatusError
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
-    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from .models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
@@ -71,6 +71,86 @@ def gateway_model(provider_cls: type[OpenAIProvider] | None = None) -> OpenAIRes
 )
 def test_accepts_server_state(stored: ModelResponse, accepted: bool):
     assert gateway_model().accepts_server_state(stored) is accepted
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'stored_url', 'accepted'),
+    [
+        pytest.param('https://proxy.example/v1?tenant=a', 'https://proxy.example/v1/?tenant=a', True, id='same-tenant'),
+        pytest.param(
+            'https://proxy.example/v1?tenant=a', 'https://proxy.example/v1/?tenant=b', False, id='other-tenant'
+        ),
+        pytest.param(
+            'https://proxy.example/v1?tenant=a',
+            'https://proxy.example/v1/?tenant=REDACTED-7d601bc4',
+            True,
+            id='recorded-digest',
+        ),
+        pytest.param(
+            'https://proxy.example/v1?key=tok%fe', 'https://proxy.example/v1/?key=tok%ff', False, id='invalid-utf8'
+        ),
+        pytest.param(
+            'https://proxy.example/v1?key=REDACTED-0123abcd',
+            'https://proxy.example/v1/?key=REDACTED-0123abcd',
+            True,
+            id='configured-digest-shaped-value',
+        ),
+        pytest.param(
+            'https://proxy.example/v1?key=REDACTED-0123abcd',
+            'https://proxy.example/v1/?key=REDACTED-4567cdef',
+            False,
+            id='other-digest-shaped-value',
+        ),
+    ],
+)
+def test_accepts_server_state_compares_query_values_by_digest(base_url: str, stored_url: str, accepted: bool):
+    model = OpenAIChatModel('gpt-5', provider=OpenAIProvider(base_url=base_url, api_key='k'))
+    assert model.accepts_server_state(response(provider_url=stored_url)) is accepted
+
+
+def test_configured_digest_shaped_value_is_shown_and_recorded_as_is():
+    """Unit test: the subject is how a configured URL is recorded and printed, which no provider response varies."""
+    provider = OpenAIProvider(base_url='https://proxy.example/v1?key=REDACTED-0123abcd', api_key='k')
+    recorded = response(provider_url=provider.base_url).provider_url
+    assert recorded == provider.base_url == 'https://proxy.example/v1/?key=REDACTED-0123abcd'
+    assert 'REDACTED-0123abcd' in repr(provider)
+
+
+async def test_run_with_credential_in_base_url(allow_model_requests: None):
+    credential_url = 'https://user:s3cret@proxy.example/v1/?key=abc'
+    redacted_url = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
+    requested_urls: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requested_urls.append(str(request.url))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'r1',
+                'object': 'chat.completion',
+                'created': 1,
+                'model': 'gpt-5',
+                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = OpenAIProvider(base_url=credential_url, api_key='k', http_client=http_client)
+        model = OpenAIChatModel('gpt-5', provider=provider)
+        result = await Agent(model).run('hello')
+
+    # The request itself still carries the query the user configured.
+    assert 'key=abc' in requested_urls[0]
+    assert result.response.provider_url == redacted_url
+    history = result.all_messages_json()
+    assert b's3cret' not in history and b'key=abc' not in history
+    assert repr(provider) == f'OpenAIProvider(name=openai, base_url={redacted_url})'
+    stored = ModelMessagesTypeAdapter.validate_json(history)[-1]
+    assert isinstance(stored, ModelResponse)
+    assert model.accepts_server_state(stored)
+    # History stored before URLs were redacted still matches the provider that created it.
+    assert provider.shares_server_state_with(credential_url)
+    assert not provider.shares_server_state_with('https://other.example/v1/?key=abc')
 
 
 def test_shares_server_state_with_can_be_overridden():
