@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
@@ -824,21 +824,14 @@ class TestLearningFromThePerson:
     async def test_decisions_are_loaded_for_each_review_and_absent_ones_add_nothing(self) -> None:
         prompts: list[str] = []
         loaded: list[ApprovalDecision] = []
-        asked: list[tuple[str, dict[str, object]]] = []
-
-        def load(tool_name: str, args: Mapping[str, object]) -> list[ApprovalDecision]:
-            asked.append((tool_name, dict(args)))
-            return loaded
-
         agent = _agent(
-            _reviewer(_reviewer_model('yes', prompts=prompts), past_decisions=load),
+            _reviewer(_reviewer_model('yes', prompts=prompts), past_decisions=lambda: loaded),
             outer=_outer_model(_danger()),
             ran=[],
         )
         await agent.run('go')
         loaded.append(ApprovalDecision(tool_name='danger', args={'x': 1}, approved=True))
         await agent.run('go')
-        assert asked == [('danger', {'x': 1}), ('danger', {'x': 1})]
         assert prompts == [
             '<tool_call>\n{"tool_name": "danger", "arguments": {"x": 1}}\n</tool_call>',
             '<past_decisions>\n{"arguments": {"x": 1}, "decision": "approved"}\n</past_decisions>\n\n'

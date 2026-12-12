@@ -189,15 +189,14 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     `tool_call_id`.
     """
 
-    past_decisions: Sequence[ApprovalDecision] | Callable[[str, Mapping[str, object]], Sequence[ApprovalDecision]] = (
-        field(default=(), repr=False)
+    past_decisions: Sequence[ApprovalDecision] | Callable[[], Sequence[ApprovalDecision]] = field(
+        default=(), repr=False
     )
     """The person's own earlier approve and deny decisions, or a function that loads them for each review.
 
-    The function is called with the reviewed call's tool name and arguments, so it can return the
-    decisions most like that call instead of the latest ones. Of the decisions on the same tool,
-    the last `examples` are shown to the reviewer as examples of how this person decides. Record only
-    decisions the person made: a call the reviewer approved never reached them, so it is not one of theirs.
+    The most recent `examples` decisions on the same tool, last in the sequence, are shown to the
+    reviewer as examples of how this person decides. Record only decisions the person made: a call
+    the reviewer approved never reached them, so it is not one of theirs.
     """
 
     examples: int = 5
@@ -215,9 +214,11 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     Applies only with `past_decisions`. Until the last `trust_after` denials on a tool that carry a `prediction` were all predicted
     (`'ask'`), reviews of that tool are shadow reviews: predictions only, every call goes to the
-    person. A tool the person has never denied, or whose denials the reviewer was not shown, is
-    never approved by the reviewer. A denial it predicted as `'approve'` restarts the count.
-    `0` lets it approve from the first review. Without `past_decisions` this has no effect.
+    person. A tool the person has never denied, or whose denials carry no `prediction`, is never
+    approved by the reviewer. A denial it predicted as `'approve'` restarts the count, which can only
+    happen while the tool is still in shadow: once trusted, a call it predicts `'approve'` never
+    reaches the person, so set `shadow=True` to measure a trusted tool again. `0` lets it approve
+    from the first review. Without `past_decisions` this has no effect.
     """
 
     _reviewer: Agent[None, JudgeAnswer] = field(init=False, repr=False, compare=False)
@@ -338,7 +339,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        decisions = self._decisions_on(call.tool_name, args)
+        decisions = self._decisions_on(call.tool_name)
         if examples := self._past_decisions_block(decisions):
             prompt = f'{examples}\n\n{prompt}'
         shadow = self.shadow or not self._trusted(decisions)
@@ -360,9 +361,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                     span.set_attribute('approval_reviewer.confidence', review.confidence)
             return review
 
-    def _decisions_on(self, tool_name: str, args: Mapping[str, object]) -> list[ApprovalDecision]:
+    def _decisions_on(self, tool_name: str) -> list[ApprovalDecision]:
         """The person's past decisions on `tool_name`, in the order given."""
-        decisions = self.past_decisions(tool_name, args) if callable(self.past_decisions) else self.past_decisions
+        decisions = self.past_decisions() if callable(self.past_decisions) else self.past_decisions
         return [decision for decision in decisions if decision.tool_name == tool_name]
 
     def _trusted(self, decisions: Sequence[ApprovalDecision]) -> bool:
