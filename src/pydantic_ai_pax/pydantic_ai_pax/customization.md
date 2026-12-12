@@ -216,12 +216,11 @@ never approve tools. Approvals require explicit focus before choosing an
 approval option. The live composer uses one input reader for all these controls;
 standalone answerers keep their exclusive picker handoff.
 
-/input configures send, steer, newline, question and queue bindings and Mac/PC/neutral labels.
-Labels do not detect key transport or recover modifiers lost over SSH. /input test
-shows decoded keys/actions without submitting, interrupting, or
-showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
-fallback in the composer and custom answers, never question confirmation, except
-on Windows, where Ctrl+Enter and Ctrl+J steer. Alt+M steers on all platforms, even after remapping Steer.
+/input sets send, steer, newline, question and queue keys and Mac/PC/neutral labels.
+Labels cannot recover modifiers lost over SSH. /input test shows decoded keys and actions
+without submitting, interrupting or revealing drafts or pastes. Ctrl+G exits the test.
+Ctrl+J inserts a newline in the composer and custom answers, never confirms questions,
+and steers on Windows like Ctrl+Enter. Alt+M steers (Option+M needs Option as Alt).
 F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 
