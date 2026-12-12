@@ -22,9 +22,11 @@ from pydantic_ai._function_schema import (
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
+from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
@@ -100,6 +102,19 @@ def serialized_with_history_processed(
     if not params.history_processed:
         return serialized_run_context
     return {**serialized_run_context, _HISTORY_PROCESSED_KEY: True}
+
+
+def dispatches_history_processed(declaration: CapabilityMethodDeclaration, capability: AbstractCapability[Any]) -> bool:
+    """Whether a dispatch of `declaration` on `capability` carries the history processed flag into its unit.
+
+    Only the default `before_model_request` of a container reads the flag, so it's carried only for an operation
+    on a container that takes and returns the request context, and the payload of any other operation is unchanged.
+    """
+    return (
+        declaration.returns_model_request_context
+        and isinstance(operation_capability(capability), WrapperCapability | CombinedCapability)
+        and _history_processed.get()
+    )
 
 
 def history_processed_scope(params: CapabilityOperationParams) -> AbstractContextManager[None]:

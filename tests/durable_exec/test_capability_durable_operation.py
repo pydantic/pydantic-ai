@@ -95,7 +95,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
-from ..harness._recording_durability import RecordingDurability as IsolatingDurability
+from ..harness._recording_durability import RecordingDurability as HarnessRecordingDurability
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -2718,10 +2718,23 @@ def _append_x(messages: list[ModelMessage]) -> list[ModelMessage]:
     return [*earlier, replace(last, parts=[*last.parts, UserPromptPart('x')])]
 
 
+class DurableBeforeModelRequestLeaf(AbstractCapability[Any]):
+    id = 'durable_leaf'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return request_context
+
+
 def _durable_wrapper_under_a_history_processing_container() -> AbstractCapability[Any]:
     return WrapperCapability(
         ProcessesHistoryAfterChildren(
-            [DurableBeforeModelRequestWrapper(CombinedCapability([ProcessHistory(_append_x)]), id='durable_wrapper')]
+            [
+                DurableBeforeModelRequestWrapper(CombinedCapability([ProcessHistory(_append_x)]), id='durable_wrapper'),
+                DurableBeforeModelRequestLeaf(),
+            ]
         )
     )
 
@@ -2737,7 +2750,8 @@ async def test_durable_before_model_request_under_a_history_processing_container
     """A durable `before_model_request` under a container that processed the history doesn't process it again.
 
     The container's `process_history` already ran the nested processor, so the wrapper's `super()` dispatches only
-    its children's `before_model_request`, also in a unit that doesn't see the run's context variables.
+    its children's `before_model_request`, also in a unit that doesn't see the run's context variables. Only the
+    wrapper's dispatch carries the flag: a leaf's `before_model_request` doesn't read it.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -2745,13 +2759,32 @@ async def test_durable_before_model_request_under_a_history_processing_container
         seen.append(messages)
         return ModelResponse(parts=[TextPart('done')])
 
-    durability = IsolatingDurability(isolated=isolated)
     capability = _durable_wrapper_under_a_history_processing_container()
-    await Agent(FunctionModel(respond), name='nested', capabilities=[capability, durability]).run('hi')
+    agent = Agent(
+        FunctionModel(respond),
+        name='nested',
+        capabilities=[capability, HarnessRecordingDurability(isolated=isolated)],
+    )
+    durability = HarnessRecordingDurability.from_agent(agent)
+    assert durability is not None
+    operations = durability._bound_capability_operations  # pyright: ignore[reportPrivateUsage]
+    carried: dict[str, bool] = {}
+    for (capability_id, operation_name), bound in list(operations.items()):
 
-    assert [name for name, _ in durability.calls if '__capability__' in name] == [
-        'nested__capability__durable_wrapper.before_model_request'
-    ]
+        async def dispatch(
+            params: CapabilityOperationParams,
+            *,
+            capability_id: str = capability_id,
+            bound: Callable[[CapabilityOperationParams], Awaitable[Any]] = bound,
+        ) -> Any:
+            carried[capability_id] = params.history_processed
+            return await bound(params)
+
+        operations[(capability_id, operation_name)] = cast(Any, dispatch)
+
+    await agent.run('hi')
+
+    assert carried == {'durable_wrapper': True, 'durable_leaf': False}
     assert _prompts(seen[0]) == ['hi', 'x', 'own']
 
 

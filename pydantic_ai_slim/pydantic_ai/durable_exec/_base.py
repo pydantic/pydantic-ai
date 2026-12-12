@@ -47,7 +47,6 @@ from pydantic_ai.capabilities.abstract import (
     CapabilityOrdering,
     WrapModelRequestHandler,
     WrapRunHandler,
-    _history_processed,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
     select_workspace,
 )
@@ -109,6 +108,7 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
+    dispatches_history_processed,
     history_processed_scope,
     operation_capability,
     recover_capability,
@@ -1265,8 +1265,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         run_context=ctx,
                         arguments=arguments,
                         model_id=model_id,
-                        # Only a hook that runs its children's `before_model_request` reads the flag.
-                        history_processed=declaration.returns_model_request_context and _history_processed.get(),
+                        history_processed=dispatches_history_processed(declaration, capability),
                     )
                 ),
             )
