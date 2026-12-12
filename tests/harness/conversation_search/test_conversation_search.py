@@ -869,6 +869,70 @@ class TestConversationSearch:
         assert 'same store' in store_wide
         assert 'same conversation' not in store_wide
 
+    def test_search_past_runs_defaults_to_when_needed(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        default = ConversationSearch(source, scope='conversation')
+        assert default.search_past_runs == 'when_needed'
+        assert (
+            default.get_instructions()
+            == ConversationSearch(source, scope='conversation', search_past_runs='when_needed').get_instructions()
+        )
+
+    def test_search_past_runs_picks_the_instruction(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        texts = {
+            (scope, search): ConversationSearch(source, scope=scope, search_past_runs=search).get_instructions()
+            for scope in ('conversation', 'all')
+            for search in ('when_needed', 'always')
+        }
+        assert texts == snapshot(
+            {
+                (
+                    'conversation',
+                    'when_needed',
+                ): 'A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs in the same conversation. Reach for it when the current context, or a compaction summary, lacks a detail you need. Even when the task looks fully specified, if it names someone or something you have history with, check that history first.',
+                (
+                    'conversation',
+                    'always',
+                ): 'A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs in the same conversation. Check it before every task, and again whenever the current context, or a compaction summary, lacks a detail you need.',
+                (
+                    'all',
+                    'when_needed',
+                ): 'A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs persisted in the same store. Reach for it when the current context, or a compaction summary, lacks a detail you need. Even when the task looks fully specified, if it names someone or something you have history with, check that history first.',
+                (
+                    'all',
+                    'always',
+                ): 'A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs persisted in the same store. Check it before every task, and again whenever the current context, or a compaction summary, lacks a detail you need.',
+            }
+        )
+
+    def test_search_past_runs_has_no_effect_without_instructions(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        capability = ConversationSearch(source, scope='conversation', search_past_runs='always', add_instructions=False)
+        assert capability.get_instructions() is None
+
+    def test_unknown_search_past_runs_raises(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(ValueError, match="`search_past_runs` must be 'when_needed' or 'always', got 'sometimes'"):
+            ConversationSearch(source, scope='conversation', search_past_runs='sometimes')  # pyright: ignore[reportArgumentType]
+
+    async def test_search_past_runs_loads_from_spec(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        agent = Agent.from_spec(
+            {
+                'model': 'test',
+                'capabilities': [
+                    {'ConversationSearch': {'source': source, 'scope': 'conversation', 'search_past_runs': 'always'}}
+                ],
+            },
+            custom_capability_types=[ConversationSearch],
+        )
+        request = (await agent.run('hello', conversation_id='conv-spec')).all_messages()[0]
+        assert isinstance(request, ModelRequest)
+        assert request.instructions == (
+            ConversationSearch(source, scope='conversation', search_past_runs='always').get_instructions()
+        )
+
 
 class TestSearchTool:
     async def test_results_carry_run_provenance(self) -> None:
