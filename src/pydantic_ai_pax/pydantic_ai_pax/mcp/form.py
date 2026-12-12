@@ -444,11 +444,20 @@ def _one_line(config: str) -> str:
         return config
 
 
+def _not_on_path(command: str) -> bool:
+    """Whether starting `command` would fail: the lookup `/mcp start` makes, then `shutil.which` on what it returns."""
+    try:
+        executable = program_executable(command, pathext=True)
+    except FileNotFoundError:
+        return True
+    return shutil.which(executable) is None
+
+
 def saved_message(form: ServerForm, server: Server) -> str:
     """Next steps after saving, plus anything that will stop the server from connecting."""
     verb = 'Updated' if form.editing else 'Added'
     lines = [f'{verb} {form.name}. The agent can use it on your next prompt; /mcp start {form.name} connects now.']
-    if isinstance(server, StdioServer) and shutil.which(server.command) is None:
+    if isinstance(server, StdioServer) and _not_on_path(server.command):
         lines.append(f'{server.command} is not on PATH; install it before starting {form.name}.')
     unset = missing(server)
     if unset:

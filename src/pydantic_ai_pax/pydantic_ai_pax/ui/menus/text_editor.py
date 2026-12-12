@@ -32,12 +32,23 @@ class TextEditor(Protocol):
     def __call__(self, text: str, /, *, title: str) -> str | None: ...
 
 
-def editor_command(*, default: str = '') -> list[str]:
-    """`$VISUAL`, else `$EDITOR`, else `default`, split as a shell would; empty when none is set.
+def editor_command(*, default: str = '', windows: bool = os.name == 'nt') -> list[str]:
+    r"""`$VISUAL`, else `$EDITOR`, else `default`, split as a shell would; empty when none is set.
 
+    On Windows a backslash is a path separator, so only quotes group: `"C:\Program Files\x.exe" --wait` starts.
     Raises `ValueError` for a value a shell could not split either, such as one with an unclosed quote.
     """
-    return shlex.split(os.environ.get('VISUAL') or os.environ.get('EDITOR') or default)
+    value = os.environ.get('VISUAL') or os.environ.get('EDITOR') or default
+    if not windows:
+        return shlex.split(value)
+    return [_unquote(token) for token in shlex.split(value, posix=False)]
+
+
+def _unquote(token: str) -> str:
+    """`token` without the quotes around it, which `shlex.split(..., posix=False)` keeps."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in '"\'':
+        return token[1:-1]
+    return token
 
 
 def launch_editor(command: Sequence[str]) -> int:

@@ -37,10 +37,11 @@ from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from pydantic_ai_pax.ui.menus.text_editor import editor_command
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
-from tests.pax.planted_programs import plant_programs
+from tests.pax.planted_programs import plant_programs, which_in_working_directory
 
 ESC = MenuResult(cancelled=True)
 
@@ -258,6 +259,39 @@ async def test_missing_program_is_reported(tmp_path: Path, monkeypatch: pytest.M
     script = Script(lists=[], choices=[pick('name'), pick('save')], texts=[typed('fs')])
     command, _ = make(tmp_path, script)
     assert 'npx is not on PATH' in await command(['install'])
+
+
+@pytest.mark.parametrize(
+    ('value', 'expected'),
+    [
+        ('C:\\Windows\\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        ('"C:\\Program Files\\x.exe" --wait', ['C:\\Program Files\\x.exe', '--wait']),
+        ('code --wait', ['code', '--wait']),
+        ('', []),
+    ],
+)
+def test_editor_command_on_windows_keeps_backslashes(
+    value: str, expected: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('VISUAL', value)
+    assert editor_command(windows=True) == expected
+
+
+def test_editor_command_on_posix_still_reads_backslashes_as_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('VISUAL', r'C:\Windows\notepad.exe "a b" --wait')
+    assert editor_command(windows=False) == ['C:Windowsnotepad.exe', 'a b', '--wait']
+
+
+def test_the_form_hints_at_a_missing_command_by_the_lookup_that_starts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows a program only in the working directory is not started, so the form must say it is not on `PATH`."""
+    plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(mcp_form.shutil, 'which', which_in_working_directory)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path / 'repo')
+    form = ServerForm(store)
+    assert 'tool is not on PATH' in mcp_form.saved_message(form, stdio('tool'))
 
 
 async def test_edit_prefills_renames_and_cancels(tmp_path: Path) -> None:
