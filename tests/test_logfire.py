@@ -4527,7 +4527,6 @@ def probe_tool_span(
     call_args: dict[str, Any] | None = None,
     version: Literal[2, 5] = 5,
     include_content: bool = True,
-    tool_raises: bool = False,
     opaque_url: bool = False,
 ) -> ToolSpanProbe:
     """Run an agent whose model calls `fetch` once, and report what the tool's span showed."""
@@ -4570,8 +4569,6 @@ def probe_tool_span(
         url: str, note: str = '', conn: Any = None, opts: dict[str, Any] | None = None, items: list[str] | None = None
     ) -> str:
         probe.ran.append({'url': url, 'note': note, 'conn': conn, 'opts': opts, 'items': items})
-        if tool_raises:
-            raise ValueError('tool failed')
         return 'ok'
 
     def fetch_opaque(url: _OpaqueUrl) -> str:
@@ -4580,11 +4577,7 @@ def probe_tool_span(
 
     agent.tool_plain(name='fetch')(fetch_opaque if opaque_url else fetch)
 
-    if tool_raises:
-        with pytest.raises(ValueError):
-            agent.run_sync('Hello')
-    else:
-        agent.run_sync('Hello')
+    agent.run_sync('Hello')
     probe.ended = [
         dict(span.attributes or {})
         for span in exporter.get_finished_spans()
@@ -4677,6 +4670,10 @@ def test_masked_arguments_compare_a_single_dict_argument_with_the_models_argumen
         'opts': {'note': 'x'},
     }
     assert json.loads(_masked_arguments_json(call, model, {'params': {'note': 'x', 'opts': {'note': 'x'}}})) == model
+    listed = ToolCallPart('fetch', {'items': ['a', 'b']})
+    assert json.loads(_masked_arguments_json(listed, {'items': ['a', 'b']}, {'items': ['a', 'c']})) == {
+        'items': ['a', REDACTED]
+    }
     converted = ToolCallPart('fetch', {'count': '5'})
     assert json.loads(_masked_arguments_json(converted, {'count': '5'}, {'count': 5})) == {'count': REDACTED}
 
