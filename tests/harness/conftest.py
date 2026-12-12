@@ -113,6 +113,18 @@ def pixeltable_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
         yield
 
 
+@pytest.fixture(scope='session')
+def pixeltable_catalog(pixeltable_home: None) -> None:
+    """Start Pixeltable's catalog, an embedded Postgres server, once per process, outside the per-test time budget.
+
+    The first Pixeltable call in a process starts it, which takes seconds and more on a loaded runner. Started here, it
+    isn't charged to whichever test happens to run first.
+    """
+    import pixeltable as pxt
+
+    pxt.list_tables()  # Its first call in a process starts the catalog.
+
+
 @pytest.fixture(scope='session', autouse=True)
 def ipython_profile(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """Keep every IPython kernel a test launches off the developer's profile, its startup scripts and its history.
