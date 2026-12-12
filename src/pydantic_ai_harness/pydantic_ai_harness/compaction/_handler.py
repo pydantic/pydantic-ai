@@ -104,7 +104,7 @@ def measured_by_caller() -> Generator[None]:
 
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
-goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
+goes in the `pydantic_ai.compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
 
 def trigger_fields_removed(owner: str, fields: Sequence[str]) -> TypeError:
@@ -368,8 +368,8 @@ async def traced_compaction(
 ) -> CompactionResult | None:
     """Run *compact* and emit a `compact_messages` span when it compacted.
 
-    *compact* runs before the span, so a handler that declines emits nothing. The span is started on `ctx.tracer`,
-    a no-op tracer unless instrumentation is active, and its before/after attributes are only computed when it records.
+    *compact* runs before the span, so a handler that declines emits nothing. The span is emitted in the run's trace,
+    a no-op unless the run is instrumented, and its before/after attributes are only computed when it records.
     A handler run by another one, like a `TieredCompaction` tier, emits no span of its own: its receipts and
     attributes go on the span of the handler that ran it.
     """
@@ -401,32 +401,32 @@ async def _traced_compaction(
     if result is None:
         return None
     messages = request.messages
-    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
                     # GenAI semconv flag; the convention says set `true` only, never `false`.
                     'gen_ai.conversation.compacted': True,
-                    'compaction.strategy': strategy,
-                    'compaction.handler': result.handler,
-                    'compaction.reason': request.reason,
-                    'compaction.messages_before': len(messages),
-                    'compaction.messages_after': len(result.messages),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
-                    'compaction.tokens_after': estimate_token_count(result.messages, tokenizer),
+                    'pydantic_ai.compaction.strategy': strategy,
+                    'pydantic_ai.compaction.handler': result.handler,
+                    'pydantic_ai.compaction.reason': request.reason,
+                    'pydantic_ai.compaction.messages_before': len(messages),
+                    'pydantic_ai.compaction.messages_after': len(result.messages),
+                    'pydantic_ai.compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                    'pydantic_ai.compaction.tokens_after': estimate_token_count(result.messages, tokenizer),
                 }
             )
             span.set_attributes(recorded)
             for receipt in receipts:
                 attributes = {
-                    'compaction.receipt.strategy': receipt.strategy,
-                    'compaction.receipt.messages_dropped': receipt.dropped_messages,
-                    'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
-                    'compaction.receipt.by': receipt.by,
+                    'pydantic_ai.compaction.receipt.strategy': receipt.strategy,
+                    'pydantic_ai.compaction.receipt.messages_dropped': receipt.dropped_messages,
+                    'pydantic_ai.compaction.receipt.tokens_dropped': receipt.dropped_tokens,
+                    'pydantic_ai.compaction.receipt.by': receipt.by,
                 }
                 # The handle can be derived from an application's run id, so it's content the setting withholds.
                 if receipt.handle is not None and ctx.trace_include_content:
-                    attributes['compaction.receipt.handle'] = receipt.handle
+                    attributes['pydantic_ai.compaction.receipt.handle'] = receipt.handle
                 span.add_event(RECEIPT_EVENT_NAME, attributes)
     return result
 
@@ -556,15 +556,15 @@ def is_smaller(
     tokens_after = estimate_token_count(result.messages, tokenizer)
     if tokens_after < tokens_before:
         return True
-    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         span.set_attributes(
             {
-                'compaction.strategy': strategy,
-                'compaction.skipped': 'not_smaller',
-                'compaction.messages_before': len(messages),
-                'compaction.messages_after': len(result.messages),
-                'compaction.tokens_before': tokens_before,
-                'compaction.tokens_after': tokens_after,
+                'pydantic_ai.compaction.strategy': strategy,
+                'pydantic_ai.compaction.skipped': 'not_smaller',
+                'pydantic_ai.compaction.messages_before': len(messages),
+                'pydantic_ai.compaction.messages_after': len(result.messages),
+                'pydantic_ai.compaction.tokens_before': tokens_before,
+                'pydantic_ai.compaction.tokens_after': tokens_after,
             }
         )
     return False
@@ -586,13 +586,13 @@ def declines_for_request_limit(
     """
     if request.reason in ('manual', 'context_overflow') or leaves_a_turn_after_nested_request(ctx):
         return False
-    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         span.set_attributes(
             {
-                'compaction.strategy': strategy,
-                'compaction.skipped': 'request_limit',
-                'compaction.messages_before': len(request.messages),
-                'compaction.tokens_before': estimate_token_count(request.messages, tokenizer),
+                'pydantic_ai.compaction.strategy': strategy,
+                'pydantic_ai.compaction.skipped': 'request_limit',
+                'pydantic_ai.compaction.messages_before': len(request.messages),
+                'pydantic_ai.compaction.tokens_before': estimate_token_count(request.messages, tokenizer),
             }
         )
     return True

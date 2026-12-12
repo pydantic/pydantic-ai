@@ -81,9 +81,12 @@ async def _compact_traced(
     ctx: RunContext[AgentDepsT],
     conversation: CompactionModelRequest,
 ) -> CompactionResult | None:
-    with ctx.tracer.start_as_current_span(
+    with ctx.instrumentation.open_span(
         _SPAN_NAME,
-        attributes={'compaction.strategy': strategy_id(strategy), 'compaction.messages_before': len(messages)},
+        attributes={
+            'pydantic_ai.compaction.strategy': strategy_id(strategy),
+            'pydantic_ai.compaction.messages_before': len(messages),
+        },
     ):
         # Ahead of the threshold: the result is only used once it's crossed, if it still fits. An early automatic
         # compaction, so `'threshold'`: a strategy declines one that would spend the run's last turn, and a reset one

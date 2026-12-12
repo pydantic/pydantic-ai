@@ -42,6 +42,8 @@ async def handled(
     """
     model = model if model is not None else TestModel()
     ctx = RunContext[None](deps=None, model=model, usage=usage if usage is not None else RunUsage())
+    # As core hands the hook the context: attributed to the capability whose hook it is, which `instrumentation` needs.
+    ctx = ctx._attributed_to(strategy)  # pyright: ignore[reportPrivateUsage]
     request = CompactionRequest(
         reason=reason,
         focus=focus,

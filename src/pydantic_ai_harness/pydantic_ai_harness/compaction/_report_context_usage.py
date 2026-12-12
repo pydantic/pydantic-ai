@@ -92,6 +92,8 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     _: KW_ONLY
     on_usage: Callable[[ContextUsage], None | Awaitable[None]] | None = None
     """Deprecated callback with a fresh reading before every model request.

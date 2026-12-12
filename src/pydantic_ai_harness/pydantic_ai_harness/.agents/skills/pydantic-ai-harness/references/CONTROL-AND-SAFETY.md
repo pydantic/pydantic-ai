@@ -1190,7 +1190,7 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.
 - Compaction still runs on the final request; there, `SummarizingCompaction` and `RelevanceCompaction`
-  decline an automatic compaction (any reason but `'manual'` or `'context_overflow'`) that would leave no request after it (`compaction.skipped='request_limit'`),
+  decline an automatic compaction (any reason but `'manual'` or `'context_overflow'`) that would leave no request after it (`pydantic_ai.compaction.skipped='request_limit'`),
   leaving the request to the next handler or uncompacted. Keeps per-run timing state (via `for_run`); under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
   (`wrap_up_at_limits.limit`).
 

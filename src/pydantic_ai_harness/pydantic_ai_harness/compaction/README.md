@@ -169,7 +169,7 @@ emoji, base64-like runs, and compact JSON counted as denser. The estimate errs h
 content, since an undercount can send a request over the context window, but some scripts, such as
 Hebrew, Thai, and Indic scripts, can still use more tokens than it counts; pass a `tokenizer` if
 your history is mostly in one of them. The same estimate measures `keep_tokens`, `target_tokens`,
-`max_part_tokens`, `ToolOutputLimits(over_tokens=True)` bands and the `compaction.tokens_*` span
+`max_part_tokens`, `ToolOutputLimits(over_tokens=True)` bands and the `pydantic_ai.compaction.tokens_*` span
 attributes. Details are in [What counts toward the fraction](#what-counts-toward-the-fraction).
 
 ### What counts toward `keep_tokens`
@@ -563,7 +563,7 @@ agent = Agent(
 
 The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
 
-A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
+A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `pydantic_ai.compaction.strategy` set to `prune_tool_results` and `pydantic_ai.compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
 
 ## `ClampOversizedMessages`: surviving a runaway generation
 
@@ -653,7 +653,7 @@ pinned parts and the turn being answered: the summary carries the first user mes
 A failed record request (`ModelAPIError`, `FallbackExceptionGroup`) or a reply with no `<summary>`
 raises on a `'manual'` compaction and otherwise leaves the request to the next `compact_history`
 handler (a `SummarizingCompaction` or `NativeCompaction` listed after it; with none, the history is
-left as it was), recorded on a `compact_messages` span with `compaction.skipped='summary_failed'` or
+left as it was), recorded on a `compact_messages` span with `pydantic_ai.compaction.skipped='summary_failed'` or
 `'no_record'`. A result that isn't estimated smaller is left to it the same way (`'not_smaller'`),
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
@@ -746,11 +746,11 @@ effect. A compaction's judge requests count as one request against a `UsageLimit
 checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
 against token and cost limits. Like `SummarizingCompaction`, it declines an automatic compaction (any reason but `'manual'` or `'context_overflow'`)
 whose judge or summary request would leave no request after the one it precedes under
-`request_limit`, recording `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
+`request_limit`, recording `pydantic_ai.compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
 slow judge model it can take minutes.
 
 Its failures follow `SummarizingCompaction`'s: a judge or summary error on a `'manual'` compaction
-raises, and on any other reason is recorded as `compaction.skipped='summary_failed'` with
+raises, and on any other reason is recorded as `pydantic_ai.compaction.skipped='summary_failed'` with
 `error.type`, leaving the request to the next capability, as is a result that [isn't
 smaller](#a-summary-that-isnt-smaller). List one that makes no model requests after it, or wrap both
 in `FallbackCompaction` to fall back on a `'manual'` failure too:
@@ -1067,7 +1067,7 @@ far the chain can shrink the history, and a `target_tokens` below it can't be re
 `SummarizingCompaction` tier with `keep_tokens` whose only candidates are messages it keeps anyway
 makes no model call and leaves the history unchanged. When the last tier leaves the history above
 the target, the outermost `TieredCompaction` logs a warning on each attempt and sets
-`compaction.target_unreached` on its [span](#tracing) when the history changes. If no tier changes
+`pydantic_ai.compaction.target_unreached` on its [span](#tracing) when the history changes. If no tier changes
 the history, no span is emitted; the warning still reports the estimate and target. Pass
 `preserve_first_user_message=False` to a `SlidingWindowCompaction` tier that may drop the first user
 message.
@@ -1283,13 +1283,13 @@ still one request.
   `ModelContextWindowExceededError`, as an overflowing request does: before any request when its
   estimated size already needs more, and otherwise once the rest can't fit the requests left. On
   an automatic compaction, that's a [summary that fails](#a-summary-that-fails) like any other: the
-  span records `compaction.skipped='summary_failed'` with `error.type`
+  span records `pydantic_ai.compaction.skipped='summary_failed'` with `error.type`
   `ModelContextWindowExceededError`, and the request is left to the next capability. A `'manual'`
   compaction raises it, and `FallbackCompaction` falls back on it by default. Summarize such histories with a model with a
   larger window.
 
 Each chunk is a summary request of the run, and the `compact_messages` span records how many there
-were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
+were as `pydantic_ai.compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
 Under durable execution, a summary is one durable operation however many chunks it takes: a replay
 reuses the recorded summary, but a summary retried after a crash, before its result was recorded,
 sends every chunk request again, on Temporal as real model calls inside the activity.
@@ -1299,7 +1299,7 @@ sends every chunk request again, on Temporal as real model calls inside the acti
 On any reason but `'manual'`, `SummarizingCompaction` treats a summary that fails with
 `UnexpectedModelBehavior` (exhausted retries, an empty or truncated summary), `ModelAPIError` or
 `FallbackExceptionGroup` as a skipped attempt, not a failed run: it records
-`compaction.skipped='summary_failed'` and `error.type` on a `compact_messages` span and leaves the
+`pydantic_ai.compaction.skipped='summary_failed'` and `error.type` on a `compact_messages` span and leaves the
 request to the next capability, such as the next `TieredCompaction` tier; with none, it's sent
 uncompacted. `UsageLimitExceeded` and programming errors such as `UserError` still propagate. The
 summary call's usage still counts, and while the threshold stays exceeded, each next request tries
@@ -1319,7 +1319,7 @@ The standing system prompt, kept user turns, the recent tail, pinned parts and r
 so with a short summarized span or a long summary, the result can be larger than the original. On
 any reason but `'manual'`, `SummarizingCompaction` keeps the result only if it is estimated smaller,
 with its `tokenizer` or the text estimate. Otherwise any receipt the attempt wrote is dropped, a
-`compact_messages` span with `compaction.skipped` set to `not_smaller` records the attempt and its
+`compact_messages` span with `pydantic_ai.compaction.skipped` set to `not_smaller` records the attempt and its
 estimated size, and the request is left to the next capability. The summary call's usage still
 counts, and while the threshold stays exceeded, each next request in the run makes another summary
 call, so list a `SlidingWindowCompaction` after the summarizer, or in a `FallbackCompaction` or
@@ -1336,7 +1336,7 @@ with a finite request limit reduced by one so it can't spend the slot approved f
 parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
 it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
 summarizing. The strategy then leaves the request to the next capability and records
-`compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
+`pydantic_ai.compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
 under the parent run's `conversation_id`, so its requests, spans, and cost group with that
 conversation.
 
@@ -1383,7 +1383,7 @@ With core instrumentation active (the `Instrumentation` capability, `agent.instr
 compacts (`ClampOversizedMessages` when it clamps a part, `PruneToolResults` when it prunes).
 `TieredCompaction` and `FallbackCompaction` emit one span for the whole chain, with the strategies
 they ran recorded on it. An attempt skipped on an automatic compaction also emits one, with
-`compaction.skipped`. Without instrumentation the tracer is a no-op.
+`pydantic_ai.compaction.skipped`. Without instrumentation the tracer is a no-op.
 
 The span name is always `compact_messages`, with the strategy as an attribute, to keep span
 cardinality low:
@@ -1391,22 +1391,22 @@ cardinality low:
 | Attribute | Type | Meaning |
 |---|---|---|
 | `gen_ai.conversation.compacted` | bool | `true` when the history was compacted, absent on a skipped attempt |
-| `compaction.strategy` | str | Stable identifier of the strategy whose span it is, such as `summarizing`, `tiered` or `fallback` (see "Events") |
-| `compaction.handler` | str | The handler id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset`, `tiered` or `in_context`. On `FallbackCompaction`'s span, whose `compaction.strategy` is `fallback`, it's the id of the strategy whose result it kept, as on its record, including a background result taken outside a run. Absent on a skipped attempt |
-| `compaction.reason` | str | Why compaction was requested: `threshold`, `manual`, `model_requested`, `context_overflow`, or another reason core or a capability gave. Absent on a skipped attempt |
-| `compaction.messages_before` | int | Message count before compaction |
-| `compaction.messages_after` | int | Message count after compaction |
-| `compaction.tokens_before` | int | Estimated token count before compaction |
-| `compaction.tokens_after` | int | Estimated token count after compaction |
-| `compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
-| `compaction.background` | str | Only with `background_start`: `used`, `stale`, or `failed`, what became of the background result |
-| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
-| `error.type` | str | With `compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
-| `compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
-| `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
-| `compaction.target_tokens` | int | With `compaction.target_unreached`: the resolved target |
-| `compaction.estimate` | int | With `compaction.target_unreached`: the estimate the stop decision used, anchored on provider-reported usage when there is any |
-| `compaction.reset.number` | int | `ResetCompaction` only: the reset's number in the conversation, this one included |
+| `pydantic_ai.compaction.strategy` | str | Stable identifier of the strategy whose span it is, such as `summarizing`, `tiered` or `fallback` (see "Events") |
+| `pydantic_ai.compaction.handler` | str | The handler id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset`, `tiered` or `in_context`. On `FallbackCompaction`'s span, whose `pydantic_ai.compaction.strategy` is `fallback`, it's the id of the strategy whose result it kept, as on its record, including a background result taken outside a run. Absent on a skipped attempt |
+| `pydantic_ai.compaction.reason` | str | Why compaction was requested: `threshold`, `manual`, `model_requested`, `context_overflow`, or another reason core or a capability gave. Absent on a skipped attempt |
+| `pydantic_ai.compaction.messages_before` | int | Message count before compaction |
+| `pydantic_ai.compaction.messages_after` | int | Message count after compaction |
+| `pydantic_ai.compaction.tokens_before` | int | Estimated token count before compaction |
+| `pydantic_ai.compaction.tokens_after` | int | Estimated token count after compaction |
+| `pydantic_ai.compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
+| `pydantic_ai.compaction.background` | str | Only with `background_start`: `used`, `stale`, or `failed`, what became of the background result |
+| `pydantic_ai.compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `error.type` | str | With `pydantic_ai.compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
+| `pydantic_ai.compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
+| `pydantic_ai.compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
+| `pydantic_ai.compaction.target_tokens` | int | With `pydantic_ai.compaction.target_unreached`: the resolved target |
+| `pydantic_ai.compaction.estimate` | int | With `pydantic_ai.compaction.target_unreached`: the estimate the stop decision used, anchored on provider-reported usage when there is any |
+| `pydantic_ai.compaction.reset.number` | int | `ResetCompaction` only: the reset's number in the conversation, this one included |
 
 Only `gen_ai.conversation.compacted` comes from the OpenTelemetry GenAI semantic convention; the
 rest are harness-specific. Token counts use the strategy's `tokenizer`, else the text estimate
@@ -1417,14 +1417,14 @@ under `Agent.instrument_all()` (or `logfire.instrument_pydantic_ai()`) filter on
 summarizing_compaction` to track summarization usage and cost separately.
 
 `FallbackCompaction` with `background_start` also emits a `background_compaction` span around the
-background work, with `compaction.strategy` and `compaction.messages_before`. It ends with the work,
+background work, with `pydantic_ai.compaction.strategy` and `pydantic_ai.compaction.messages_before`. It ends with the work,
 possibly after the run that started it, and records a failure. The summary run inside it is the same
 `summarizing_compaction` agent run.
 
 `RelevanceCompaction` adds a `select compaction steps` span inside `compact_messages`, recording the
-step count and how many were judged rather than remembered (`relevance_compaction.steps`,
-`relevance_compaction.steps_judged`), each tier's steps and tokens
-(`relevance_compaction.keep.steps`, `relevance_compaction.keep.tokens`, and likewise for `reduce`
+step count and how many were judged rather than remembered (`pydantic_ai.compaction.relevance.steps`,
+`pydantic_ai.compaction.relevance.steps_judged`), each tier's steps and tokens
+(`pydantic_ai.compaction.relevance.keep.steps`, `pydantic_ai.compaction.relevance.keep.tokens`, and likewise for `reduce`
 and `drop`), and one `relevance_compaction.step` event per step with its position, size, both
 answers, whether it was remembered, and its tier. No message content is recorded. The judge's own
 runs are not instrumented, because their prompts carry the conversation.
@@ -1457,7 +1457,7 @@ handlers: they edit the history from their own hooks and emit no compaction even
 `compact_messages` span. The work `FallbackCompaction(background_start=...)` runs in the background
 emits no events either; the compaction that takes its result does.
 
-The span's `compaction.strategy`, a receipt's strategy and the record's `handler` are the strategy's
+The span's `pydantic_ai.compaction.strategy`, a receipt's strategy and the record's `handler` are the strategy's
 stable identifier, such as `summarizing` or `sliding_window`. A compaction capability of your own
 names itself with the `handler` of the `CompactionResult` it returns.
 
@@ -1536,9 +1536,9 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
 - **Attribution.** The receipt's `by` attribution uses the bridge prefix's coarse family heuristic,
   with [the same approximations](#anchored-incremental-summarization-and-the-cross-model-bridge).
 - **Observability.** Each receipt is also a `compaction.receipt` event on the `compact_messages`
-  span, with `compaction.receipt.strategy`, `compaction.receipt.messages_dropped`,
-  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and, when a handle was found and trace
-  content capture is on, `compaction.receipt.handle`.
+  span, with `pydantic_ai.compaction.receipt.strategy`, `pydantic_ai.compaction.receipt.messages_dropped`,
+  `pydantic_ai.compaction.receipt.tokens_dropped`, `pydantic_ai.compaction.receipt.by`, and, when a handle was found and trace
+  content capture is on, `pydantic_ai.compaction.receipt.handle`.
 
 Receipts are opt-in (`receipts=False` by default) because they add a message the model reads.
 

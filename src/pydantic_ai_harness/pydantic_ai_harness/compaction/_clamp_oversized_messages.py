@@ -89,6 +89,8 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'clamp_oversized_messages'
 
     _: KW_ONLY

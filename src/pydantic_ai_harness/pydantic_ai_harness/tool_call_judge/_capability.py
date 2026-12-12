@@ -105,6 +105,8 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'tool_call_judge'
+
     model: Model | KnownModelName | str
     """The model that answers the typed risk question."""
 
@@ -271,13 +273,15 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        with judge_span(ctx, 'judge tool call', 'tool_call_judge', call, args) as span:
-            answer, confidence = await ask_claimed(ctx, span, 'tool_call_judge', lambda: self._ask(ctx, prompt))
+        with judge_span(ctx, 'judge tool call', 'pydantic_ai.tool_call_judge', call, args) as span:
+            answer, confidence = await ask_claimed(
+                ctx, span, 'pydantic_ai.tool_call_judge', lambda: self._ask(ctx, prompt)
+            )
             verdict = self._verdict(ctx, call, answer=answer, confidence=confidence)
             if span.is_recording():
-                span.set_attribute('tool_call_judge.verdict', verdict.verdict)
+                span.set_attribute('pydantic_ai.tool_call_judge.verdict', verdict.verdict)
                 if verdict.confidence is not None:
-                    span.set_attribute('tool_call_judge.confidence', verdict.confidence)
+                    span.set_attribute('pydantic_ai.tool_call_judge.confidence', verdict.confidence)
             return verdict
 
     @durable_operation('judge')

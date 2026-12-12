@@ -820,9 +820,9 @@ class TestCompactNow:
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
         assert span.attributes is not None
-        assert span.attributes['compaction.strategy'] == 'sliding_window'
-        assert span.attributes['compaction.reason'] == 'manual'
-        assert span.attributes['compaction.handler'] == 'sliding_window'
+        assert span.attributes['pydantic_ai.compaction.strategy'] == 'sliding_window'
+        assert span.attributes['pydantic_ai.compaction.reason'] == 'manual'
+        assert span.attributes['pydantic_ai.compaction.handler'] == 'sliding_window'
         assert len(result) < 8
 
     async def test_a_tokenizer_is_ignored_in_favor_of_the_strategys(self):
@@ -882,17 +882,17 @@ class TestCompactNowSpan:
         assert {
             key: value
             for key, value in attributes.items()
-            if key.startswith('compaction.') or key == 'gen_ai.conversation.compacted'
+            if key.startswith('pydantic_ai.compaction.') or key == 'gen_ai.conversation.compacted'
         } == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'sliding_window',
-                'compaction.handler': 'sliding_window',
-                'compaction.reason': 'manual',
-                'compaction.messages_before': 9,
-                'compaction.messages_after': 5,
-                'compaction.tokens_before': 810,
-                'compaction.tokens_after': 314,
+                'pydantic_ai.compaction.strategy': 'sliding_window',
+                'pydantic_ai.compaction.handler': 'sliding_window',
+                'pydantic_ai.compaction.reason': 'manual',
+                'pydantic_ai.compaction.messages_before': 9,
+                'pydantic_ai.compaction.messages_after': 5,
+                'pydantic_ai.compaction.tokens_before': 810,
+                'pydantic_ai.compaction.tokens_after': 314,
             }
         )
 
@@ -904,7 +904,9 @@ class TestCompactNowSpan:
         await compact_now(SlidingWindowCompaction(keep_messages=2, tokenizer=len), messages, model=TestModel())
 
         attributes = self._spans(capfire)[0]['attributes']
-        assert attributes['compaction.tokens_before'] == characters, 'the 4-characters heuristic was used instead'
+        assert attributes['pydantic_ai.compaction.tokens_before'] == characters, (
+            'the 4-characters heuristic was used instead'
+        )
 
     @pytest.mark.parametrize('instrument', [True, 'settings'], ids=['default', 'settings'])
     async def test_records_only_the_statistics_span_not_the_history(
@@ -936,7 +938,10 @@ class TestCompactNowSpan:
         await compact_now(tiered, _history(6), model=TestModel(), focus='auth')
 
         [span] = self._spans(capfire)
-        assert (span['attributes']['compaction.strategy'], span['attributes']['compaction.handler']) == (
+        assert (
+            span['attributes']['pydantic_ai.compaction.strategy'],
+            span['attributes']['pydantic_ai.compaction.handler'],
+        ) == (
             'tiered',
             'tiered',
         )

@@ -1106,7 +1106,9 @@ class _KeepingResults(AbstractCapability[None]):
     async def handle_deferred_tool_calls(
         self, ctx: RunContext[None], *, requests: DeferredToolRequests
     ) -> DeferredToolResults | None:
-        result = await self.reviewer.handle_deferred_tool_calls(ctx, requests=requests)
+        # The reviewer records its spans under its own telemetry namespace, so its hook gets a context attributed to it.
+        reviewer_ctx = ctx._attributed_to(self.reviewer)  # pyright: ignore[reportPrivateUsage]
+        result = await self.reviewer.handle_deferred_tool_calls(reviewer_ctx, requests=requests)
         self.results.append(result)
         return result
 

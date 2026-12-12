@@ -106,11 +106,11 @@ There is no message-count trigger: replace `max_messages=60` with a `tokens=` or
 
 ## Tracing
 
-Each compaction a strategy makes emits a `compact_messages` span with `compaction.strategy` (class name),
-`compaction.handler`, `compaction.reason`, `compaction.messages_before`/`_after`,
-`compaction.tokens_before`/`_after`, and an event per receipt. An attempt a strategy declines gets a span
-with `compaction.skipped` (`summary_failed`, `not_smaller`, `request_limit`) and, for a failure,
-`error.type`. `compaction.reason` replaces the removed `compaction.model_requested` (which only
+Each compaction a strategy makes emits a `compact_messages` span with `pydantic_ai.compaction.strategy` (class name),
+`pydantic_ai.compaction.handler`, `pydantic_ai.compaction.reason`, `pydantic_ai.compaction.messages_before`/`_after`,
+`pydantic_ai.compaction.tokens_before`/`_after`, and an event per receipt. An attempt a strategy declines gets a span
+with `pydantic_ai.compaction.skipped` (`summary_failed`, `not_smaller`, `request_limit`) and, for a failure,
+`error.type`. `pydantic_ai.compaction.reason` replaces the removed `pydantic_ai.compaction.model_requested` (which only
 `PruneToolResults` still sets).
 
 ## TieredCompaction (recommended default)
@@ -165,8 +165,8 @@ propagates. Any capability with a `compact_history` hook can be a tier. The resu
 tiers' summed and its metadata lists the handlers that ran under `'tiers'`.
 Each tier's kept messages set a floor under the target: its `keep_tokens`/`keep_messages` tail with
 the current turn, `SlidingWindowCompaction`'s first user message, and pins. A target below that floor
-can't be reached: the outermost chain then logs a warning and sets `compaction.target_unreached`,
-`compaction.target_tokens` and `compaction.estimate` on its span. The logger is
+can't be reached: the outermost chain then logs a warning and sets `pydantic_ai.compaction.target_unreached`,
+`pydantic_ai.compaction.target_tokens` and `pydantic_ai.compaction.estimate` on its span. The logger is
 `pydantic_ai_harness.compaction._tiered_compaction`.
 
 ## The individual strategies
@@ -219,7 +219,7 @@ When the history doesn't fit the summarizer model's own `context_window`, less r
 `max_tokens` setting, else a quarter of the window up to 8,192 tokens), it's summarized in chunks, oldest
 first, each chunk updating the summary so far. Chunks never split a tool call from its returns, and no
 message is dropped: an oversized message has its tool output cut instead. The span records
-`compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
+`pydantic_ai.compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
 `model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
 and header settings from the request being compacted (such as `openai_store`,
@@ -255,9 +255,9 @@ exhausts its usage limits, add `UsageLimitExceeded` to its `fallback_on`, e.g.
 Failure depends on the reason. A `'manual'` compaction (`compact=`, `compact_history()`, `compact_now()`)
 raises a failed summary (`UnexpectedModelBehavior`, `ModelAPIError`, `FallbackExceptionGroup`) and
 applies a summary that isn't smaller. Any other reason, `'model_requested'` included, returns `None`, leaving the request to the next
-handler (or uncompacted), with `compaction.skipped='summary_failed'` (plus `error.type`) or
+handler (or uncompacted), with `pydantic_ai.compaction.skipped='summary_failed'` (plus `error.type`) or
 `'not_smaller'` on a `compact_messages` span. Usage limits and programming errors always propagate.
-On an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it also declines (`compaction.skipped='request_limit'`) when its summary
+On an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it also declines (`pydantic_ai.compaction.skipped='request_limit'`) when its summary
 request plus the request it precedes would leave no request after it under `request_limit`: running out
 of room means wrapping up, not summarizing. Keep the default `id='summarizing_compaction'` under durable
 execution.
@@ -276,9 +276,9 @@ with no `<summary>` raises on a `'manual'` compaction and otherwise falls throug
 handler, such as a `SummarizingCompaction` or `NativeCompaction` after it; so does a result that isn't smaller
 (applied on `'manual'`). `'context_overflow'` and a turn holding a provider's compaction always fall through.
 The record request counts in `usage.requests` and `request_limit`; on any reason but `'manual'`/`'context_overflow'` it
-declines (`compaction.skipped='request_limit'`) when it would leave no request after the one it precedes.
+declines (`pydantic_ai.compaction.skipped='request_limit'`) when it would leave no request after the one it precedes.
 Each compaction emits a `compact_messages` span with the record's token usage, and each fall-through one with
-`compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
+`pydantic_ai.compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
 
 ### `RelevanceCompaction`
 
@@ -347,7 +347,7 @@ agent = Agent(
 `CompactOnRequest(*, min_tokens=None, max_per_run=None, tokenizer=None, id='compact_on_request')`: trigger only.
 Adds a `compact_context(focus=None)` tool whose accepted call runs
 `ctx.request_compaction(reason='model_requested', focus=focus)`, so the agent's own compaction
-handlers compact before the run's next model request (the span's `compaction.reason`). It compacts
+handlers compact before the run's next model request (the span's `pydantic_ai.compaction.reason`). It compacts
 nothing itself: register a strategy next to it. `strategy=` and its durable `compact` operation were
 removed (passing a strategy raises `TypeError`). The tool answers that compaction is scheduled even when no
 capability can compact; core then drops the request with a `UserWarning`. Under durable execution the compaction is the run's
@@ -380,7 +380,7 @@ persisted in history. Only results the latest response answered can be pruned; a
 ID, a typed result `ClearToolResults` also keeps, or a summary not shorter than the result is
 refused in the tool return. `CompactionThreshold` and `ReportContextUsage` anchor on the latest response's
 usage, which still counts the result until the next response. The span gets
-`compaction.model_requested`.
+`pydantic_ai.compaction.model_requested`.
 
 ### `ResetCompaction`
 
@@ -406,7 +406,7 @@ keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
 `<current_state>` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
-an exception it raises fails the request. The span gets `compaction.reset.number`.
+an exception it raises fails the request. The span gets `pydantic_ai.compaction.reset.number`.
 
 Gotchas: put it last in `TieredCompaction` and don't combine it with `SlidingWindowCompaction` or
 `SummarizingCompaction`, which drop or summarize the notice; `RelevanceCompaction` keeps it. If the

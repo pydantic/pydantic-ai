@@ -240,6 +240,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'in_context'
 
     _: KW_ONLY
@@ -304,9 +306,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             return None
         record_span_attributes(
             {
-                'compaction.input_tokens': response.usage.input_tokens,
-                'compaction.cache_read_tokens': response.usage.cache_read_tokens,
-                'compaction.output_tokens': response.usage.output_tokens,
+                'pydantic_ai.compaction.input_tokens': response.usage.input_tokens,
+                'pydantic_ai.compaction.cache_read_tokens': response.usage.cache_read_tokens,
+                'pydantic_ai.compaction.output_tokens': response.usage.output_tokens,
             }
         )
         return result

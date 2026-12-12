@@ -28,6 +28,7 @@ from unittest.mock import Mock
 import anyio
 import anyio.lowlevel
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -46,6 +47,7 @@ from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -94,6 +96,7 @@ from tests.harness._socks_client import (
     serve_echo,
     socks_connect,
 )
+from tests.harness.conftest import Instrumented
 
 _STORAGE_STATE: StorageState = {'cookies': [{'name': 'session', 'value': 'abc', 'domain': 'example.com', 'path': '/'}]}
 
@@ -3172,7 +3175,7 @@ class TestPlaywrightBrowserLifecycle:
         assert page.timeouts == {}
         (span,) = exporter.get_finished_spans()
         assert span.attributes is not None
-        assert span.attributes['browser.outcome'] == 'error'
+        assert span.attributes['pydantic_ai.playwright.outcome'] == 'error'
 
     @pytest.mark.parametrize('kind', list(_PAGE_REPORTS))
     @pytest.mark.parametrize(
@@ -4576,6 +4579,24 @@ class TestBrowserEvents:
         assert await toolset.console_messages() == 'No console messages recorded.'
         assert await toolset.network_requests() == 'No network requests recorded.'
 
+    async def test_a_span_assigned_to_the_session_keeps_every_event_attribute(self) -> None:
+        # A caller driving the session itself publishes its own span: nothing says to leave content out.
+        session = self._session(_FakePage())
+        tracer, exporter = _recording_tracer()
+        with tracer.start_as_current_span('my operation') as span:
+            session.operation_span = span
+            session.record(
+                toolset_module.BrowserEvent(
+                    kind='console', level='error', message='error: boom', url='https://example.com/page'
+                )
+            )
+            session.operation_span = None
+        (finished,) = exporter.get_finished_spans()
+        (event,) = finished.events
+        assert event.attributes is not None
+        assert event.attributes['pydantic_ai.playwright.event.message'] == 'error: boom'
+        assert event.attributes['url.full'] == 'https://example.com/page'
+
     async def test_operation_span_carries_the_action_and_page_events(self) -> None:
         page = _FakePage()
         session = self._session(page)
@@ -4593,14 +4614,28 @@ class TestBrowserEvents:
         (span,) = exporter.get_finished_spans()
         assert span.name == 'browser get_text'
         assert span.attributes is not None
-        assert span.attributes['browser.action'] == 'get_text'
-        assert span.attributes['browser.timeout_ms'] == DEFAULT_ACTION_TIMEOUT_MS
-        assert span.attributes['browser.outcome'] == 'ok'
+        assert span.attributes['pydantic_ai.playwright.action'] == 'get_text'
+        assert span.attributes['pydantic_ai.playwright.timeout_ms'] == DEFAULT_ACTION_TIMEOUT_MS
+        assert span.attributes['pydantic_ai.playwright.outcome'] == 'ok'
         assert span.attributes['url.full'] == 'https://example.com/'
         (event,) = span.events
         assert event.name == 'browser.console'
         assert event.attributes is not None
-        assert event.attributes['browser.event.message'] == 'error: boom'
+        assert event.attributes['pydantic_ai.playwright.event.message'] == 'error: boom'
+
+    async def test_a_durable_call_that_did_not_carry_the_tracer_traces_on_the_session(self) -> None:
+        # Reading an uncarried `tracer` raises, so the operation takes the session's tracer instead of failing.
+        page = _FakePage()
+        session = self._session(page)
+        tracer, exporter = _recording_tracer()
+        session.tracer = tracer
+        toolset = _toolset(page, session=session)
+        tools = await toolset.get_tools(_ctx())
+        # The rebuilt context didn't carry the content setting either, so it reads as `False` and the URL is left out.
+        await toolset.call_tool('get_text', {}, DurableRunContext[None](deps=None), tools['get_text'])
+        (span,) = exporter.get_finished_spans()
+        assert span.name == 'browser get_text'
+        assert span.attributes is not None and 'url.full' not in span.attributes
 
     async def test_network_event_attributes_follow_otel_conventions(self) -> None:
         page = _FakePage()
@@ -4624,7 +4659,103 @@ class TestBrowserEvents:
         assert event.attributes['http.request.method'] == 'POST'
         assert event.attributes['http.response.status_code'] == 503
         # A response carries no message, so no empty attribute is emitted for one.
-        assert 'browser.event.message' not in event.attributes
+        assert 'pydantic_ai.playwright.event.message' not in event.attributes
+
+    @pytest.mark.parametrize('include_content', [True, False])
+    async def test_page_urls_and_event_text_are_recorded_only_with_content(
+        self, include_content: bool, instrumented: Instrumented
+    ) -> None:
+        # What the page logged and the URLs it touched are content; the event's shape is not.
+        page = _FakePage()
+        session = self._session(page)
+        toolset = _toolset(page, session=session)
+
+        class _BusyPage(_FakePage):
+            async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+                session._on_console(_FakeConsoleMessage('error', 'boom'))  # pyright: ignore[reportPrivateUsage]
+                session._on_response(_FakeResponse(url='https://example.com/api', status=503, method='POST'))  # pyright: ignore[reportPrivateUsage]
+                return await super().inner_text(selector, timeout=timeout)
+
+        session.page = _BusyPage()
+
+        tracing, exporter = instrumented(include_content)
+        # Called by the run, so the operation follows that run's tracer and content setting.
+        agent = Agent(
+            TestModel(call_tools=['get_text']), deps_type=type(None), toolsets=[toolset], capabilities=[tracing]
+        )
+
+        await agent.run('read the page')
+        (span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('browser ')]
+        # Everything exported is pinned, so a content-bearing attribute added later fails here.
+        exported = (dict(span.attributes or {}), [dict(event.attributes or {}) for event in span.events])
+        if include_content:
+            assert exported == snapshot(
+                (
+                    {
+                        'pydantic_ai.playwright.action': 'get_text',
+                        'pydantic_ai.playwright.timeout_ms': 5000,
+                        'pydantic_ai.playwright.outcome': 'ok',
+                        'pydantic_ai.capability.namespace': 'playwright',
+                        'url.full': 'https://example.com/',
+                    },
+                    [
+                        {
+                            'pydantic_ai.playwright.event.kind': 'console',
+                            'pydantic_ai.playwright.event.level': 'error',
+                            'pydantic_ai.playwright.event.message': 'error: boom',
+                        },
+                        {
+                            'pydantic_ai.playwright.event.kind': 'response',
+                            'pydantic_ai.playwright.event.level': 'error',
+                            'url.full': 'https://example.com/api',
+                            'http.request.method': 'POST',
+                            'http.response.status_code': 503,
+                        },
+                    ],
+                )
+            )
+        else:
+            assert exported == snapshot(
+                (
+                    {
+                        'pydantic_ai.playwright.action': 'get_text',
+                        'pydantic_ai.playwright.timeout_ms': 5000,
+                        'pydantic_ai.playwright.outcome': 'ok',
+                        'pydantic_ai.capability.namespace': 'playwright',
+                    },
+                    [
+                        {'pydantic_ai.playwright.event.kind': 'console', 'pydantic_ai.playwright.event.level': 'error'},
+                        {
+                            'pydantic_ai.playwright.event.kind': 'response',
+                            'pydantic_ai.playwright.event.level': 'error',
+                            'http.request.method': 'POST',
+                            'http.response.status_code': 503,
+                        },
+                    ],
+                )
+            )
+
+    async def test_a_capability_run_names_the_capability_on_the_operation_span(
+        self, monkeypatch: pytest.MonkeyPatch, instrumented: Instrumented
+    ) -> None:
+        _install_fake_driver(monkeypatch, _FakePage())
+        tracing, exporter = instrumented(False)
+        agent = Agent(
+            TestModel(call_tools=['get_text']),
+            capabilities=[tracing, PlaywrightBrowser(id='browser', cdp_url='http://localhost:9222')],
+        )
+
+        await agent.run('read the page')
+        (span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('browser ')]
+        assert dict(span.attributes or {}) == snapshot(
+            {
+                'pydantic_ai.playwright.action': 'get_text',
+                'pydantic_ai.playwright.timeout_ms': 5000,
+                'pydantic_ai.playwright.outcome': 'ok',
+                'pydantic_ai.capability.id': 'browser',
+                'pydantic_ai.capability.namespace': 'playwright',
+            }
+        )
 
     async def test_failed_operation_is_marked_on_the_span(self) -> None:
         page = _FakePage(click_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
@@ -4634,7 +4765,7 @@ class TestBrowserEvents:
         await _toolset(page, session=session).click('button#go')
         (span,) = exporter.get_finished_spans()
         assert span.attributes is not None
-        assert span.attributes['browser.outcome'] == 'error'
+        assert span.attributes['pydantic_ai.playwright.outcome'] == 'error'
         # Recorded on the failure path too: which page the click failed on is what
         # makes the span diagnosable.
         assert span.attributes['url.full'] == 'https://example.com/'
@@ -5499,7 +5630,7 @@ class TestSpanOutcome:
         result = await _toolset(page, session=session).get_text('#missing')
         assert result.startswith('Error getting text')
         (span,) = exporter.get_finished_spans()
-        assert span.attributes is not None and span.attributes['browser.outcome'] == 'error'
+        assert span.attributes is not None and span.attributes['pydantic_ai.playwright.outcome'] == 'error'
 
     async def test_an_escaping_exception_marks_the_span_failed(self) -> None:
         # A capability that was never started is a wiring bug: it still ends the run,
@@ -5511,7 +5642,7 @@ class TestSpanOutcome:
         with pytest.raises(RuntimeError, match='PlaywrightBrowser is not running'):
             await toolset.snapshot()
         (span,) = exporter.get_finished_spans()
-        assert span.attributes is not None and span.attributes['browser.outcome'] == 'error'
+        assert span.attributes is not None and span.attributes['pydantic_ai.playwright.outcome'] == 'error'
         assert 'url.full' not in span.attributes
 
     async def test_a_refusal_opens_its_own_span(self) -> None:
@@ -5527,7 +5658,7 @@ class TestSpanOutcome:
         assert result == 'Error: domain not in allowed_domains: https://evil.example/'
         (span,) = exporter.get_finished_spans()
         assert span.name == 'browser navigate'
-        assert span.attributes is not None and span.attributes['browser.outcome'] == 'error'
+        assert span.attributes is not None and span.attributes['pydantic_ai.playwright.outcome'] == 'error'
         assert 'url.full' not in span.attributes
 
     async def test_the_span_names_the_tab_the_operation_ended_on(self) -> None:

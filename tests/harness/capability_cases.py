@@ -856,6 +856,11 @@ CASES: dict[str, CapabilityCase] = {
         )
     ),
     '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
+    '_StandaloneBrowser': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a standalone `PlaywrightBrowserToolset` records its spans for; never configured'
+        )
+    ),
     '_SetToolStrict': CapabilityCase(
         Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
     ),

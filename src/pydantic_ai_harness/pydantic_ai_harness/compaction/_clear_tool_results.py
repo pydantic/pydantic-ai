@@ -72,6 +72,8 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'clear_tool_results'
 
     _: KW_ONLY

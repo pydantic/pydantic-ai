@@ -66,6 +66,8 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'prune_tool_results'
 
     placeholder: str = '[tool result pruned]'

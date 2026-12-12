@@ -631,6 +631,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'summarizing'
 
     model: Model | KnownModelName | str | None = None
@@ -1233,7 +1235,7 @@ def record_summary_calls(written: WrittenSummary | str) -> None:
     Called outside the durable operation that wrote it, so a replay that returns the recorded summary records it too.
     """
     if isinstance(written, WrittenSummary) and written.summary_calls > 1:
-        record_span_attributes({'compaction.summary_calls': written.summary_calls})
+        record_span_attributes({'pydantic_ai.compaction.summary_calls': written.summary_calls})
 
 
 def _summary_input_budget(

@@ -135,6 +135,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     `UserError` at construction.
     """
 
+    telemetry_namespace = 'playwright'
+
     headless: bool = True
     """Run Chromium without a visible window. `True` suits servers and CI."""
 

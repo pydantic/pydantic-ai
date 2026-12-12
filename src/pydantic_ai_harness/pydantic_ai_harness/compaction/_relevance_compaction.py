@@ -222,6 +222,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'relevance'
 
     model: Model | KnownModelName | str
@@ -392,7 +394,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         if not steps:
             return None
 
-        with ctx.tracer.start_as_current_span('select compaction steps') as span:
+        with ctx.instrumentation.open_span('select compaction steps') as span:
             judged = await self._judged(ctx, messages, request.focus, steps, tail_start)
             overhead = max(estimate_context_tokens(messages, self.tokenizer) - sum(counts), 0)
             budget = target - overhead - sum(counts[:head_end]) - sum(counts[tail_start:])
@@ -912,10 +914,10 @@ def _record_selection(
     tiers = ['keep' if i in kept else 'reduce' if i in reduced else 'drop' for i in range(len(steps))]
     span.set_attributes(
         {
-            'relevance_compaction.steps': len(steps),
-            'relevance_compaction.steps_judged': sum(not judgement.cached for judgement in judgements),
+            'pydantic_ai.compaction.relevance.steps': len(steps),
+            'pydantic_ai.compaction.relevance.steps_judged': sum(not judgement.cached for judgement in judgements),
             **{
-                f'relevance_compaction.{tier}.{measure}': value
+                f'pydantic_ai.compaction.relevance.{tier}.{measure}': value
                 for tier in ('keep', 'reduce', 'drop')
                 for measure, value in (
                     ('steps', tiers.count(tier)),
@@ -928,13 +930,13 @@ def _record_selection(
         span.add_event(
             'relevance_compaction.step',
             {
-                'relevance_compaction.step.index': index,
-                'relevance_compaction.step.first_message': step.start,
-                'relevance_compaction.step.messages': step.end - step.start,
-                'relevance_compaction.step.tokens': step.tokens,
-                'relevance_compaction.step.needed_verbatim': judgement.needed,
-                'relevance_compaction.step.still_matters': judgement.matters,
-                'relevance_compaction.step.cached': judgement.cached,
-                'relevance_compaction.step.tier': tier,
+                'pydantic_ai.compaction.relevance.step.index': index,
+                'pydantic_ai.compaction.relevance.step.first_message': step.start,
+                'pydantic_ai.compaction.relevance.step.messages': step.end - step.start,
+                'pydantic_ai.compaction.relevance.step.tokens': step.tokens,
+                'pydantic_ai.compaction.relevance.step.needed_verbatim': judgement.needed,
+                'pydantic_ai.compaction.relevance.step.still_matters': judgement.matters,
+                'pydantic_ai.compaction.relevance.step.cached': judgement.cached,
+                'pydantic_ai.compaction.relevance.step.tier': tier,
             },
         )

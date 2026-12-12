@@ -405,7 +405,7 @@ async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
     end = recorder.events[-1]
     assert isinstance(end, CompactionEndEvent) and end.record.handler == strategy
     [span] = compact_spans(spans)
-    assert span.attributes is not None and span.attributes['compaction.strategy'] == strategy
+    assert span.attributes is not None and span.attributes['pydantic_ai.compaction.strategy'] == strategy
     assert returns(second.all_messages()) != returns(tool_history())
 
 

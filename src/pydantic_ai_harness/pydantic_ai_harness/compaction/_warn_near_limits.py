@@ -90,6 +90,8 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     _: KW_ONLY
     max_iterations: int | None = None
     """Maximum allowed requests for the run."""

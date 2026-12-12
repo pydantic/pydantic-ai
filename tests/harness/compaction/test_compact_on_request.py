@@ -352,7 +352,7 @@ async def test_span_records_the_model_requested_reason(capfire: CaptureLogfire) 
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
     attributes = span['attributes']
-    assert attributes['compaction.strategy'] == 'sliding_window'
-    assert attributes['compaction.handler'] == 'sliding_window'
-    assert attributes['compaction.reason'] == 'model_requested'
-    assert attributes['compaction.messages_before'] == 5
+    assert attributes['pydantic_ai.compaction.strategy'] == 'sliding_window'
+    assert attributes['pydantic_ai.compaction.handler'] == 'sliding_window'
+    assert attributes['pydantic_ai.compaction.reason'] == 'model_requested'
+    assert attributes['pydantic_ai.compaction.messages_before'] == 5

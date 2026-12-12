@@ -124,6 +124,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     min_tokens: int | None = field(default=None, kw_only=True)
     """Refuse a request while the history is estimated at fewer tokens than this. `None` disables the check."""
 

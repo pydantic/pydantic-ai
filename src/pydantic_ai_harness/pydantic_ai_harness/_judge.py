@@ -226,11 +226,16 @@ def claimed_request_limits(limits: UsageLimits | None) -> UsageLimits:
 def judge_span(
     ctx: RunContext[Any], name: str, prefix: str, call: ToolCallPart, args: dict[str, Any]
 ) -> AbstractContextManager[Span]:
-    """Open the span for judging one call; its arguments are recorded only when the run traces content."""
-    attributes = {f'{prefix}.tool': call.tool_name, f'{prefix}.tool_call_id': call.tool_call_id}
-    if ctx.trace_include_content:
-        attributes[f'{prefix}.arguments'] = json.dumps(args, default=str)
-    return ctx.tracer.start_as_current_span(name, attributes=attributes)
+    """Open the span for judging one call; its arguments are recorded only when the run traces content.
+
+    `prefix` is the calling capability's attribute prefix, `pydantic_ai.<telemetry_namespace>`.
+    """
+    content = {f'{prefix}.arguments': json.dumps(args, default=str)} if ctx.trace_include_content else None
+    return ctx.instrumentation.open_span(
+        name,
+        attributes={f'{prefix}.tool': call.tool_name, f'{prefix}.tool_call_id': call.tool_call_id},
+        content=content,
+    )
 
 
 async def ask_claimed(

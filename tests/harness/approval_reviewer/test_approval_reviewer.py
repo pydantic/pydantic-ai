@@ -786,26 +786,27 @@ class TestObservability:
     async def test_the_span_records_the_decision_without_arguments(self) -> None:
         [span] = await self._run_traced(_reviewer(_reviewer_model('no', confidence=0.75)), include_content=False)
         attributes = span.attributes or {}
-        assert attributes['approval_reviewer.tool'] == 'danger'
-        assert attributes['approval_reviewer.tool_call_id'] == 'call-1'
-        assert attributes['approval_reviewer.model_result'] == 'no'
-        assert attributes['approval_reviewer.decision'] == 'approve'
-        assert attributes['approval_reviewer.confidence'] == 0.75
-        assert 'approval_reviewer.arguments' not in attributes
+        assert attributes['pydantic_ai.approval_reviewer.tool'] == 'danger'
+        assert attributes['pydantic_ai.approval_reviewer.tool_call_id'] == 'call-1'
+        assert attributes['pydantic_ai.approval_reviewer.model_result'] == 'no'
+        assert attributes['pydantic_ai.approval_reviewer.decision'] == 'approve'
+        assert attributes['pydantic_ai.approval_reviewer.confidence'] == 0.75
+        assert 'pydantic_ai.approval_reviewer.arguments' not in attributes
+        assert attributes['pydantic_ai.capability.namespace'] == 'approval_reviewer'
 
     async def test_the_span_records_arguments_only_when_content_is_enabled(self) -> None:
         [span] = await self._run_traced(_reviewer(_reviewer_model('yes')), include_content=True)
         attributes = span.attributes or {}
-        assert attributes['approval_reviewer.arguments'] == '{"x": 987654321}'
-        assert attributes['approval_reviewer.decision'] == 'ask'
-        assert 'approval_reviewer.confidence' not in attributes
+        assert attributes['pydantic_ai.approval_reviewer.arguments'] == '{"x": 987654321}'
+        assert attributes['pydantic_ai.approval_reviewer.decision'] == 'ask'
+        assert 'pydantic_ai.approval_reviewer.confidence' not in attributes
 
     async def test_the_span_records_a_model_failure(self) -> None:
         [span] = await self._run_traced(_reviewer(_error_model()), include_content=False)
         attributes = span.attributes or {}
-        assert attributes['approval_reviewer.model_result'] == 'error'
-        assert attributes['approval_reviewer.error.type'] == 'RuntimeError'
-        assert attributes['approval_reviewer.decision'] == 'ask'
+        assert attributes['pydantic_ai.approval_reviewer.model_result'] == 'error'
+        assert attributes['pydantic_ai.approval_reviewer.error.type'] == 'RuntimeError'
+        assert attributes['pydantic_ai.approval_reviewer.decision'] == 'ask'
 
     async def test_the_internal_reviewer_does_not_trace_its_prompt(self) -> None:
         """Global instrumentation must not record arguments the host agent redacts."""

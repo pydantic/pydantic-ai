@@ -350,8 +350,8 @@ async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None
     # One span for the chain, as on the release before compaction moved to handlers.
     [compacted] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
     assert compacted.attributes is not None
-    assert compacted.attributes['compaction.strategy'] == 'fallback'
-    assert compacted.attributes['compaction.reason'] == 'manual'
+    assert compacted.attributes['pydantic_ai.compaction.strategy'] == 'fallback'
+    assert compacted.attributes['pydantic_ai.compaction.reason'] == 'manual'
 
 
 def _has_summary(messages: Sequence[ModelMessage]) -> bool:

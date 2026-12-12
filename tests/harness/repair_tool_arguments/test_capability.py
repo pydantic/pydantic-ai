@@ -37,6 +37,10 @@ def model_for(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse])
     return FunctionModel(respond, stream_function=stream)
 
 
+REPAIR_ATTRIBUTES = ('gen_ai.tool.', 'pydantic_ai.repair_tool_arguments.', 'pydantic_ai.capability.namespace')
+"""Prefixes of the attributes `RepairToolArguments` sets on its span, and its namespace (its id is random)."""
+
+
 @pytest.fixture(params=['standalone', 'coder'])
 def capabilities(request: pytest.FixtureRequest, tmp_path: Path) -> list[AbstractCapability[object]]:
     if request.param == 'coder':
@@ -162,7 +166,7 @@ class TestRepairToolArguments:
             nonlocal calls
             calls += 1
             if calls == 1:
-                return ModelResponse(parts=[ToolCallPart('echo', arguments)])
+                return ModelResponse(parts=[ToolCallPart('echo', arguments, tool_call_id='call-1')])
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
@@ -177,8 +181,83 @@ class TestRepairToolArguments:
         await agent.run('Echo')
         assert received == ['secret']
         spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'repair_tool_arguments']
-        assert len(spans) == int(isinstance(arguments, str) and arguments.endswith(',}'))
+        assert [
+            {key: value for key, value in span['attributes'].items() if key.startswith(REPAIR_ATTRIBUTES)}
+            for span in spans
+        ] == (
+            [
+                {
+                    'gen_ai.tool.name': 'echo',
+                    'gen_ai.tool.call.id': 'call-1',
+                    'pydantic_ai.repair_tool_arguments.outcome': 'repaired',
+                    'pydantic_ai.capability.namespace': 'repair_tool_arguments',
+                }
+            ]
+            if isinstance(arguments, str) and arguments.endswith(',}')
+            else []
+        )
         assert 'secret' not in str(spans)
+
+    async def test_failed_repair_span_records_outcome(
+        self, capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
+            raise ValueError('repair failed')
+
+        monkeypatch.setattr(json_repair, 'repair_json', fail)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('echo', '{"value": "secret",}', tool_call_id='call-1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+        agent.instrument = InstrumentationSettings()
+
+        @agent.tool_plain
+        def echo(value: str) -> str:
+            return value  # pragma: no cover
+
+        await agent.run('Echo')
+        spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'repair_tool_arguments']
+        assert [
+            {key: value for key, value in span['attributes'].items() if key.startswith(REPAIR_ATTRIBUTES)}
+            for span in spans
+        ] == [
+            {
+                'gen_ai.tool.name': 'echo',
+                'gen_ai.tool.call.id': 'call-1',
+                'pydantic_ai.repair_tool_arguments.outcome': 'failed',
+                'pydantic_ai.capability.namespace': 'repair_tool_arguments',
+            }
+        ]
+
+    @pytest.mark.parametrize('include_content', [True, False])
+    async def test_an_escaping_repair_error_keeps_its_message_out_without_content(
+        self, capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch, include_content: bool
+    ) -> None:
+        """An error the repair doesn't expect fails the span; its message, which can quote arguments, needs content."""
+
+        def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
+            raise TypeError(f'cannot repair {json_str}')
+
+        monkeypatch.setattr(json_repair, 'repair_json', fail)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('echo', '{"value": "secret",}', tool_call_id='call-1')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+        agent.instrument = InstrumentationSettings(include_content=include_content)
+
+        @agent.tool_plain
+        def echo(value: str) -> str:
+            return value  # pragma: no cover
+
+        with pytest.raises(TypeError, match='cannot repair'):
+            await agent.run('Echo')
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'repair_tool_arguments']
+        assert span['attributes']['error.type'] == 'TypeError'
+        assert ('secret' in str(span)) is include_content
 
     @pytest.mark.parametrize(
         ('stream', 'item_id'),

@@ -58,6 +58,9 @@ class Summarizer:
     release: asyncio.Event = field(default_factory=asyncio.Event)
     started: asyncio.Event = field(default_factory=asyncio.Event)
     failures: int = 0
+    error: Exception = field(
+        default_factory=lambda: ModelHTTPError(status_code=503, model_name='summarizer', body=None)
+    )
     cancel: bool = False
     calls: int = 0
     finished: int = 0
@@ -76,7 +79,7 @@ class Summarizer:
             raise asyncio.CancelledError
         if self.failures:
             self.failures -= 1
-            raise ModelHTTPError(status_code=503, model_name='summarizer', body=None)
+            raise self.error
         self.finished += 1
         return ModelResponse(parts=[TextPart(f'summary {self.calls}')])
 
@@ -129,6 +132,7 @@ def chain(summarizer: Summarizer, *, background_start: float | None = 0.5) -> Fa
         ],
         max_tokens=None if background_start is None else TRIGGER,
         background_start=background_start,
+        id='compaction',
     )
 
 
@@ -172,11 +176,11 @@ def summaries(messages: list[ModelMessage]) -> list[str | None]:
 
 
 @contextmanager
-def traced() -> Generator[InMemorySpanExporter]:
+def traced(*, include_content: bool = True) -> Generator[InMemorySpanExporter]:
     spans = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(spans))
-    Agent.instrument_all(InstrumentationSettings(tracer_provider=provider))
+    Agent.instrument_all(InstrumentationSettings(tracer_provider=provider, include_content=include_content))
     try:
         yield spans
     finally:
@@ -250,11 +254,13 @@ async def test_held_summary_swaps_in_and_keeps_what_came_after_verbatim() -> Non
     assert second.usage.requests == 1
     [background] = named(spans, 'background_compaction')
     assert dict(background.attributes or {}) == {
-        'compaction.strategy': 'summarizing',
-        'compaction.messages_before': 3,
+        'pydantic_ai.capability.id': 'compaction',
+        'pydantic_ai.capability.namespace': 'compaction',
+        'pydantic_ai.compaction.strategy': 'summarizing',
+        'pydantic_ai.compaction.messages_before': 3,
     }
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == 'used'
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == 'used'
 
 
 async def test_waits_for_a_summary_still_being_written() -> None:
@@ -320,7 +326,7 @@ async def compact_after(
         second = await agent(Main([500]), compaction, model).run(prompt, message_history=history, conversation_id='c')
     assert 'c' not in compaction.background_conversations
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == outcome
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == outcome
     return second.all_messages()
 
 
@@ -419,6 +425,26 @@ async def test_summary_failure_falls_back_to_blocking_compaction() -> None:
     assert summaries(messages) == ['summary 2']
 
 
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_a_failed_summary_records_its_error_message_only_with_content(include_content: bool) -> None:
+    """The error message can quote the conversation, so it is content.
+
+    An error a summary's skip list doesn't cover, since one it does is skipped without failing the span.
+    """
+    summarizer = Summarizer(failures=1, error=RuntimeError('quotes the conversation'))
+    compaction = chain(summarizer)
+    with traced(include_content=include_content) as spans:
+        history = await start_background(summarizer, compaction)
+        summarizer.release.set()
+        await agent(Main([500]), compaction).run(OVER, message_history=history, conversation_id='c')
+    [background] = named(spans, 'background_compaction')
+    [event] = [event for event in background.events if event.name == 'exception']
+    message = 'quotes the conversation'
+    assert background.status.status_code.name == 'ERROR'
+    assert background.status.description == (f'RuntimeError: {message}' if include_content else None)
+    assert (event.attributes or {}).get('exception.message') == (message if include_content else None)
+
+
 async def test_cancelled_summary_falls_back_to_blocking_compaction() -> None:
     summarizer = Summarizer(cancel=True)
     messages = await compact_after(summarizer, OVER, outcome='failed')
@@ -492,9 +518,9 @@ async def test_take_background_compaction_outside_a_run() -> None:
     )
     assert compacted is not None and summaries(compacted) == ['summary 1']
     [span] = named(spans, 'compact_messages')
-    assert span.attributes is not None and span.attributes['compaction.background'] == 'used'
+    assert span.attributes is not None and span.attributes['pydantic_ai.compaction.background'] == 'used'
     # The span names the strategy that ran and, like an in-run compaction's record, the one whose result it kept.
-    assert (span.attributes['compaction.strategy'], span.attributes['compaction.handler']) == (
+    assert (span.attributes['pydantic_ai.compaction.strategy'], span.attributes['pydantic_ai.compaction.handler']) == (
         'fallback',
         'summarizing',
     )
@@ -613,9 +639,9 @@ async def test_a_held_compaction_of_any_strategy_swaps_in(
             OVER, message_history=first.all_messages(), conversation_id='c'
         )
     [background] = named(spans, 'background_compaction')
-    assert background.attributes is not None and background.attributes['compaction.strategy'] == strategy
+    assert background.attributes is not None and background.attributes['pydantic_ai.compaction.strategy'] == strategy
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == 'used'
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == 'used'
     assert [record.handler for record in second.compactions] == [strategy]
 
 
@@ -690,7 +716,7 @@ async def test_overhead_in_the_first_usage_is_not_credited_as_reclaimed(prompt: 
     with traced() as spans:
         await agent(Main([500]), compaction).run(prompt, message_history=first.all_messages(), conversation_id='c')
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == outcome
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == outcome
     assert summarizer.calls == (1 if outcome == 'used' else 2)
 
 

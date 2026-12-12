@@ -64,6 +64,8 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'sliding_window'
 
     _: KW_ONLY

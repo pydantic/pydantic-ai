@@ -555,8 +555,11 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
         attributes = span['attributes']
-        assert attributes['compaction.strategy'] == 'in_context'
-        assert (attributes['compaction.cache_read_tokens'], attributes['compaction.output_tokens']) == (850, 60)
+        assert attributes['pydantic_ai.compaction.strategy'] == 'in_context'
+        assert (
+            attributes['pydantic_ai.compaction.cache_read_tokens'],
+            attributes['pydantic_ai.compaction.output_tokens'],
+        ) == (850, 60)
 
     async def test_leaves_out_request_scoped_parts_of_the_answered_request(self):
         recorder = Recorder(record='<summary>s</summary>')
@@ -583,8 +586,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
 
         [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-        assert span['attributes']['compaction.strategy'] == 'in_context'
-        assert span['attributes']['compaction.skipped'] == 'no_record'
+        assert span['attributes']['pydantic_ai.compaction.strategy'] == 'in_context'
+        assert span['attributes']['pydantic_ai.compaction.skipped'] == 'no_record'
         assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UnexpectedModelBehavior'
 
     async def test_a_skipped_record_counts_against_usage_limits(self):

@@ -83,7 +83,7 @@ def _compaction_attributes(span: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in span['attributes'].items()
-        if key.startswith('compaction.') or key == 'gen_ai.conversation.compacted'
+        if key.startswith('pydantic_ai.compaction.') or key == 'gen_ai.conversation.compacted'
     }
 
 
@@ -141,15 +141,15 @@ class TestSummarizingCompaction:
         attributes = _compaction_attributes(span)
         assert attributes == snapshot(
             {
-                'compaction.strategy': 'summarizing',
-                'compaction.skipped': 'not_smaller',
-                'compaction.messages_before': 13,
-                'compaction.messages_after': IsInt(),
-                'compaction.tokens_before': 62,
-                'compaction.tokens_after': IsInt(),
+                'pydantic_ai.compaction.strategy': 'summarizing',
+                'pydantic_ai.compaction.skipped': 'not_smaller',
+                'pydantic_ai.compaction.messages_before': 13,
+                'pydantic_ai.compaction.messages_after': IsInt(),
+                'pydantic_ai.compaction.tokens_before': 62,
+                'pydantic_ai.compaction.tokens_after': IsInt(),
             }
         )
-        assert attributes['compaction.tokens_after'] > attributes['compaction.tokens_before']
+        assert attributes['pydantic_ai.compaction.tokens_after'] > attributes['pydantic_ai.compaction.tokens_before']
 
     @pytest.mark.parametrize('failure', FAILING_SUMMARIZERS)
     async def test_a_failed_summary_leaves_the_history_unchanged(self, failure: str, capfire: CaptureLogfire) -> None:
@@ -170,10 +170,10 @@ class TestSummarizingCompaction:
         [span] = _compact_spans(capfire)
         assert span['attributes']['error.type'] == f'pydantic_ai.exceptions.{error_type}'
         assert _compaction_attributes(span) == {
-            'compaction.strategy': 'summarizing',
-            'compaction.skipped': 'summary_failed',
-            'compaction.messages_before': 13,
-            'compaction.tokens_before': 62,
+            'pydantic_ai.compaction.strategy': 'summarizing',
+            'pydantic_ai.compaction.skipped': 'summary_failed',
+            'pydantic_ai.compaction.messages_before': 13,
+            'pydantic_ai.compaction.tokens_before': 62,
         }
 
     async def test_a_usage_limit_hit_by_the_summary_still_stops_the_run(self) -> None:
@@ -232,7 +232,7 @@ class TestSummarizingCompaction:
         assert result.output == 'done'
         assert result.compactions == []
         [span] = _compact_spans(capfire)
-        assert span['attributes']['compaction.skipped'] == 'summary_failed'
+        assert span['attributes']['pydantic_ai.compaction.skipped'] == 'summary_failed'
         assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UnexpectedModelBehavior'
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'lookup' exceeded max retries count of 1"):
             await compacted(compaction, _history(), reason='manual')
@@ -254,7 +254,7 @@ class TestSummarizingCompaction:
 
         assert sent[0][:-1] == history
         [span] = _compact_spans(capfire)
-        assert span['attributes']['compaction.skipped'] == 'summary_failed'
+        assert span['attributes']['pydantic_ai.compaction.skipped'] == 'summary_failed'
         assert not span.get('events') or all(event['name'] != 'compaction.receipt' for event in span['events'])
 
 
@@ -284,28 +284,28 @@ class TestFallbackCompaction:
         skipped, compacted = _compact_spans(capfire)
         assert _compaction_attributes(skipped) == snapshot(
             {
-                'compaction.strategy': 'summarizing',
-                'compaction.skipped': 'not_smaller',
-                'compaction.messages_before': 13,
-                'compaction.messages_after': 4,
-                'compaction.tokens_before': 62,
-                'compaction.tokens_after': 232,
+                'pydantic_ai.compaction.strategy': 'summarizing',
+                'pydantic_ai.compaction.skipped': 'not_smaller',
+                'pydantic_ai.compaction.messages_before': 13,
+                'pydantic_ai.compaction.messages_after': 4,
+                'pydantic_ai.compaction.tokens_before': 62,
+                'pydantic_ai.compaction.tokens_after': 232,
             }
         )
         assert _compaction_attributes(compacted) == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'fallback',
-                'compaction.handler': 'sliding_window',
-                'compaction.reason': 'threshold',
-                'compaction.messages_before': 13,
-                'compaction.messages_after': 4,
-                'compaction.tokens_before': 62,
-                'compaction.tokens_after': 54,
+                'pydantic_ai.compaction.strategy': 'fallback',
+                'pydantic_ai.compaction.handler': 'sliding_window',
+                'pydantic_ai.compaction.reason': 'threshold',
+                'pydantic_ai.compaction.messages_before': 13,
+                'pydantic_ai.compaction.messages_after': 4,
+                'pydantic_ai.compaction.tokens_before': 62,
+                'pydantic_ai.compaction.tokens_after': 54,
             }
         )
         # Only the strategy whose result was kept leaves a receipt.
-        assert [event['attributes']['compaction.receipt.strategy'] for event in compacted['events']] == [
+        assert [event['attributes']['pydantic_ai.compaction.receipt.strategy'] for event in compacted['events']] == [
             'sliding_window'
         ]
 
@@ -327,13 +327,13 @@ class TestFallbackCompaction:
         assert _compaction_attributes(span) == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'fallback',
-                'compaction.handler': 'summarizing',
-                'compaction.reason': 'threshold',
-                'compaction.messages_before': 13,
-                'compaction.messages_after': IsInt(),
-                'compaction.tokens_before': 62,
-                'compaction.tokens_after': IsInt(),
+                'pydantic_ai.compaction.strategy': 'fallback',
+                'pydantic_ai.compaction.handler': 'summarizing',
+                'pydantic_ai.compaction.reason': 'threshold',
+                'pydantic_ai.compaction.messages_before': 13,
+                'pydantic_ai.compaction.messages_after': IsInt(),
+                'pydantic_ai.compaction.tokens_before': 62,
+                'pydantic_ai.compaction.tokens_after': IsInt(),
             }
         )
 
@@ -353,12 +353,12 @@ class TestFallbackCompaction:
         [span] = _compact_spans(capfire)
         assert _compaction_attributes(span) == snapshot(
             {
-                'compaction.strategy': 'summarizing',
-                'compaction.skipped': 'not_smaller',
-                'compaction.messages_before': 13,
-                'compaction.messages_after': 3,
-                'compaction.tokens_before': 62,
-                'compaction.tokens_after': 188,
+                'pydantic_ai.compaction.strategy': 'summarizing',
+                'pydantic_ai.compaction.skipped': 'not_smaller',
+                'pydantic_ai.compaction.messages_before': 13,
+                'pydantic_ai.compaction.messages_after': 3,
+                'pydantic_ai.compaction.tokens_before': 62,
+                'pydantic_ai.compaction.tokens_after': 188,
             }
         )
 

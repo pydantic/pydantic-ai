@@ -56,6 +56,8 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     to compact, not when: add `CompactionThreshold` to compact as the conversation grows.
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'fallback'
 
     fallback_chain: Sequence[AbstractCapability[AgentDepsT]]
@@ -174,16 +176,16 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         if taken is None:
             return None
         held, result = taken
-        ctx = RunContext[None](
+        ctx = RunContext[Any](
             deps=None,
             model=resolved,
             usage=RunUsage(),
             conversation_id=conversation_id,
             tracer=tracer if tracer is not None else NoOpTracer(),
-        )
+        )._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
 
         async def applied() -> list[ModelMessage]:
-            record_span_attributes({'compaction.handler': result.handler})
+            record_span_attributes({'pydantic_ai.compaction.handler': result.handler})
             return held
 
         return await compact_with_span(
@@ -230,7 +232,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
                 request.conversation_request.parameters,
             )
             if outcome is not None:
-                record_span_attributes({'compaction.background': outcome})
+                record_span_attributes({'pydantic_ai.compaction.background': outcome})
             if taken is not None:
                 held, result = taken
                 return CompactionResult(
