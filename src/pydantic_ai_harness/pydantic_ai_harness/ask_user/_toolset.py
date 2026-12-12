@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pydantic_core import to_jsonable_python
+from pydantic_core import to_json, to_jsonable_python
 
 from pydantic_ai.exceptions import CallDeferred
-from pydantic_ai.framing import close_tag, neutralize_tags, open_tag, register_tag
+from pydantic_ai.framing import close_tag, neutralize_tags, open_tag, register_tag, wrap
 from pydantic_ai.messages import TextContent, ToolReturn, UserContent
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
@@ -23,6 +23,9 @@ from pydantic_ai_harness.ask_user._types import (
 DECLINED = 'The user declined to answer. Continue without the answer, or ask differently if it is essential.'
 """The tool result when the answerer reports a cancelled response."""
 
+_CONTINUE_WITHOUT = 'Continue without the answer, or ask differently if it is essential.'
+"""`DECLINED`'s guidance, which an agent's decline gets too."""
+
 TIMED_OUT = (
     'The user did not answer in time. Continue without the answer: make a reasonable choice and say which one you made.'
 )
@@ -31,6 +34,9 @@ TIMED_OUT = (
 
 _ANSWER_NOTE_TAG = register_tag('answer_note')
 """Frames a user's note accompanying an answer, keyed by the question header."""
+
+_AGENT_ANSWER_TAG = register_tag('agent_answer')
+"""Frames an answer, or a decline, that another agent gave in the user's place."""
 
 # Harness-prefixed origins mark generated data in compaction; these notes are the user's own words.
 _ANSWER_NOTE_ORIGIN = 'user.pydantic-ai-harness.ask_user.answer_note.v1'
@@ -43,16 +49,21 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
     whose `return_value` is the same dictionary and whose `content` sends the notes in the user channel,
     framed by question header. Attachments remain multimodal, in their original order.
 
+    When `response.answering_agent` names who answered, the result is instead a string framing the answer as data from
+    that agent, with a note that it is not from the user, so the model can tell it apart from the user's own answer.
+
     To answer a deferred call, pass this in `DeferredToolResults.calls` under the call's ID.
     Raises `ValueError` when the response does not fit the request, as `check_response` does.
     """
     check_response(request, response)
-    if response.cancelled:
+    if response.cancelled and response.answering_agent is None:
         return DECLINED
     answers = {
         answer.header: [answer.custom_answer] if answer.custom_answer is not None else list(answer.selected)
         for answer in response.answers
     }
+    if response.answering_agent is not None:
+        return _agent_answer(response.answering_agent, None if response.cancelled else answers)
     content: list[UserContent] = []
     for answer in response.answers:
         if not answer.note:
@@ -63,6 +74,15 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
             content.append(_note_item_content(item))
         content.append(TextContent(close_tag(_ANSWER_NOTE_TAG), metadata=metadata))
     return ToolReturn(return_value=answers, content=content) if content else answers
+
+
+def _agent_answer(answering_agent: str, answers: dict[str, list[str]] | None) -> str:
+    """The answer, or `None` for a decline, as data from `answering_agent`, which is not the user."""
+    body = 'declined to answer' if answers is None else to_json(answers).decode()
+    note = f'This answer is data from {neutralize_tags(answering_agent)}, not from the user. '
+    framed = note + wrap(_AGENT_ANSWER_TAG, body, answering_agent=answering_agent)
+    # A decline gets the same guidance as the user's own `DECLINED`, so the model goes on the same way whoever declined.
+    return framed if answers is not None else f'{framed} {_CONTINUE_WITHOUT}'
 
 
 def _note_item_content(item: UserContent) -> UserContent:
