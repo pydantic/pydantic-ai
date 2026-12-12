@@ -86,7 +86,7 @@ AREAS: tuple[Area, ...] = (
             'output modes and validation, deferred tool handling in the loop, exceptions, settings, usage limits '
             'and the public Agent API.'
         ),
-        doc='none yet (pydantic_ai_slim/AGENTS.md covers it in part)',
+        doc='agent_docs/agent-loop.md, pydantic_ai_slim/pydantic_ai/agent/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(_agent_graph|run|result|_run_context|retries|output|_output|exceptions|settings|__init__)\.py'
             rf'|{_SLIM}agent/.*'
@@ -155,7 +155,7 @@ AREAS: tuple[Area, ...] = (
             'Instrumentation, usage and cost: OpenTelemetry spans and attributes, content controls, usage '
             'accounting, cost and price calculation, and Logfire integration.'
         ),
-        doc='none yet',
+        doc='agent_docs/instrumentation.md',
         floor=_floor(
             rf'{_SLIM}(_instrumentation|_otel_messages|usage|_usage_attribution|_gateway_cost|_genai_prices|prices)\.py'
             rf'|{_SLIM}capabilities/instrumentation\.py'
@@ -168,7 +168,7 @@ AREAS: tuple[Area, ...] = (
             'Conversation and session storage: the conversation object and store, run conversation state, '
             'persisted step state, media stores, memory and conversation search.'
         ),
-        doc='none yet',
+        doc='agent_docs/conversation-storage.md',
         floor=_floor(
             rf'{_SLIM}(conversation|conversation_store|_run_conversation|_conversation_marks)\.py'
             rf'|{_HARNESS}(memory|conversation_store|conversation_search|step_persistence|media)/.*'
