@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import ValidationError
 
@@ -290,6 +290,15 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # carries the lower of its own authority and the wrapped one's: wrapping never raises a capability's authority.
         return _lower_authority(super()._effective_authority, self.wrapped._effective_authority)
 
+    def with_authority(self, authority: Authority) -> Self:
+        """Return a copy whose wrapped capability, and so everything it holds and enqueues, carries no more than `authority`.
+
+        The wrapper delegates to `wrapped`, and a container it wraps dispatches each of its children on its own, so the
+        ceiling is set on the whole subtree as well as on the wrapper. Each keeps the lower of its own authority and
+        `authority`.
+        """
+        return replace_no_init(super().with_authority(authority), wrapped=self.wrapped.with_authority(authority))
+
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
         new_wrapped = self.wrapped._keep_authority(self.wrapped.for_agent(agent))
         if new_wrapped is self.wrapped:
@@ -341,15 +350,19 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return self.wrapped._collect_instructions()
 
     def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
-        # A wrapper at operator authority passes its wrapped capability's instructions along, so any below it are the
-        # wrapped tree's. One that took `get_instructions` over decides what they say instead, but not what their
-        # toolsets say, which is still stated.
-        if self.defer_loading is True or self._effective_authority != 'operator':
-            return super()._lowered_instruction_sources()
-        sources = self.wrapped._lowered_instruction_sources()
-        if type(self).get_instructions is WrapperCapability.get_instructions:
-            return sources
-        return self._replace_lowered_instructions(sources)
+        # A wrapper passes its wrapped capability's instructions along, so any below operator authority are the wrapped
+        # tree's. Below operator itself, the wrapper states what it relays and the toolsets it owns as its own block,
+        # which stands in for the wrapped capability's; the wrapped tree's other lowered capabilities, such as a
+        # container's children, which the relay leaves out, each state their own. One that took `get_instructions` over
+        # decides what they say instead, but not what their toolsets say, which is still stated.
+        if self.defer_loading is True:
+            return []
+        sources = [
+            source for source in self.wrapped._lowered_instruction_sources() if source.capability is not self.wrapped
+        ]
+        if type(self).get_instructions is not WrapperCapability.get_instructions:
+            sources = self._replace_lowered_instructions(sources)
+        return [*super()._lowered_instruction_sources(), *sources]
 
     def get_model_settings(self) -> AgentModelSettings[AgentDepsT] | None:
         return self.wrapped.get_model_settings()
