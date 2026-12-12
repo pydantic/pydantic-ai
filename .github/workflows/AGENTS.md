@@ -824,15 +824,21 @@ job's image: on another one it never finds the key and downloads the whole envir
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency and CI config changes
+# Code owners review dependency, CI config and agent instruction changes
 
-`.github/CODEOWNERS` owns two scopes:
+`.github/CODEOWNERS` owns three scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the lead maintainers see every ownership change.
+  rest of the directory, with two exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
+  itself, so the lead maintainers see every ownership change. `api-compatibility-waivers/` has no
+  owner, so a PR that adds a waiver requests no review for it.
+- **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`,
+  everything under an `agent_docs/` directory at any depth, and everything under the root
+  `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. The skills a package ships in its own
+  `.agents/` directory stay outside this scope. These lines follow the other scopes, so every such
+  file requests `@dsfaccini`.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
