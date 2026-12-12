@@ -1,13 +1,16 @@
 """`user_id`: the end user a run is for, set by the application and inherited by the runs it starts.
 
-These use `TestModel` and `FunctionModel` rather than VCR because the behavior under test is how a run carries
-`user_id` to its tools, hooks and the runs they start, all in-process: no provider request carries it, so a recording
-would add a live call and nothing these tests check.
+None of these is a VCR test. Most use `TestModel` and `FunctionModel`: what they check is how a run carries `user_id`
+to its tools, hooks and the runs they start, all in-process. The provider-adapter tests (Anthropic, OpenAI Responses)
+check the wire: they build the real request locally and read it through `request_capture`, with an `httpx2`
+`MockTransport` answering, since the request is what they check and the response plays no part, so a recording
+would only add a live call.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
@@ -36,7 +39,7 @@ with try_import() as anthropic_imports:
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as openai_imports:
-    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIChatModelSettings, OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
 
@@ -196,6 +199,28 @@ async def test_wrapper_agent_forwards_user_id():
         async for _ in agent_run:
             pass
     assert seen == ['u-w', 'u-w']
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_an_application_can_send_a_keyed_hash_of_user_id_to_the_model():
+    """The opt-in path the docs show: dynamic model settings built from `ctx.user_id` send a keyed hash, not the ID."""
+    key = b'a-test-key'
+    settings: list[ModelSettings | None] = []
+
+    def end_user_settings(ctx: RunContext[object]) -> OpenAIChatModelSettings:
+        if ctx.user_id is None:
+            return {}
+        return {'openai_safety_identifier': hmac.new(key, ctx.user_id.encode(), 'sha256').hexdigest()}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model), model_settings=end_user_settings).run('hi', user_id='user-42')
+
+    expected = hmac.new(key, b'user-42', 'sha256').hexdigest()
+    assert [(s or {}).get('openai_safety_identifier') for s in settings] == [expected]
+    assert expected != 'user-42'
 
 
 async def test_user_id_never_reaches_the_model_request():
