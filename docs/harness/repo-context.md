@@ -183,7 +183,7 @@ result = agent.run_sync('List the source directory.')
 Notes reach message history before the next model request, as a `ContextFilePart` (contents) or `ContextFilePathPart` (pointer). Both are [capability parts](../capabilities/custom.md#capability-parts) whose `directory` field names the surfaced directory, which is how `RepoContext` tracks what is already in history:
 
 - **Deduplication and compaction:** a directory counts as surfaced while its note remains in the conversation, so later runs don't repeat it. Once compaction summarizes the note away, the next traversal surfaces it again.
-- **Edits and deletes:** if a file changes after a note inlined it, the next run's first traversal of that directory reads the file again and surfaces the new text (or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room). A pointer isn't re-sent because following it reads the current file. A deleted file's note stays in history until compaction drops it.
+- **Edits and deletes:** if a file changes after a note inlined it, the next run's first traversal of that directory reads the file again and surfaces the new text (or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room), and inlined text comes with a note saying it replaces the earlier copy. A pointer isn't re-sent because following it reads the current file. A deleted file's note stays in history until compaction drops it.
 
 The working directory's files are not surfaced again when the walk-up already loaded them.
 

@@ -134,6 +134,29 @@ class ContextFilePathPart(
     """The directory the file applies to, which the traversal surfaced. Never sent to the model."""
 
 
+_RESENT_NOTE = (
+    'The accompanying {frame} is the current text of an instruction file this conversation showed before. It replaces '
+    'the earlier copy of that file, which no longer applies.'
+)
+
+
+@dataclass(kw_only=True)
+class _ResentContextFilePart(
+    ContextFilePart,
+    namespace='repo_context',
+    name='context_file_resent',
+    tag='context_file',
+    attributes=('path',),
+    note=_RESENT_NOTE,
+):
+    """A nested instruction file sent again because it changed since a note inlined it.
+
+    The same `<context_file>` frame, with a note in the application's voice saying it replaces the earlier copy: two
+    copies of one file in the conversation don't say which applies, and a model can follow the earlier one. A
+    `ContextFilePart`, so finding notes by that type finds these too.
+    """
+
+
 _DEFAULT_TRAVERSAL_TOOL_NAMES = frozenset({'list_directory', 'read_file'})
 _DEFAULT_TRAVERSAL_PATH_ARG = 'path'
 _TRAVERSAL_DEPRECATION = (
@@ -756,7 +779,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         )
         if inline:
             self._pending_inlined[key] = content
-        ctx.enqueue(await self._note(ctx.workspace, context_file, key, content=content if inline else None))
+        # A note in the window inlined other text: this one replaces it.
+        resent = key in in_history
+        ctx.enqueue(
+            await self._note(ctx.workspace, context_file, key, content=content if inline else None, resent=resent)
+        )
 
     def _surfaced(self, key: str, in_history: dict[str, str | None]) -> bool:
         if key in self._loaded_dirs or key in self._pending_dirs:
@@ -813,19 +840,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return candidate.parent if not entry.is_dir else candidate
 
     async def _note(
-        self, workspace: Workspace, context_file: ContextFile, directory: str, *, content: str | None
+        self,
+        workspace: Workspace,
+        context_file: ContextFile,
+        directory: str,
+        *,
+        content: str | None,
+        resent: bool,
     ) -> ContextFilePart | ContextFilePathPart:
         """The file's `content` inlined, or a pointer to it when there's none, as repository data read from `workspace`.
 
         The contents and the path are the repository's, not the operator's or the framework's, so they are data on
-        the user channel. Only the pointer's note, Pydantic AI's rendering of the part's class, speaks in the
-        application's voice, followed by who wrote the file when the operator doesn't control the workspace.
+        the user channel. Only the notes on a pointer and on a re-sent file, Pydantic AI's rendering of the part's
+        class, speak in the application's voice, followed by who wrote the file when the operator doesn't control
+        the workspace.
         """
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         label = context_file_label(context_file.path, self._cached_working_dir)
         source = await WorkspaceSource.from_workspace(workspace, context_file.path.as_posix())
         if content is not None:
-            return ContextFilePart(content=content, source=source, path=label, directory=directory)
+            part_type = _ResentContextFilePart if resent else ContextFilePart
+            return part_type(content=content, source=source, path=label, directory=directory)
         return ContextFilePathPart(content=label, source=source, directory=directory)
 
     async def _working_dir(self, workspace: Workspace) -> Path:
