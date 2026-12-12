@@ -388,6 +388,10 @@ A task hop normally takes one pass, but a wrapper that awaits something before i
 through `asyncio.wait`, a task group or a queue, can take more, so this is a heuristic rather than a per-hop guarantee.
 Once the passes run out, `stream_done` is set and the handler is released as it was before the cancel was delivered
 first, which is also what happens when a wrapper shields its handler task.
+
+A deterministic delivery, cancelling the handler's own task and waiting until its stream has closed, was tried and
+rejected: a handler that is a child of a task group the wrapper doesn't own then ends with a bare `CancelledError`,
+which cancels every other run sharing that group, such as a request pool.
 """
 
 
