@@ -1448,8 +1448,16 @@ def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: Sco
     # so it is rounded to the nearest; the likeliest level would throw away the ordering that makes a
     # rubric a rubric. A half goes up, unlike `round`. The position counts from the lowest level, which is
     # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
-    lowest = min(_options(prop) or {0: None})
-    _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
+    options = _options(prop)
+    lowest = min(options or {0: None})
+    if _position_span(prop) is not None and _marked_rubric(prop, options):
+        # A rubric typed `float` is the position itself, so there is no nearest level to round to. It is
+        # still kept at or under the highest level, like a rounded score: one worked out from probabilities
+        # that sum to a hair over 1 can land just past the top. A score under the lowest level is not noise,
+        # so it is left for the field's own bounds to refuse.
+        _set(read.args, name, lowest + min(answer.score, max(answer.probabilities)))
+    else:
+        _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence
     read.probabilities[name] = {str(lowest + level): p for level, p in answer.probabilities.items()}
     read.scores[name] = lowest + answer.score
@@ -2156,9 +2164,31 @@ def _options(prop: dict[str, Any]) -> dict[Any, str | None] | None:
     """The options of a pick-one schema, each with its description, or `None` when the schema is not one."""
     if 'enum' in prop:
         return dict.fromkeys(prop['enum'])
-    if 'anyOf' in prop and all('const' in option for option in prop['anyOf']):
-        return {option['const']: option.get('description') for option in prop['anyOf']}
+    if 'anyOf' in prop:
+        # A rubric typed `float` lists its levels beside the range of positions between them, which is not an option.
+        span = _position_span(prop)
+        consts = [option for option in prop['anyOf'] if option != span]
+        if all('const' in option for option in consts):
+            return {option['const']: option.get('description') for option in consts}
     return None
+
+
+def _position_span(prop: dict[str, Any]) -> dict[str, Any] | None:
+    """The branch of a `float` rubric's `anyOf` that lets through any position from its lowest level to its highest.
+
+    `Annotated[float, MyRubric]` emits it beside the levels, so the schema allows the positions it is filled with. A
+    `type: number` field that lists only the levels allows only them, so it is scored to the nearest level instead,
+    as is one with a constraint beside the span, like `exclusiveMaximum`, which a position read off the scale
+    couldn't be held to.
+    """
+    if prop.keys() - _POSITION_SCHEMA_KEYS:
+        return None
+    span = {'type': 'number', 'minimum': prop.get('minimum'), 'maximum': prop.get('maximum')}
+    return span if prop.get('type') == 'number' and span in prop.get('anyOf', ()) else None
+
+
+_POSITION_SCHEMA_KEYS = frozenset({'type', 'minimum', 'maximum', 'anyOf', 'title', 'description'})
+"""The keys of the schema `Annotated[float, MyRubric]` emits: any other is a constraint a position can't honor."""
 
 
 def _pickable(options: dict[Any, str | None]) -> bool:
@@ -2203,7 +2233,9 @@ def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) 
     ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
     bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
     needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed, and
-    one with a gap or a single level, so a described set of that shape was written by hand and stays a pick-one.
+    one with a gap or a single level, so a described set of that shape was written by hand and stays a pick-one. A
+    `type: number` field that also allows the range between its lowest and highest level is a rubric whose value is
+    the position between the levels, `Annotated[float, MyRubric]`.
     """
     if not (options and _whole_numbers(options) and all(options.values())):
         return False

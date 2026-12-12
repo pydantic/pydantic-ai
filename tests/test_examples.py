@@ -1765,6 +1765,16 @@ async def model_logic(  # noqa: C901
                     'scores': {'clarity': 0.12},
                 },
             )
+        elif m.content == 'The checkout page has been down for ten minutes.':
+            # docs/models/decision.md: a rubric typed `float` is the unrounded position along the levels
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='final_result', args={'impact': 2.5})],
+                provider_details={
+                    'confidence': {'impact': 0.8},
+                    'probabilities': {'impact': {'1': 0.05, '2': 0.5, '3': 0.45}},
+                    'scores': {'impact': 2.5},
+                },
+            )
         elif m.content == 'Thanks, that fixed it. Nothing else needed.':
             # docs/models/decision.md: `None` is a route, taken on the pick alone with nothing to fill
             return ModelResponse(
