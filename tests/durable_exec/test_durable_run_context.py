@@ -56,7 +56,7 @@ from pydantic_ai.durable_exec import (
 from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl
+from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -1053,13 +1053,13 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
 async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
     """With `round_trip`, an argument whose parameter has computed fields is dumped without them.
 
-    A `FileUrl` or `BinaryContent` keeps the `media_type` and `identifier` its caller set, and only those: one left
-    unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on Hatchet, the
+    A `FileUrl`, `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set, and only
+    those: one left unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on Hatchet, the
     arguments are returned as they are, and a `round_trip` dump outside `dump_json_function_args`, like one of a
     message history, still leaves the file fields out. Not a VCR test: no model request is involved.
     """
 
-    def show(image: ImageUrl, inferred: ImageUrl, note: BinaryContent, label: str) -> str:
+    def show(image: ImageUrl, inferred: ImageUrl, note: BinaryContent, upload: UploadedFile, label: str) -> str:
         return 'ok'  # pragma: no cover
 
     toolset = FunctionToolset[None]([show])
@@ -1070,6 +1070,7 @@ async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_f
             'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'img-1'},
             'inferred': {'url': 'https://example.com/b.gif'},
             'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+            'upload': {'file_id': 'file-abc', 'provider_name': 'openai', 'media_type': 'image/png'},
             'label': 'files',
         }
     )
@@ -1097,6 +1098,13 @@ async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_f
                 'vendor_metadata': None,
                 'kind': 'binary',
                 'identifier': 'note-1',
+            },
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'vendor_metadata': None,
+                'kind': 'uploaded-file',
+                'media_type': 'image/png',
             },
             'label': 'files',
         }

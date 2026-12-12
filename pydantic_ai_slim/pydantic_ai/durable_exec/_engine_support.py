@@ -73,8 +73,8 @@ def dump_json_function_args(
     including a secret a hook added or a validator built, which that response doesn't hold.
 
     With `round_trip`, each argument whose parameter has computed fields is dumped without them, as
-    the tool's schema may reject them, like a model with `extra='forbid'` does, while a `FileUrl` or
-    `BinaryContent` keeps the `media_type` and `identifier` its caller set.
+    the tool's schema may reject them, like a model with `extra='forbid'` does, while a `FileUrl`,
+    `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set.
 
     Pass the `by_alias` the engine dumps the arguments with, so the rest of the argument dumps as it
     did. Every other argument is returned as it is, so what the engine journals for it doesn't change.

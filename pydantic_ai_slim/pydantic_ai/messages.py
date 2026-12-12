@@ -1164,11 +1164,11 @@ class UploadedFile:
         return self._identifier or _multi_modal_content_identifier(self.file_id)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, media_type=self._media_type, identifier=self._identifier)
 
     @property
     def format(self) -> str:

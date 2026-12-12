@@ -165,8 +165,9 @@ class FunctionSchema:
         computed fields are added back from the plain dump.
 
         With `round_trip`, each argument whose parameter has computed fields is dumped too, so they're left out, as
-        `validator` may reject them, like a model with `extra='forbid'` does. A `FileUrl` or `BinaryContent` keeps the
-        `media_type` and `identifier` its caller set, which `round_trip` would leave out with its computed fields.
+        `validator` may reject them, like a model with `extra='forbid'` does. A `FileUrl`, `BinaryContent` or
+        `UploadedFile` keeps the `media_type` and `identifier` its caller set, which `round_trip` would leave out with
+        its computed fields.
 
         A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
