@@ -40,11 +40,15 @@ class SchemaValidatorProt(Protocol):
         input: str | bytes | bytearray,
         *,
         allow_partial: bool | Literal['off', 'on', 'trailing-strings'] = False,
-        **kwargs: Any,
+        context: Any | None = None,
     ) -> Any: ...
 
     def validate_python(
-        self, input: Any, *, allow_partial: bool | Literal['off', 'on', 'trailing-strings'] = False, **kwargs: Any
+        self,
+        input: Any,
+        *,
+        allow_partial: bool | Literal['off', 'on', 'trailing-strings'] = False,
+        context: Any | None = None,
     ) -> Any: ...
 
 
