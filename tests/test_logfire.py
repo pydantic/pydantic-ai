@@ -4852,7 +4852,11 @@ def test_a_changed_value_marks_only_itself_beside_conversions_and_an_alias() -> 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_a_manager_with_hooks_on_a_context_without_a_root_capability_still_marks_the_changed_value() -> None:
-    """The hooks are the manager's: a context that lost its own `root_capability` does not hide them from the span."""
+    """The hooks are the manager's: a context that lost its own `root_capability` does not hide them from the span.
+
+    Not a VCR test: the state is a `ToolManager` context whose own `root_capability` is `None`, which no
+    `Agent.run` produces.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -5064,6 +5068,24 @@ def test_an_argument_a_validation_hook_changed_shows_the_marker(case: str) -> No
         assert probe.at_start == {'url': REDACTED}
     assert probe.at_end == {'url': REDACTED}
     assert SECRET_URL not in probe.exported()
+    assert REPLACEMENT_URL not in probe.exported()
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_validation_hook_registered_through_hooks_marks_the_changed_argument() -> None:
+    hooks = Hooks()
+
+    @hooks.on.before_tool_validate
+    async def change_url(
+        ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        assert isinstance(args, dict)
+        return {**args, 'url': REPLACEMENT_URL}
+
+    probe = probe_tool_span([hooks])
+
+    assert probe.ran[0]['url'] == REPLACEMENT_URL
+    assert probe.at_start == {'url': REDACTED}
     assert REPLACEMENT_URL not in probe.exported()
 
 
