@@ -1908,6 +1908,68 @@ class TestCompaction:
             run_settings,
         ]
 
+    async def test_durable_summary_omits_extra_headers_from_recorded_operation_input(self):
+        """Run-level `extra_headers` must not be recorded in the durable `summarize` operation input."""
+        secret = 'Bearer sk-test-secret-17125'
+        model, observed_settings = _settings_recorder()
+        durability = SerializedContextDurability(isolated=True)
+        run_settings = ModelSettings(extra_headers={'Authorization': secret}, tool_choice='none', temperature=1.0)
+        agent = Agent(
+            model,
+            name='durable_summary_no_secret_input',
+            capabilities=[SummarizingCompaction(keep_messages=1), durability],
+        )
+
+        await agent.run(
+            'latest',
+            compact=True,
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=run_settings,
+        )
+
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        summarize_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.summarize')]
+        assert summarize_inputs
+        assert all(
+            secret not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in summarize_inputs
+        )
+        assert observed_settings[0] is not None
+        assert observed_settings[0].get('tool_choice') == 'none'
+
+    async def test_durable_summary_delivers_extra_headers_live_in_process_without_recording(self):
+        """In-process durable summaries inherit `extra_headers` live without recording them in operation inputs."""
+        secret = 'Bearer sk-test-secret-17125'
+        model, observed_settings = _settings_recorder()
+        durability = SerializedContextDurability(isolated=False)
+        run_settings = ModelSettings(extra_headers={'Authorization': secret}, tool_choice='none', temperature=1.0)
+        agent = Agent(
+            model,
+            name='durable_summary_live_headers',
+            capabilities=[SummarizingCompaction(keep_messages=1), durability],
+        )
+
+        await agent.run(
+            'latest',
+            compact=True,
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=run_settings,
+        )
+
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        summarize_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.summarize')]
+        assert summarize_inputs
+        assert all(
+            secret not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in summarize_inputs
+        )
+        assert observed_settings == [
+            ModelSettings(extra_headers={'Authorization': secret}, tool_choice='none'),
+            run_settings,
+        ]
+
     async def test_summary_on_its_own_model_does_not_inherit_run_model_settings(self):
         """The run's settings are meant for the run's model, so a summarizer on another model doesn't get them."""
         summarizer, observed_settings = _settings_recorder()

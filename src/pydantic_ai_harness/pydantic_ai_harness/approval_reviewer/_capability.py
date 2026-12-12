@@ -28,6 +28,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
+from .._inherited_settings import durable_inherited_run_settings, resolve_inherited_run_settings
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
@@ -258,7 +259,12 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             conversation_window=self.conversation_window,
         )
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
+            with durable_inherited_run_settings(
+                ctx.model_settings if self.model is ctx.model else None
+            ) as inherited_settings:
+                answer, confidence = await ask_claimed(
+                    ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt, inherited_settings)
+                )
             review = ApprovalReview(
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
@@ -273,8 +279,16 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             return review
 
     @durable_operation('review')
-    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer, float | None]:
+    async def _ask(
+        self,
+        ctx: RunContext[AgentDepsT],
+        prompt: str,
+        inherited_settings: dict[str, object] | None = None,
+    ) -> tuple[JudgeAnswer, float | None]:
         """Ask the reviewing model, as a durable operation when the run is inside a workflow or flow.
+
+        `inherited_settings` is a plain dict so provider-specific keys survive operation validation, and defaults to
+        `None` so reviews recorded before it replay.
 
         Checkpointing the review keeps a reviewed call's fate stable under replay: the recorded
         answer is reused instead of the model being asked, and paid for, again. The run's limits
@@ -283,6 +297,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         with second_model_prompt():
             result = await self._reviewer.run(
                 prompt,
+                model_settings=resolve_inherited_run_settings(inherited_settings),
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
             )

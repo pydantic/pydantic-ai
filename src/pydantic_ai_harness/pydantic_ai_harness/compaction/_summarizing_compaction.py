@@ -51,8 +51,8 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._inherited_settings import (
-    inherit_run_model_settings,
-    inherited_settings_adapter,
+    durable_inherited_run_settings,
+    resolve_inherited_run_settings,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._usage import reserved_usage_limits
@@ -882,14 +882,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # A summary in the standing prompt is sent as it is, so the new one is written from what it summarizes rather
         # than as an update of it, which would send its text twice.
         previous_summary = extract_previous_summary(after_standing) if self.incremental else None
-        inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
-        written = await self._summarize(
-            to_summarize,
-            ctx,
-            previous_summary=previous_summary,
-            inherited_settings=inherited_settings,
-            focus=request.focus,
-        )
+        with durable_inherited_run_settings(ctx.model_settings if self.model is None else None) as inherited_settings:
+            written = await self._summarize(
+                to_summarize,
+                ctx,
+                previous_summary=previous_summary,
+                inherited_settings=inherited_settings,
+                focus=request.focus,
+            )
         record_summary_calls(written)
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
@@ -1161,10 +1161,10 @@ async def write_summary(
             'to a language model to summarize with.'
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
-    if summarizer.model is None and inherited_settings:
+    if summarizer.model is None and (resolved_settings := resolve_inherited_run_settings(inherited_settings)):
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
             ctx.model,
-            inherited_settings_adapter().validate_python(inherited_settings),
+            resolved_settings,
             summarizer.model_settings,
         )
     else:

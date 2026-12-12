@@ -7,7 +7,9 @@ reasoning, tool and server-side conversation settings stay scoped to the outer r
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 
 from pydantic import ConfigDict, TypeAdapter, with_config
@@ -45,9 +47,18 @@ class _InheritedRunSettings(ModelSettings, total=False):
 # Run settings a nested request on the run's own model inherits: data-handling, safety/compliance,
 # attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
 # reasoning, tool, and server-side conversation settings stay scoped to the outer run.
+# `extra_headers` may carry an Authorization credential: a nested request inherits it live,
+# but it must not be recorded in a durable operation input.
+_NON_RECORDED_RUN_SETTINGS: frozenset[str] = frozenset({'extra_headers'})
+
 _INHERITED_RUN_SETTINGS: frozenset[str] = (
     _InheritedRunSettings.__optional_keys__ - ModelSettings.__optional_keys__
-) | {'extra_headers'}
+) | _NON_RECORDED_RUN_SETTINGS
+
+# Non-recorded run settings handed to a live nested model call inside a durable operation.
+# Set only around the operation await and reset in `finally`; isolated workers (such as Temporal
+# activities) do not see this context variable and omit workflow-side run-level headers.
+_LIVE_RUN_SETTINGS: ContextVar[dict[str, object] | None] = ContextVar('inherited_live_run_settings', default=None)
 
 
 @cache
@@ -77,3 +88,43 @@ def inherited_run_settings(ctx_settings: ModelSettings | RealtimeModelSettings |
     """`inherit_run_model_settings`, validated as `ModelSettings` for a nested agent."""
     inherited = inherit_run_model_settings(ctx_settings)
     return inherited_settings_adapter().validate_python(inherited) if inherited else None
+
+
+@contextmanager
+def durable_inherited_run_settings(
+    ctx_settings: ModelSettings | RealtimeModelSettings | None,
+) -> Generator[dict[str, object] | None]:
+    """Split inherited run settings into recordable operation inputs and live-only headers.
+
+    Yields the recordable subset to pass as a durable operation argument and holds non-recorded
+    keys (such as `extra_headers`) in a context variable for the duration of the await. In-process
+    durable and non-durable runs merge them back via `resolve_inherited_run_settings` without
+    journaling them; isolated workers (such as Temporal activities) do not see the context variable
+    and omit workflow-side run-level headers.
+    """
+    inherited = inherit_run_model_settings(ctx_settings)
+    recorded: dict[str, object] | None = None
+    live_only: dict[str, object] | None = None
+    if inherited:
+        recorded = {k: v for k, v in inherited.items() if k not in _NON_RECORDED_RUN_SETTINGS} or None
+        live_only = {k: v for k, v in inherited.items() if k in _NON_RECORDED_RUN_SETTINGS} or None
+    token = _LIVE_RUN_SETTINGS.set(live_only)
+    try:
+        yield recorded
+    finally:
+        _LIVE_RUN_SETTINGS.reset(token)
+
+
+def resolve_inherited_run_settings(
+    recorded_settings: Mapping[str, object] | None,
+) -> ModelSettings | None:
+    """Merge recorded inherited settings with any live-only non-recorded settings for a model call."""
+    live_only = _LIVE_RUN_SETTINGS.get()
+    if not recorded_settings and not live_only:
+        return None
+    merged: dict[str, object] = {}
+    if recorded_settings:
+        merged.update(recorded_settings)
+    if live_only:
+        merged.update(live_only)
+    return inherited_settings_adapter().validate_python(merged)

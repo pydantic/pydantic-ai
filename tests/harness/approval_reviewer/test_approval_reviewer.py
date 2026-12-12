@@ -13,7 +13,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import JsonValue
 
-from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
+from pydantic_ai import Agent, AgentSpec, DeferredToolRequests, ModelSettings
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.durable_exec import ExternalEventWaiter, external_event_scope
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelAPIError, UserError
@@ -44,7 +44,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
 pytestmark = pytest.mark.anyio
 
@@ -634,6 +634,145 @@ class TestDurableExecution:
     async def test_a_reviewer_without_an_id_cannot_bind_to_a_durable_agent(self) -> None:
         with pytest.raises(UserError, match='needs an explicit `id`'):
             self._durable_agent(_reviewer(_reviewer_model('no')), name='unnamed_reviewer')
+
+
+class _RunModelSettings(ModelSettings, total=False):
+    openai_store: bool
+
+
+class TestRunSettings:
+    async def test_a_review_on_the_runs_own_model_keeps_its_data_handling_settings(self) -> None:
+        ran: list[str] = []
+        seen: list[object] = []
+        outer = _outer_model(_danger())
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.output_tools:
+                assert outer.function is not None
+                response = outer.function(messages, info)
+                assert isinstance(response, ModelResponse)
+                return response
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        model = FunctionModel(respond)
+        agent = _agent(_reviewer(model), outer=model, ran=ran)
+
+        await agent.run('go', model_settings=_RunModelSettings(openai_store=False, temperature=0.5))
+
+        assert ran == ['danger:1']
+        assert seen == [{'openai_store': False}]
+
+    async def test_a_review_on_a_separate_model_does_not_inherit_run_settings(self) -> None:
+        ran: list[str] = []
+        seen: list[object] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        agent = _agent(_reviewer(FunctionModel(respond)), outer=_outer_model(_danger()), ran=ran)
+
+        await agent.run(
+            'go',
+            model_settings=_RunModelSettings(
+                extra_headers={'Authorization': 'Bearer sk-test-secret-17125'},
+                openai_store=False,
+            ),
+        )
+
+        assert ran == ['danger:1']
+        assert seen == [None]
+
+    async def test_durable_review_omits_extra_headers_from_recorded_operation_input(self) -> None:
+        """Run-level `extra_headers` must not be recorded in the durable `review` operation input."""
+        secret = 'Bearer sk-test-secret-17125'
+        ran: list[str] = []
+        seen: list[object] = []
+        outer = _outer_model(_danger())
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.output_tools:
+                assert outer.function is not None
+                response = outer.function(messages, info)
+                assert isinstance(response, ModelResponse)
+                return response
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        model = FunctionModel(respond)
+        agent: Agent[None, str] = Agent(
+            model,
+            name='reviewed_headers_isolated',
+            deps_type=type(None),
+            capabilities=[_reviewer(model, id='shell-reviewer'), SerializedContextDurability(isolated=True)],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(f'danger:{x!r}')
+            return 'danger ran'
+
+        await agent.run(
+            'go',
+            model_settings=_RunModelSettings(extra_headers={'Authorization': secret}, openai_store=False),
+        )
+
+        assert ran == ['danger:1']
+        assert seen == [{'openai_store': False}]
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        review_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.review')]
+        assert review_inputs
+        assert all(
+            secret not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in review_inputs
+        )
+
+    async def test_durable_review_delivers_extra_headers_live_in_process_without_recording(self) -> None:
+        """In-process durable reviews inherit `extra_headers` live without recording them in operation inputs."""
+        secret = 'Bearer sk-test-secret-17125'
+        ran: list[str] = []
+        seen: list[object] = []
+        outer = _outer_model(_danger())
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.output_tools:
+                assert outer.function is not None
+                response = outer.function(messages, info)
+                assert isinstance(response, ModelResponse)
+                return response
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        model = FunctionModel(respond)
+        agent: Agent[None, str] = Agent(
+            model,
+            name='reviewed_headers_live',
+            deps_type=type(None),
+            capabilities=[_reviewer(model, id='shell-reviewer'), SerializedContextDurability(isolated=False)],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(f'danger:{x!r}')
+            return 'danger ran'
+
+        await agent.run(
+            'go',
+            model_settings=_RunModelSettings(extra_headers={'Authorization': secret}, openai_store=False),
+        )
+
+        assert ran == ['danger:1']
+        assert seen == [{'openai_store': False, 'extra_headers': {'Authorization': secret}}]
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        review_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.review')]
+        assert review_inputs
+        assert all(
+            secret not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in review_inputs
+        )
 
 
 class TestConversationContext:
