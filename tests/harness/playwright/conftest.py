@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import urllib.request
 
 # `playwright` is gated on the `playwright` extra, so slim CI runs (no extras) can't
 # import these modules. Ignore them at collection. A conditional expression rather
@@ -38,3 +39,12 @@ if not collect_ignore:  # pragma: no branch
             return (PUBLIC_ADDRESS,)
 
         monkeypatch.setattr(egress_module, 'getaddrinfo', public_address)
+
+    @pytest.fixture(autouse=True)
+    def no_proxy_set(monkeypatch: pytest.MonkeyPatch) -> None:
+        """A launched browser keeps a proxy the host already sets, so a test of the relay needs none set."""
+        for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.upper(), raising=False)
+        for reader in ('getproxies_macosx_sysconf', 'getproxies_registry'):
+            monkeypatch.setattr(urllib.request, reader, dict, raising=False)
