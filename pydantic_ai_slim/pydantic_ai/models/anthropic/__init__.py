@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import registered_media_type
+from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -21,7 +21,12 @@ from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
 from ...computer_use import COMPUTER_KIND
-from ...exceptions import ModelEmptyResponseError, UserError
+from ...exceptions import (
+    ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -4274,9 +4279,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """
         add_cache_control_param(params, self._build_cache_control(ttl))
 
-    @staticmethod
     def _map_binary_data(
-        data: bytes, media_type: str, *, include_citations: bool = False
+        self, data: bytes, media_type: str, *, include_citations: bool = False
     ) -> BetaImageBlockParam | BetaRequestDocumentBlockParam:
         if media_type.startswith('image/'):
             return BetaImageBlockParam(
@@ -4308,23 +4312,25 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         else:
-            raise RuntimeError(f'Unsupported binary content media type for Anthropic: {media_type}')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'document_input', f'Unsupported binary content media type for Anthropic: {media_type}'
+            )
 
-    @staticmethod
-    async def _map_image_url(item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
+    async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
+            return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], item.media_type, include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 
-    @staticmethod
-    async def _map_document_url(item: DocumentUrl, *, include_citations: bool = False) -> BetaRequestDocumentBlockParam:
+    async def _map_document_url(
+        self, item: DocumentUrl, *, include_citations: bool = False
+    ) -> BetaRequestDocumentBlockParam:
         if item.media_type == 'application/pdf':
             if item.force_download:
                 downloaded = await _download_item(item, data_format='bytes')
-                return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
+                return self._map_binary_data(  # pyright: ignore[reportReturnType]
                     downloaded['data'], item.media_type, include_citations=include_citations
                 )
             return with_document_citations(
@@ -4343,10 +4349,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         else:
-            raise RuntimeError(f'Unsupported document media type: {item.media_type}')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'document_input', f'Unsupported document media type: {item.media_type}'
+            )
 
-    @staticmethod
     async def _map_file_to_content_block(
+        self,
         item: BinaryContent | ImageUrl | DocumentUrl | AudioUrl | VideoUrl,
         context: str,
         *,
@@ -4355,16 +4363,24 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Map a multimodal file item to its Anthropic API content block."""
         if isinstance(item, BinaryContent):
             if item.is_image or item.is_document:
-                return AnthropicModel._map_binary_data(item.data, item.media_type, include_citations=include_citations)
-            raise NotImplementedError(f'Unsupported binary content type in Anthropic {context}: {item.media_type}')
+                return self._map_binary_data(item.data, item.media_type, include_citations=include_citations)
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                f'Unsupported binary content type in Anthropic {context}: {item.media_type}',
+            )
         elif isinstance(item, ImageUrl):
-            return await AnthropicModel._map_image_url(item, include_citations=include_citations)
+            return await self._map_image_url(item, include_citations=include_citations)
         elif isinstance(item, DocumentUrl):
-            return await AnthropicModel._map_document_url(item, include_citations=include_citations)
+            return await self._map_document_url(item, include_citations=include_citations)
         elif isinstance(item, AudioUrl):
-            raise NotImplementedError(f'AudioUrl is not supported in Anthropic {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'audio_input', f'AudioUrl is not supported in Anthropic {context}'
+            )
         else:
-            raise NotImplementedError(f'VideoUrl is not supported in Anthropic {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', f'VideoUrl is not supported in Anthropic {context}'
+            )
 
     async def _map_user_prompt(
         self,
@@ -4387,7 +4403,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 case UploadedFile():
                     yield self._map_uploaded_file(item, include_citations=include_citations)
                 case _ if is_multi_modal_content(item):
-                    yield await AnthropicModel._map_file_to_content_block(
+                    yield await self._map_file_to_content_block(
                         item,  # pyright: ignore[reportArgumentType]
                         'user prompts',
                         include_citations=include_citations,

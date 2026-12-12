@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`ModelFeature` gains `'function_tools'` (#14867) and the file input features (`'image_input'`, `'audio_input'`, `'video_input'`, `'document_input'`, `'uploaded_file_input'`), so `ModelFeatureUnsupportedError.feature` can name them. Existing values are unchanged, and `ModelFeatureUnsupportedError.feature` is typed `ModelFeature | str`, so code reading it already handles values outside the `Literal`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15776"
+}

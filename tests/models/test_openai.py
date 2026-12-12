@@ -63,6 +63,7 @@ from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelInvalidResponseError,
     OutputTokenLimitExceeded,
 )
@@ -2183,8 +2184,12 @@ async def test_parameterized_structured_suffix_media_type_inlined(allow_model_re
 async def test_video_url_not_supported(allow_model_requests: None):
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
     agent = Agent(m)
-    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions user prompts'
+    ) as exc_info:
         await agent.run(['Describe this video', VideoUrl(url='https://example.com/video.mp4')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from ._utils import format_inlined_text_file, is_text_like_media_type
+from .exceptions import ModelFeature
 from .messages import (
     AudioMediaType,
     AudioUrl,
@@ -17,6 +18,7 @@ from .messages import (
     ImageUrl,
     MultiModalContent,
     ToolReturnPart,
+    UploadedFile,
     VideoMediaType,
     VideoUrl,
 )
@@ -91,6 +93,24 @@ def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | N
     if supported is None or media_type is None:
         return None
     return _unsupported_media_type(media_type, kind, supported)
+
+
+def file_input_feature(item: SendableFile | UploadedFile) -> ModelFeature:
+    """The `ModelFeature` that sending `item` needs, classified by the same kinds as `unsupported_file_input`.
+
+    Binary content that is neither an image, audio, video nor a document counts as a document.
+    """
+    match item:
+        case ImageUrl() | BinaryContent(is_image=True):
+            return 'image_input'
+        case AudioUrl() | BinaryContent(is_audio=True):
+            return 'audio_input'
+        case VideoUrl() | BinaryContent(is_video=True):
+            return 'video_input'
+        case DocumentUrl() | BinaryContent():
+            return 'document_input'
+        case _:
+            return 'uploaded_file_input'
 
 
 def _unsupported_media_type(media_type: str, kind: FileInputKind, supported: frozenset[str]) -> str | None:

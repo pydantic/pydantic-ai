@@ -41,7 +41,7 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
 )
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError
 from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, ThinkingPartDelta
 from pydantic_ai.models import ModelRequestParameters, ToolDefinition
 from pydantic_ai.result import RunUsage
@@ -1140,23 +1140,29 @@ text 2\
 
 
 @pytest.mark.parametrize(
-    'content_item, error_message',
+    'content_item, error_message, feature',
     [
-        (AudioUrl(url='url'), 'AudioUrl is not supported for Hugging Face'),
-        (DocumentUrl(url='url'), 'DocumentUrl is not supported for Hugging Face'),
-        (VideoUrl(url='url'), 'VideoUrl is not supported for Hugging Face'),
-        (UploadedFile(file_id='file-123', provider_name='anthropic'), 'UploadedFile is not supported for Hugging Face'),
+        (AudioUrl(url='url'), 'AudioUrl is not supported for Hugging Face', 'audio_input'),
+        (DocumentUrl(url='url'), 'DocumentUrl is not supported for Hugging Face', 'document_input'),
+        (VideoUrl(url='url'), 'VideoUrl is not supported for Hugging Face', 'video_input'),
+        (
+            UploadedFile(file_id='file-123', provider_name='anthropic'),
+            'UploadedFile is not supported for Hugging Face',
+            'uploaded_file_input',
+        ),
     ],
 )
-async def test_unsupported_media_types(allow_model_requests: None, content_item: Any, error_message: str):
+async def test_unsupported_media_types(allow_model_requests: None, content_item: Any, error_message: str, feature: str):
     model = HuggingFaceModel(
         'Qwen/Qwen2.5-VL-72B-Instruct',
         provider=HuggingFaceProvider(api_key='x'),
     )
     agent = Agent(model)
 
-    with pytest.raises(NotImplementedError, match=error_message):
+    with pytest.raises(NotImplementedError, match=error_message) as exc_info:
         await agent.run(['hello', content_item])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == feature
 
 
 def test_unsupported_media_type_in_tool_return_is_replaced_by_a_note():
@@ -1516,7 +1522,7 @@ async def test_hf_model_reasoning_field_thinking_part_round_trip(allow_model_req
 async def test_cache_point_filtering():
     """Test that CachePoint is filtered out in HuggingFace message mapping."""
     # Test the static method directly
-    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]))  # pyright: ignore[reportPrivateUsage]
+    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]), model_name='hf')  # pyright: ignore[reportPrivateUsage]
 
     # CachePoint should be filtered out
     assert msg['role'] == 'user'
@@ -1526,7 +1532,7 @@ async def test_cache_point_filtering():
 async def test_map_user_prompt_with_text_content():
     """Test that UserPromptPart with text content is mapped correctly."""
     msg = await HuggingFaceModel._map_user_prompt(  # pyright: ignore[reportPrivateUsage]
-        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})])
+        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})]), model_name='hf'
     )
 
     assert msg.content[0].text == snapshot('hello')  # pyright: ignore[reportAttributeAccessIssue, reportOptionalSubscript, reportUnknownMemberType]

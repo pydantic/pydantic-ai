@@ -22,6 +22,7 @@ from ..exceptions import (
     ModelTimeoutError,
     TransportPhase,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ..messages import (
     AudioUrl,
@@ -836,11 +837,15 @@ class XaiModel(Model[AsyncClient]):
             case BinaryContent():
                 return await self._map_binary_content(item)
             case AudioUrl():
-                raise NotImplementedError('AudioUrl is not supported in xAI user prompts')
+                raise _FeatureUnsupportedNotImplementedError(
+                    self.model_name, 'audio_input', 'AudioUrl is not supported in xAI user prompts'
+                )
             case DocumentUrl():
                 return await self._map_document_url(item)
             case VideoUrl():
-                raise NotImplementedError('VideoUrl is not supported in xAI user prompts')
+                raise _FeatureUnsupportedNotImplementedError(
+                    self.model_name, 'video_input', 'VideoUrl is not supported in xAI user prompts'
+                )
             case UploadedFile():
                 self._validate_uploaded_file_provider(item)
                 return file(item.file_id)
@@ -870,14 +875,18 @@ class XaiModel(Model[AsyncClient]):
                 image_detail = item.vendor_metadata['detail']
             return image(item.data_uri, detail=image_detail)
         elif item.is_audio:
-            raise NotImplementedError('BinaryContent with audio is not supported in xAI user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'audio_input', 'BinaryContent with audio is not supported in xAI user prompts'
+            )
         elif item.is_document:
             # Upload document to xAI files API and reference it
             filename = item.identifier or f'document.{item.format}'
             file_id = await self._upload_file_to_xai(item.data, filename)
             return file(file_id)
         elif item.is_video:
-            raise NotImplementedError('BinaryContent with video is not supported in xAI user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', 'BinaryContent with video is not supported in xAI user prompts'
+            )
         else:  # pragma: no cover
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
