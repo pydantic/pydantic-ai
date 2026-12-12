@@ -1473,7 +1473,7 @@ connects: see [processing seeded history](realtime/capabilities.md#processing-se
 !!! note "History processors are a `process_history` hook"
     [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] runs its processor as the
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] capability hook, once per request
-    step and right before that capability's `before_model_request`. A capability of your own can implement
+    step and before any capability's `before_model_request`. A capability of your own can implement
     `process_history` directly (see [processing history](capabilities/custom.md#processing-history)), or register a
     function with `capabilities=[Hooks(process_history=fn)]`. To change only what one request sends, or to
     short-circuit the model call, use [`before_model_request`](hooks.md#model-request-hooks) instead.

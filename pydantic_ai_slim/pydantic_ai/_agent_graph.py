@@ -4695,7 +4695,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         original_request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Apply `process_history` and `before_model_request`, and finalize the step's persistent state, inside the wrap.
+        """Apply every capability's `process_history`, then the `before_model_request` chain, inside the wrap.
+
+        Also finalizes the step's persistent state.
 
         This runs once per request step, so the history the processors write back is in place before any attempt
         compacts it. Everything that depends on which model serves the request runs per attempt, in `_prepare_attempt`.
@@ -4709,9 +4711,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A load from code in `process_history` or `before_model_request` is recorded on the request being
             # prepared, below.
             with capability_load_window(run_context.pending_messages):
-                processed_context = await ctx.deps.root_capability._before_model_request_step(  # pyright: ignore[reportPrivateUsage]
-                    run_context, request_context
+                # Every capability processes the history before any `before_model_request` runs, so a processor
+                # sees persisted history, never what an earlier capability's hook added for this request only.
+                # The processors see the request as it stands: its model, settings and parameters.
+                history_context = replace(
+                    run_context,
+                    model=request_context.model,
+                    _model_id=request_context.model_id,
+                    model_settings=request_context.model_settings,
+                    model_request_parameters=request_context.model_request_parameters,
                 )
+                request_context = await ctx.deps.root_capability._process_history_step(  # pyright: ignore[reportPrivateUsage]
+                    history_context, request_context
+                )
+                processed_context = await ctx.deps.root_capability.before_model_request(run_context, request_context)
         finally:
             # Only the before-chain keeps the old write-back; wrap and after hooks get a request-only list.
             mirrored_messages.detach()

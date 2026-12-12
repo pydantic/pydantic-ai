@@ -653,11 +653,13 @@ async def test_loaded_capability_tool_survives_a_stripped_reveal_marker() -> Non
     assert refusals == []
 
 
+@pytest.mark.moves_cache_prefix(reason='a history processor strips a marker an earlier request already sent')
 async def test_the_reveal_markers_the_run_adds_are_saved_when_a_capability_strips_them() -> None:
     """The run records each delta it adds for a load from before tool definitions, whatever a capability then drops.
 
-    The capability strips the delta from the history each request, so the next request reveals the tool, and adds a
-    delta, again: one for each of the two requests, each saved once.
+    The capability strips every delta from the history it is given. The reveal the run adds on the first request is
+    added after that pass, so the first request keeps it, and the conversation saves it once. The second request's
+    pass strips it from the history, but the tool is already revealed, so the run doesn't add another.
     """
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -699,7 +701,7 @@ async def test_the_reveal_markers_the_run_adds_are_saved_when_a_capability_strip
 
     assert result.output == 'EXECUTED'
     assert deltas(result.all_messages()) == []
-    assert deltas(result.conversation.messages) == [['secret_op'], ['secret_op']]
+    assert deltas(result.conversation.messages) == [['secret_op']]
     stored = await store.load('c')
     assert stored is not None
     assert stored.messages == result.conversation.messages

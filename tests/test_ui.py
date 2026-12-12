@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from pydantic_ai import Agent, RunContext, ToolOutput, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ProcessHistory, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
@@ -2643,6 +2643,53 @@ async def test_adapter_server_mode_replaces_server_context_in_standing_prompt():
     )
     assert conversation_view(result.all_messages()) == snapshot(
         ['system-prompt: Server prompt', 'user-prompt: Hi', 'text: Hello', 'user-prompt: Go', 'text: ok']
+    )
+
+
+async def test_adapter_server_mode_replaces_a_rewritten_standing_prompt_and_spares_a_part_sharing_its_timestamp():
+    """A history processor's copy of the stale standing prompt is replaced, by the timestamp it keeps.
+
+    A server system prompt further on that has the same timestamp, as under a coarse clock, is still kept.
+    """
+    stale = SystemPromptPart('  Stale prompt  ')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[stale, UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+        ModelRequest(parts=[UserPromptPart('Again'), SystemPromptPart('Server note', timestamp=stale.timestamp)]),
+        ModelResponse(parts=[TextPart('Hello again')]),
+    ]
+
+    def strip_standing_prompt(messages: list[ModelMessage]) -> list[ModelMessage]:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        parts = [replace(stale, content=stale.content.strip()) if part is stale else part for part in first.parts]
+        return [replace(first, parts=parts), *messages[1:]]
+
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'ok'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        system_prompt='Server prompt',
+        capabilities=[ProcessHistory(strip_standing_prompt)],
+    )
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'user-prompt: <system>Server note</system>',
+            'text: Hello again',
+            'user-prompt: Go',
+        ]
     )
 
 

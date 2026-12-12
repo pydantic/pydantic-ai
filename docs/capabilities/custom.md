@@ -1020,7 +1020,7 @@ To change the [instructions](../agent.md#instruction-parts) for a request, rewri
 
 #### Processing history {#processing-history}
 
-[`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] rewrites the message history before it's sent, to filter, redact or trim it. It runs once per request step, right before the same capability's `before_model_request`, and what it returns is both sent and kept: it replaces the run's history, so later requests and [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] start from it.
+[`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] rewrites the message history before it's sent, to filter, redact or trim it. It runs once per request step, for every capability before any capability's `before_model_request`, so it sees persisted history and the new request, never a message a `before_model_request` hook added for this request only. What it returns is both sent and kept: it replaces the run's history, so later requests and [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] start from it.
 
 ```python {title="redact_emails.py"}
 import re
@@ -1108,8 +1108,8 @@ Unlike [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], which starts a new ste
 
 ```text
 wrap_model_request(handler)              once per step
-  └─ handler: process_history,          once per step, for each capability in turn
-              before_model_request
+  └─ handler: every process_history      once per step, in capability order
+              every before_model_request   once per step, in capability order, after the above
        └─ for each attempt:
             prepare_model_request        the model about to serve this attempt is known
             compact_history              only when compaction was requested
