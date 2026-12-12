@@ -367,6 +367,18 @@ async def test_a_store_that_fails_costs_the_run_nothing(tmp_path: Path) -> None:
     assert 'Pending notes not delivered. Could not read or save pending annotations' in printed(plugin)
 
 
+async def test_a_store_that_fails_to_write_does_not_fail_the_selection_or_the_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, conversation, _ = loaded(tmp_path, messages=history(ANSWER))
+    (tmp_path / 'sessions.db').write_bytes(b'not a database' * 100)
+    answering(monkeypatch, '+')
+    await plugin.dispatch(selection(conversation))
+    assert 'Pending note not saved. Could not read or save pending annotations' in printed(plugin)
+    await plugin.dispatch(ConversationDeleted(conversation_id='c1'))
+    assert 'Pending notes not dropped. Could not read or save pending annotations' in printed(plugin)
+
+
 async def test_a_rewind_drops_a_note_whose_run_was_cut_though_another_run_repeats_its_words(tmp_path: Path) -> None:
     kept = [ModelRequest.user_text_prompt('one'), ModelResponse(parts=[TextPart('Shared words here.')], run_id='run-1')]
     cut = [ModelRequest.user_text_prompt('two'), ModelResponse(parts=[TextPart('Shared words here.')], run_id='run-2')]

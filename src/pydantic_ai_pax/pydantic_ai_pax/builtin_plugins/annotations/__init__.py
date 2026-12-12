@@ -84,7 +84,11 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         if self._store is not None:
-            await self._store.delete(event.conversation_id)
+            try:
+                await self._store.delete(event.conversation_id)
+            except UserError as exc:
+                # Raising would fail the deletion that triggered it while the store is down.
+                self.host.warn(f'Pending notes not dropped. {exc}')
         self._counts.pop(event.conversation_id, None)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
@@ -112,22 +116,33 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
             # turn's own responses are not saved yet: with no position to give, the note carries no target.
             run = [m for m in conversation.messages if isinstance(m, ModelResponse) and m.run_id == response.run_id]
             position = next((i for i, seen in enumerate(run) if seen is response), None)
-            annotation = Annotation(
-                id=await self._next_id(conversation_id, conversation.messages),
-                quote=event.text,
-                reaction=reaction,
-                reply=reply,
-                target=None
-                if position is None
-                else QuoteTarget(
-                    run_id=response.run_id,
-                    response_index=position,
-                    part_index=event.block.part_index,
-                    start=event.start,
-                    end=event.end,
-                ),
-            )
-            await self._store.add(conversation_id, annotation)
+            try:
+                taken = [
+                    *_delivered(conversation.messages),
+                    *(note.id for note in await self._store.pending(conversation_id)),
+                ]
+                await self._store.add(
+                    conversation_id,
+                    Annotation(
+                        id=f'q{1 + max((int(m[1]) for id_ in taken if (m := _ID.fullmatch(id_))), default=0)}',
+                        quote=event.text,
+                        reaction=reaction,
+                        reply=reply,
+                        target=None
+                        if position is None
+                        else QuoteTarget(
+                            run_id=response.run_id,
+                            response_index=position,
+                            part_index=event.block.part_index,
+                            start=event.start,
+                            end=event.end,
+                        ),
+                    ),
+                )
+            except UserError as exc:
+                # Raising would fail the prompt the user just answered while the store is down.
+                self.host.warn(f'Pending note not saved. {exc}')
+                return
             await self._recount(conversation_id)
         self.host.info(
             f'Saved your {"reaction" if reply is None else "reply"}. The model gets it with its next request.'
@@ -187,11 +202,6 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
                 'no longer in the conversation.'
             )
         return waiting
-
-    async def _next_id(self, conversation_id: str, messages: Sequence[ModelMessage]) -> str:
-        assert self._store is not None
-        taken = [*_delivered(messages), *(annotation.id for annotation in await self._store.pending(conversation_id))]
-        return f'q{1 + max((int(m[1]) for id_ in taken if (m := _ID.fullmatch(id_))), default=0)}'
 
     async def _recount(self, conversation_id: str) -> None:
         if self._store is None:
