@@ -1,18 +1,23 @@
 """`user_id`: the end user a run is for, set by the application and inherited by the runs it starts.
 
-These use `TestModel` and `FunctionModel` rather than VCR because the behavior under test is how a run carries
-`user_id` to its tools, hooks and the runs they start, all in-process: no provider request carries it, so a recording
-would add a live call and nothing these tests check.
+None of these is a VCR test. Most use `TestModel` and `FunctionModel`: what they check is how a run carries `user_id`
+to its tools, hooks and the runs they start, all in-process. The provider-adapter tests (Anthropic, OpenAI Responses)
+check the wire: they build the real request locally and read it through `request_capture`, with an `httpx2`
+`MockTransport` answering, since the request is what they check and the response plays no part, so a recording
+would only add a live call.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+import httpx2
 import pytest
 
 from pydantic_ai import Agent, RunContext
@@ -26,7 +31,16 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
+from .conftest import RequestCapture, try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
+
+with try_import() as anthropic_imports:
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as openai_imports:
+    from pydantic_ai.models.openai import OpenAIChatModelSettings, OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 def _recording_agent(seen: list[str | None]) -> Agent[object, str]:
@@ -185,6 +199,203 @@ async def test_wrapper_agent_forwards_user_id():
         async for _ in agent_run:
             pass
     assert seen == ['u-w', 'u-w']
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_an_application_can_send_a_keyed_hash_of_user_id_to_the_model():
+    """The opt-in path the docs show: dynamic model settings built from `ctx.user_id` send a keyed hash, not the ID."""
+    key = b'a-test-key'
+    settings: list[ModelSettings | None] = []
+
+    def end_user_settings(ctx: RunContext[object]) -> OpenAIChatModelSettings:
+        if ctx.user_id is None:
+            return {}
+        return {'openai_safety_identifier': hmac.new(key, ctx.user_id.encode(), 'sha256').hexdigest()}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model), model_settings=end_user_settings).run('hi', user_id='user-42')
+
+    expected = hmac.new(key, b'user-42', 'sha256').hexdigest()
+    assert [(s or {}).get('openai_safety_identifier') for s in settings] == [expected]
+    assert expected != 'user-42'
+
+
+async def test_user_id_never_reaches_the_model_request():
+    """The model gets neither the user ID nor an end-user setting derived from it unless the application adds one.
+
+    This covers what Pydantic AI hands to a `Model`. It can't see a provider adapter that reads
+    `run_context.user_id` while building its own request, which the two tests below check on the wire.
+    """
+    seen: list[str] = []
+    settings: list[ModelSettings | None] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr((messages, info.model_settings, info.model_request_parameters)))
+        settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model)).run('hi', user_id='user-42')
+
+    assert seen
+    # Neither the raw ID, nor an end-user setting that could carry a value derived from it.
+    assert all('user-42' not in request for request in seen)
+    end_user_settings = {'openai_safety_identifier', 'openai_user', 'anthropic_metadata'}
+    assert all(not (end_user_settings & (s or {}).keys()) for s in settings)
+
+
+def _sse(events: list[tuple[str, dict[str, object]]]) -> httpx2.Response:
+    content = ''.join(f'event: {name}\ndata: {json.dumps(data)}\n\n' for name, data in events)
+    return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=content)
+
+
+def _anthropic_stream(request: httpx2.Request) -> httpx2.Response:
+    message: dict[str, object] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-5-5',
+        'content': [],
+        'stop_reason': None,
+    }
+    start: dict[str, object] = {**message, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
+    return _sse(
+        [
+            ('message_start', {'type': 'message_start', 'message': start}),
+            (
+                'content_block_start',
+                {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
+            ),
+            (
+                'content_block_delta',
+                {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'done'}},
+            ),
+            ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+            (
+                'message_delta',
+                {
+                    'type': 'message_delta',
+                    'delta': {'stop_reason': 'end_turn', 'stop_sequence': None},
+                    'usage': {'output_tokens': 1},
+                },
+            ),
+            ('message_stop', {'type': 'message_stop'}),
+        ]
+    )
+
+
+def _openai_responses_stream(request: httpx2.Request) -> httpx2.Response:
+    done_item: dict[str, object] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'status': 'completed',
+        'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
+    }
+    response: dict[str, object] = {
+        'id': 'resp_1',
+        'object': 'response',
+        'created_at': 0,
+        'model': 'gpt-5.6',
+        'status': 'completed',
+        'parallel_tool_calls': True,
+        'tool_choice': 'auto',
+        'tools': [],
+        'output': [done_item],
+        'usage': {
+            'input_tokens': 1,
+            'input_tokens_details': {'cached_tokens': 0},
+            'output_tokens': 1,
+            'output_tokens_details': {'reasoning_tokens': 0},
+            'total_tokens': 2,
+        },
+    }
+    item: dict[str, object] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'status': 'in_progress',
+        'content': [],
+    }
+    part: dict[str, object] = {'type': 'output_text', 'text': '', 'annotations': []}
+    ids = {'item_id': 'msg_1', 'output_index': 0, 'content_index': 0}
+    in_progress: dict[str, object] = {**response, 'status': 'in_progress', 'output': []}
+    return _sse(
+        [
+            ('response.created', {'type': 'response.created', 'sequence_number': 0, 'response': in_progress}),
+            (
+                'response.output_item.added',
+                {'type': 'response.output_item.added', 'sequence_number': 1, 'output_index': 0, 'item': item},
+            ),
+            (
+                'response.content_part.added',
+                {'type': 'response.content_part.added', 'sequence_number': 2, **ids, 'part': part},
+            ),
+            (
+                'response.output_text.delta',
+                {'type': 'response.output_text.delta', 'sequence_number': 3, **ids, 'delta': 'done', 'logprobs': []},
+            ),
+            (
+                'response.output_text.done',
+                {'type': 'response.output_text.done', 'sequence_number': 4, **ids, 'text': 'done', 'logprobs': []},
+            ),
+            (
+                'response.output_item.done',
+                {'type': 'response.output_item.done', 'sequence_number': 5, 'output_index': 0, 'item': done_item},
+            ),
+            ('response.completed', {'type': 'response.completed', 'sequence_number': 6, 'response': response}),
+        ]
+    )
+
+
+def _assert_user_id_not_sent(capture: RequestCapture, path_suffix: str) -> None:
+    assert capture.bodies(path_suffix)
+    assert all('user-42' not in raw.decode() for raw in capture.raw_bodies)
+    assert all('user-42' not in str(dict(headers)) for headers in capture.headers)
+
+
+@pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
+async def test_user_id_never_reaches_the_anthropic_request(allow_model_requests: None, request_capture: RequestCapture):
+    """`AnthropicModel` receives the run context when streaming, so check the request it sends, headers included.
+
+    Not a VCR test: the claim is about the request Pydantic AI builds, which is built locally, and the
+    response plays no part, so a recording would add a live call and nothing it checks. `request_capture`
+    reads the request as sent, and a mock transport answers it in-process.
+    """
+    provider = AnthropicProvider(
+        api_key='x', http_client=request_capture.http_client(transport=httpx2.MockTransport(_anthropic_stream))
+    )
+
+    async with Agent(AnthropicModel('claude-sonnet-5-5', provider=provider)).run_stream(
+        'hi', user_id='user-42'
+    ) as result:
+        assert await result.get_output() == 'done'
+
+    _assert_user_id_not_sent(request_capture, '/v1/messages')
+    assert 'metadata' not in request_capture.body('/v1/messages')
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_user_id_never_reaches_the_openai_responses_request(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """`OpenAIResponsesModel` receives the run context when streaming, so check the request it sends, headers included.
+
+    Not a VCR test, for the same reason as `test_user_id_never_reaches_the_anthropic_request`.
+    """
+    provider = OpenAIProvider(
+        api_key='x', http_client=request_capture.http_client(transport=httpx2.MockTransport(_openai_responses_stream))
+    )
+
+    async with Agent(OpenAIResponsesModel('gpt-5.6', provider=provider)).run_stream('hi', user_id='user-42') as result:
+        assert await result.get_output() == 'done'
+
+    _assert_user_id_not_sent(request_capture, '/responses')
+    body = request_capture.body('/responses')
+    assert 'safety_identifier' not in body
+    assert 'user' not in body
 
 
 def _delegating_agent(seen: list[tuple[str | None, str | None]]) -> Agent[object, str]:

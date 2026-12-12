@@ -1587,7 +1587,7 @@ OPEN_TICKETS = {'user-42': 3}
 @agent.tool
 def open_ticket_count(ctx: RunContext) -> str:
     count = OPEN_TICKETS.get(ctx.user_id or '', 0)
-    return f'{ctx.user_id} has {count} open tickets.'
+    return f'{count} open tickets.'
 
 
 result = agent.run_sync('How many open tickets do I have?', user_id='user-42')
@@ -1601,6 +1601,8 @@ print(result.output)
 - **Runs started from a run inherit it.** A tool or [delegate](harness/subagents.md) that calls `agent.run(...)` without its own `user_id` gets the outer run's, fixed for that run. An explicit `user_id` on the nested run wins. Runs started elsewhere, such as in another process, aren't affected: pass `user_id` to each.
 
 If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
+
+Pydantic AI doesn't add `user_id` to model requests itself, because that would disclose your user's identity to a third party. Anything your own code puts in the conversation, such as a tool result or instructions, does reach the provider, so keep the ID out of it unless you mean to send it. Some providers accept an end-user identifier per request to detect abuse, such as OpenAI's [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] or the `user_id` key of Anthropic's [`anthropic_metadata`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_metadata]. To send one, opt in with [dynamic model settings](#dynamic-model-settings) built from `ctx.user_id`, and send a keyed hash rather than the ID itself: a plain hash of a guessable ID, such as an email address or a sequential number, can be reversed by hashing likely values. OpenAI's [Safety identifier](models/openai.md#safety-identifier) section has an example.
 
 #### Concurrency Limiting
 
