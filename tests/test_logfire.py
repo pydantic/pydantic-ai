@@ -40,6 +40,7 @@ from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    AgentCapability,
     CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
@@ -4491,7 +4492,7 @@ def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
     provider = TracerProvider()
     provider.add_span_processor(RecordStarts())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    capabilities: dict[str, list[Any]] = {
+    capabilities: dict[str, list[AgentCapability[Any]]] = {
         'redact_then_raise': [Redact(), Raise()],
         'redact_in_place_then_defer': [Redact()],
         'wrapped_redact_then_raise': [WrapperCapability(CombinedCapability([Redact(), Raise()]))],
