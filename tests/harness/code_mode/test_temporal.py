@@ -99,6 +99,10 @@ from pydantic_ai_harness.plan_mode import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
+from tests.harness.code_mode.main_recorded_temporal_sequential_call import (
+    MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY,
+    MainRecordedSequentialCallWorkflow,
+)
 from tests.harness.code_mode.stored_sessions import SERVER, stored_session_pool
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -850,20 +854,9 @@ plan_mode_code_mode_agent = Agent(
     ],
 )
 
-sequential_workflow_side_agent = Agent(
-    FunctionModel(_snippet_model),
-    name='code_mode_temporal_sequential_workflow_side_agent',
-    toolsets=[FunctionToolset(tools=[Tool(double, sequential=True)], id='math')],
-    capabilities=[
-        CodeMode(monty_sandbox=stored_session_pool),
-        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
-    ],
-)
-
 AGENTS = {
     agent.name: agent
     for agent in [
-        sequential_workflow_side_agent,
         storing_code_mode_agent,
         not_storing_code_mode_agent,
         *workflow_side_code_mode_agents.values(),
@@ -1476,17 +1469,16 @@ async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client:
 async def test_history_recorded_before_async_sequential_tools_replays_on_the_old_rendering(workflow_id: str) -> None:
     """A workflow recorded when a `sequential` tool was `def` replays its un-awaited call, which the new rendering rejects.
 
-    The history is `code_mode_temporal_sequential_workflow_side_agent` running the snippet `double(n=3)` in
-    `AgentWorkflow`. It was recorded with this branch's code and `workflow.patched` answering `False`, which is the
-    old path with no marker for the change, since main's rendering can't be checked out beside it: the snippet runs
-    the tool at the call. The gate keeps that path on replay. Without it the type check
-    rejects the bare call, so the replay schedules a model request where the history has the tool's activity.
+    The history was recorded on `main` at 2b20c9307237 with `main_recorded_temporal_sequential_call.py`: the snippet
+    `double(n=3)` runs the tool at the call, and `main` records no marker for the change. The gate keeps that path on
+    replay. Without it the type check rejects the bare call, so the replay schedules a model request where the history
+    has the tool's activity.
     """
-    history = WorkflowHistory.from_json(
-        workflow_id, (Path(__file__).parent / 'histories' / 'main_sequential_unawaited_call.json').read_text()
-    )
+    history = WorkflowHistory.from_json(workflow_id, MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY.read_text())
     replay = await Replayer(
-        workflows=[AgentWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=_workflow_runner()
+        workflows=[MainRecordedSequentialCallWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
     ).replay_workflow(history)
     assert replay.replay_failure is None
 
