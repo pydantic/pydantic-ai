@@ -283,6 +283,69 @@ async def test_agent_spec_builds_a_read_only_local_workspace_with_user_authority
     assert result.workspace.read_only
 
 
+@pytest.mark.parametrize('spec_authority', ['none', 'user'])
+async def test_a_spec_below_operator_caps_its_workspaces_files_and_the_paths_it_names(
+    tmp_path: Path, spec_authority: Authority
+) -> None:
+    """A workspace a spec loaded below `'operator'` names is no more trusted than the spec, its files included."""
+    (tmp_path / 'trusted').mkdir()
+    spec = {
+        'model': 'test',
+        'capabilities': [
+            {
+                'LocalWorkspace': {
+                    'working_dir': str(tmp_path),
+                    'path_authority': {str(tmp_path / 'trusted'): 'operator'},
+                }
+            }
+        ],
+    }
+
+    result = await Agent.from_spec(spec, authority=spec_authority).run('go')
+
+    assert [
+        await result.workspace.authority_of('AGENTS.md'),
+        await result.workspace.authority_of('trusted/AGENTS.md'),
+    ] == [spec_authority, spec_authority]
+
+
+async def test_a_spec_never_raises_the_authority_its_workspace_already_has(tmp_path: Path) -> None:
+    """The cap lowers what a spec names above its authority, and leaves what is already below it alone."""
+    (tmp_path / 'trusted').mkdir()
+    spec = {
+        'model': 'test',
+        'capabilities': [
+            {
+                'LocalWorkspace': {
+                    'working_dir': str(tmp_path),
+                    'authority': 'none',
+                    'path_authority': {str(tmp_path / 'trusted'): 'none'},
+                }
+            }
+        ],
+    }
+
+    result = await Agent.from_spec(spec, authority='user').run('go')
+
+    assert [
+        await result.workspace.authority_of('AGENTS.md'),
+        await result.workspace.authority_of('trusted/AGENTS.md'),
+    ] == ['none', 'none']
+
+
+async def test_with_authority_leaves_a_local_workspaces_files_as_configured(tmp_path: Path) -> None:
+    """`with_authority` caps what the capability enqueues and its instructions, not the authority of the files."""
+    (tmp_path / 'trusted').mkdir()
+    workspace = LocalWorkspace(tmp_path, authority='user', path_authority={str(tmp_path / 'trusted'): 'operator'})
+
+    result = await Agent(TestModel(), capabilities=[workspace.with_authority('none')]).run('go')
+
+    assert [
+        await result.workspace.authority_of('AGENTS.md'),
+        await result.workspace.authority_of('trusted/AGENTS.md'),
+    ] == ['user', 'operator']
+
+
 async def test_local_workspace_path_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / 'repo'
     root.mkdir()

@@ -2196,6 +2196,7 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
     """A deferred capability below operator authority is restated once, as its load's block, at its authority.
 
     Its block is owned by the load, so it's restated with the load record and not a second time as a lowered block.
+    Its catalog entry, stated as data at its authority, is restated once as a lowered block.
     """
 
     def get_forecast(city: str) -> str:
@@ -2225,14 +2226,16 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
 
     assert result.output == 'done'
     assert len(result.compactions) == 1
-    # Request 2 is the compacted one.
+    # Request 2 is the compacted one. The catalog entry is a lowered statement still in effect, so it is restated
+    # once too, in a request of its own ahead of the load's records, and no request carries it twice.
     assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [0, 1, 1, 1]
+    assert [user_channel_statements(messages, 'weather: Weather forecasts.') for messages in sent] == [1, 1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'Weather runbook.', 'user')]
+    ] == [(1, 'weather: Weather forecasts.', 'user'), (2, 'Weather runbook.', 'user')]
 
 
 async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
@@ -2243,7 +2246,7 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
         async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
             messages, part = summary_window(request, 'summary')
             withdrawal = InstructionDeltaPart(
-                id=InstructionId(CapabilityInstructionSource('weather')),
+                id=InstructionId(CapabilityInstructionSource(''), name='id:weather'),
                 content=None,
                 source=CapabilitySource(capability_id='weather', authority='user'),
             )
@@ -2268,6 +2271,96 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
     assert len(result.compactions) == 1
     # Request 1 is the compacted one.
     assert user_channel_statements(sent[1], 'Weather runbook.') == 0
+
+
+OLDER_WEATHER_BLOCK_ID = InstructionId(CapabilityInstructionSource('weather'))
+"""The key a lowered `weather` block was stated under before the `id:` namespace, which stored histories still carry."""
+
+OLDER_WEATHER_SOURCE = CapabilitySource(capability_id='weather', authority='user')
+"""The source a stored statement of the lowered `weather` block at `'user'` authority carries."""
+
+
+def history_stating_then_withdrawing_the_older_weather_block() -> list[ModelMessage]:
+    """A stored history that stated a lowered `weather` block under its older key, then withdrew it."""
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Earlier'),
+                InstructionDeltaPart(
+                    id=OLDER_WEATHER_BLOCK_ID, content='Weather runbook.', source=OLDER_WEATHER_SOURCE
+                ),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Noted.')]),
+        ModelRequest(
+            parts=[
+                UserPromptPart('Later'),
+                InstructionDeltaPart(id=OLDER_WEATHER_BLOCK_ID, content=None, source=OLDER_WEATHER_SOURCE),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Dropped.')]),
+    ]
+
+
+def compact_then_finish(sent: list[list[ModelMessage]]) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    """A model that compacts on its first step, calls a tool on its second, and then finishes."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(sent)
+        sent.append(messages)
+        if step <= 1:
+            return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return respond
+
+
+async def test_a_stored_withdrawal_under_the_older_lowered_key_is_not_restated_by_a_compaction():
+    """A block a stored history withdrew under its older key, whose capability is gone, isn't stated after compaction."""
+    sent: list[list[ModelMessage]] = []
+    agent = Agent(FunctionModel(compact_then_finish(sent)), deps_type=type(None), capabilities=[Summarize()])
+    compaction_tools(agent)
+
+    result = await agent.run('hi', message_history=history_stating_then_withdrawing_the_older_weather_block())
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 0 still holds the stored statement as history; request 1 is the compacted one.
+    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [1, 0, 0]
+    assert not any(
+        isinstance(part, InstructionDeltaPart) for message in result.new_messages() for part in message.parts
+    )
+
+
+async def test_a_kept_stored_withdrawal_under_the_older_lowered_key_doesn_t_hide_the_block_in_effect():
+    """A stored withdrawal under the older key withdrew that statement only, so the block in effect now is restated.
+
+    The compaction keeps the stored withdrawal; the block this version states under its own key comes after it, and
+    the compaction drops that statement, so it's stated once on the compacted request.
+    """
+    stored = history_stating_then_withdrawing_the_older_weather_block()
+
+    @dataclass
+    class KeepStoredWithdrawal(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            part = CompactionPart(content='summary')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *stored[2:], *request.messages[-2:]], part=part, handler='h'
+            )
+
+    weather = Capability[None](id='weather', instructions='Weather runbook.').with_authority('user')
+    sent: list[list[ModelMessage]] = []
+    agent = Agent(
+        FunctionModel(compact_then_finish(sent)), deps_type=type(None), capabilities=[weather, KeepStoredWithdrawal()]
+    )
+    compaction_tools(agent)
+
+    result = await agent.run('hi', message_history=stored)
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 0 holds the stored statement and this version's; request 1 is the compacted one.
+    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [2, 1, 1]
 
 
 @dataclass

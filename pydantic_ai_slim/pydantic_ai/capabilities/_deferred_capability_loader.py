@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
@@ -46,6 +49,8 @@ async def _render_deferred_capability_catalog(
     # instructions and tools it can already see, and if it does, the loader tool answers the
     # redundant call with an "already active" no-op return. One occasional wasted call is
     # far cheaper than busting the prefix cache on every load.
+    # Only entries from `'operator'` authority are in the operator's voice: the id and description of a lower
+    # authority's capability are text it wrote, and are stated as framed data instead (`catalog` leaves them out).
     entries = '\n'.join(
         f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog
     )
@@ -68,6 +73,19 @@ async def _render_deferred_capability_catalog(
     return f'{prefix}\n{entries}'
 
 
+_LOWERED_CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+
+
+def _check_lowered_capability_id(capability_id: str) -> None:
+    # The id is model-visible (the `load_capability` argument, its error and return messages), so one a lower
+    # authority names is held to a bounded identifier, which can carry no instruction.
+    if not _LOWERED_CAPABILITY_ID.fullmatch(capability_id):
+        raise UserError(
+            f"Deferred capability id {capability_id!r} is not allowed below `'operator'` authority: "
+            'it must be 1-64 letters, digits, `_`, `.` or `-`.'
+        )
+
+
 @dataclass
 class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     """Internal capability that installs deferred capability catalog and loading support."""
@@ -76,6 +94,15 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     _catalog: list[DeferredCapabilityEntry] = field(
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
+    lowered_entries: dict[str, tuple[str | None, Authority]] = field(
+        default_factory=dict[str, tuple[str | None, Authority]], init=False, repr=False
+    )
+    """The deferred capabilities below `'operator'` authority, by id, with their description and authority.
+
+    Neither the id nor the description is part of the catalog the application's instructions carry, nor does the
+    description reach the entries the provider's own tool search gets: text a lower authority wrote is stated as
+    data instead (see `_add_lowered_catalog_entries`).
+    """
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
@@ -84,7 +111,11 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         # Empty while a per-step `DynamicCapability` has returned no on-demand capability yet, or no longer returns any.
         if not (catalog := await self.catalog(ctx)):
             return None
-        return await _render_deferred_capability_catalog(ctx, catalog)
+        # Entries below `'operator'` authority are stated as data instead. With all of them lowered, the catalog still
+        # renders, without entries, so the operator's guidance on loading capabilities stays in the prefix.
+        return await _render_deferred_capability_catalog(
+            ctx, [entry for entry in catalog if entry.id not in self.lowered_entries]
+        )
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
@@ -100,6 +131,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
             return self._catalog
         active = ctx.active_capability_ids
         catalog: list[DeferredCapabilityEntry] = []
+        lowered: dict[str, tuple[str | None, Authority]] = {}
         for capability_id, capability in ctx.capabilities.items():
             if capability.defer_loading is not True:
                 continue
@@ -109,10 +141,16 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
                 description = await SystemPromptRunner[AgentDepsT](description).run(
                     ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
                 )
+            authority = capability._effective_authority
+            if authority != 'operator':
+                # What a lower authority wrote, its id included, is never in the operator's prefix.
+                _check_lowered_capability_id(capability_id)
+                lowered[capability_id] = (description or None, authority)
+                description = None
             catalog.append(
                 DeferredCapabilityEntry(id=capability_id, description=description, active=capability_id in active)
             )
-        self._step, self._catalog = step, catalog
+        self._step, self._catalog, self.lowered_entries = step, catalog, lowered
         return catalog
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:

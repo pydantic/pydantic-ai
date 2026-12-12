@@ -245,6 +245,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
             compact: bool | CompactionOptions = False,
             spec: dict[str, Any] | AgentSpec | None = None,
+            spec_authority: _messages.Authority = 'operator',
         ) -> AgentRunResult[Any]:
             with self._dbos_overrides(toolsets, event_stream_handler=event_stream_handler):
                 return await super(WrapperAgent, self).run(
@@ -274,6 +275,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                     workspace=workspace,
                     compact=compact,
                     spec=spec,
+                    spec_authority=spec_authority,
                 )
 
         self.dbos_wrapped_run_workflow = wrapped_run_workflow
@@ -305,6 +307,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
             compact: bool | CompactionOptions = False,
             spec: dict[str, Any] | AgentSpec | None = None,
+            spec_authority: _messages.Authority = 'operator',
         ) -> AgentRunResult[Any]:
             with self._dbos_overrides(toolsets, event_stream_handler=event_stream_handler):
                 return super(DBOSAgent, self).run_sync(  # pyright: ignore[reportDeprecated]
@@ -336,6 +339,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                     workspace=workspace,
                     compact=compact,
                     spec=spec,
+                    spec_authority=spec_authority,
                 )
 
         self.dbos_wrapped_run_sync_workflow = wrapped_run_sync_workflow
@@ -362,6 +366,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
             capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
             spec: dict[str, Any] | AgentSpec | None = None,
+            spec_authority: _messages.Authority = 'operator',
         ) -> AgentRunResult[Any]:
             compact: CompactionOptions = {'reason': reason}
             if focus is not None:
@@ -385,6 +390,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                     capabilities=capabilities,
                     compact=compact,
                     spec=spec,
+                    spec_authority=spec_authority,
                 )
 
         self.dbos_wrapped_compact_history_workflow = wrapped_compact_history_workflow
@@ -499,6 +505,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[OutputDataT]: ...
 
     @overload
@@ -530,6 +537,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[RunOutputDataT]: ...
 
     async def run(
@@ -560,6 +568,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[Any]:
         """Run the agent with a user prompt in async mode.
 
@@ -612,6 +621,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -650,6 +660,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace=workspace,
             compact=compact,
             spec=spec,
+            spec_authority=spec_authority,
         )
 
     async def compact_history(
@@ -675,6 +686,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> CompactionRunResult:
         """Compact a message history without continuing the conversation, in a DBOS workflow of its own.
 
@@ -713,6 +725,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             event_stream_handler=event_stream_handler,
             capabilities=capabilities,
             spec=spec,
+            spec_authority=spec_authority,
         )
         return CompactionRunResult._of(run_result)  # pyright: ignore[reportPrivateUsage]
 
@@ -745,6 +758,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[OutputDataT]: ...
 
     @overload
@@ -776,6 +790,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[RunOutputDataT]: ...
 
     def run_sync(
@@ -806,6 +821,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[Any]:
         """Synchronously run the agent with a user prompt.
 
@@ -860,6 +876,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -901,6 +918,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace=workspace,
             compact=compact,
             spec=spec,
+            spec_authority=spec_authority,
         )
 
     @overload
@@ -932,6 +950,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[StreamedRunResult[AgentDepsT, OutputDataT]]: ...
 
     @overload
@@ -963,6 +982,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[StreamedRunResult[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
@@ -994,6 +1014,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AsyncGenerator[StreamedRunResult[AgentDepsT, Any]]:
         """Run the agent with a user prompt in async mode, returning a streamed response.
 
@@ -1043,6 +1064,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -1079,6 +1101,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace=workspace,
             compact=compact,
             spec=spec,
+            spec_authority=spec_authority,
         ) as result:
             yield result
 
@@ -1110,6 +1133,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRunEvents[OutputDataT]]: ...
 
     @overload
@@ -1140,6 +1164,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRunEvents[RunOutputDataT]]: ...
 
     def run_stream_events(
@@ -1169,6 +1194,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRunEvents[Any]]:
         """Run the agent with a user prompt in async mode and stream events from the run.
 
@@ -1238,6 +1264,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             An async context manager that yields an [`AgentRunEvents`][pydantic_ai.agent.AgentRunEvents]
@@ -1284,6 +1311,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, OutputDataT]]: ...
 
     @overload
@@ -1314,6 +1342,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
@@ -1344,6 +1373,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AsyncGenerator[AgentRun[AgentDepsT, Any]]:
         """A contextmanager which can be used to iterate over the agent graph's nodes as they are executed.
 
@@ -1445,6 +1475,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -1483,6 +1514,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
             ) as run:
                 yield run
 
@@ -1606,6 +1638,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         model_settings: AgentModelSettings[AgentDepsT] | _utils.Unset = _utils.UNSET,
         retries: int | AgentRetries | _utils.Unset = _utils.UNSET,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
         workspace: WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'] | _utils.Unset = _utils.UNSET,
     ) -> Generator[None]:
         """Context manager to temporarily override agent configuration.
@@ -1636,6 +1669,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                 override both the tool-retry and output budgets, or an [`AgentRetries`][pydantic_ai.AgentRetries]
                 dict to override just one (e.g. `retries={'tools': 3}`). When set, any per-run `retries` argument is ignored.
             spec: Optional agent spec to apply as overrides.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
             workspace: Workspace for every run in this context, in place of a per-run `workspace=` argument.
         """
         if _utils.is_set(model) and not isinstance(model, (DBOSModel)):
@@ -1656,6 +1690,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             model_settings=model_settings,
             retries=retries,
             spec=spec,
+            spec_authority=spec_authority,
             workspace=workspace,
         ):
             yield

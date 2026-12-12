@@ -5182,6 +5182,42 @@
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::<module>"
       ]
     },
+    "Authority": {
+      "engines": [
+        "dbos",
+        "prefect",
+        "temporal"
+      ],
+      "kinds": [
+        "annotation_only"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.__init__.wrapped_compact_history_workflow",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.__init__.wrapped_run_sync_workflow",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.__init__.wrapped_run_workflow",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.compact_history",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.iter",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.override",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run_stream",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run_stream_events",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run_sync",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.compact_history",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.iter",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.override",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.run_stream",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.run_stream_events",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.run_sync",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.compact_history",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.iter",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.override",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.run_stream",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.run_stream_events",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.run_sync"
+      ]
+    },
     "BaseToolCallPart": {
       "engines": [
         "prefect"

@@ -1531,7 +1531,7 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
     assert SECRETS['capability_instruction'] in received[-1]
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'model_text'})
     exported = '\n'.join(_span_text(span) for span in exporter.get_finished_spans())
-    assert ('capability:sentinel_lowered_block' in exported) is include_content
+    assert ('capability::id:sentinel_lowered_block' in exported) is include_content
 
 
 def _record_with_a_context(ctx: RunContext[None]) -> str:
@@ -1898,6 +1898,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         reason='Its instructions, in `test_no_content_reaches_telemetry_from_what_a_run_adds`. The rest of a spec '
         "sets the agent's other parameters, classified here under their own names.",
     ),
+    ('run', 'spec_authority'): NotContent('A `Literal` naming the authority the spec is capped at.'),
     ('realtime', 'model'): ExportedByDesign(
         "The model's name is the session span's `model_name`, per "
         '`tests/realtime/test_instrumentation.py::test_session_and_tool_spans_with_usage`.'

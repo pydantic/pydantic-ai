@@ -288,13 +288,17 @@ def lowered_instruction_statement(
 
 
 def _statement_capability_id(change: InstructionDeltaPart) -> str:
-    """The capability a lowered block's statement is from, as its id `capability:<id>` names it.
+    """The capability a lowered block's statement is from, as its id `capability::id:<id>` (or an older version's `capability:<id>`) names it.
 
     That id is the capability's `id` or its class's name, which the operator's configuration sets, never text a server
     or a tool reports. A statement under any other id names no capability: `_author_phrase` calls it "a capability".
     """
     source = change.id.source if change.id is not None else None
-    return source.id if isinstance(source, CapabilityInstructionSource) else _UNNAMED_CAPABILITY
+    if not isinstance(source, CapabilityInstructionSource):
+        return _UNNAMED_CAPABILITY
+    name = change.id.name if change.id is not None else None
+    # A block of a capability with an `id` is named `id:<id>` under no capability's source (`lowered_block_id`).
+    return name.removeprefix('id:') if source.id == '' and name is not None and name.startswith('id:') else source.id
 
 
 _UNNAMED_CAPABILITY = '<unnamed>'

@@ -361,7 +361,36 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         is set on every child as well as on the container.
         """
         lowered = super().with_authority(authority)
-        return lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        rebound = lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        # A nested container whose subclass overrides `get_instructions` stays among the instruction sources without
+        # being a child, so it is lowered too: what it says is its own, not a child's.
+        owned = {id(child) for child in rebound.capabilities}
+        rebound._instruction_sources = [
+            source if id(source) in owned else rebound._lowered_container(source, authority)
+            for source in rebound._instruction_sources
+        ]
+        return rebound
+
+    @staticmethod
+    def _lowered_container(
+        source: AbstractCapability[AgentDepsT], authority: Authority
+    ) -> AbstractCapability[AgentDepsT]:
+        """`source`, a container that no child stands for, with its own ceiling lowered to `authority`.
+
+        Its children were lowered when the container holding it was; this is the container's own instructions.
+        """
+        # A source that is not a child was splatted out of a nested container by flattening.
+        assert isinstance(source, CombinedCapability)
+        lowered = cast(
+            'CombinedCapability[AgentDepsT]',
+            AbstractCapability.with_authority(cast('AbstractCapability[Any]', source), authority),
+        )
+        owned = {id(child) for child in lowered.capabilities}
+        lowered._instruction_sources = [
+            inner if id(inner) in owned else lowered._lowered_container(inner, authority)
+            for inner in lowered._instruction_sources
+        ]
+        return lowered
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> CombinedCapability[AgentDepsT]:
         new_caps = [capability._keep_authority(capability.for_agent(agent)) for capability in self.capabilities]
@@ -451,8 +480,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.

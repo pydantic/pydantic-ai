@@ -879,25 +879,33 @@ def restated_lowered_instructions(
     ]
 
 
+def lowered_block_label(capability: AbstractCapability[Any]) -> str:
+    """What a capability below `'operator'` authority is called in a message: its `id`, or its class's name after a `:`."""
+    return capability.id if capability.id is not None else f':{to_snake(type(capability).__name__)}'
+
+
 def lowered_block_id(capability: AbstractCapability[Any]) -> str:
     """The key a capability below `'operator'` authority states its instructions under; see `lowered_instruction_id`.
 
-    Its `id`, or for a capability without one, its class's name in snake case after a `:`, which no `id` can contain:
-    stable across runs, unlike the key a run registers such a capability under, and never the key of a capability with
-    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block.
+    Always starts with `:`, which no `id` can contain, so it is never the key of a loaded capability, and a block a
+    history holds for a load is never taken for it: `:id:<id>` for a capability with an `id`, `:<snake_class_name>`
+    for one without, and an `id` that starts with `:` already (a framework's own) as it is. Capabilities of one
+    class without an `id` share the block. Stable across runs, unlike the key a run registers such a capability under.
     """
-    return capability.id if capability.id is not None else f':{to_snake(type(capability).__name__)}'
+    if capability.id is None:
+        return f':{to_snake(type(capability).__name__)}'
+    return capability.id if capability.id.startswith(':') else f':id:{capability.id}'
 
 
 def lowered_instruction_id(block_id: str) -> InstructionId:
     """The id of the block a capability below `'operator'` authority states its instructions as.
 
-    `capability:<id>` for a capability with an `id`, and `capability::<snake_class_name>` for one without, which renders
-    and loads back as the same id.
+    `capability::id:<id>` for a capability with an `id`, and `capability::<snake_class_name>` for one without, which
+    render and load back as the same id. Both are named blocks of no capability, so neither is a loaded capability's
+    block, `capability:<id>`, which a statement recorded before the `id:` namespace existed is, and which is withdrawn
+    as a block this version no longer states.
     """
-    if block_id.startswith(':'):
-        return InstructionId(CapabilityInstructionSource(''), name=block_id[1:])
-    return loaded_instruction_id(block_id)
+    return InstructionId(CapabilityInstructionSource(''), name=block_id[1:])
 
 
 def is_lowered_statement(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[InstructionDeltaPart]:

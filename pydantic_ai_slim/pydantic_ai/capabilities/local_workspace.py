@@ -4,8 +4,10 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
+from typing import Self
 
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -15,7 +17,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
-from pydantic_ai.workspaces._authority_paths import merge_path_authority
+from pydantic_ai.workspaces._authority_paths import lowest_authority, merge_path_authority
 from pydantic_ai.workspaces._host import HostWorkspaceBackend
 
 from .abstract import AbstractCapability
@@ -87,6 +89,19 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
         # The later configuration replaces the earlier one whole, so an `env` (and its secrets), `read_only`,
         # `authority` or `path_authority` stated only on the replaced one never carries over.
         return capabilities[-1]
+
+    def _with_files_capped(self, ceiling: Authority) -> Self:
+        """A copy whose files, and every path it names, carry no more than `ceiling`.
+
+        For a spec loaded below `'operator'` authority, whose workspace is no more trusted than the spec: `with_authority`
+        caps only what the capability itself enqueues and its instructions, never the files.
+        """
+        path_authority = {
+            path: lowest_authority((level, ceiling)) for path, level in (self.path_authority or {}).items()
+        }
+        return replace_no_init(
+            self, authority=lowest_authority((self.authority, ceiling)), path_authority=path_authority or None
+        )
 
     def _backend(self) -> HostWorkspaceBackend:
         return LocalWorkspaceBackend(self.working_dir, env=self.env)

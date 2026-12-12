@@ -20,7 +20,7 @@ from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
     SourcedInstruction,
-    lowered_block_id,
+    lowered_block_label,
     normalize_instructions,
     sourced_instruction,
 )
@@ -237,6 +237,8 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     own: bool = True
     """Whether the block includes the capability's own `get_instructions()`, which an overriding wrapper or container
     replaces; its toolsets' instructions are always included."""
+    gate: AbstractCapability[AgentDepsT] | None = None
+    """The deferred group holding the block back: it is stated only once that group is loaded."""
 
 
 _history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)
@@ -763,12 +765,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         for source in sources:
             capability = source.capability
-            key = f'{lowered_block_id(self)} > {lowered_block_id(capability)}'
+            key = f'{lowered_block_label(self)} > {lowered_block_label(capability)}'
             if key in _warned_replaced_instructions or not source.own or not capability._collect_instructions():
                 continue
             _warned_replaced_instructions.add(key)
             warnings.warn(
-                f'The instructions of capability {lowered_block_id(capability)!r} are below operator authority, but '
+                f'The instructions of capability {lowered_block_label(capability)!r} are below operator authority, but '
                 f'{type(self).__name__} overrides `get_instructions()`, which replaces them, so they are not sent. To send '
                 "them as data, leave the capability's instructions to the framework rather than merging them into "
                 'the override.',
