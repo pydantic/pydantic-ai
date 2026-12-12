@@ -156,11 +156,11 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 |---|---|
 | Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
-| `PAX_NO_SPLASH` | `1` skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
+| `PAX_NO_SPLASH` | `1` skips the animated startup splash (falls back to `CLAI_NO_SPLASH`); set it in your environment, as the splash starts before a `.env` loads |
 | `NO_COLOR` | Also skips the splash |
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
-| `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
+| `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); a `.env` cannot set it |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
@@ -215,7 +215,7 @@ From a source checkout, launch with `uv run --package pydantic-ai-pax pax`.
 
 For API-key providers, export the provider's API key before starting, or put it in
 a `.env` in the launch directory. See [Environment variables](#environment-variables)
-for discovery, precedence, and trust requirements.
+for discovery, precedence, and when it loads.
 Codex uses subscription OAuth instead, not `OPENAI_API_KEY`. The default Coder
 can read and modify files and execute commands with your user permissions. Run it
 in a workspace you trust. Pax does not add a sandbox or approval layer.
@@ -574,21 +574,44 @@ saves nothing; in the terminal, the menu shows the reason and stays open.
 
 ### Environment variables
 
-Pax trusts the launch directory and its parents for automatic dotenv loading.
-A `.env` can change provider endpoints while reusing your exported API keys, and
-alter how tool subprocesses execute. Set `PYTHON_DOTENV_DISABLED=1` in your
-environment before launching Pax in an untrusted directory.
+A `.env` in the launch directory is Pax's own configuration, such as provider API keys for its models
+and `PAX_MODEL`. Pax loads it once with `python-dotenv`, from the launch directory only: a parent
+directory's `.env` is never read, nor is one in the directory `--worktree`, `--resume` or `/update`
+moves the session to. To use another `.env`, source it in your shell before starting Pax. Missing
+files, named pipes and `PYTHON_DOTENV_DISABLED` leave it unloaded. Unreadable or non-UTF-8 files are
+skipped with a diagnostic on stderr.
 
-Pax loads the nearest `.env` file at startup using `python-dotenv`, before reading
-settings or importing agents and plugins. It searches the launch directory first,
-then its parents, and loads only the first file found. The search is not limited
-to Git repository boundaries. With `--worktree`, loading happens before switching
-directories. Missing files and named pipes are ignored. Unreadable or non-UTF-8
-files are skipped with a diagnostic on stderr.
+Pax loads it at startup, before it reads settings, starts a model or, mostly, imports agents and
+plugins, when the session's workspace is off your machine (an `--agent` agent's sandbox or remote
+workspace, with no `LocalWorkspace` beside it) or there is none (`pax config`, `pax plugins`,
+`--login`, `pax update`). An `--agent` agent is imported first when the launch directory is not
+trusted, as its capabilities say where the session's workspace is.
 
-Use `.env` for provider API keys and settings such as `PAX_MODEL` or
-`PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Keep `.env` files containing credentials out of version control. For `pax acp`, a `.env` cannot set an unset `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, or `USERPROFILE`; its plugin folder follows these, so they must come from the launcher.
+When the workspace is on your machine, wherever it is rooted (the launch directory, a `--worktree`
+checkout, a resumed session's folder, or a folder the agent pins) and whatever authority it gives
+the folder, the `.env` follows the launch directory's trust decision, which inside a Git repository
+is kept for its main checkout:
+
+- saved as trusted (see `/trust`): the `.env` loads at startup;
+- not decided yet: when the trust question is about the same folder or repository, it names the
+  variables the `.env` sets (names only, never values, and none from a `.env` that is a link), and
+  the `.env` loads right after your **Yes**. After **No**, or when you dismiss the question, it
+  stays unloaded, with a notice. A value that is read at startup, such as `PAX_MODEL`, applies from
+  the next start. When the question is about another folder, or none is asked, the `.env` stays
+  unloaded, with a notice;
+- saved as not trusted: the `.env` stays unloaded, with a one-line notice.
+
+A headless run (`pax -p`), `pax --web`, `pax acp` and a run without a terminal have nobody to ask,
+so there an undecided launch directory's `.env` stays unloaded too, with the notice.
+
+The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
+`.env` never moves Pax's own folders: values it sets for `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`,
+`USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH` are ignored, with a notice on stderr. Set them in your
+environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
+
+Existing environment variables take precedence, including empty values, and
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
+of version control.
 
 ### Settings and commands
 

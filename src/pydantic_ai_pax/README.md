@@ -175,7 +175,8 @@ Type `/` to see every command, or `/help` for the full list.
 
 Pax reads `AGENTS.md` (or `CLAUDE.md`) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
-the folder (or a parent) has a `.env` file, Pax loads it at startup.
+the folder has a `.env` file, Pax loads it as its own configuration, such as API keys for its models (see
+[API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
@@ -521,9 +522,15 @@ A task Pax delegates to another model falls back the same way. Chains are built 
 
 For providers that use an API key, set the usual environment variable before you start
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
-file. Pax loads the nearest `.env` from the folder you start in, or one of its parents.
-Variables already set in your shell win. In a folder you do not trust, start Pax with
-`PYTHON_DOTENV_DISABLED=1` so it skips `.env` files.
+file in the folder you start Pax in: it is Pax's own configuration. When the session's workspace is in a
+sandbox or remote, or there is none, Pax loads it once at startup. When the workspace is on your machine, wherever
+it is rooted, the `.env` follows the start folder's trust decision (for a repository, its main checkout's): it loads
+at startup for a trusted folder, right after you answer **Yes** at the trust question for an undecided one (which
+lists the `.env`'s variable names, never their values), and not at all otherwise, with a notice.
+Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
+use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
+move Pax's own folders, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE` and
+`HOMEPATH` are ignored. `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
 Shell commands the agent runs do not see your provider API keys.
 

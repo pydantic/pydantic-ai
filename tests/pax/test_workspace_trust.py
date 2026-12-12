@@ -1227,6 +1227,19 @@ def test_trust_prompt_frame_and_keys() -> None:
     assert all(cell_len(Text.from_ansi(row).plain) <= 16 for row in tiny)
 
 
+def test_trust_prompt_gives_each_line_of_the_detail_its_own_row() -> None:
+    """A long first notice can't clip the `.env` warning, which is a line of its own."""
+    prompt = TrustPrompt(
+        target='~/src/foo',
+        detail="A very long notice about instruction files that fills the whole row.\nAnswering Yes loads the folder's `.env`.",
+    )
+
+    question, notice, warning = (Text.from_ansi(row).plain for row in prompt.frame(width=40))
+
+    assert question.startswith('Trust ~/src/foo?')
+    assert notice.endswith('…') and warning.startswith('Answering Yes loads')
+
+
 async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monkeypatch: pytest.MonkeyPatch) -> None:
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, width=80, height=24)

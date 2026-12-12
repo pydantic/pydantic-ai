@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
+from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loading_after_trust, untrusted_notice
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.imported_sessions import ImportSource
+    from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
     from pydantic_ai_pax.runtime.worktrees import Worktree
 
 OutputFormat: TypeAlias = Literal['text', 'json']
@@ -308,6 +310,7 @@ def _launch(
             from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
+            from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
@@ -325,6 +328,10 @@ def _launch(
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
+        # Read before the `.env` loads, so nothing in it can change which decision is read.
+        launch_trust = WorkspaceTrust.saved(store, Path.cwd())
+        dotenv_folder = Path.cwd()
+        dotenv_loaded = _load_dotenv_at_startup(args, dotenv_folder, launch_trust)
         if _ran_without_a_session(args, store):
             return
         if args.command:
@@ -340,6 +347,9 @@ def _launch(
         launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
         agent, deps, spec_model = _import_agent(args)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
+        dotenv_after_trust = _load_dotenv_for_workspace(
+            args, dotenv_folder, launch_trust, loaded=dotenv_loaded, agent=agent
+        )
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
         model = args.model or _env_model() or spec_model
@@ -403,7 +413,7 @@ def _launch(
             )
             return
         # `chat` relays stderr itself; this also covers the `git` calls around it.
-        with relay_stderr():
+        with relay_stderr(), loading_after_trust(dotenv_after_trust):
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
             try:
@@ -527,6 +537,57 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _load_dotenv_at_startup(args: argparse.Namespace, launch: Path, trust: 'WorkspaceTrust') -> bool:
+    """Load the launch folder's `.env` before anything reads the environment, when nothing waits on trust; whether it did.
+
+    It loads for a folder saved as trusted, and for a launch with no workspace (`--login`, `pax config`, `pax plugins`,
+    `--update`). `pax acp` serves folders on the host and asks nobody, so for an untrusted launch folder it says so.
+    Any other launch is decided by `_load_dotenv_for_workspace`, once it knows where the session's workspace is. A
+    restart after `/update` runs where the session moved to, with the environment the first start loaded, so it loads
+    nothing.
+    """
+    if _RELAUNCH_LAUNCH_FOLDER in os.environ:
+        return True
+    if trust.trusted or args.login is not None or args.command in ('config', 'plugins') or args.update:
+        load_launch_dotenv(launch)
+        return True
+    if args.command == 'acp' and (notice := untrusted_notice(launch, undecided=not trust.decided)) is not None:
+        print(notice, file=sys.stderr)
+    return False
+
+
+def _load_dotenv_for_workspace(
+    args: argparse.Namespace,
+    launch: Path,
+    trust: 'WorkspaceTrust',
+    *,
+    loaded: bool,
+    agent: 'AbstractAgent[object, object] | None',
+) -> Path | None:
+    """Load the untrusted launch folder's `.env` when the workspace is not on the host; `launch` if a Yes may load it.
+
+    A workspace the agent supplies (`supplies_workspace`) with no `LocalWorkspace` among its capabilities, such as a
+    sandbox or a remote one, is not on the host. Any other is, wherever it is rooted and whatever its authority,
+    including a `--worktree` checkout, a resumed session's folder, or a root the agent pins. Plugins are not loaded
+    yet, so only the agent's own capabilities count. With the workspace on the host, the terminal session asks about
+    an undecided launch folder, and loads its `.env` on Yes; nowhere else is anyone asked, so there, and for a folder
+    you said you don't trust, the `.env` stays unloaded, with a notice. Nothing to do when `loaded`.
+    """
+    from pydantic_ai_pax.runtime.session import agent_capabilities, supplies_workspace
+    from pydantic_ai_pax.runtime.workspace_trust import registered_local_workspaces
+
+    if loaded:
+        return None
+    capabilities = [] if agent is None else agent_capabilities(agent) or []
+    if supplies_workspace(capabilities, include_dynamic=False) and not registered_local_workspaces(capabilities):
+        load_launch_dotenv(launch)
+        return None
+    asked = not trust.decided and args.prompt is None and not args.web and sys.stdin.isatty() and sys.stdout.isatty()
+    if not asked and (notice := untrusted_notice(launch, undecided=not trust.decided)) is not None:
+        print(notice, file=sys.stderr)
+    return launch if asked else None
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:
