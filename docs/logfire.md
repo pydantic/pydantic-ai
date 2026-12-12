@@ -262,6 +262,19 @@ print(result.output)
 
 Because Pydantic AI uses OpenTelemetry for observability, you can easily configure it to send data to any OpenTelemetry-compatible backend, not just [Pydantic Logfire](#pydantic-logfire).
 
+### Checking a recorded run offline
+
+Viewing a trace shows what an agent did; a test can also assert on it. [agentest](https://github.com/srpadmanabhuni/agentest) runs deterministic checks on a recorded run (tool-call order, prerequisites, a completion claim with no matching tool result), with no LLM judge, no model call and no network connection.
+
+It reads either `result.all_messages_json()` (user prompt, `tool-call`, `tool-return` and final text parts, mapped into a trace with `agentest.record()`) or an exported OpenTelemetry span file:
+
+```bash
+pip install agentest-ai
+agentest std run --otlp traces.otlp.jsonl --card agent-card.json --tools tools.json
+```
+
+The agent card holds the rules, such as which tool must run before another, and the tools file says which tools change state. With `--strict`, a failed check exits with code 1, so the check can gate CI. A worked offline example, a refund agent that calls `issue_refund` before `lookup_order`, is in the [Pydantic AI guide for agentest](https://github.com/srpadmanabhuni/agentest/blob/main/docs/integrations/pydantic-ai.md). agentest is a separate package; Pydantic AI does not depend on it.
+
 ## Advanced usage
 
 ### Prompt-cache health
