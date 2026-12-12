@@ -540,10 +540,11 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 - A Mistral or Refuseless link rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
-- A Refuseless link answered 400, which OpenCode 2.2.5 types `provider.invalid-request`, before or after the run took
-  steps. Refuseless's [docs](https://docs.refuseless.com/guides/errors.md) name one 400, `bad_request`, and the job log does not
-  hold its body, so the cause is unknown. The next link can still serve, so the job log says that model refused the run
-  with a 400, and names the link that restarts it. Go, Mistral and Zen links fail the run on a 400.
+- A Refuseless link answered 400 or 404, which OpenCode 2.2.5 types `provider.invalid-request`, before or after the run
+  took steps. Refuseless's [docs](https://docs.refuseless.com/guides/errors.md) name one 400, `bad_request`, and the job log does not
+  hold its body, so the cause of a 400 is unknown. They name 404 `model_not_found` for a model id Refuseless no longer
+  serves. The next link can still serve, so the job log says that model refused the run with that status, and names
+  the link that restarts it. A Go, Mistral or Zen link handles a 400 or 404 like any other error of its type.
 
 `PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection (`gh_aw_opencode_detect.py`) also pass
 `restart_errors`:
@@ -581,7 +582,7 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
 `douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Refuseless hands a run on before its
-first step, or restarts it after a `provider.rate-limit` or a 400, and a `provider.quota` after a step fails the job. Go,
+first step, or restarts it after a `provider.rate-limit` or a 400 or 404, and a `provider.quota` after a step fails the job. Go,
 the last link there, never restarts a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
@@ -702,7 +703,7 @@ the `PR Review Checks` cases included:
   run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
   `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
   `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
-  it took steps, and after a 400 `provider.invalid-request`, before or after steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
+  it took steps, and after a 400 or 404 `provider.invalid-request`, before or after steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
   mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
   sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its

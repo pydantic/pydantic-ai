@@ -61,7 +61,7 @@ class Provider:
     restart_on_failure: bool = False
     """Whether an error in the caller's `restart_errors` hands the run to the next provider anew, after steps or not."""
     restart_on_bad_request: bool = False
-    """Whether a 400 `provider.invalid-request` hands the run to the next provider anew, after steps or not."""
+    """Whether a 400 or 404 `provider.invalid-request` hands the run to the next provider anew, after steps or not."""
     declares_model: bool = False
     """Whether the run's config declares `model`, so OpenCode 2.2.5 runs a model its bundled catalog lacks."""
     cli: Literal['opencode', 'vibe'] = 'opencode'
@@ -699,9 +699,14 @@ def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
     if not attempt.finished and attempt.error_type == 'provider.invalid-request' and attempt.status == 410:
         return f'{provider.model} is no longer served (status 410); retrying'
     # Refuseless answered 400 partway through a review, after steps it served, to a request OpenCode built from the
-    # conversation so far. Its docs name one 400, `bad_request`, and the job log does not hold the response body.
-    if provider.restart_on_bad_request and attempt.error_type == 'provider.invalid-request' and attempt.status == 400:
-        return f'{provider.model} refused the run with a 400; restarting the run'
+    # conversation so far. Its docs name one 400, `bad_request`, and the job log does not hold the response body. It
+    # answers 404 `model_not_found` for a model id it no longer serves: https://docs.refuseless.com/guides/errors.md
+    if (
+        provider.restart_on_bad_request
+        and attempt.error_type == 'provider.invalid-request'
+        and attempt.status in (400, 404)
+    ):
+        return f'{provider.model} refused the run with a {attempt.status}; restarting the run'
     if attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
         return f'{provider.model} rate-limited the run after it took steps; restarting the run'
     if provider.restart_on_failure and attempt.error_type in restart_errors:
@@ -807,7 +812,7 @@ def run_with_fallback(
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors`, or answered 410 Gone, before the run finished a step, or, with
-    `restart_on_rate_limit`, rate-limited it after, or, with `restart_on_bad_request`, Refuseless's, answered 400
+    `restart_on_rate_limit`, rate-limited it after, or, with `restart_on_bad_request`, Refuseless's, answered 400 or 404
     `provider.invalid-request`, before or after steps. A link with `restart_on_failure`, OpenCode Go's, Mistral's or
     Refuseless's, also hands it on after an error in `restart_errors`, whether or not the run finished a step. Every
     link but the last passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too;

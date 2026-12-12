@@ -1006,12 +1006,17 @@ REFUSELESS_THEN_GO = json.dumps(
 )
 
 
+@pytest.mark.parametrize('status', [400, 404])
 @pytest.mark.parametrize('before_step', [True, False], ids=['before-a-step', 'after-a-step'])
-def test_refuseless_400_hands_the_run_on(
-    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], before_step: bool
+def test_refuseless_refusal_hands_the_run_on(
+    review_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before_step: bool,
+    status: int,
 ) -> None:
-    """Refuseless answering 400 restarts the run on the next link, with or without `restart_errors`."""
-    bad_request = {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': 400}}
+    """Refuseless answering 400, or 404 for a model it no longer serves, restarts the run on the next link."""
+    bad_request = {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': status}}
     failed = [REFUSED[0], bad_request] if before_step else [*FINISHED, bad_request]
     invoked = fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
     # `turn` picks the first link of a run, so pin it to Refuseless.
@@ -1021,8 +1026,8 @@ def test_refuseless_400_hands_the_run_on(
     assert_runs_on(invoked[1], GO_DEEPSEEK)
     go = f'{GO_DEEPSEEK.model} on {GO_DEEPSEEK.plan}'
     assert capsys.readouterr().out == (
-        f'{REFUSELESS_LOG} failed with error type provider.invalid-request, status 400.\n'
-        f'{REFUSELESS.model} refused the run with a 400; restarting the run on {go}.\n'
+        f'{REFUSELESS_LOG} failed with error type provider.invalid-request, status {status}.\n'
+        f'{REFUSELESS.model} refused the run with a {status}; restarting the run on {go}.\n'
         f'OpenCode run served by {go}.\n'
     )
 
