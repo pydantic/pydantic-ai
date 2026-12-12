@@ -525,7 +525,8 @@ file. Pax loads the nearest `.env` from the folder you start in, or one of its p
 Variables already set in your shell win. In a folder you do not trust, start Pax with
 `PYTHON_DOTENV_DISABLED=1` so it skips `.env` files.
 
-Shell commands the agent runs do not see your provider API keys.
+Commands Pax starts, such as the agent's shell commands, don't inherit variables Pax loaded
+from a `.env`, nor the API keys of the providers Pax withholds.
 
 `/keys` keeps named API keys in an encrypted store. vLLM and OpenRouter connections,
 `/login PROVIDER@PROFILE`, a model's `api_key` in `/model settings`, and plugins such as

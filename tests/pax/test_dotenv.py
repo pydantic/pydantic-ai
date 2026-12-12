@@ -6,14 +6,17 @@ import runpy
 import subprocess
 import sys
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 import pydantic_ai_pax.cli.cli
 from pydantic_ai_pax.__main__ import main
+from pydantic_ai_pax.cli.config_env import DOTENV_VARS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import config_dir, state_dir
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -25,6 +28,15 @@ def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ('CLAI_DOTENV_TEST', 'CLAI_DOTENV_PARENT_ONLY', 'CLAI_NO_SPLASH', 'PYTHON_DOTENV_DISABLED'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
+
+
+@pytest.fixture(autouse=True)
+def isolated_dotenv_vars() -> Iterator[None]:
+    """Restore the registry of names a `.env` set, which `main()` fills."""
+    saved = set(DOTENV_VARS)
+    yield
+    DOTENV_VARS.clear()
+    DOTENV_VARS.update(saved)
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -207,3 +219,31 @@ main()
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'
+
+
+def test_commands_do_not_inherit_variables_loaded_from_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / '.env').write_text(
+        'MISTRAL_API_KEY=m\nHF_TOKEN=h\nFOO=bar\nCLAI_NO_SPLASH=1\nSHELL_EXPORTED=from dotenv\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['clai2'])
+    for name in ('MISTRAL_API_KEY', 'HF_TOKEN', 'FOO'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('SHELL_EXPORTED', 'from shell')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-shell')
+    monkeypatch.setattr(Splash, 'start', lambda splash: None)
+    seen: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        pydantic_ai_pax.cli.cli, 'run', lambda *, splash=None, launcher_env=None: seen.append(dict(os.environ))
+    )
+    main()
+
+    assert seen[0]['MISTRAL_API_KEY'] == 'm'
+    assert seen[0]['HF_TOKEN'] == 'h'
+    assert seen[0]['FOO'] == 'bar'
+    command_env = without_api_keys(os.environ)
+    assert {'MISTRAL_API_KEY', 'HF_TOKEN', 'FOO', 'CLAI_NO_SPLASH'}.isdisjoint(command_env)
+    # Exported before startup: the `.env` did not set it, so it passes through.
+    assert command_env['SHELL_EXPORTED'] == 'from shell'
+    # Provider patterns still strip exported keys.
+    assert 'OPENAI_API_KEY' not in command_env
