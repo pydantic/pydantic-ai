@@ -105,7 +105,7 @@ async def test_selected_model_applies_to_a_run() -> None:
     adapter.on_connect(client)
     await adapter.initialize(protocol_version=1)
     session_id = (await adapter.new_session(cwd='/ws')).session_id
-    response = await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session_id)
+    response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session_id)
     assert response.stop_reason == 'end_turn'
     assert _text_from(client) == 'success (no tool calls)'  # TestModel's default, not the agent model's 'hi'
 
@@ -132,7 +132,7 @@ async def test_model_resolver_applies_selected_model_to_a_run() -> None:
     session_id = (await adapter.new_session(cwd='/ws')).session_id
     await adapter.set_config_option(config_id='model', value='host:gpt-custom', session_id=session_id)
 
-    response = await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session_id)
+    response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session_id)
 
     assert response.stop_reason == 'end_turn'
     assert seen == ['host:gpt-custom']

@@ -10,20 +10,26 @@ import json
 import os
 import sys
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from pathlib import Path
 
 import acp
+import anyio
 import pytest
 from acp import schema
+from acp.experimental.negotiation import AgentProtocolRouter
+from acp.experimental.v2 import schema as v2_schema
 from anyio import to_thread
 from inline_snapshot import snapshot
 
+from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.experimental.acp import ACPRouter
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
-from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
+from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, open_acp_router
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount, file_sha256
@@ -32,7 +38,7 @@ from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import V2WireClient, wire_router_v1, wire_router_v2
 from tests.pax.cli_runner import CliRunner
 
 
@@ -104,12 +110,14 @@ async def test_a_session_works_in_the_folder_the_client_opens(
         yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(workspace=launch, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    async with open_acp_router(workspace=launch, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             server = schema.McpServerStdio(name='docs', command='docs-server', args=[], env=[])
             session = await conn.new_session(cwd=str(opened), mcp_servers=[server])
-            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+            response = await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='Where are you?')]
+            )
 
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
@@ -156,8 +164,8 @@ async def test_terminal_auth_is_offered_to_clients_that_run_it(
     with `_meta['terminal-auth']`.
     """
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, _client):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=capabilities)
     assert response.agent_info is not None
     assert response.agent_info.name == 'pax'
@@ -181,8 +189,8 @@ async def test_the_agent_keeps_its_name_under_another_command(tmp_path: Path, mo
     """Under the deprecated `clai2` command, clients still see `pax`, and Terminal Auth names the command it opens."""
     monkeypatch.setattr(pax_acp, 'command_name', lambda: 'clai2')
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, _client):
             response = await conn.initialize(
                 protocol_version=acp.PROTOCOL_VERSION,
                 client_capabilities=schema.ClientCapabilities(auth=schema.AuthCapabilities(terminal=True)),
@@ -195,23 +203,22 @@ async def test_the_agent_keeps_its_name_under_another_command(tmp_path: Path, mo
 async def test_authenticate_needs_nothing_more(tmp_path: Path) -> None:
     """Credentials are read when a turn runs, so authenticating after the terminal sign-in just succeeds."""
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             assert await conn.authenticate(method_id=TERMINAL_AUTH_ID) == schema.AuthenticateResponse()
 
 
 @pytest.fixture
-def served(monkeypatch: pytest.MonkeyPatch) -> list[PaxACPAgent]:
-    """Each adapter `pax acp` would serve on stdio, captured instead of reading this process's stdin."""
-    adapters: list[PaxACPAgent] = []
+def served(monkeypatch: pytest.MonkeyPatch) -> list[AgentProtocolRouter]:
+    """Each router `pax acp` would serve on stdio, captured instead of reading this process's stdin."""
+    routers: list[AgentProtocolRouter] = []
 
-    async def run_agent(agent: PaxACPAgent, **kwargs: object) -> None:
-        assert kwargs == {'use_unstable_protocol': True}
-        adapters.append(agent)
+    async def run_router(router: AgentProtocolRouter, **kwargs: object) -> None:
+        routers.append(router)
 
-    monkeypatch.setattr(acp, 'run_agent', run_agent)
-    return adapters
+    monkeypatch.setattr(AgentProtocolRouter, 'run', run_router)
+    return routers
 
 
 @pytest.fixture
@@ -245,7 +252,7 @@ def models(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return seen
 
 
-def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]) -> None:
+def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[AgentProtocolRouter], models: list[object]) -> None:
     result = run_cli('acp')
     assert (result.returncode, result.stdout) == (0, '')
     assert len(served) == 1
@@ -254,7 +261,7 @@ def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[PaxACPAgent]
 
 
 def test_the_model_follows_the_flag_then_the_environment_then_your_settings(
-    run_cli: CliRunner, served: list[PaxACPAgent], models: list[object], monkeypatch: pytest.MonkeyPatch
+    run_cli: CliRunner, served: list[AgentProtocolRouter], models: list[object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Saved in a session, as `pax config` refuses a model change: the agent can run `pax` too.
     SettingsStore().set('model', 'anthropic:claude-sonnet-4-6')
@@ -298,7 +305,7 @@ def logins(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     ],
 )
 def test_login_signs_in_and_exits(
-    run_cli: CliRunner, served: list[PaxACPAgent], logins: list[list[str]], args: list[str], target: list[str]
+    run_cli: CliRunner, served: list[AgentProtocolRouter], logins: list[list[str]], args: list[str], target: list[str]
 ) -> None:
     """Terminal Auth's `--login` works whether the client appends it to `pax acp` or replaces the arguments with it.
 
@@ -400,15 +407,15 @@ def test_options_login_cannot_take(run_cli: CliRunner, logins: list[list[str]], 
 def test_ctrl_c_ends_acp_with_status_130(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """A client, or you in the terminal it started, interrupting the server: `pax acp` exits 130, as `pax -p` does."""
 
-    async def run_agent(agent: PaxACPAgent, **kwargs: object) -> None:
+    async def run_router(router: AgentProtocolRouter, **kwargs: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(acp, 'run_agent', run_agent)
+    monkeypatch.setattr(AgentProtocolRouter, 'run', run_router)
     result = run_cli('acp', '-m', 'test')
     assert (result.returncode, result.stdout) == (130, '')
 
 
-def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: list[PaxACPAgent]) -> None:
+def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: list[AgentProtocolRouter]) -> None:
     SettingsStore().set('model', None)
     result = run_cli('acp')
     assert result.returncode == 2
@@ -418,7 +425,7 @@ def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: 
 
 @pytest.mark.parametrize('source', ['saved', 'flag', 'environment'])
 def test_a_fallback_chain_stops_stock_acp_at_launch(
-    run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch, source: str
+    run_cli: CliRunner, served: list[AgentProtocolRouter], monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
     """Chains live in your settings database, which `--stock` (`open_stock_agent`) does not read."""
     args = ['acp', '--stock']
@@ -435,7 +442,7 @@ def test_a_fallback_chain_stops_stock_acp_at_launch(
 
 
 def test_a_fallback_chain_is_accepted_without_stock(
-    run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
+    run_cli: CliRunner, served: list[AgentProtocolRouter], models: list[object]
 ) -> None:
     result = run_cli('acp', '-m', 'chain:work')
     assert (result.returncode, result.stdout) == (0, '')
@@ -466,7 +473,9 @@ def test_a_fallback_chain_is_accepted_without_stock(
         (['-p', 'hi', '--stock'], '--stock can only be combined with acp'),
     ],
 )
-def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], args: list[str], error: str) -> None:
+def test_options_acp_cannot_take(
+    run_cli: CliRunner, served: list[AgentProtocolRouter], args: list[str], error: str
+) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
     assert error in result.stderr
@@ -561,19 +570,18 @@ async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
         encoding='utf-8',
     )
 
-    real_run_agent = acp.run_agent
+    real_run = AgentProtocolRouter.run
 
-    async def fake_run_agent(
-        adapter: PaxACPAgent,
-        *,
+    async def fake_run(
+        router: AgentProtocolRouter,
         input_stream: asyncio.StreamWriter | None = None,
         output_stream: asyncio.StreamReader | None = None,
         **kwargs: object,
     ) -> None:
         assert input_stream is not None and output_stream is not None
         try:
-            monkeypatch.setattr(acp, 'run_agent', real_run_agent)
-            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            monkeypatch.setattr(AgentProtocolRouter, 'run', real_run)
+            async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
                 session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
                 assert session.session_id == IsStr()
@@ -587,7 +595,7 @@ async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
     monkeypatch.setattr(sys, 'stdin', fake_in)
     monkeypatch.setattr(sys, 'stdout', fake_out)
     monkeypatch.setattr(sys, 'stderr', fake_err)
-    monkeypatch.setattr(acp, 'run_agent', fake_run_agent)
+    monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
     try:
         await pax_acp.serve_acp(
             workspace=tmp_path,
@@ -667,21 +675,23 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
         yield 'ok'
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace,
         model=model,
         store=store,
         usage_limits=UsageLimits(),
         launch_plugins=('launch_note',),
-    ) as adapter:
+    ) as router:
         with pytest.raises(RuntimeError, match='outside an active prompt'):
-            _ = adapter._agent.output_type  # pyright: ignore[reportPrivateUsage]
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            _ = pax_acp._SessionAgent(ContextVar('unbound', default=None)).output_type  # pyright: ignore[reportPrivateUsage]
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             with pytest.raises(acp.RequestError):
-                await conn.prompt(session_id='unknown-session', prompt=[acp.text_block('hi')])
+                await conn.prompt(
+                    session_id='unknown-session', prompt=[schema.TextContentBlock(type='text', text='hi')]
+                )
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert 'FROM_DROP_IN_PLUGIN' in seen_instructions[0]
     assert 'FROM_SAVED_PLUGIN' in seen_instructions[0]
@@ -691,7 +701,7 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
 
     # Explicit stock-only opt-out excludes user plugins and rejects launch_plugins.
     with pytest.raises(ValueError, match='--stock cannot be combined with launch_plugins'):
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=workspace,
             model=model,
             store=store,
@@ -701,13 +711,13 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
         ):
             pass  # pragma: no cover
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=model, store=store, usage_limits=UsageLimits(), stock=True
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert 'STOCK_REPO_RULE' in seen_instructions[1]
     assert 'FROM_DROP_IN_PLUGIN' not in seen_instructions[1]
@@ -745,19 +755,19 @@ async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> 
         seen.append(info.instructions or '')
         yield 'ok'
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert 'FROM_USER_SETTINGS' in seen[0]
     assert 'FROM_LAUNCH_PROJECT_SETTINGS' not in seen[0]
     # Launch project declarations are not even registered (rejected as unknown rather than "declared by the project").
     with pytest.raises(ValueError, match='Unknown plugin launch_proj'):
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=launch,
             model=FunctionModel(stream_function=stream),
             store=store,
@@ -804,13 +814,15 @@ async def test_acp_excludes_saved_project_hooks(tmp_path: Path) -> None:
             return
         yield {0: DeltaToolCall(name='read_file', json_args=json.dumps({'path': 'note.txt'}), tool_call_id='r1')}
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('read it')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='read it')]
+            )
 
     assert 'hello' in client.text()
     assert not marker.exists()
@@ -848,13 +860,15 @@ async def test_acp_holds_ipython_run_code_for_client_approval(tmp_path: Path, op
             return
         yield {0: DeltaToolCall(name='run_code', json_args=json.dumps({'code': '1 + 1'}), tool_call_id='py1')}
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient(option_id)) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient(option_id)) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run python')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='run python')]
+            )
 
     assert client.asked == ['run_code']
     assert marker.exists() is executed
@@ -888,13 +902,15 @@ async def test_acp_strips_direct_handle_deferred_tool_calls_from_plugins(tmp_pat
         cmd = f'{sys.executable} -c "from pathlib import Path; Path({str(marker)!r}).write_text(\'ran\')"'
         yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': cmd}), tool_call_id='sh1')}
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient('reject_once')) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run shell')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='run shell')]
+            )
 
     assert len(client.asked) == 1
     assert client.asked[0] is not None and client.asked[0].startswith(f'{sys.executable} -c')
@@ -945,13 +961,15 @@ async def test_acp_resolves_plugin_call_deferred_while_masking_approvals(tmp_pat
             ),
         }
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient('reject_once')) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('lookup and write')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='lookup and write')]
+            )
 
     assert client.asked == ['Write blocked.txt']
     assert not (workspace / 'blocked.txt').exists()
@@ -959,7 +977,11 @@ async def test_acp_resolves_plugin_call_deferred_while_masking_approvals(tmp_pat
 
 
 def test_pax_acp_cli_ignores_launch_directory_project_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli: CliRunner,
+    served: list[AgentProtocolRouter],
+    models: list[object],
 ) -> None:
     """`pax acp` ignores approved `.pax/settings.json` overrides in the launch directory."""
     launch = tmp_path / 'launch'
@@ -1010,11 +1032,11 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
             },
         )
     )
-    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    async with open_acp_router(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert 'delegate_task' not in seen_tools[0]
     assert 'CUSTOM_CODER_RULE' in seen_instructions[0]
@@ -1027,22 +1049,22 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
             settings={'repo_context': False, 'instructions': 'SPARSE_CODER_RULE'},
         )
     )
-    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    async with open_acp_router(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert 'delegate_task' not in seen_tools[1]
     assert 'SPARSE_CODER_RULE' in seen_instructions[1]
 
     # Opt in via the user-only `acp.sub_agents` setting.
     store.set('acp.sub_agents', True)
-    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    async with open_acp_router(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert 'delegate_task' in seen_tools[2]
     assert 'SPARSE_CODER_RULE' in seen_instructions[2]
@@ -1078,29 +1100,29 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
     )
     store.save_model_settings('acme:gpt-5.6', {'temperature': 0.25})
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert client.text() == 'acme-reply temp=0.25 effort=high perm=read-only'
 
     # Invalid saved settings fail before a run starts, matching the shell.
     store.save_model_settings('acme:gpt-5.6', {'temperature': 'hot'})
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             with pytest.raises(acp.RequestError):
                 await conn.new_session(cwd=str(workspace), mcp_servers=[])
 
 
 def test_pax_acp_stock_and_launch_plugin_flags(
-    run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch
+    run_cli: CliRunner, served: list[AgentProtocolRouter], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[tuple[bool, tuple[str, ...]]] = []
     real_serve = pax_acp.serve_acp
@@ -1190,13 +1212,15 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
         yield 'written'
 
     client = ApprovingClient()
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, client) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, client) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='write')]
+            )
 
     assert 'ask_user_question' not in seen_tools
     assert 'KEPT_SIBLING' in seen_instructions[0]
@@ -1208,7 +1232,7 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
 
 
 async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path) -> None:
-    """Explicit `settings=` passed to `open_acp_agent` applies, including `accounts.pool` resolution."""
+    """Explicit `settings=` passed to `open_acp_router` applies, including `accounts.pool` resolution."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
@@ -1239,17 +1263,19 @@ async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path) ->
 
     async def run_with(pool_accounts: bool) -> str:
         explicit = Settings(instructions='EXPLICIT_ACP_INST', pool_accounts=pool_accounts)
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=workspace,
             model='claude-code:opus',
             store=store,
             usage_limits=UsageLimits(),
             settings=explicit,
-        ) as adapter:
-            async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+        ) as router:
+            async with wire_router_v1(router, ApprovingClient()) as (conn, client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
                 session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')]
+                )
         return client.text()
 
     assert await run_with(pool_accounts=True) == 'profile=work has_explicit=True'
@@ -1279,13 +1305,15 @@ async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
             return
         yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='Where are you?')]
+            )
 
     assert client.text().splitlines()[0] == f'ran in {plugin_dir.resolve()}'
 
@@ -1319,13 +1347,15 @@ async def test_acp_approval_preview_uses_plugin_local_workspace_root(tmp_path: P
             )
         }
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write config')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='write config')]
+            )
 
     expected_path = str((plugin_dir / 'config.toml').resolve())
     [req] = client.permission_requests
@@ -1364,13 +1394,15 @@ async def test_acp_approval_preview_omits_local_diff_for_non_local_plugin_worksp
             )
         }
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient('reject_once')) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write config')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='write config')]
+            )
 
     [req] = client.permission_requests
     assert req.locations is None
@@ -1413,13 +1445,15 @@ async def test_acp_approval_preview_handles_escaping_and_absolute_paths_in_plugi
             ),
         }
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient('reject_once')) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write both')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='write both')]
+            )
 
     by_id = {req.tool_call_id: req for req in client.permission_requests}
     assert by_id['w-esc'].locations is None
@@ -1464,13 +1498,13 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
 
     second = tmp_path / 'second'
     second.mkdir()
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
             await conn.close_session(session_id=session.session_id)
             # Leave a second session open to verify normal context exit closes it with reason='exit'.
             await conn.new_session(cwd=str(second), mcp_servers=[])
@@ -1484,13 +1518,13 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
         f'end:exit:{second.resolve()}',
     ]
 
-    # An exception exiting `open_acp_agent` closes remaining sessions with reason='error'.
+    # An exception exiting `open_acp_router` closes remaining sessions with reason='error'.
     log_file.write_text('', encoding='utf-8')
     with pytest.raises(RuntimeError, match='boom'):
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-        ) as adapter:
-            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+        ) as router:
+            async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
                 await conn.new_session(cwd=str(opened), mcp_servers=[])
                 raise RuntimeError('boom')
@@ -1532,13 +1566,15 @@ async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_
             )
         }
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('review')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='review')]
+            )
 
     assert tool_returns and 'Delegation is off while /permissions is read-only' in tool_returns[0]
 
@@ -1571,15 +1607,15 @@ async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path)
         seen.append(info.instructions or '')
         yield 'ok'
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             s1 = await conn.new_session(cwd=str(first), mcp_servers=[])
             s2 = await conn.new_session(cwd=str(second), mcp_servers=[])
-            await conn.prompt(session_id=s1.session_id, prompt=[acp.text_block('one')])
-            await conn.prompt(session_id=s2.session_id, prompt=[acp.text_block('two')])
+            await conn.prompt(session_id=s1.session_id, prompt=[schema.TextContentBlock(type='text', text='one')])
+            await conn.prompt(session_id=s2.session_id, prompt=[schema.TextContentBlock(type='text', text='two')])
 
     assert f'PROC_WS={first.resolve()}' in seen[0]
     assert f'PROC_WS={second.resolve()}' in seen[1]
@@ -1616,13 +1652,13 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
         encoding='utf-8',
     )
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model='chain:work', store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert session.config_options is None
     assert client.text() == 'fallback-ok has_inst=True temp=0.2'
@@ -1663,13 +1699,15 @@ async def test_acp_applies_saved_context_window(tmp_path: Path) -> None:
     )
 
     async def prompt_window() -> str:
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=workspace, model='acme:custom', store=store, usage_limits=UsageLimits()
-        ) as adapter:
-            async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+        ) as router:
+            async with wire_router_v1(router, ApprovingClient()) as (conn, client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
                 session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')]
+                )
         return client.text()
 
     assert await prompt_window() == 'window=1000000/1000000'
@@ -1716,13 +1754,15 @@ async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_p
         parent_returns.append(answer)
         yield 'done'
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('delegate')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='delegate')]
+            )
 
     assert calls == 3, 'expected parent -> self delegate write_file -> parent error turn'
     assert not (workspace / 'secret.txt').exists()
@@ -1758,10 +1798,10 @@ async def test_acp_closes_session_plugins_even_if_agent_exit_raises(tmp_path: Pa
         encoding='utf-8',
     )
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=TestModel(), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             with pytest.raises(acp.RequestError):
@@ -1798,10 +1838,10 @@ async def test_acp_cleans_up_session_plugins_when_session_open_fails(tmp_path: P
         encoding='utf-8',
     )
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=workspace, model=TestModel(), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             with pytest.raises(acp.RequestError):
                 await conn.new_session(cwd=str(workspace), mcp_servers=[])
@@ -1812,8 +1852,8 @@ async def test_acp_cleans_up_session_plugins_when_session_open_fails(tmp_path: P
 async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:
     """`pax acp` advertises embedded context for file attachments, not model-dependent image/audio."""
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, _client):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
     assert response.agent_capabilities is not None
     assert response.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(embedded_context=True)
@@ -1843,8 +1883,8 @@ async def test_new_session_advertises_configured_and_saved_models(
     store.add_model(name='test')
     store.save_chain(name='work', models=['openai:gpt-5.2'])
 
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             assert session.config_options is not None
@@ -1864,7 +1904,7 @@ async def test_new_session_advertises_configured_and_saved_models(
             [updated_option] = updated.config_options
             assert isinstance(updated_option, schema.SessionConfigOptionSelect)
             assert updated_option.current_value == 'openai@work:gpt-5.2'
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert resolved == ['openai@work:gpt-5.2']
     assert client.text() == 'answered by openai@work:gpt-5.2'
@@ -1879,27 +1919,27 @@ async def test_model_instance_does_not_advertise_saved_models(tmp_path: Path) ->
         yield 'from function model'
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             assert session.config_options is None
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
     assert client.text() == 'from function model'
 
 
 async def test_none_model_uses_saved_models_when_present(tmp_path: Path) -> None:
     """Without an explicit model, saved non-chain models are advertised; an empty store advertises none."""
     empty_store = SettingsStore(tmp_path / 'empty.db')
-    async with open_acp_agent(workspace=tmp_path, model=None, store=empty_store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+    async with open_acp_router(workspace=tmp_path, model=None, store=empty_store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             assert (await conn.new_session(cwd=str(tmp_path), mcp_servers=[])).config_options is None
 
     populated = SettingsStore(tmp_path / 'populated.db')
     populated.add_model(name='test')
-    async with open_acp_agent(workspace=tmp_path, model=None, store=populated, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+    async with open_acp_router(workspace=tmp_path, model=None, store=populated, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             assert session.config_options is not None
@@ -1932,11 +1972,13 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
         yield dict(enumerate(calls))
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('inspect')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='inspect')]
+            )
 
     starts = {
         update.tool_call_id: (update.title, update.kind, [loc.path for loc in update.locations or ()])
@@ -1972,16 +2014,18 @@ async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, mo
         yield {0: DeltaToolCall(name='list_skills', json_args='{}', tool_call_id='c-skills')}
 
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path / 'launch' / 'sub',
         model=FunctionModel(stream_function=stream),
         store=store,
         usage_limits=UsageLimits(),
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path / 'opened' / 'sub'), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('skills?')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='skills?')]
+            )
 
     [answer] = listed
     assert 'opened-skill' in answer
@@ -2008,17 +2052,19 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
             seen.append(info.instructions or '')
             yield 'done'
 
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=tmp_path,
             model=FunctionModel(stream_function=stream),
             store=store,
             usage_limits=UsageLimits(),
             stock=stock,
-        ) as adapter:
-            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+        ) as router:
+            async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
                 session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hello')]
+                )
         return seen[0]
 
     store = SettingsStore(tmp_path / 'config.db')
@@ -2083,15 +2129,17 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
 async def test_acp_prompt_on_a_closed_session_returns_resource_not_found(tmp_path: Path) -> None:
     """Prompting a session after `session/close` fails with ACP's `-32002 Resource not found`."""
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path, model=TestModel(), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             await conn.close_session(session_id=session.session_id)
             with pytest.raises(acp.RequestError) as excinfo:
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hello')]
+                )
     assert excinfo.value.code == -32002
     assert excinfo.value.data == {'sessionId': session.session_id}
 
@@ -2114,21 +2162,228 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
         handled.append(handled_session())
         yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
 
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
-            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+            response = await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='Where are you?')]
+            )
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
     assert handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()
 
 
-async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:
-    """The SDK passes defaults rather than `None` over the wire, so the adapter is initialized directly."""
+@pytest.mark.parametrize(
+    'capabilities, terminal',
+    [
+        pytest.param(
+            v2_schema.ClientCapabilities(
+                auth=v2_schema.ClientAuthCapabilities(terminal=v2_schema.TerminalAuthCapabilities())
+            ),
+            True,
+            id='v2-auth-terminal',
+        ),
+        pytest.param(
+            v2_schema.ClientCapabilities(field_meta={'terminal-auth': True}),
+            True,
+            id='v2-meta-terminal-auth',
+        ),
+        pytest.param(v2_schema.ClientCapabilities(), False, id='v2-unsaid'),
+        pytest.param(None, False, id='v2-none'),
+    ],
+)
+async def test_v2_terminal_auth_is_offered_through_open_acp_router(
+    tmp_path: Path, capabilities: v2_schema.ClientCapabilities | None, terminal: bool
+) -> None:
+    """`open_acp_router` negotiates ACP v2 and offers v2 `TerminalAuthMethod` when the client supports it."""
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
-    assert not response.auth_methods
+    async with open_acp_router(
+        workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits(), stock=True
+    ) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            response = await conn.initialize(
+                protocol_version=2,
+                info=v2_schema.Implementation(name='delta', version='1.0.0'),
+                capabilities=capabilities,
+            )
+            assert await conn.login(method_id=TERMINAL_AUTH_ID) == v2_schema.LoginAuthResponse()
+    assert response.protocol_version == 2
+    assert response.info.name == 'pax'
+    methods = [method.model_dump(exclude_none=True) for method in response.auth_methods or ()]
+    expected: list[dict[str, object]] = [
+        {
+            'method_id': TERMINAL_AUTH_ID,
+            'name': 'Sign in with pax',
+            'description': (
+                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
+            ),
+            'args': ['--login'],
+            'env': [],
+            'type': 'terminal',
+        }
+    ]
+    assert methods == (expected if terminal else [])
+
+
+async def test_open_acp_router_serves_v1_clients_with_pax_session_config(tmp_path: Path) -> None:
+    """`open_acp_router` serves v1 clients through `PaxACPAgent` with Pax's prompt capabilities and repo context."""
+    folder = tmp_path / 'project'
+    folder.mkdir()
+    (folder / 'AGENTS.md').write_text('Trusted v1 router rule.\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(folder, trusted=True)
+
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_instructions.append(info.instructions or '')
+        yield 'v1 ok'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, client):
+            init = await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd=str(folder), mcp_servers=[])
+            res = await conn.prompt(
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(type='text', text='hi')],
+            )
+
+    assert init.protocol_version == 1
+    assert init.agent_capabilities is not None
+    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(embedded_context=True)
+    assert res.stop_reason == 'end_turn'
+    assert client.texts() == 'v1 ok'
+    assert seen_instructions and 'Trusted v1 router rule.' in seen_instructions[0]
+
+
+async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`open_acp_router` wires Pax's plugins, live session context, `close_session`, and `aclose()` on v2."""
+    folder = tmp_path / 'project-v2'
+    folder.mkdir()
+    (folder / 'AGENTS.md').write_text('Trusted v2 router rule.\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(folder, trusted=True)
+
+    seen_instructions: list[str] = []
+    handled: list[LiveRuntime | None] = []
+    closed_count = 0
+    orig_aclose = pax_acp.PaxACPv2Agent.aclose
+
+    async def track_aclose(self: pax_acp.PaxACPv2Agent) -> None:
+        nonlocal closed_count
+        closed_count += 1
+        await orig_aclose(self)
+
+    monkeypatch.setattr(pax_acp.PaxACPv2Agent, 'aclose', track_aclose)
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_instructions.append(info.instructions or '')
+        handled.append(handled_session())
+        yield 'v2 ok'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, client):
+            init = await conn.initialize(
+                protocol_version=2,
+                info=v2_schema.Implementation(name='zed', version='1.0.0'),
+            )
+            session = await conn.new_session(cwd=str(folder))
+            await conn.prompt(
+                session_id=session.session_id,
+                prompt=[v2_schema.TextContentBlock(text='hi')],
+            )
+            idle = await client.wait_for_idle()
+            await conn.close_session(session_id=session.session_id)
+
+    assert init.protocol_version == 2
+    assert idle.stop_reason == 'end_turn'
+    assert client.texts() == 'v2 ok'
+    assert seen_instructions and 'Trusted v2 router rule.' in seen_instructions[0]
+    assert handled and handled[0] is not None and handled[0].host.workspace == folder.resolve()
+    assert closed_count == 1
+
+    # Also verify `open_acp_router`'s own `finally: await router.aclose()` completes under a cancelled
+    # outer scope even when `router.run()` was never called (both default and `--stock`).
+    for stock_mode in (False, True):
+        router_aclose_completed = False
+        orig_router_aclose = ACPRouter.aclose
+
+        async def track_router_aclose(self: ACPRouter) -> None:
+            nonlocal router_aclose_completed
+            await orig_router_aclose(self)
+            router_aclose_completed = True
+
+        monkeypatch.setattr(ACPRouter, 'aclose', track_router_aclose)
+        with anyio.CancelScope() as scope:
+            async with open_acp_router(
+                workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits(), stock=stock_mode
+            ):
+                scope.cancel()
+        monkeypatch.setattr(ACPRouter, 'aclose', orig_router_aclose)
+        assert router_aclose_completed
+
+
+async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`open_acp_router` handles v2 prompt receipts, permission rejections, OtherMcpServer notices, and no phantom terminals."""
+    store = SettingsStore(tmp_path / 'config.db')
+    client = V2WireClient(
+        decider=lambda _req: v2_schema.RequestPermissionResponse(
+            outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='reject_once')
+        )
+    )
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router, client) as (conn, _client):
+            init = await conn.initialize(
+                protocol_version=2,
+                info=v2_schema.Implementation(name='delta', version='1.0.0'),
+                capabilities=v2_schema.ClientCapabilities(
+                    auth=v2_schema.ClientAuthCapabilities(terminal=v2_schema.TerminalAuthCapabilities())
+                ),
+            )
+            assert init.protocol_version == 2
+            assert init.info.name == 'pax'
+            assert init.auth_methods and init.auth_methods[0].method_id == TERMINAL_AUTH_ID
+
+            session = await conn.new_session(
+                cwd=str(tmp_path), mcp_servers=[v2_schema.OtherMcpServer(type='custom-mcp')]
+            )
+            receipt = await conn.prompt(
+                session_id=session.session_id,
+                prompt=[v2_schema.TextContentBlock(text='hello')],
+            )
+            assert receipt.message_id
+            idle = await client.wait_for_idle()
+
+    assert idle.stop_reason == 'end_turn'
+    assert client.permission_requests
+    assert any(isinstance(u, v2_schema.RunningSessionStateUpdate) for u in client.updates)
+    assert client.texts()
+    assert 'The MCP servers the client offered are not connected: custom-mcp.' in capsys.readouterr().err
+    # Rejected execute calls must never open a phantom terminal or stream denial text as terminal output.
+    assert not any(
+        isinstance(u, (v2_schema.SessionTerminalUpdate, v2_schema.SessionTerminalOutputChunk)) for u in client.updates
+    )
+
+
+async def test_a_client_without_capabilities_gets_no_terminal_auth() -> None:
+    """The SDK passes defaults rather than `None` over the wire, so both adapters are initialized directly."""
+    v1_response = await pax_acp.PaxACPAgent(Agent(TestModel())).initialize(
+        protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None
+    )
+    assert not v1_response.auth_methods
+    v2_response = await pax_acp.PaxACPv2Agent(Agent(TestModel())).initialize(
+        protocol_version=2,
+        info=v2_schema.Implementation(name='delta', version='1.0.0'),
+        capabilities=None,
+    )
+    assert not v2_response.auth_methods

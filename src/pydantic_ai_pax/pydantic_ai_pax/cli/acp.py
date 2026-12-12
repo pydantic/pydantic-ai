@@ -17,6 +17,7 @@ from typing import TextIO
 import acp
 import acp.stdio
 from acp import schema
+from acp.experimental.v2 import schema as v2_schema
 from anyio import CancelScope, to_thread
 from pydantic import JsonValue
 from rich.console import Console
@@ -37,10 +38,14 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.experimental.acp import (
+    ACPRouter,
     ACPSession,
     ACPSessionConfig,
+    ACPv2Session,
     PydanticAIACPAgent,
+    PydanticAIACPv2Agent,
     ToolCallPresentation,
+    create_acp_router,
     default_coding_presenter,
 )
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
@@ -106,13 +111,20 @@ _ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
 """Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
 
 
+def _terminal_auth_description(name: str) -> str:
+    return (
+        f'Runs {name} --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+        f'used as PROVIDER@PROFILE:MODEL, run {name} --login PROVIDER@PROFILE in a terminal.'
+    )
+
+
 class _SessionAgent(WrapperAgent[None, str]):
     """Dispatches each ACP prompt to that session's bound `StockAgent` via a `ContextVar`.
 
-    Fails closed if accessed outside `prompt()`. Workaround while harness's `PydanticAIACPAgent` accepts a
-    single agent and reads `self._agent` only inside `prompt()`; once `ACPSessionConfig` supports a
-    per-session agent (https://github.com/pydantic/pydantic-ai/issues/15766), `_ManagedPaxACPAgent` can drop
-    this wrapper.
+    Fails closed if accessed outside `prompt()`. Workaround while harness's ACP adapters accept a
+    single agent and read `self._agent` only inside `prompt()` / its turn task; once `ACPSessionConfig`
+    supports a per-session agent (https://github.com/pydantic/pydantic-ai/issues/15766),
+    `_ManagedPaxACPAgent` and `_ManagedPaxACPv2Agent` can drop this wrapper.
     """
 
     def __init__(self, current: ContextVar[AbstractAgent[None, str] | None]) -> None:
@@ -126,7 +138,7 @@ class _SessionAgent(WrapperAgent[None, str]):
 
 
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
-    """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
+    """Harness's ACP v1 adapter, offering Terminal Auth to a client that supports it.
 
     The client runs `pax acp --login` (or `pax --login`) in a terminal: the sign-in picker, which exits when done.
     `authenticate` stays harness's no-op: credentials are read when a turn runs.
@@ -147,10 +159,30 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             type='terminal',
             id=TERMINAL_AUTH_ID,
             name=f'Sign in with {name}',
-            description=(
-                f'Runs {name} --login to sign in to openai-codex or github-copilot, then exits. For an API key '
-                f'used as PROVIDER@PROFILE:MODEL, run {name} --login PROVIDER@PROFILE in a terminal.'
-            ),
+            description=_terminal_auth_description(name),
+            args=TERMINAL_AUTH_ARGS,
+        )
+        return response.model_copy(update={'auth_methods': [method]})
+
+
+class PaxACPv2Agent(PydanticAIACPv2Agent[None, str]):
+    """Harness's ACP v2 adapter, offering Terminal Auth to a v2 client that supports it."""
+
+    async def initialize(
+        self,
+        protocol_version: int,
+        info: v2_schema.Implementation,
+        capabilities: v2_schema.ClientCapabilities | None = None,
+        **kwargs: object,
+    ) -> v2_schema.InitializeResponse:
+        response = await super().initialize(protocol_version, info, capabilities, **kwargs)
+        if not _runs_terminal_auth_v2(capabilities):
+            return response
+        name = command_name()
+        method = v2_schema.TerminalAuthMethod(
+            method_id=TERMINAL_AUTH_ID,
+            name=f'Sign in with {name}',
+            description=_terminal_auth_description(name),
             args=TERMINAL_AUTH_ARGS,
         )
         return response.model_copy(update={'auth_methods': [method]})
@@ -186,9 +218,20 @@ def _resolve_in_root(path: str, root: str) -> str | None:
 
 
 def _remap_content(
-    item: schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent,
+    item: (
+        schema.ContentToolCallContent
+        | schema.FileEditToolCallContent
+        | schema.TerminalToolCallContent
+        | schema.ToolCallContentSession
+    ),
     root: str,
-) -> schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent | None:
+) -> (
+    schema.ContentToolCallContent
+    | schema.FileEditToolCallContent
+    | schema.TerminalToolCallContent
+    | schema.ToolCallContentSession
+    | None
+):
     # `default_coding_presenter` only emits `FileEditToolCallContent` today; keep other content items unchanged.
     if not isinstance(item, schema.FileEditToolCallContent):  # pragma: no cover
         return item
@@ -273,8 +316,73 @@ class _ManagedPaxACPAgent(PaxACPAgent):
         return response
 
 
+class _ManagedPaxACPv2Agent(PaxACPv2Agent):
+    """`PaxACPv2Agent` that dispatches each prompt task to its session's bound agent and live-session context."""
+
+    def __init__(
+        self,
+        *,
+        session_context: Callable[[str], tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]],
+        on_close: Callable[[str], Awaitable[None]],
+        name: str,
+        version: str,
+        session_config: Callable[[ACPv2Session], Awaitable[ACPSessionConfig[None]]] | None = None,
+        prompt_capabilities: schema.PromptCapabilities | None = None,
+        models: Sequence[str] | None = None,
+        usage_limits: UsageLimits | None = None,
+    ) -> None:
+        self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_v2_agent', default=None)
+        self._current_preview: ContextVar[_PreviewTarget | None] = ContextVar('pax_acp_v2_preview', default=None)
+        super().__init__(
+            _SessionAgent(self._current_agent),
+            name=name,
+            version=version,
+            session_config=session_config,
+            prompt_capabilities=prompt_capabilities,
+            tool_presenter=lambda call: _present_for_workspace(call, self._current_preview.get()),
+            models=models,
+            usage_limits=usage_limits,
+        )
+        self._session_context = session_context
+        self._on_close = on_close
+
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: list[
+            v2_schema.TextContentBlock
+            | v2_schema.ImageContentBlock
+            | v2_schema.AudioContentBlock
+            | v2_schema.ResourceContentBlock
+            | v2_schema.EmbeddedResourceContentBlock
+            | v2_schema.SkillContentBlock
+            | v2_schema.OtherContentBlock
+        ],
+        idempotency_key: str | None = None,
+        **kwargs: object,
+    ) -> v2_schema.PromptResponse:
+        # `super().prompt(...)` spawns the background turn task with `asyncio.create_task`, which
+        # snapshots all three ContextVars (`_current_agent`, `_current_preview`, and `handling()`).
+        agent, live_session, preview_target = self._session_context(session_id)
+        agent_token = self._current_agent.set(agent)
+        preview_token = self._current_preview.set(preview_target)
+        with handling(live_session):
+            try:
+                return await super().prompt(
+                    session_id=session_id, prompt=prompt, idempotency_key=idempotency_key, **kwargs
+                )
+            finally:
+                self._current_preview.reset(preview_token)
+                self._current_agent.reset(agent_token)
+
+    async def close_session(self, session_id: str, **kwargs: object) -> v2_schema.CloseSessionResponse:
+        response = await super().close_session(session_id, **kwargs)
+        await self._on_close(session_id)
+        return response
+
+
 def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
-    """Whether the client can run a terminal authentication method, so the agent may offer one.
+    """Whether the v1 client can run a terminal authentication method, so the agent may offer one.
 
     ACP's `auth.terminal` says so; clients from before it, and the ACP Registry's validator, set
     `_meta['terminal-auth']` instead.
@@ -286,8 +394,17 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
+def _runs_terminal_auth_v2(capabilities: v2_schema.ClientCapabilities | None) -> bool:
+    """Whether the v2 client can run a terminal authentication method, so the agent may offer one."""
+    if capabilities is None:
+        return False
+    if capabilities.auth is not None and capabilities.auth.terminal is not None:
+        return True
+    return (capabilities.field_meta or {}).get('terminal-auth') is True
+
+
 async def _session_config(
-    session: ACPSession,
+    session: ACPSession | ACPv2Session,
     *,
     store: SettingsStore,
     configured: Sequence[AgentCapability[None]] = (),
@@ -307,7 +424,10 @@ async def _session_config(
     if (notice := undecided_notice(trust)) is not None:
         print(notice, file=sys.stderr)
     if session.mcp_servers:
-        names = ', '.join(server.name for server in session.mcp_servers)
+        names = ', '.join(
+            server.type if isinstance(server, v2_schema.OtherMcpServer) else server.name
+            for server in session.mcp_servers
+        )
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
@@ -370,7 +490,7 @@ async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitSta
 
 
 async def _open_session_agent(
-    session: ACPSession,
+    session: ACPSession | ACPv2Session,
     *,
     process: ProcessPlugins[None],
     store: SettingsStore,
@@ -492,7 +612,7 @@ def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
 
 
 @asynccontextmanager
-async def _open_stock_acp_agent(
+async def _open_stock_acp_router(
     *,
     workspace: Path,
     model: Model | str | None,
@@ -501,7 +621,7 @@ async def _open_stock_acp_agent(
     name: str,
     version: str,
     advertised: tuple[str, ...] | None,
-) -> AsyncGenerator[PaxACPAgent]:
+) -> AsyncGenerator[ACPRouter]:
     global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
     async with open_configured_stock_agent(
@@ -511,19 +631,30 @@ async def _open_stock_acp_agent(
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
-        yield PaxACPAgent(
+        router = create_acp_router(
             agent,
             name=name,
             version=version,
             session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            # Pass native v2_session_config so v2 `OtherMcpServer` entries reach `_session_config`'s
+            # stderr notice instead of being dropped by the v1 MCP bridge.
+            v2_session_config=lambda session: _session_config(
+                session, store=store, global_file_paths=global_file_paths
+            ),
             prompt_capabilities=_PROMPT_CAPABILITIES,
             models=advertised,
             usage_limits=usage_limits,
+            v1_agent_cls=PaxACPAgent,
+            v2_agent_cls=PaxACPv2Agent,
         )
+        try:
+            yield router
+        finally:
+            await router.aclose()
 
 
 @asynccontextmanager
-async def open_acp_agent(
+async def open_acp_router(
     *,
     workspace: Path,
     model: Model | str | None,
@@ -532,8 +663,8 @@ async def open_acp_agent(
     settings: Settings | None = None,
     stock: bool = False,
     launch_plugins: Sequence[str] = (),
-) -> AsyncGenerator[PaxACPAgent]:
-    """The ACP adapter over Pax, open until the context exits.
+) -> AsyncGenerator[ACPRouter]:
+    """Dual-stack ACP v1/v2 router over Pax, open until the context exits.
 
     `workspace` is where `pax acp` started; each session loads its own `SessionPlugins` rooted at the folder
     the client opens (`session.cwd`) and closes it on `session/close` or when this context exits. By default,
@@ -553,7 +684,7 @@ async def open_acp_agent(
     if stock:
         if launch_plugins:
             raise ValueError('--stock cannot be combined with launch_plugins')
-        async with _open_stock_acp_agent(
+        async with _open_stock_acp_router(
             workspace=workspace,
             model=model,
             store=store,
@@ -561,8 +692,8 @@ async def open_acp_agent(
             name=name,
             version=version,
             advertised=advertised,
-        ) as adapter:
-            yield adapter
+        ) as router:
+            yield router
         return
 
     _validate_launch_plugins(launch_plugins)
@@ -595,7 +726,7 @@ async def open_acp_agent(
             with CancelScope(shield=True):
                 await _close_session_parts(loader, stack, 'exit')
 
-    async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
+    async def build_session(session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
         await close_session(session.session_id)
         session_agent, loader, stack, config, preview_target = await _open_session_agent(
             session,
@@ -610,20 +741,37 @@ async def open_acp_agent(
         sessions[session.session_id] = (session_agent, loader, stack, preview_target)
         return config
 
-    reason: SessionEndReason = 'error'
-    try:
-        yield _ManagedPaxACPAgent(
+    session_context = partial(_lookup_session, sessions)
+    router = ACPRouter(
+        v1=lambda _conn: _ManagedPaxACPAgent(
             on_close=close_session,
-            session_context=partial(_lookup_session, sessions),
+            session_context=session_context,
             name=name,
             version=version,
             session_config=build_session,
             prompt_capabilities=_PROMPT_CAPABILITIES,
             models=advertised,
             usage_limits=usage_limits,
-        )
+        ),
+        v2=lambda _conn: _ManagedPaxACPv2Agent(
+            on_close=close_session,
+            session_context=session_context,
+            name=name,
+            version=version,
+            session_config=build_session,
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=advertised,
+            usage_limits=usage_limits,
+        ),
+    )
+
+    reason: SessionEndReason = 'error'
+    try:
+        yield router
         reason = 'exit'
     finally:
+        with CancelScope(shield=True):
+            await router.aclose()
         await _close_all_sessions(sessions, reason)
 
 
@@ -670,9 +818,9 @@ async def serve_acp(
     stock: bool = False,
     launch_plugins: Sequence[str] = (),
 ) -> None:
-    """Serve Pax over ACP on stdin and stdout until the client disconnects."""
+    """Serve Pax over dual-stack ACP v1/v2 on stdin and stdout until the client disconnects."""
     with _protocol_stdout() as protocol_out:
-        async with open_acp_agent(
+        async with open_acp_router(
             workspace=workspace,
             model=model,
             store=store,
@@ -680,19 +828,13 @@ async def serve_acp(
             settings=settings,
             stock=stock,
             launch_plugins=launch_plugins,
-        ) as adapter:
-            # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
+        ) as router:
             if protocol_out is None:
-                await acp.run_agent(adapter, use_unstable_protocol=True)
+                await router.run()
                 return
             sys.stdout = protocol_out
             try:
                 output_stream, input_stream = await acp.stdio.stdio_streams()
             finally:
                 sys.stdout = sys.stderr
-            await acp.run_agent(
-                adapter,
-                input_stream=input_stream,
-                output_stream=output_stream,
-                use_unstable_protocol=True,
-            )
+            await router.run(input_stream=input_stream, output_stream=output_stream)

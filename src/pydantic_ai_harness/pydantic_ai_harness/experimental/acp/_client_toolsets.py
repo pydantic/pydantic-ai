@@ -36,6 +36,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.experimental.acp._session import ACPSession
+from pydantic_ai_harness.experimental.acp._v2_session import ACPv2Session
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem, FileSystemToolset
 
 
@@ -127,7 +128,7 @@ class ACPFileSystemToolset(FunctionToolset[AgentDepsT]):
         return f'Wrote {path} ({len(content)} characters).'
 
 
-def acp_filesystem(session: ACPSession) -> Toolset[None] | None:
+def acp_filesystem(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
     """Build an ACP-client-backed filesystem capability for `session`, or `None` if unsupported.
 
     Returns a `Toolset` capability wrapping an `ACPFileSystemToolset` whenever the
@@ -153,6 +154,8 @@ def acp_filesystem(session: ACPSession) -> Toolset[None] | None:
     For an agent with non-`None` deps, wrap `ACPFileSystemToolset[YourDeps](...)` in `Toolset`,
     or pass the bare toolset in `toolsets`. This helper covers the common no-deps case.
     """
+    if isinstance(session, ACPv2Session):
+        return None
     capabilities = session.client_capabilities
     fs = capabilities.fs if capabilities is not None else None
     if fs is None or not fs.read_text_file:
@@ -250,7 +253,7 @@ class ACPTerminalToolset(FunctionToolset[AgentDepsT]):
                     await self._client.release_terminal(session_id=self._session_id, terminal_id=terminal_id)
 
 
-def acp_terminal(session: ACPSession) -> Toolset[None] | None:
+def acp_terminal(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
     """Build an ACP-client-backed terminal capability for `session`, or `None` if unsupported.
 
     Returns a `Toolset` capability wrapping an `ACPTerminalToolset` only when the
@@ -267,6 +270,8 @@ def acp_terminal(session: ACPSession) -> Toolset[None] | None:
     For an agent with non-`None` deps, wrap `ACPTerminalToolset[YourDeps](...)` in `Toolset`,
     or pass the bare toolset in `toolsets`. This helper covers the common no-deps case.
     """
+    if isinstance(session, ACPv2Session):
+        return None
     capabilities = session.client_capabilities
     if capabilities is None or not capabilities.terminal:
         return None
