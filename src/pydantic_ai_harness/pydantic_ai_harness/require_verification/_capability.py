@@ -361,15 +361,16 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
 
 def _after_runner(words: Sequence[str]) -> Sequence[str]:
     """`words` without a leading `<tool> run [options]`, then `npx` or `python -m`."""
+    start = 0
     if len(words) > 1 and words[0] in _RUN_TOOLS and words[1] == 'run':
-        words = words[2:]
-        while words and words[0].startswith('-'):
-            words = words[1:]
-    if words[:1] == ['npx']:
-        return words[1:]
-    if len(words) > 1 and _PYTHON_PROGRAM.fullmatch(words[0]) and words[1] == '-m':
-        return words[2:]
-    return words
+        start = 2
+        while start < len(words) and words[start].startswith('-'):
+            start += 1
+    if words[start : start + 1] == ['npx']:
+        return words[start + 1 :]
+    if len(words) > start + 1 and _PYTHON_PROGRAM.fullmatch(words[start]) and words[start + 1] == '-m':
+        return words[start + 2 :]
+    return words[start:]
 
 
 def _version_only(step: str) -> bool:
