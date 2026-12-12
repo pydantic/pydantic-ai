@@ -139,6 +139,20 @@ class _DurableParallelContext(DurableStepContext, Protocol):
     ) -> Any: ...
 
 
+class _RecordedOperation(Protocol):
+    name: str | None
+
+
+class _Checkpoint(Protocol):
+    operation: _RecordedOperation | None
+
+
+class _PeekingContext(DurableStepContext, Protocol):
+    """A `DurableContext` that can look up the checkpoint its next operation would replay, which the real one always can."""
+
+    def _peek_next_checkpoint(self) -> _Checkpoint: ...  # pragma: no cover - structural declaration, never executed
+
+
 class _ExecutionState(Protocol):
     durable_execution_arn: str
 
@@ -156,6 +170,21 @@ _default_run_counts: WeakKeyDictionary[DurableStepContext, Counter[str]] = WeakK
 """Agent runs that drew a default `run_id`, per agent name, in each invocation's `DurableContext`.
 
 Kept per context rather than per bridge, so the `run_durable` calls of one invocation count together.
+"""
+
+REPLAY_PATCH_MARKER_PREFIX = 'pydantic_ai:patch:'
+"""Prefix of the step that records a run took a replay patch, followed by the patch ID."""
+
+
+class _RecordingFailed:
+    """Stands in for a replay patch answer whose marker step failed in this invocation."""
+
+
+_patch_answers: WeakKeyDictionary[DurableStepContext, dict[str, bool | _RecordingFailed]] = WeakKeyDictionary()
+"""Each replay patch's answer, per patch ID, in each invocation's `DurableContext`, shared by the agent runs in it.
+
+The handler thread services one request at a time, so a run that asks while another run's ask is queued finds its
+answer here rather than recording a second marker.
 """
 
 
@@ -326,6 +355,13 @@ class _WaitRequest:
 
 
 @dataclass
+class _PatchRequest:
+    patch_id: str
+    reply: Callable[[bool, Any], None]
+    context: contextvars.Context
+
+
+@dataclass
 class _ParallelRequest:
     name: str
     branches: list[Callable[[Any], Any]]
@@ -334,7 +370,7 @@ class _ParallelRequest:
     context: contextvars.Context
 
 
-_Request = _StepRequest | _CallbackRequest | _WaitRequest | _ParallelRequest
+_Request = _StepRequest | _CallbackRequest | _WaitRequest | _ParallelRequest | _PatchRequest
 
 
 @dataclass
@@ -451,6 +487,16 @@ class StepBridge:
             lambda reply: _WaitRequest(name=name, duration=duration, reply=reply, context=contextvars.copy_context())
         )
 
+    async def patched(self, patch_id: str) -> bool:
+        """Whether this execution takes the code path the change `patch_id` identifies introduced. Runs on the agent loop.
+
+        Lambda identifies each recorded operation by its position in the context, so the answer has to come from
+        what's recorded at the point of the first ask, on the handler thread that runs the steps around it.
+        """
+        return await self._submit(
+            lambda reply: _PatchRequest(patch_id=patch_id, reply=reply, context=contextvars.copy_context())
+        )
+
     async def _submit(self, request: Callable[[Callable[[bool, Any], None]], _Request]) -> Any:
         """Queue a request for the handler thread and wait for its reply."""
         if _in_step_body.get():
@@ -525,6 +571,8 @@ class StepBridge:
                 item.reply(True, value)
 
     def _run(self, item: _Request, body: Callable[[Any], Any]) -> Any:
+        if isinstance(item, _PatchRequest):
+            return item.context.run(self._answer_patch, item.patch_id)
         if isinstance(item, _CallbackRequest):
             return item.context.run(self._wait_for_callback, item)
         if isinstance(item, _WaitRequest):
@@ -535,6 +583,39 @@ class StepBridge:
             context = cast(_DurableParallelContext, self._context)
             return item.context.run(context.parallel, item.branches, name=item.name, config=item.config)
         return item.context.run(self._context.step, body, name=item.name, config=item.config)
+
+    def _answer_patch(self, patch_id: str) -> bool:
+        """Answer whether this execution takes the patch, recording a marker step if it does. Runs on the handler thread.
+
+        Lambda identifies each recorded operation by its position, and some SDK versions replay a step at a recorded
+        position whatever its name. So an execution recorded past this point without the patch, whose next recorded
+        operation is one of its own steps, keeps its old path and records nothing, so its later steps keep their
+        positions. One whose next recorded operation is the marker took the patch, and replays the marker. One with
+        nothing recorded ahead takes the patch, and records the marker so its replays find it there.
+        """
+        answers = _patch_answers.setdefault(self._context, {})
+        answer = answers.get(patch_id)
+        if isinstance(answer, bool):
+            return answer
+        if isinstance(answer, _RecordingFailed):
+            raise RuntimeError(f'Recording the answer for replay patch {patch_id!r} failed earlier in this invocation.')
+        marker = f'{REPLAY_PATCH_MARKER_PREFIX}{patch_id}'
+        # The real `DurableContext` has `_peek_next_checkpoint`. `DurableStepContext` declares only what every
+        # stand-in implements.
+        context = cast(_PeekingContext, self._context)
+        recorded = context._peek_next_checkpoint().operation  # pyright: ignore[reportPrivateUsage]
+        if recorded is not None and recorded.name != marker:
+            answers[patch_id] = False
+            return False
+        try:
+            answers[patch_id] = answer = bool(self._context.step(_take_patch, name=marker))
+        except Exception:
+            # The failed marker step took its position, and Lambda records the failure there, so recording it again in
+            # this invocation would put a second marker one position later, which no replay finds. Later asks fail
+            # instead, as a replay does when it reaches the recorded failure.
+            answers[patch_id] = _RecordingFailed()
+            raise
+        return answer
 
     def _wait_for_callback(self, request: _CallbackRequest) -> str | None:
         callback = self._context.create_callback(name=request.name, config=request.callback_config)
@@ -550,6 +631,11 @@ class StepBridge:
             # open until its timeout, and resolving it has no effect on the run.
             return answer
         return callback.result()
+
+
+def _take_patch(_step_context: Any) -> bool:
+    """The body of a replay patch's marker step: the execution takes the patch."""
+    return True
 
 
 def _run_branch(
