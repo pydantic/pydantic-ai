@@ -107,6 +107,7 @@ if ($limit) { Clear-Logs }
 foreach ($stream in $logs.Values) { $stream.Dispose() }
 $process.WaitForExit()
 $code = $process.ExitCode
+# `exit $null` would exit 0, a pass: a process that left no exit code counts as a failure.
 if ($null -eq $code) { $code = 1 }
 Publish $code
 exit $code
@@ -170,6 +171,7 @@ if ($wait) {
   # The wrapper's own exit code, which `Job.launch` reads from this script's exit status like the `sh` launcher's.
   if ($wrapper.WaitForExit([int]($wait * 1000))) {
     $code = $wrapper.ExitCode
+    # As in the wrapper: `exit $null` would exit 0, so a wrapper that left no exit code counts as a failure.
     if ($null -eq $code) { $code = 1 }
     exit $code
   }
