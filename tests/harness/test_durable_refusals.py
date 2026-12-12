@@ -188,7 +188,8 @@ _WAITS: dict[_Engine, tuple[bool, bool]] = {
     'absurd': (True, False),
     # A signal ends the wait, but waiting raises `TaskSuspended`, which ends the run.
     'pgtask': (True, False),
-    # An SDK external event ends the wait, and a wait, like a timer, yields the orchestration, which the SDK replays with its tasks on the next dispatch.
+    # An SDK external event ends the wait; a wait, like a timer, yields the orchestration, which the SDK replays
+    # with its tasks on the next dispatch.
     'azure_durable_task': (True, True),
     # No waiter: Render has no wait for an outside event. A sleep is a plain sleep in the task's process.
     'render': (False, True),
