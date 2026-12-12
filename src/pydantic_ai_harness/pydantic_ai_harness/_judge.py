@@ -34,7 +34,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -142,7 +142,7 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
                 text = user_prompt_text(part)
                 if text:
                     lines.append(_render_entry(f'user: {text}'))
-            elif (line := _part_line(part)) is not None:
+            elif (line := _transcript_line(part)) is not None:
                 lines.append(_render_entry(line))
     return '\n'.join(lines)
 
@@ -180,6 +180,14 @@ def _part_line(part: ModelRequestPart | ModelResponsePart) -> str | None:
     if isinstance(part, SpeechPart) and part.transcript:
         return f'{part.speaker}: {part.transcript}'
     return None
+
+
+def _transcript_line(part: ModelRequestPart | ModelResponsePart) -> str | None:
+    """`_part_line`, with a delegating agent's message labeled as its own."""
+    if is_parent_message(part):
+        # Labeled as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+        return f'delegating agent: {part.content}' if part.content else None
+    return _part_line(part)
 
 
 def claim_request(ctx: RunContext[Any]) -> None:

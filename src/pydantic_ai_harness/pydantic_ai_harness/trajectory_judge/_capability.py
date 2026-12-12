@@ -44,7 +44,7 @@ from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
@@ -606,13 +606,13 @@ def _render_transcript(
 
     This run starts at the first request carrying `run_id`. Messages before it come from earlier
     runs passed as history; when no message carries `run_id` (history without run ids), the whole
-    history is treated as this run. The request is the user prompts and user speech sent before
-    the agent's first response or tool activity in this run, including responses that render
-    nothing (thinking only). System prompts and thinking parts are omitted: the judge evaluates
-    observable behavior (what was asked, said, called, and returned), not the agent's
-    configuration or private reasoning. A judge's steering is found by its type or metadata and
-    rendered as steering rather than as a user message, so the judge can tell whether the agent
-    followed it.
+    history is treated as this run. The request is the user prompts and user speech, and a
+    sub-agent's task in the delegating agent's words, sent before the agent's first response or
+    tool activity in this run, including responses that render nothing (thinking only). System
+    prompts and thinking parts are omitted: the judge evaluates observable behavior (what was
+    asked, said, called, and returned), not the agent's configuration or private reasoning. A
+    judge's steering is found by its type or metadata and rendered as steering rather than as a
+    user message, so the judge can tell whether the agent followed it.
     """
     start = _run_start(messages, run_id)
     earlier_request, earlier_rest = _render_entries(messages[:start])
@@ -670,6 +670,9 @@ def _part_entry(part: ModelRequestPart | ModelResponsePart) -> _Entry | None:
             return {'native_tool_call': {'name': part.tool_name, 'args': part.args_as_dict()}}
         case SpeechPart() if part.transcript:
             return {part.speaker: part.transcript}
+        case _ if is_parent_message(part):
+            # Keyed as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+            return {'delegating_agent': part.content} if part.content else None
         case _:
             return None
 
@@ -703,5 +706,7 @@ def _render_part_entry(
     # A tool return or retry is the agent's activity, so it ends the opening request.
     if isinstance(part, ToolReturnPart | RetryFeedbackPart | RetryPromptPart):  # pyright: ignore[reportDeprecated]
         user_entries = entries
-    (user_entries if isinstance(part, SpeechPart) and part.speaker == 'user' else entries).append(entry)
+    # The delegating agent's task for a sub-agent is part of what it was asked to do, in that agent's words.
+    opens = (isinstance(part, SpeechPart) and part.speaker == 'user') or is_parent_message(part)
+    (user_entries if opens else entries).append(entry)
     return user_entries

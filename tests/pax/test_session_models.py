@@ -16,7 +16,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, SubAgents, TaskControl
@@ -26,6 +26,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.harness.sub_agents._sent import sent_texts
 
 
 class _Entered:
@@ -241,7 +242,8 @@ async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
         yield 'child done'
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        prompts = [part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)]
+        # The child's task arrives as the delegating agent's message, which `sent_texts` unwraps.
+        prompts = sent_texts(messages[-1:])
         if 'child' in prompts:
             await failing.wait()
             raise ModelHTTPError(503, 'a:x')

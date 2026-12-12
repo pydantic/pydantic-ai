@@ -15,7 +15,7 @@ from pydantic import JsonValue
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai.capabilities import Capability, LocalWorkspace, Thinking
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -29,6 +29,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.loader import PluginSettingsError
 from pydantic_ai_pax.runtime import stock_agent
+from tests.harness.sub_agents._sent import sent_texts
 
 
 def _answered(messages: list[ModelMessage]) -> str | None:
@@ -195,7 +196,7 @@ async def test_capabilities_reach_delegated_tasks(tmp_path: Path) -> None:
         if (answer := _answered(messages)) is not None:
             yield answer
             return
-        prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([messages[0]])[0]
         caller = 'parent' if prompt == 'parent' else 'child'
         tools[caller] = {tool.name for tool in info.function_tools}
         if caller == 'parent':
@@ -366,13 +367,7 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         instructions = info.instructions or ''
-        prompts = [
-            part.content
-            for msg in messages
-            for part in msg.parts
-            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-        ]
-        if prompts == ['self work']:
+        if sent_texts(messages) == ['self work']:
             seen_self.append(instructions)
             yield 'self ok'
             return

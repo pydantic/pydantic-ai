@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
 
 import anyio
 
@@ -67,7 +67,11 @@ from pydantic_ai_harness.guardrails._shared import (
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.output import OutputContext
+    from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
 
+
+_PromptPart: TypeAlias = 'UserPromptPart | ParentMessagePart'
+"""What an input guard screens as the prompt: the user's, or a sub-agent's task from the delegating agent."""
 
 _DEFAULT_INPUT_BLOCK_MESSAGE = 'Request blocked by input guardrail.'
 _DEFAULT_OUTPUT_BLOCK_MESSAGE = 'Output blocked by output guardrail.'
@@ -111,7 +115,7 @@ def _require_prompt_text(replacement: object, position: int) -> str:
 
 def _find_prompt_part(
     ctx: RunContext[AgentDepsT], messages: Sequence[ModelMessage]
-) -> tuple[list[UserPromptPart], UserPromptPart | None]:
+) -> tuple[list[_PromptPart], _PromptPart | None]:
     """The user's prompt for this run as it appears in this request, and its history original if separate.
 
     The parts are usually one. The original is set only when it is a different object from the
@@ -140,24 +144,34 @@ def _find_prompt_part(
     latest = _latest_prompt_parts(ctx.messages, skip_harness_data=skip_harness_data)
     if not latest:
         return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+    if _screened_separately(latest):
+        return [copy for copy, _ in _sent_copies(messages, latest)] or latest, None
     prompt = latest[0]
+    copies = _request_copies(prompt, messages)
+    if copies:
+        return copies, None if copies[0] is prompt else prompt
+    return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+
+
+def _request_copies(prompt: _PromptPart, messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """`prompt` itself if `messages` carries it, else its copies in the most recent message holding its timestamp.
+
+    Returns none when no part can be told to be a copy (see `_find_copies`).
+    """
     if any(part is prompt for request in messages for part in request.parts):
-        return [prompt], None
+        return [prompt]
     holder = next(
         (
             message
             for message in reversed(messages)
-            if any(isinstance(part, UserPromptPart) and part.timestamp == prompt.timestamp for part in message.parts)
+            if any(isinstance(part, type(prompt)) and part.timestamp == prompt.timestamp for part in message.parts)
         ),
         None,
     )
-    copies = [] if holder is None else _find_copies(prompt, holder.parts)
-    if copies:
-        return copies, prompt
-    return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+    return [] if holder is None else _find_copies(prompt, holder.parts)
 
 
-def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPromptPart]:
+def _find_copies(prompt: _PromptPart, parts: Sequence[object]) -> list[_PromptPart]:
     """The copies of `prompt` among `parts`, told apart by their timestamp, or none.
 
     A copy made with `dataclasses.replace` keeps the prompt's timestamp, even when its text was
@@ -167,7 +181,7 @@ def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPr
     each; a changed copy beside them is not, as the guard did not screen its text. When none of
     them has the prompt's text, the copy cannot be told apart.
     """
-    candidates = [part for part in parts if isinstance(part, UserPromptPart) and part.timestamp == prompt.timestamp]
+    candidates = [part for part in parts if isinstance(part, type(prompt)) and part.timestamp == prompt.timestamp]
     same_text = [part for part in candidates if part.content == prompt.content]
     if same_text:
         return same_text
@@ -190,7 +204,14 @@ def _history_prompt_parts(ctx: RunContext[AgentDepsT]) -> int:
     )
 
 
-def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data: bool) -> list[UserPromptPart]:
+def _parent_message_type() -> type[ParentMessagePart]:
+    # Imported here: `sub_agents` imports this module's package while it loads.
+    from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
+
+    return ParentMessagePart
+
+
+def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data: bool) -> list[_PromptPart]:
     """The most recent `UserPromptPart` in `messages`, as a list of at most one.
 
     `skip_harness_data` is set only for a run without a prompt of its own. `ctx.prompt` is always
@@ -201,12 +222,96 @@ def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data:
     provenance are skipped for the same reason; their text is not the user's prompt.
     """
     for message in reversed(messages):
-        for part in reversed(message.parts):
-            if isinstance(part, UserPromptPart) and not (
-                skip_harness_data and (is_task_report(part) or is_peer_message(part))
-            ):
-                return [part]
+        if (found := _prompt_parts_in(message, messages, skip_harness_data=skip_harness_data)) is not None:
+            return found
     return []
+
+
+def _prompt_parts_in(
+    message: ModelMessage, messages: Sequence[ModelMessage], *, skip_harness_data: bool
+) -> list[_PromptPart] | None:
+    """`_latest_prompt_parts` for one message of `messages`, or `None` if it holds no prompt."""
+    for part in reversed(message.parts):
+        if isinstance(part, UserPromptPart) and not (
+            skip_harness_data and (is_task_report(part) or is_peer_message(part))
+        ):
+            return [part]
+        # A sub-agent's task and the messages sent to it are stored as the delegating agent's messages, not as user
+        # text, so a run resuming from its history without a prompt screens each of them, as it screened the task
+        # as a prompt before. They're all the user's authority on entering a request, so none is left out for
+        # another being the latest.
+        if not isinstance(part, _parent_message_type()):
+            continue
+        if skip_harness_data:
+            return _delegated_and_user_messages(messages)
+        # A sub-agent run's task is recorded this way from its first request on, so with a prompt and no user
+        # prompt beside it in that request, it is the task the run started from.
+        if not any(isinstance(other, UserPromptPart) for other in message.parts):
+            return [part]
+    return None
+
+
+def _delegated_and_user_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """Every message a delegating agent sent, and the latest user prompt, in history order.
+
+    A deferred-tool resume has no prompt of its own, so the user's message that is still in the history enters the
+    request beside the delegating agent's: each is the user's authority on entering a request, and none is left out.
+    """
+    delegated = _parent_message_type()
+    user = next(
+        (
+            part
+            for message in reversed(messages)
+            for part in reversed(message.parts)
+            if isinstance(part, UserPromptPart) and not (is_task_report(part) or is_peer_message(part))
+        ),
+        None,
+    )
+    held: list[_PromptPart] = []
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, delegated) or (isinstance(part, UserPromptPart) and part is user):
+                held.append(part)
+    return held
+
+
+def _delegated_in_latest_request(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """The messages a delegating agent sent that are in the history's last request, in order."""
+    delegated = _parent_message_type()
+    return [part for part in messages[-1].parts if isinstance(part, delegated)] if messages else []
+
+
+def _sent_copies(
+    messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
+) -> list[tuple[_PromptPart, _PromptPart]]:
+    """What this request sends for each part of `held`, paired with that part: its copies in `messages`, else itself.
+
+    A delegating agent's message is matched by `record_id`: a copy keeps the record id of the part it was made from,
+    also across a save and load of the history, which an object's identity doesn't survive. A user prompt has no record
+    id, so its copies are found by `_request_copies`, as the prompt's are. A held part no request carries is still
+    screened.
+    """
+    delegated = _parent_message_type()
+    sent: dict[str, list[_PromptPart]] = {}
+    for request in messages:
+        for part in request.parts:
+            if isinstance(part, delegated):
+                sent.setdefault(part.record_id, []).append(part)
+    return [(copy, part) for part in held for copy in _copies_of(part, messages, sent) or [part]]
+
+
+def _copies_of(
+    part: _PromptPart, messages: Sequence[ModelMessage], by_record_id: dict[str, list[_PromptPart]]
+) -> list[_PromptPart]:
+    """The copies of the held `part` that `messages` sends, or none."""
+    if isinstance(part, UserPromptPart):
+        return _request_copies(part, messages)
+    return by_record_id.get(part.record_id, [])
+
+
+def _screened_separately(parts: Sequence[object]) -> bool:
+    """Whether `parts` are several messages, some a delegating agent's, which are each screened on their own."""
+    return len(parts) > 1 and any(isinstance(part, _parent_message_type()) for part in parts)
 
 
 def _prompt_text(content: str | Sequence[UserContent]) -> str:
@@ -220,7 +325,7 @@ def _prompt_text(content: str | Sequence[UserContent]) -> str:
     return content if isinstance(content, str) else str(content)
 
 
-def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
+def _replace_prompt(part: _PromptPart, new_content: str) -> None:
     """Rewrite the user prompt `part` to `new_content`.
 
     A multimodal prompt is refused rather than rewritten. Its `content` is a
@@ -340,8 +445,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     async def _run_guard(
         self,
         ctx: RunContext[AgentDepsT],
-        parts: Sequence[UserPromptPart],
-        original: UserPromptPart | None,
+        parts: Sequence[_PromptPart],
+        original: _PromptPart | None,
         prompt: str,
         *,
         prompt_parts: int,
@@ -419,7 +524,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         guards = as_guards(self.guard, capability='InputGuardrail')
         return await record_verdict(evaluate_all(guards, ctx, prompt, check_replacement=_require_prompt_text))
 
-    async def _history_replacement(self, ctx: RunContext[AgentDepsT], original: UserPromptPart) -> str | None:
+    async def _history_replacement(self, ctx: RunContext[AgentDepsT], original: _PromptPart) -> str | None:
         """The redaction of the history's `original` of a prompt the model was sent a changed copy of.
 
         The history is what later requests in the run, and any stored conversation, replay, so a
@@ -435,6 +540,16 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if verdict.action == 'allow':
             return None
         return _require_prompt_text(verdict.replacement, position)
+
+    async def _screen_delegated(
+        self, ctx: RunContext[Any], messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
+    ) -> None:
+        """Screen each of `held`, as `messages` sends it, on its own, and redact the history part it was made from too."""
+        for part, original in _sent_copies(messages, held):
+            # A copy sent to the model is screened as sent, and the part in the history it was made from is redacted too.
+            await self._run_guard(
+                ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
+            )
 
     async def wrap_model_request(
         self,
@@ -459,6 +574,21 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             content = ctx.prompt
         if content is None:
             return await handler(request_context)
+        if _screened_separately(parts):
+            # Messages a delegating agent sent: each is screened, and redacted, on its own.
+            await self._screen_delegated(
+                ctx, request_context.messages, _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
+            )
+            return await handler(request_context)
+        if ctx.prompt is not None:
+            # A user prompt doesn't leave out the delegating agent's messages that enter the same request. A sub-agent
+            # run's task is one of them and is the prompt screened below, so it isn't screened twice.
+            prompt_parts_held = {id(part) for part in (*parts, original) if part is not None}
+            await self._screen_delegated(
+                ctx,
+                request_context.messages,
+                [part for part in _delegated_in_latest_request(ctx.messages) if id(part) not in prompt_parts_held],
+            )
         prompt = _prompt_text(content)
         if not self.parallel:
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)

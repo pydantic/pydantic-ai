@@ -47,6 +47,7 @@ from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, m
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
+from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
 if TYPE_CHECKING:
     from pydantic_ai_harness.sub_agents._toolset import SubAgent
@@ -139,6 +140,11 @@ class DelegationTask:
     background: bool = False
     backgroundable: bool = True
     resumable: bool = True
+    task_authority: TaskAuthority = 'none'
+    """The delegate's `task_authority` when this generation started, which messages steering the task carry.
+
+    Read from the record so a later run that doesn't know the delegate, such as one after the run that created it,
+    can still steer the task. `'none'` in a task saved by an older version."""
     user_stopped: bool = False
     status: TaskStatus = 'running'
     outcome: DelegationOutcome | None = None
@@ -537,8 +543,8 @@ class DelegationTasks:
         self._receivers: dict[
             tuple[str, str | None], list[Callable[[TaskOutputPart | TaskQuestionPart], str | None]]
         ] = {}
-        self._steering: dict[str, list[Callable[[str], str | None]]] = {}
-        self._unsteered: dict[str, list[str]] = {}
+        self._steering: dict[str, list[Callable[[ModelRequestPart], str | None]]] = {}
+        self._unsteered: dict[str, list[ModelRequestPart]] = {}
         self._queued: dict[str, tuple[str, int]] = {}
         self._save_locks: dict[str, anyio.Lock] = {}
         self._index_lock = anyio.Lock()
@@ -855,6 +861,7 @@ class DelegationTasks:
         resumable: bool = True,
         working_directory: str | None = None,
         in_flight: InFlightRegistry | None = None,
+        task_authority: TaskAuthority = 'none',
     ) -> str:
         """Start or resume a child; foreground waiting can be released by `background`.
 
@@ -862,7 +869,8 @@ class DelegationTasks:
         is off or its agent is one of `one_shot`. `in_flight`, the delegating run's registry, tracks the
         child while it works: the run waits for it before ending, unless it's a top-level run of the
         application that bound this owner, which only lists it. While the child waits for an answer, the
-        run only lists it too, so it doesn't wait for a question it may not answer.
+        run only lists it too, so it doesn't wait for a question it may not answer. `task_authority`, the
+        delegate's, is recorded on the child as what messages steering it carry.
         """
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
@@ -879,6 +887,7 @@ class DelegationTasks:
             task_id=task_id,
             resumable=resumable,
             working_directory=working_directory,
+            task_authority=task_authority,
         )
         # Persist acceptance before scheduling: cancellation here cannot leave an orphan worker.
         try:
@@ -1050,6 +1059,7 @@ class DelegationTasks:
         task_id: str | None,
         resumable: bool,
         working_directory: str | None,
+        task_authority: TaskAuthority,
     ) -> DelegationTask:
         """The record a delegation runs as: the resumed child reset for its next generation, or a new child."""
         parent_id = _CHILD.get()
@@ -1071,6 +1081,7 @@ class DelegationTasks:
             record.run_id = uuid4().hex
             record.parent_id = parent_id
             record.backgroundable = backgroundable
+            record.task_authority = task_authority
             return record
         record = DelegationTask(
             id=task_id or uuid4().hex,
@@ -1083,6 +1094,7 @@ class DelegationTasks:
             background=background,
             resumable=resumable and agent_name not in self.one_shot,
             backgroundable=backgroundable,
+            task_authority=task_authority,
         )
         self.records[record.id] = record
         return record
@@ -1209,23 +1221,27 @@ class DelegationTasks:
             and record.parent_id == parent_id
         ]
 
-    def steer(self, task_id: str, text: str) -> bool:
-        """Send a running child a user message, which its run reads at its next model request.
+    def steer(self, task_id: str, text: str | ModelRequestPart) -> bool:
+        """Send a running child a message, which its run reads at its next model request.
+
+        Text is a user message, such as the user's own words from a UI. A part goes as it is, such as the
+        delegating agent's message that `message_task` sends for the delegating model.
 
         Returns `False` when the child is not running, so a caller can offer to resume it instead.
         A message sent before the child's run starts waits for it, and is dropped if the child is stopped
         first; one sent as its final response settles may arrive too late for it to read. Raises `ValueError` for blank text and `KeyError`
         for an unknown task.
         """
-        if not text.strip():
+        if isinstance(text, str) and not text.strip():
             raise ValueError('Steering text must not be empty')
         if self.records[task_id].status != 'running':
             return False
+        part = UserPromptPart(text) if isinstance(text, str) else text
         steering = self._steering.get(task_id)
         if steering is None:
-            self._unsteered.setdefault(task_id, []).append(text)
+            self._unsteered.setdefault(task_id, []).append(part)
         else:
-            steering[-1](text)
+            steering[-1](part)
         return True
 
     def history(self, task_id: str) -> list[ModelMessage]:
@@ -1308,11 +1324,11 @@ class DelegationTasks:
         conversation_id: str,
         parent_id: str | None,
         enqueue: Callable[[TaskOutputPart | TaskQuestionPart], str | None],
-        steer: Callable[[str], str | None] | None = None,
+        steer: Callable[[ModelRequestPart], str | None] | None = None,
     ) -> Generator[None]:
         """Keep a queue attached only for the lifetime of its owning run.
 
-        `steer` queues a user message on a child's own run, for `DelegationTasks.steer`.
+        `steer` queues a message on a child's own run, for `DelegationTasks.steer`.
         """
         key = (conversation_id, parent_id)
         # What this run queued, which it alone can still deliver.
@@ -1327,8 +1343,8 @@ class DelegationTasks:
         self._receivers.setdefault(key, []).append(receive)
         if steer is not None and parent_id is not None:
             self._steering.setdefault(parent_id, []).append(steer)
-            for text in self._unsteered.pop(parent_id, ()):
-                steer(text)
+            for part in self._unsteered.pop(parent_id, ()):
+                steer(part)
         self.queue_reports(conversation_id=conversation_id, parent_id=parent_id)
         try:
             yield
@@ -1580,7 +1596,7 @@ class DelegationReports(AbstractCapability[object]):
             parent_id=self.task_id,
             enqueue=lambda part: enqueue_while_open(ctx, part, priority=self.priority),
             # Like a report, steering a run that has read its last queued messages is dropped.
-            steer=lambda text: enqueue_while_open(ctx, UserPromptPart(text), priority='asap'),
+            steer=lambda part: enqueue_while_open(ctx, part, priority='asap'),
         ):
             return await handler()
 

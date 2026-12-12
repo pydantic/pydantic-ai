@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from ._sent import sent_texts
 
 TASK = 'Work on it'
 """The task the model delegates, which tells a nested run of the same agent apart from the delegating one."""
@@ -32,8 +34,7 @@ def delegating_each(
     """The function behind `delegate_each`, for a test that wraps it."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        prompts = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
-        if prompts == [TASK]:
+        if sent_texts(messages[:1]) == [TASK]:
             calls.append('child')
             return ModelResponse(parts=[TextPart('from the child')])
         calls.append('lead')
