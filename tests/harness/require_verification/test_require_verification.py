@@ -258,6 +258,9 @@ class TestRequireVerification:
             'yarn workspace web test',
             'cargo +nightly test',
             'export CI=1\npytest -q\n',
+            # `-V` shows the version and also builds.
+            'mvn -V verify',
+            'mvn verify -V',
         ],
     )
     async def test_recognizes_verification_commands(self, tmp_path: Path, command: str) -> None:
@@ -285,6 +288,8 @@ class TestRequireVerification:
             'pytest --collect-only -q',
             'ruff check -h',
             'pytest -V',
+            'uv run pytest -V',
+            'python -m pytest -V',
             'ruff check --exit-zero',
             'echo "ok && pytest"',
             'git commit -m "fix parser; pytest passes"',
@@ -369,6 +374,23 @@ class TestRequireVerification:
             if isinstance(part, ToolReturnPart) and part.tool_name == 'start_command'
         ]
         assert started and started[0].startswith('[... output truncated')
+        assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_result_cut_with_no_marker_is_not_a_pass(self, tmp_path: Path) -> None:
+        # A cap too small for the truncation marker leaves a bare tail, which reads as a command's own output.
+        agent = Agent[None, str](
+            _scripted(_write(), _run('pytest -q'), 'Done.'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Shell[None](denied_commands=[], tools=['run_command'], max_output_chars=5),
+                RequireVerification(),
+            ],
+        )
+
+        result = await agent.run('Fix the bug')
+
         assert _attempts(result.new_messages()) == [1]
 
     @pytest.mark.parametrize('output', ['{"numFailedTests": 0, "success": true}', 'collected 3 items\nStatus: ok'])

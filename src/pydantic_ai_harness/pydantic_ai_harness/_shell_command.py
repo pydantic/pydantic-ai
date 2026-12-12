@@ -6,6 +6,9 @@ from collections.abc import Mapping
 
 from pydantic_ai.tools import ToolDefinition
 
+TRUNCATED_METADATA_KEY = 'truncated'
+"""The `ToolReturn.metadata` key a shell tool sets when its output limit cut the result without a marker."""
+
 
 def shell_command_arg(tool_def: ToolDefinition) -> str | None:
     """The argument holding the shell command a tool runs, when its metadata declares `code_arg_language='shell'`.

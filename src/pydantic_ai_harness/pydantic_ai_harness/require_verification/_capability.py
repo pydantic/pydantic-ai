@@ -25,7 +25,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
-from pydantic_ai_harness._shell_command import runs_in_background, shell_command, shell_command_arg
+from pydantic_ai_harness._output import TRUNCATION_MARKER_START
+from pydantic_ai_harness._shell_command import (
+    TRUNCATED_METADATA_KEY,
+    runs_in_background,
+    shell_command,
+    shell_command_arg,
+)
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
@@ -80,7 +86,9 @@ DEFAULT_EDIT_COMMANDS: tuple[str, ...] = (
 _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
-_PROBE = re.compile(r'(?<!\S)(?:--version|-V|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
+_PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
+_VERSION_ONLY = re.compile(r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run\s+|npx\s+|python3?\s+-m\s+)?\S+\s+-V')
+"""A step that only asks for a version: `pytest -V`, not `mvn -V verify`, where `-V` shows the version and builds."""
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
 _FD_DUPLICATION = re.compile(r'(?<!\d)\d*[<>]&(?:\d+|-)')
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -93,8 +101,6 @@ _FAILED = (
     '[terminated by signal',
 )
 """The last line of a failed command's result from `Shell`'s tools and ACP's `run_command`."""
-_TRUNCATED = '[... output truncated'
-"""The start of a result whose head `Shell`'s `max_output_chars` cut, which keeps the tail."""
 _FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id)
 _SUPERVISOR = re.compile(r'PID: \d+ \(supervisor\b')
 """The handles header of the `shell` tool's result, before its output, log, and status lines."""
@@ -341,7 +347,11 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         steps = [_ASSIGNMENTS.sub('', step.strip(), count=1) for step in statements[-1].split('&&')]
         if any(_MASKING.search(step) for step in steps):
             return False
-        return any(not _PROBE.search(step) and pattern.match(step) for step in steps for pattern in self._verification)
+        return any(
+            not _PROBE.search(step) and not _VERSION_ONLY.fullmatch(step) and pattern.match(step)
+            for step in steps
+            for pattern in self._verification
+        )
 
 
 def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
@@ -352,7 +362,7 @@ def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
     return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
-def _passed_from_text(result: str) -> bool | None:
+def _passed_from_text(result: str, *, cut: bool = False) -> bool | None:
     """Whether plain shell output reports a command that passed; `None` while it is still running."""
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.
     lines = result.rstrip().rsplit('\n', 4)[-4:]
@@ -368,7 +378,7 @@ def _passed_from_text(result: str) -> bool | None:
     if lines[-1].startswith(_FAILED):
         return False
     # A cut can take the failure trailer with it, so the rest is no evidence of a pass.
-    return None if result.startswith(_TRUNCATED) else True
+    return None if cut or result.startswith(TRUNCATION_MARKER_START) else True
 
 
 def _passed(result: object) -> bool | None:
@@ -383,5 +393,8 @@ def _passed(result: object) -> bool | None:
         if is_mapping(metadata) and EXIT_CODE_METADATA_KEY in metadata:
             exit_code = metadata_exit_code(metadata)
             return exit_code == 0 if exit_code is not None else None
+        cut = is_mapping(metadata) and metadata.get(TRUNCATED_METADATA_KEY) is True
         result = result.return_value
-    return _passed_from_text(result) if isinstance(result, str) else None
+    else:
+        cut = False
+    return _passed_from_text(result, cut=cut) if isinstance(result, str) else None
