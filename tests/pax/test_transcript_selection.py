@@ -585,7 +585,14 @@ class Holding(Plugin):
         self.finished.set()
 
 
-async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_path: Path) -> None:
+class SharedHolding(Holding):
+    scope = 'process'
+
+
+@pytest.mark.parametrize('holding', [Holding, SharedHolding])
+async def test_unloading_a_plugin_waits_for_its_running_selection_handler(
+    tmp_path: Path, holding: type[Holding]
+) -> None:
     Holding.started, Holding.release, Holding.finished = anyio.Event(), anyio.Event(), anyio.Event()
     Holding.ended.clear()
     answer = TextPart('words')
@@ -597,7 +604,7 @@ async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_pa
         console=Console(file=io.StringIO()),
         settings=None,
         store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=[plugin(Holding)],
+        builtin_plugins=[plugin(holding)],
         project=ProjectSettings(),
         headless=True,
     )
@@ -606,7 +613,7 @@ async def test_unloading_a_plugin_waits_for_its_running_selection_handler(tmp_pa
     shell.select(lambda: [(answer, 0, 3)])
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Holding.started.wait()
-        await shell.loader.unload('holding')
+        await shell.loader.unload(holding.__name__.lower())
         assert Holding.ended == [], 'the plugin does not end while its handler runs'
         Holding.release.set()
         await Holding.finished.wait()

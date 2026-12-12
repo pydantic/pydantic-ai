@@ -883,7 +883,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def retire(self, name: str, loaded: LoadedPlugin[DepsT], *, reason: SessionEndReason) -> bool:
         """Hold back the end of an unloaded plugin until the running turn and handlers are over; `False` otherwise."""
-        if not self._holds:
+        if not self.held:
             return False
         self._retired.append((name, loaded, reason))
         return True
@@ -902,6 +902,11 @@ class SessionPlugins(Generic[DepsT]):
     def in_turn(self) -> bool:
         """Whether a turn is running, so plugin changes reach the agent only on the next prompt."""
         return self._turning
+
+    @property
+    def held(self) -> bool:
+        """Whether a turn or a selection handler is running, so an unloaded plugin's end waits."""
+        return bool(self._holds)
 
     @asynccontextmanager
     async def hold(self) -> AsyncGenerator[None]:
