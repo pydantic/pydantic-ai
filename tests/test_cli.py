@@ -735,6 +735,61 @@ async def test_chat_keeps_toolsets_open_after_failed_turn(mocker: MockerFixture,
     assert toolset.full_releases == snapshot(1)
 
 
+async def test_run_chat_unknown_slash_command_with_markup_prints_literally_and_continues(
+    mocker: MockerFixture, env: TestEnv, tmp_path: Path
+):
+    """An unknown command containing Rich markup prints literally and the REPL continues."""
+    env.set('OPENAI_API_KEY', 'test')
+
+    with create_pipe_input() as inp:
+        inp.send_text('/hello [/foo]bar[/foo]\n')
+        inp.send_text('/exit\n')
+        session = PromptSession[Any](input=inp, output=DummyOutput())
+        mocker.patch('pydantic_ai._cli.PromptSession', return_value=session)
+
+        output = StringIO()
+        console = Console(file=output, force_terminal=False, width=80)
+        agent = Agent(TestModel(custom_output_text='unused'))
+        assert await run_chat(False, agent, console, 'monokai', 'clai', config_dir=tmp_path) == 0
+
+    rendered = output.getvalue()
+    # The REPL replaces spaces in the typed command with `-`, so `/hello [/foo]bar[/foo]`
+    # arrives as `/hello-[/foo]bar[/foo]`; the markup must still print literally.
+    assert '/hello-[/foo]bar[/foo]' in rendered
+
+
+async def test_run_chat_failed_turn_with_markup_error_text_prints_literally_and_continues(
+    mocker: MockerFixture, env: TestEnv, tmp_path: Path
+):
+    """A failed turn whose error text contains Rich markup prints literally and the REPL continues."""
+    env.set('OPENAI_API_KEY', 'test')
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError('boom [/red]markup[/red]')
+        return ModelResponse(parts=[TextPart('recovered')])
+
+    with create_pipe_input() as inp:
+        inp.send_text('hello\n')
+        inp.send_text('hello again\n')
+        inp.send_text('/exit\n')
+        session = PromptSession[Any](input=inp, output=DummyOutput())
+        mocker.patch('pydantic_ai._cli.PromptSession', return_value=session)
+
+        output = StringIO()
+        console = Console(file=output, force_terminal=False, width=80)
+        agent = Agent(FunctionModel(function=respond))
+        assert await run_chat(False, agent, console, 'monokai', 'clai', config_dir=tmp_path) == 0
+
+    rendered = output.getvalue()
+    assert 'boom [/red]markup[/red]' in rendered
+    assert 'recovered' in rendered
+    assert attempts == snapshot(2)
+
+
 def test_custom_auto_suggest_completes_special_commands():
     """Typing a prefix of a slash command suggests the rest; anything else falls back to history."""
     suggest = CustomAutoSuggest(['/exit'])
@@ -929,6 +984,18 @@ def test_handle_slash_command_usage_unknown_option():
         False,
     )
     assert io.getvalue() == snapshot('Unknown `/usage` option `/usage---foo`\n')
+
+
+def test_handle_slash_command_usage_unknown_option_with_markup():
+    # Markup-shaped input must print literally, not raise MarkupError from the interpolation.
+    io = StringIO()
+    assert handle_slash_command(
+        '/usage---foo[/bar]', [], False, Console(file=io), 'default', usage=RunUsage(), turns=0
+    ) == (
+        None,
+        False,
+    )
+    assert io.getvalue() == snapshot('Unknown `/usage` option `/usage---foo[/bar]`\n')
 
 
 def test_handle_slash_command_usage_not_a_flag():
