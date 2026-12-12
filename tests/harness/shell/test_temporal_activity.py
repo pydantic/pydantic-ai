@@ -51,17 +51,12 @@ class LaunchWatch(LocalWorkspaceBackend):
 
 
 class SlowReads(LocalWorkspaceBackend):
-    """Records each call, and answers each file read (a job's status) `delay` seconds late, as a remote workspace does."""
+    """Records each call, and answers each command `delay` seconds late, as a remote workspace does."""
 
     def __init__(self, working_dir: Path, delay: float) -> None:
         super().__init__(working_dir)
         self.delay = delay
         self.calls: list[str] = []
-
-    async def read_bytes(self, path: str) -> bytes:
-        self.calls.append(f'read_bytes {Path(path).name}')
-        await anyio.sleep(self.delay)
-        return await super().read_bytes(path)
 
     async def stat(self, path: str) -> FileEntry:
         self.calls.append(f'stat {Path(path).name}')
@@ -76,7 +71,9 @@ class SlowReads(LocalWorkspaceBackend):
         timeout: float | None = None,
     ) -> CommandResult:
         self.calls.append('run')
-        return await super().run(command, shell=shell, env=env, timeout=timeout)
+        result = await super().run(command, shell=shell, env=env, timeout=timeout)
+        await anyio.sleep(self.delay)
+        return result
 
 
 def _toolset() -> ShellToolset[None]:
@@ -145,6 +142,22 @@ async def test_foreground_wait_ends_before_the_activity_times_out(tmp_path: Path
     # Well under the 20 s counted wait, with room for a loaded runner.
     assert elapsed < 10
     assert '"exit_code": null' in returned.return_value
+
+
+class PollWatch(LaunchWatch):
+    """Lets a test wait until a retry reads a job's status, and can hide it as not yet published."""
+
+    def __init__(self, working_dir: Path, *, hide_status: bool = False) -> None:
+        super().__init__(working_dir)
+        self.hide_status = hide_status
+        self.polled = anyio.Event()
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name == 'status.json':
+            self.polled.set()
+            if self.hide_status:
+                raise FileNotFoundError(path)
+        return await super().read_bytes(path)
 
 
 @pytest.mark.parametrize('timeout', [timedelta(minutes=5), None], ids=['long', 'none'])
@@ -282,3 +295,36 @@ async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(t
         assert returned.metadata == {'exit_code': None}
         calls.append(workspace.calls)
     assert calls[0] == calls[1]
+
+
+_HELD = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
+
+
+async def test_a_retry_in_an_activity_with_no_timeout_counts_its_wait(tmp_path: Path) -> None:
+    # With no activity timeout the retry counts its wait in sleeps, and ends it at the caller's `timeout`: the job
+    # stays unpublished (hidden), so it runs on.
+    toolset = _toolset()
+    backend = PollWatch(tmp_path, hide_status=True)
+    await _cancel_while_waiting(backend, toolset, _HELD, {'timed_out': True})
+    returned = await _activity(None).run(toolset.shell, _ctx(backend), _HELD, timeout=0.3)
+    (tmp_path / 'release').touch()
+    assert isinstance(returned.return_value, str)
+    assert returned.metadata == {'exit_code': None}
+    assert returned.return_value.endswith('"exit_code": null}')
+
+
+async def test_an_abandoned_retry_leaves_the_command_for_the_next_attempt(tmp_path: Path) -> None:
+    toolset = _toolset()
+    backend = PollWatch(tmp_path)
+    await _cancel_while_waiting(backend, toolset, _HELD, {'timed_out': True})
+    backend.polled = anyio.Event()
+    env = _activity(timedelta(minutes=5))
+    retry = asyncio.ensure_future(env.run(toolset.shell, _ctx(backend), _HELD, timeout=200))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await backend.polled.wait()
+    env.cancel(ActivityCancellationDetails(timed_out=True))
+    with pytest.raises(asyncio.CancelledError):
+        await retry
+    [job] = (tmp_path / '.pydantic-ai-harness' / 'shell').iterdir()
+    os.kill(int((job / 'handle').read_text().split()[0]), 0)
+    (tmp_path / 'release').touch()

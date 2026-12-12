@@ -604,6 +604,56 @@ class TimesOutAfterLaunch(LocalWorkspaceBackend):
         raise WorkspaceTimeoutError('command timed out')
 
 
+class UnreadableHandle(LocalWorkspaceBackend):
+    """A workspace that fails to read a job's `handle` file `failures` times, or always when that is `None`."""
+
+    def __init__(self, working_dir: Path, failures: int | None) -> None:
+        super().__init__(working_dir)
+        self.failures = failures
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name == 'handle' and (self.failures is None or self.failures > 0):
+            if self.failures is not None:
+                self.failures -= 1
+            raise WorkspaceError('handle unreadable')
+        return await super().read_bytes(path)
+
+
+class TestFailedStream:
+    @pytest.mark.parametrize('failures', [1, None], ids=['cleanup_finds_no_job', 'cleanup_fails_too'])
+    async def test_a_failure_reading_the_output_ends_the_call_with_it(
+        self, tmp_path: Path, failures: int | None
+    ) -> None:
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'echo hi'},
+            workspace=UnreadableHandle(tmp_path, failures),
+        )
+        assert 'handle unreadable' in output
+
+
+class UnpublishedStatus(LocalWorkspaceBackend):
+    """A workspace where a job's `status.json` is never there to read."""
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name == 'status.json':
+            raise FileNotFoundError(path)
+        return await super().read_bytes(path)
+
+
+class TestUnpublishedStatus:
+    async def test_a_background_job_with_no_status_yet_has_no_status_line(self, tmp_path: Path) -> None:
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'sleep 0.2', 'mode': 'background'},
+            workspace=UnpublishedStatus(tmp_path),
+        )
+        assert 'Status:' in output and '"exit_code"' not in output
+        os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
+
+
 class TestAttachedLaunch:
     async def test_a_launch_the_workspace_times_out_reports_no_exit_code(self, tmp_path: Path) -> None:
         # No verdict was seen, so the code is `None` even though the command ran to its end and exited 0.
