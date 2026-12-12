@@ -220,6 +220,7 @@ def test_failed_responses_are_silent(response: httpx2.Response, monkeypatch: pyt
         pytest.param({'pypi': {'pydantic-ai-slim': {'other': '2.46.0'}}}, id='package-without-latest'),
         pytest.param({'pypi': {'pydantic-ai-slim': {'latest': 246}}}, id='non-string-version'),
         pytest.param({'pypi': {'pydantic-ai-slim': {'latest': '2.46.0\x1b[31m'}}}, id='unsafe-version'),
+        pytest.param({'pypi': {'pydantic-ai-slim': {'latest': '\u0669\u0669.0'}}}, id='unicode-digits'),
     ],
 )
 @pytest.mark.usefixtures('announced')
@@ -365,6 +366,14 @@ def test_unsafe_versions_are_never_returned(monkeypatch: pytest.MonkeyPatch, cac
         '_installed_versions',
         lambda: {'pydantic-ai': '2.45.0', 'pydantic-ai-harness': '0.7.0'},
     )
+
+    assert _version_check.cached_updates(_version_check.read_cache()) == []
+
+
+def test_unicode_digit_version_from_a_stored_cache_is_never_returned(monkeypatch: pytest.MonkeyPatch, cache_file: Path):
+    """A cache written before the ASCII constraint still cannot reach the banner."""
+    write_cache(cache_file, checked_at=_NOW, latest={'pydantic-ai': '\u0669\u0669.0'})
+    monkeypatch.setattr(_version_check, '_installed_versions', lambda: {'pydantic-ai': '2.45.0'})
 
     assert _version_check.cached_updates(_version_check.read_cache()) == []
 
