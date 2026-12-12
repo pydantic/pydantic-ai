@@ -54,8 +54,8 @@ from pydantic_ai_harness.detect_loops import (
     StreamSample,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.conftest import no_leaked_tasks
-from tests.harness.conftest import StreamCountingModel, agent_run_names
+from tests.conftest import StreamCountingModel, no_leaked_tasks
+from tests.harness.conftest import agent_run_names
 
 Chunk = str | DeltaToolCalls | DeltaThinkingCalls
 
@@ -602,7 +602,8 @@ class TestDetectLoops:
             if interrupt == 'run cancelled':
                 run.cancel()
             with pytest.raises(RuntimeError if interrupt == 'handler raises' else asyncio.CancelledError):
-                await run
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await run
 
         assert model.open_streams == 0
 

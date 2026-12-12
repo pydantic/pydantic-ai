@@ -384,8 +384,10 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
 _CANCEL_DELIVERY_PASSES = 8
 """How many passes of the event loop a stopped stream's cancel gets to reach a handler that runs in another task.
 
-Each task the cancel is passed on through takes one pass, so this bounds how deeply `wrap_model_request` hooks that
-each run their handler in a task of their own can nest and still have the handler cancelled before it's released.
+A task hop normally takes one pass, but a wrapper that awaits something before it cancels its handler task, or goes
+through `asyncio.wait`, a task group or a queue, can take more, so this is a heuristic rather than a per-hop guarantee.
+Once the passes run out, `stream_done` is set and the handler is released as it was before the cancel was delivered
+first, which is also what happens when a wrapper shields its handler task.
 """
 
 

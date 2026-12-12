@@ -73,8 +73,8 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.conftest import no_leaked_tasks
-from tests.harness.conftest import IsDatetime, StreamCountingModel
+from tests.conftest import StreamCountingModel, no_leaked_tasks
+from tests.harness.conftest import IsDatetime
 
 TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
 TASK_QUESTION_ORIGIN = 'pydantic-ai-harness.subagents.question.v1'
@@ -1449,7 +1449,8 @@ class TestInputGuardrailParallelStreamTeardown:
             if interrupt == 'cancelled run':
                 run.cancel()
             with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
-                await run
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await run
 
         assert model.open_streams == 0
 

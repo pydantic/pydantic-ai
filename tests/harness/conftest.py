@@ -3,8 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,11 +14,10 @@ import pytest
 import pydantic_ai.models
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 from tests.conftest import Instrumented, try_import
 from tests.temporal_utils import release_workflow_references
@@ -269,26 +267,3 @@ def current_event_loop_for_sync_tests(
     if not inspect.iscoroutinefunction(request.function):
         asyncio.set_event_loop(session_event_loop)
     yield
-
-
-class StreamCountingModel(WrapperModel):
-    """A model that counts the streams it has opened and not yet closed in `open_streams`."""
-
-    def __init__(self, wrapped: Model):
-        super().__init__(wrapped)
-        self.open_streams = 0
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[object] | None = None,
-    ) -> AsyncGenerator[StreamedResponse]:
-        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
-            self.open_streams += 1
-            try:
-                yield stream
-            finally:
-                self.open_streams -= 1

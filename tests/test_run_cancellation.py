@@ -79,7 +79,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolse
 from pydantic_ai.usage import RequestUsage, RunUsage
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .conftest import IsNow, IsStr, no_leaked_tasks
+from .conftest import IsNow, IsStr, StreamCountingModel, no_leaked_tasks
 
 
 def _fail_first_tool() -> None:
@@ -956,7 +956,6 @@ async def test_a_handler_run_in_another_task_ends_cancelled_when_the_consumer_st
     closes.
     """
     seen: list[str] = []
-    open_streams = 0
     streaming = asyncio.Event()
 
     class InAnotherTask(AbstractCapability[object]):
@@ -1004,13 +1003,8 @@ async def test_a_handler_run_in_another_task_ends_cancelled_when_the_consumer_st
             return response  # pragma: no cover
 
     async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
-        nonlocal open_streams
-        open_streams += 1
-        try:
-            yield 'partial'
-            yield 'unreached'  # pragma: no cover
-        finally:
-            open_streams -= 1
+        yield 'partial'
+        yield 'unreached'  # pragma: no cover
 
     async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
         await anext(aiter(events))
@@ -1019,17 +1013,19 @@ async def test_a_handler_run_in_another_task_ends_cancelled_when_the_consumer_st
             raise RuntimeError('the handler failed')
         await asyncio.Event().wait()
 
-    agent = Agent(FunctionModel(stream_function=stream), capabilities=[Inside(), InAnotherTask()])
+    model = StreamCountingModel(FunctionModel(stream_function=stream))
+    agent = Agent(model, capabilities=[Inside(), InAnotherTask()])
     with no_leaked_tasks():
         run = asyncio.create_task(agent.run('go', event_stream_handler=handle_events))
         await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
         if interrupt == 'cancelled run':
             run.cancel()
         with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
-            await run
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await run
 
     assert seen == snapshot(['wrap_model_request raised CancelledError'])
-    assert open_streams == 0
+    assert model.open_streams == 0
 
 
 @pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
@@ -1042,7 +1038,6 @@ async def test_a_wrapper_that_shields_its_handler_task_is_released_when_the_cons
     number of passes of the event loop to reach the handler, then the stream is signalled done as it always was, so
     the wrapper's wait for the task, which the documented pattern awaits after the cancel, ends.
     """
-    open_streams = 0
     streaming = asyncio.Event()
 
     class ShieldsHandler(AbstractCapability[object]):
@@ -1059,13 +1054,8 @@ async def test_a_wrapper_that_shields_its_handler_task_is_released_when_the_cons
                 return await task
 
     async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
-        nonlocal open_streams
-        open_streams += 1
-        try:
-            yield 'partial'
-            yield 'unreached'  # pragma: no cover
-        finally:
-            open_streams -= 1
+        yield 'partial'
+        yield 'unreached'  # pragma: no cover
 
     async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
         await anext(aiter(events))
@@ -1074,16 +1064,18 @@ async def test_a_wrapper_that_shields_its_handler_task_is_released_when_the_cons
             raise RuntimeError('the handler failed')
         await asyncio.Event().wait()
 
-    agent = Agent(FunctionModel(stream_function=stream), capabilities=[ShieldsHandler()])
+    model = StreamCountingModel(FunctionModel(stream_function=stream))
+    agent = Agent(model, capabilities=[ShieldsHandler()])
     with no_leaked_tasks():
         run = asyncio.create_task(agent.run('go', event_stream_handler=handle_events))
         await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
         if interrupt == 'cancelled run':
             run.cancel()
         with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
-            await asyncio.wait_for(run, timeout=READINESS_WAIT_TIMEOUT)
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await run
 
-    assert open_streams == 0
+    assert model.open_streams == 0
 
 
 async def test_iter_cancellation_is_typed_only_after_context_exit():
