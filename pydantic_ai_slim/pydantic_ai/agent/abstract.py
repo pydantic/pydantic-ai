@@ -524,6 +524,17 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """The root capability of the agent, containing all registered capabilities."""
         raise NotImplementedError
 
+    @property
+    def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
+        """The root capability a run started here would use.
+
+        This is the tree of the innermost [`override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override]
+        active in this context, or [`root_capability`][pydantic_ai.agent.AbstractAgent.root_capability] when none is.
+        It doesn't include capabilities passed to a single run, which are read from its
+        [`RunContext`][pydantic_ai.tools.RunContext].
+        """
+        raise NotImplementedError
+
     def _overridden(self) -> bool:
         """Whether an `override` is active, which the agent's own attributes (`model`, `root_capability`) don't reflect."""
         return False
@@ -2109,7 +2120,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             capabilities: The capabilities to use instead of the agent's configured capabilities. When set,
                 these replace (not merge with) the agent's existing capabilities. To add to the existing
                 set, include them explicitly:
-                `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.
+                `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.
+                Build the list from `effective_root_capability` rather than `root_capability`, so a nested
+                override keeps the capabilities and hooks of the override it sits inside.
                 On an agent with a durability capability, build the list this way: a list without the bound
                 durability capability raises a `UserError`, and inside a durable workflow or flow, the
                 capabilities the list adds follow the rules for capabilities passed to a run.

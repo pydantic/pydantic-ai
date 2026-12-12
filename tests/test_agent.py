@@ -18337,3 +18337,44 @@ def test_tool_sync_function_returning_coroutine():
 
     result = agent.run_sync('Hello')
     assert result.output == snapshot('tool result value')
+
+
+def test_effective_root_capability_follows_nested_overrides():
+    """`effective_root_capability` is the innermost `override(capabilities=...)` tree and `root_capability` never changes.
+
+    Building a nested override from `effective_root_capability.capabilities` keeps the outer override's capability,
+    where building it from `root_capability.capabilities` would drop it. A `WrapperAgent` reports its wrapped
+    agent's tree. All in-process: nothing here sends a request.
+    """
+
+    class Outer(AbstractCapability[None]):
+        pass
+
+    class Inner(AbstractCapability[None]):
+        pass
+
+    agent = Agent('test')
+    wrapper = WrapperAgent(agent)
+    root = agent.root_capability
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
+
+    outer, inner = Outer(), Inner()
+    with agent.override(capabilities=[outer]):
+        outer_tree = agent.effective_root_capability
+        assert outer in outer_tree.capabilities
+        assert agent.root_capability is root
+        assert wrapper.effective_root_capability is outer_tree
+
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities, inner]):
+            inner_tree = agent.effective_root_capability
+            assert inner_tree is not outer_tree
+            assert outer in inner_tree.capabilities
+            assert inner in inner_tree.capabilities
+            assert agent.root_capability is root
+            assert wrapper.effective_root_capability is inner_tree
+
+        assert agent.effective_root_capability is outer_tree
+
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root

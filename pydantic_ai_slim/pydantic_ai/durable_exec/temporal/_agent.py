@@ -1585,7 +1585,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             capabilities: The capabilities to use instead of the agent's configured capabilities. When set,
                 these replace (not merge with) the agent's existing capabilities. To add to the existing
                 set, include them explicitly:
-                `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.
+                `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.
                 Inside a Temporal workflow, `capabilities` can't be overridden and raises a `UserError`.
             metadata: The metadata to use instead of the metadata passed to the agent constructor. When set, any
                 per-run `metadata` argument is ignored.

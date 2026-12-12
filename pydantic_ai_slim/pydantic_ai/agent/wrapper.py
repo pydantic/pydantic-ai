@@ -99,6 +99,10 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         return self.wrapped.root_capability
 
+    @property
+    def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
+        return self.wrapped.effective_root_capability
+
     def _overridden(self) -> bool:
         return self.wrapped._overridden()
 
@@ -561,7 +565,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             capabilities: The capabilities to use instead of the agent's configured capabilities. When set,
                 these replace (not merge with) the agent's existing capabilities. To add to the existing
                 set, include them explicitly:
-                `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.
+                `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.
+                Build the list from `effective_root_capability` rather than `root_capability`, so a nested
+                override keeps the capabilities and hooks of the override it sits inside.
                 On an agent with a durability capability, build the list this way: a list without the bound
                 durability capability raises a `UserError`, and inside a durable workflow or flow, the
                 capabilities the list adds follow the rules for capabilities passed to a run.
