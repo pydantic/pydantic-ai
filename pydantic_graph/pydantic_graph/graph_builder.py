@@ -689,8 +689,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     streaming_fork_runs: dict[TaskID, NodeRunID] = field(init=False)
     """The fork run each still-active map task completes when it finishes, as no other task result would carry it.
 
-    That is the fork run a map over an async iterable is streaming items into, or that of a map over an empty iterable
-    whose join was created eagerly.
+    Until the map's result is applied, its item tasks are not all active yet, so the map task itself keeps its fork run
+    open: for an async iterable, until it finishes streaming; otherwise, until the result that dispatched its items.
     """
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
@@ -725,8 +725,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                             maybe_overridden_result = yield caller_view
                             self._raise_if_echoed(task_result, maybe_overridden_result)
                         source_fork_run_ids = {fsi.node_run_id for fsi in task_result.source.fork_stack}
-                        # A map that finishes streaming, or that mapped an empty iterable, may complete its own
-                        # fork run.
+                        # A map task's result may complete its own fork run.
                         if (
                             streamed_fork_run_id := self.streaming_fork_runs.get(task_result.source.task_id)
                         ) is not None:
@@ -1147,7 +1146,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         return True
 
     async def _cancel_sibling_tasks(self, join_id: JoinID, parent_fork_id: ForkID, node_run_id: NodeRunID):
-        self._discard_cancelled_intermediate_joins(join_id, parent_fork_id, node_run_id)
+        self._discard_cancelled_run_join_states(join_id, node_run_id)
 
         # Stop any map over an async iterable that is still streaming items into the cancelled fork run.
         for task_id in [t for t, run_id in self.streaming_fork_runs.items() if run_id == node_run_id]:
@@ -1164,7 +1163,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         for task_id in task_ids_to_cancel:
             await self._finish_task(task_id)
 
-    def _discard_cancelled_intermediate_joins(self, join_id: JoinID, parent_fork_id: ForkID, node_run_id: NodeRunID):
+    def _discard_cancelled_run_join_states(self, join_id: JoinID, node_run_id: NodeRunID):
         """Discard the join states the cancelled fork run owns.
 
         A join state is owned by the run of its parent fork that its key names. The cancelled run owns the states of
