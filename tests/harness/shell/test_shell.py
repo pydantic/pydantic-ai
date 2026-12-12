@@ -13,7 +13,7 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -52,7 +52,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import BackgroundTools
+from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning
 from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import CodeMode
@@ -62,7 +62,7 @@ from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool
+from .._tool_calls import call_tool, combined_leaves
 
 
 def _env_toolset(
@@ -2995,3 +2995,118 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
+
+
+# Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
+
+
+def _combined_shell(*capabilities: AbstractCapability[None]) -> Shell[None]:
+    [merged] = [leaf for leaf in combined_leaves(*capabilities) if isinstance(leaf, Shell)]
+    return merged
+
+
+def test_a_shell_left_at_its_default_keeps_its_denylist() -> None:
+    merged = _combined_shell(Shell(), Shell(denied_commands=['git']))
+    assert {'rm', 'dd', 'git'} <= set(merged.denied_commands)
+    # With an allowlist, a default denylist takes its commands out of it instead.
+    assert list(_combined_shell(Shell(), Shell(allowed_commands=['rm', 'ls'])).allowed_commands) == ['ls']
+
+
+def test_shell_fields_left_at_their_default_take_no_part() -> None:
+    merged = _combined_shell(Shell(default_timeout=200.0, tools=['shell']), Shell(allowed_commands=['pytest']))
+    assert (merged.default_timeout, list(merged.tools), list(merged.allowed_commands)) == (200.0, ['shell'], ['pytest'])
+    assert (merged.max_output_chars, merged.max_log_bytes) == (50_000, 100_000_000)
+
+    plain = _combined_shell(Shell(), Shell())
+    assert (plain.tools, plain.denied_commands, plain.default_timeout) == (
+        Shell().tools,
+        Shell().denied_commands,
+        30.0,
+    )
+
+
+def test_shell_lists_and_limits_conjoin() -> None:
+    merged = _combined_shell(
+        Shell(
+            denied_commands=['git'],
+            denied_operators=['>'],
+            max_output_chars=1_000,
+            max_log_bytes=None,
+            max_file_bytes=10_000,
+            env={'A': '1'},
+            denied_env_patterns=['OPENAI_*'],
+            secret_env={'TOKEN': 'x'},
+        ),
+        Shell(
+            denied_commands=['rm'],
+            denied_operators=['|'],
+            max_output_chars=5_000,
+            max_file_bytes=2_000,
+            allow_interactive=True,
+            env={'A': '1', 'B': '2'},
+            denied_env_patterns=['GEMINI_*'],
+        ),
+    )
+    assert (list(merged.denied_commands), list(merged.denied_operators)) == (['git', 'rm'], ['>', '|'])
+    assert (merged.max_output_chars, merged.max_log_bytes, merged.max_file_bytes) == (1_000, None, 2_000)
+    assert merged.allow_interactive is False
+    assert _combined_shell(Shell(persist_cwd=True), Shell()).persist_cwd is True
+    assert (merged.env, merged.secret_env, list(merged.denied_env_patterns)) == (
+        {'A': '1', 'B': '2'},
+        {'TOKEN': 'x'},
+        ['OPENAI_*', 'GEMINI_*'],
+    )
+
+
+def test_a_subclass_default_for_tools_survives_combining() -> None:
+    """Instances leaving `tools` unstated keep their class's own default, which a subclass may restrict."""
+
+    @dataclass
+    class RunCommandOnly(Shell[None]):
+        tools: Sequence[str] = ('run_command',)
+
+    assert list(_combined_shell(RunCommandOnly(), RunCommandOnly()).tools) == ['run_command']
+
+
+def test_a_denied_command_leaves_the_combined_allowlist() -> None:
+    merged = _combined_shell(Shell(allowed_commands=['git', 'ls']), Shell(denied_commands=['git']))
+    assert (list(merged.allowed_commands), list(merged.denied_commands)) == (['ls'], [])
+
+
+@pytest.mark.parametrize(
+    ('first', 'second', 'match'),
+    [
+        (Shell(allowed_commands=['git']), Shell(allowed_commands=['ls']), 'no entry is in all of them'),
+        (Shell(allowed_commands=['git']), Shell(denied_commands=['git']), 'every command one allows another denies'),
+        (Shell(tools=['shell']), Shell(tools=['run_command']), 'no entry is in all of them'),
+        (Shell(env={'A': '1'}), Shell(env={'A': '2'}), "give `env` 'A' different values"),
+        (Shell(tools=['shell']), Shell(max_file_bytes=1_000), 'does not support `max_file_bytes`'),
+        (Shell(tools=['shell']), Shell(secret_env={'TOKEN': 'x'}), r'persistent `shell` tool .* `secret_env`'),
+        (Shell(secret_env={'TOKEN': 'x'}), Shell(tools=['shell']), r'persistent `shell` tool .* `secret_env`'),
+    ],
+)
+def test_shells_that_cannot_conjoin_raise(first: Shell[None], second: Shell[None], match: str) -> None:
+    with pytest.raises(UserError, match=match):
+        _combined_shell(first, second)
+
+
+@pytest.mark.parametrize('empty_first', [True, False])
+async def test_an_empty_denied_operator_does_not_mask_another_shells(empty_first: bool, tmp_path: Path) -> None:
+    """`''` is in every command, so it matched first and, being falsy, read as "no operator denied"."""
+    shells = [Shell[None](denied_operators=['']), Shell[None](denied_operators=[';'])]
+    merged = _combined_shell(*(shells if empty_first else shells[::-1]))
+    assert list(merged.denied_operators) == [';']
+    output = await call_tool(
+        [merged], 'run_command', {'command': 'echo a; echo b'}, workspace=LocalWorkspaceBackend(tmp_path)
+    )
+    assert "Shell operator ';' is not allowed" in output
+
+
+def test_only_unbounded_limits_stated_stay_unbounded() -> None:
+    assert _combined_shell(Shell(max_log_bytes=None), Shell(max_log_bytes=None)).max_log_bytes is None
+
+
+def test_a_deprecated_positional_argument_counts_as_stated_when_shells_conjoin() -> None:
+    with pytest.warns(HarnessDeprecationWarning):
+        positional = Shell(None, [], ['rm'], [], 5.0)  # pyright: ignore[reportCallIssue]
+    assert _combined_shell(positional, Shell(default_timeout=60.0)).default_timeout == 5.0

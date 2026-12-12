@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import gc
 import hashlib
+import inspect
+import ntpath
 import os
 import posixpath
 import re
@@ -13,7 +16,7 @@ import stat
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -22,9 +25,11 @@ from types import SimpleNamespace
 import anyio
 import anyio.lowlevel
 import pytest
+from inline_snapshot import snapshot
 from PIL import Image
 
 from pydantic_ai import Agent
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -56,6 +61,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.file_system import (
+    DEFAULT_TOOL_NAMES,
     FILE_SYSTEM_TOOL_NAMES,
     READ_ONLY_TOOL_NAMES,
     RIPGREP_TOOL_NAMES,
@@ -72,7 +78,7 @@ from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests.harness.conftest import IsStr
 
 from ...workspace_fakes import RunOnlyWorkspaceBackend
-from .._tool_calls import call_tool, call_tools
+from .._tool_calls import call_tool, call_tools, combined_leaves
 from .conftest import tools_path
 
 
@@ -3482,3 +3488,455 @@ class TestReadFileInARun:
             'Shown downscaled from 1000x500 to 256x128 pixels.\n',
             image,
         ]
+
+
+# Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
+
+
+def _combined_file_system(*capabilities: AbstractCapability[None]) -> FileSystem[None]:
+    [merged] = [leaf for leaf in combined_leaves(*capabilities) if isinstance(leaf, FileSystem)]
+    return merged
+
+
+def test_a_file_system_left_at_its_default_keeps_its_read_only_protection() -> None:
+    """Lists that add up count as each instance applies them, defaults included."""
+    merged = _combined_file_system(FileSystem(), FileSystem(read_only_patterns=['docs/**']))
+    assert {'**/.git', '**/.env', 'docs/**'} <= set(merged.read_only_patterns)
+
+
+def test_the_deprecated_read_only_name_is_stated_as_the_new_one() -> None:
+    """Patterns stated through `protected_patterns` stay on their own root, as `read_only_patterns` do."""
+    with pytest.warns(HarnessDeprecationWarning):
+        old = FileSystem[None](protected_patterns=['docs/**'], root_dir='..')
+    with pytest.raises(UserError, match='relative to their own `root_dir`'):
+        _combined_file_system(FileSystem(), old)
+
+
+def test_file_system_fields_conjoin() -> None:
+    merged = _combined_file_system(
+        FileSystem(
+            allowed_patterns=['src/**'],
+            denied_patterns=['a'],
+            read_only_patterns=['r1'],
+            max_read_lines=100,
+            max_read_chars=None,
+            max_image_side=512,
+            max_retries=3,
+            tools=['read_file', 'write_file'],
+        ),
+        FileSystem(
+            allowed_patterns=['src/**'],
+            denied_patterns=['b'],
+            read_only_patterns=['r2'],
+            max_search_results=10,
+            read_only=True,
+            content_hashes=False,
+            tools=['read_file', 'grep'],
+        ),
+    )
+    assert (list(merged.allowed_patterns), list(merged.denied_patterns), list(merged.read_only_patterns)) == (
+        ['src/**'],
+        ['a', 'b'],
+        ['r1', 'r2'],
+    )
+    assert (merged.max_read_lines, merged.max_read_chars, merged.max_image_side, merged.max_search_results) == (
+        100,
+        None,
+        512,
+        10,
+    )
+    assert (merged.read_only, merged.content_hashes, merged.max_retries, list(merged.tools)) == (
+        True,
+        False,
+        3,
+        ['read_file'],
+    )
+    plain = _combined_file_system(FileSystem(), FileSystem())
+    assert (list(plain.read_only_patterns), plain.tools, plain.max_list_results) == (
+        list(FileSystem().read_only_patterns),
+        FileSystem().tools,
+        1000,
+    )
+
+
+def test_file_system_limits_conjoin() -> None:
+    """The smaller limit wins, whichever instance states it; a stated `None` is unbounded."""
+    first = FileSystem(
+        max_read_lines=500,
+        max_list_results=100,
+        max_read_chars=None,
+        max_image_side=512,
+        max_media_bytes=1_000_000,
+        max_line_chars=None,
+    )
+    second = FileSystem(
+        max_read_lines=100, max_find_results=7, max_read_chars=10_000, max_media_bytes=5_000_000, max_line_chars=300
+    )
+    for pair in ((first, second), (second, first)):
+        merged = _combined_file_system(*pair)
+        assert (merged.max_read_lines, merged.max_list_results, merged.max_find_results) == (100, 100, 7)
+        assert (merged.max_read_chars, merged.max_image_side, merged.max_media_bytes) == (10_000, 512, 1_000_000)
+        assert merged.max_line_chars == 300
+    # An instance that leaves a limit unstated does not bound it: a stated `None` stays unbounded.
+    assert _combined_file_system(FileSystem(max_read_chars=None), FileSystem()).max_read_chars is None
+
+
+def test_a_subclass_default_for_tools_survives_combining() -> None:
+    """Instances leaving `tools` unstated keep their class's own default, which a subclass may restrict."""
+
+    @dataclass
+    class ReadOnlyTools(FileSystem[None]):
+        tools: Sequence[str] = ('read_file',)
+
+    assert list(_combined_file_system(ReadOnlyTools(), ReadOnlyTools()).tools) == ['read_file']
+
+
+@pytest.mark.parametrize(
+    ('roots', 'innermost'),
+    [
+        ((None, '/'), None),
+        (('/', '.'), '.'),
+        (('../..', '..', None), None),
+        (('/', '/srv/app', '/srv/app/'), '/srv/app'),
+    ],
+)
+def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: str | None) -> None:
+    assert _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots)).root_dir == innermost
+
+
+@pytest.mark.parametrize(
+    ('first', 'second', 'match'),
+    [
+        (FileSystem(allowed_patterns=['src/**']), FileSystem(allowed_patterns=['docs/**']), 'holds one list'),
+        # Absolute roots compare only once the workspace resolves them, symlinks included.
+        (FileSystem(root_dir='/srv/outer'), FileSystem(root_dir='/srv/outer/parent'), 'only be compared'),
+        (FileSystem(), FileSystem(root_dir='/other'), 'only be compared'),
+        (FileSystem(root_dir='/srv'), FileSystem(root_dir='..'), 'only be compared'),
+        # `C:/` is the drive's root; `C:` is the drive's working directory, so neither contains the other.
+        (FileSystem(root_dir='C:/'), FileSystem(root_dir='C:'), 'only be compared'),
+        (FileSystem(root_dir='C:'), FileSystem(root_dir='C:/'), 'only be compared'),
+        # `Path` drops the `./` of `./C:/..`, so the workspace gets `C:/..`, which Windows reads as the drive's root.
+        (FileSystem(root_dir='./C:/..'), FileSystem(root_dir='..'), 'only be compared'),
+        # `..\\../..` is `.` for POSIX, where `\\` is part of a name, but three levels up for Windows.
+        (FileSystem(root_dir='..\\../..'), FileSystem(root_dir='..'), 'only be compared'),
+        (FileSystem(root_dir='/', denied_patterns=['etc/**']), FileSystem(), 'relative to their own `root_dir`'),
+        (FileSystem(tools=['read_file']), FileSystem(tools=['write_file']), 'no entry is in all of them'),
+        (FileSystem(max_retries=1), FileSystem(max_retries=2), 'disagree on `max_retries`'),
+    ],
+)
+def test_file_systems_that_cannot_conjoin_raise(first: FileSystem[None], second: FileSystem[None], match: str) -> None:
+    with pytest.raises(UserError, match=match):
+        _combined_file_system(first, second)
+
+
+_ROOT_SPELLINGS: tuple[str | None, ...] = (
+    None,
+    '.',
+    './',
+    '.\\',
+    '..',
+    '../',
+    '..//',
+    '../..',
+    '..\\..',
+    '..\\../..',
+    '..\\../../..',
+    '/',
+    'C:',
+    'C:/',
+    'C:\\',
+    'C:/..',
+    './C:/..',
+    '//srv/..',
+)
+"""Root spellings a POSIX and a Windows workspace may read differently: separators, drives, trailing slashes."""
+
+_POSIX_CWD = '/a/b/c/d/e'
+_NT_CWD = 'C:\\a\\b\\c\\d\\e'
+
+
+def _resolved_as(root: str | Path | None, platform: str) -> str:
+    """Where a workspace on `platform` puts `root` from its working directory, as `_POSIX_CWD` or `_NT_CWD`."""
+    spelling = '.' if root is None else Path(root).as_posix()
+    if platform == 'posix':
+        return posixpath.normpath(posixpath.join(_POSIX_CWD, spelling))
+    return ntpath.normcase(ntpath.normpath(ntpath.join(_NT_CWD, spelling)))
+
+
+def _contains(outer: str, inner: str, platform: str) -> bool:
+    separator = '/' if platform == 'posix' else '\\'
+    return inner == outer or inner.startswith(outer.rstrip(separator) + separator)
+
+
+@pytest.mark.parametrize('platform', ['posix', 'nt'])
+@pytest.mark.parametrize('second', _ROOT_SPELLINGS)
+@pytest.mark.parametrize('first', _ROOT_SPELLINGS)
+def test_combined_roots_resolve_alike_on_posix_and_windows_or_are_refused(
+    first: str | None, second: str | None, platform: str
+) -> None:
+    """Every pair of roots either refuses to combine, or combines to the innermost root on both platforms.
+
+    Three reviews each found one more spelling the two platforms read apart; this table is where a fourth would fail.
+    `test_combined_roots_keep_every_roots_git_protection` checks that each root's protection survives.
+    """
+    try:
+        merged = _combined_file_system(FileSystem(root_dir=first), FileSystem(root_dir=second))
+    except UserError:
+        return
+    roots = [_resolved_as(root, platform) for root in (first, second)]
+    cwd = _resolved_as(None, platform)
+    if not all(_contains(root, cwd, platform) for root in roots):
+        return  # The workspace refuses a root that doesn't contain its working directory when it resolves it.
+    # Roots that both contain the working directory are nested, so the innermost is the longest.
+    assert _resolved_as(merged.root_dir, platform) == max(roots, key=len)
+    assert '**/.git' in merged.read_only_patterns
+
+
+@pytest.mark.parametrize('second', _ROOT_SPELLINGS)
+@pytest.mark.parametrize('first', _ROOT_SPELLINGS)
+async def test_combined_roots_keep_every_roots_git_protection(
+    first: str | None, second: str | None, tmp_path: Path
+) -> None:
+    """For each pair that combines, a write inside a `.git` directory right under either root is refused.
+
+    The working directory is put inside that `.git`, so the write is within every root and only the protection that
+    root's `**/.git` gives refuses it. A root above the temporary directory, like `/`, can't be given a `.git` there, so
+    only the roots the table spells relative to the working directory are checked. Windows spellings are checked on a
+    Windows workspace in `tests/harness/coder/test_windows.py`.
+    """
+    try:
+        _combined_file_system(FileSystem(root_dir=first), FileSystem(root_dir=second))
+    except UserError:
+        return
+    cwd = _resolved_as(None, 'posix')
+    roots = [_resolved_as(root, 'posix') for root in (first, second)]
+    if not all(_contains(root, cwd, 'posix') for root in roots):
+        return
+    levels = cwd.strip('/').split('/')
+    for root in roots:
+        depth = len(root.strip('/').split('/')) if root != '/' else 0
+        if depth == 0:
+            continue
+        # The directory right under `root` on the way to the working directory is the `.git`, or, when `root` is the
+        # working directory, one inside it.
+        parts = [*levels[:depth], '.git', *levels[depth + 1 :]] if depth < len(levels) else [*levels]
+        working_dir = tmp_path / root.replace('/', '_') / Path(*parts)
+        path = 'probe.txt' if depth < len(levels) else '.git/probe.txt'
+        (working_dir / path).parent.mkdir(parents=True, exist_ok=True)
+        result = await call_tool(
+            [FileSystem[None](root_dir=first), FileSystem[None](root_dir=second)],
+            'write_file',
+            {'path': path, 'content': 'x'},
+            workspace=LocalWorkspaceBackend(working_dir),
+        )
+        assert 'is protected' in result, (root, result)
+        assert not (working_dir / path).exists()
+
+
+@dataclass
+class _ToolsByPosition(FileSystem[None]):
+    """A subclass that takes `tools` positionally, after `root_dir`, with its own `__init__`."""
+
+    tools: Sequence[str] = DEFAULT_TOOL_NAMES
+
+
+def test_a_subclass_that_takes_tools_positionally_keeps_its_tool_selection_when_combined() -> None:
+    """Tools passed positionally to a subclass's own `__init__` are recorded as stated, so combining keeps them."""
+    merged = _combined_file_system(_ToolsByPosition(), _ToolsByPosition(None, ['read_file']))
+    assert list(merged.tools) == ['read_file']
+
+
+class _ForwardsItsArguments(FileSystem[None]):
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+
+def test_positional_arguments_that_cannot_be_traced_to_fields_count_every_field_as_stated() -> None:
+    """With `*args`, which field a positional argument sets can't be read, so combining keeps every field's narrower value.
+
+    Had nothing been recorded, the other instance's wider `max_read_lines` would apply instead.
+    """
+    merged = _combined_file_system(_ForwardsItsArguments(None), _ForwardsItsArguments(max_read_lines=5000))
+    assert merged.max_read_lines == 2000
+
+
+@pytest.mark.parametrize(
+    'roots',
+    [('//srv/repo/..', '//srv/repo/'), ('//srv/repo/', '//srv/repo/..')],
+)
+def test_posix_double_slash_roots_are_not_read_as_windows_drives(roots: tuple[str, str]) -> None:
+    """POSIX and Windows disagree on these roots, so combining them is refused rather than guessed at.
+
+    For POSIX, `//srv/repo/..` is `//srv`, which contains `//srv/repo`; `ntpath` reads both as the share
+    `//srv/repo`. The two platform spellings disagree on whether they are one directory, as in the tests above.
+    """
+    with pytest.raises(UserError, match='only be compared'):
+        _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
+
+
+@pytest.mark.parametrize('order', ['wide_first', 'wide_last'])
+async def test_a_wider_root_does_not_lift_the_read_only_protection_of_a_git_directory(
+    tmp_path: Path, order: str
+) -> None:
+    """With the working directory inside `.git`, the default `**/.git` protection of `root_dir='..'` still holds."""
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    wide, narrow = FileSystem[None](root_dir='..'), FileSystem[None]()
+    capabilities: list[AbstractCapability[None]] = [wide, narrow] if order == 'wide_first' else [narrow, wide]
+    result = await call_tool(
+        capabilities, 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+    )
+    assert (git / 'config').read_text() == '[core]\n', result
+    assert 'protected' in str(result)
+
+
+async def test_a_wider_root_read_only_protection_still_permits_reads_and_listings(tmp_path: Path) -> None:
+    """The wider root's default `**/.git` protection is read-only: it blocks writes (see above), not reads or walks."""
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    (git / 'sub').mkdir()
+    (git / 'sub' / 'inner.txt').write_text('x')
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    assert combined.root_dir is None
+    read = await call_tool([combined], 'read_file', {'path': 'config'}, workspace=LocalWorkspaceBackend(git))
+    assert '[core]' in str(read)
+    found = await call_tool([combined], 'find_files', {'pattern': '**/*.txt'}, workspace=LocalWorkspaceBackend(git))
+    assert 'inner.txt' in str(found)
+
+
+async def test_a_protection_matching_under_both_roots_applies(tmp_path: Path) -> None:
+    (tmp_path / '.env').write_text('SECRET=1\n')
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    result = await call_tool(
+        [combined], 'write_file', {'path': '.env', 'content': 'x'}, workspace=LocalWorkspaceBackend(tmp_path)
+    )
+    assert (tmp_path / '.env').read_text() == 'SECRET=1\n', result
+    assert 'protected' in str(result)
+
+
+async def test_the_innermost_root_alone_still_writes_ordinary_files(tmp_path: Path) -> None:
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    await call_tool([combined], 'write_file', {'path': 'a.txt', 'content': 'x'}, workspace=LocalWorkspaceBackend(sub))
+    assert (sub / 'a.txt').read_text() == 'x'
+
+
+async def test_a_combined_filesystem_that_was_itself_combined_keeps_every_original(tmp_path: Path) -> None:
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    inner = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    combined = _combined_file_system(inner, FileSystem[None](root_dir='/'))
+    result = await call_tool(
+        [combined], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+    )
+    assert (git / 'config').read_text() == '[core]\n', result
+
+
+async def test_a_copy_of_a_combined_filesystem_keeps_the_wider_roots_protection(tmp_path: Path) -> None:
+    """`dataclasses.replace`, which capabilities use to make adjusted copies, keeps what `combine` recorded."""
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    combined = replace(_combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]()), max_read_lines=10)
+    result = await call_tool(
+        [combined], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+    )
+    assert (git / 'config').read_text() == '[core]\n', result
+
+
+def test_what_combine_records_stays_off_the_signature_and_the_spec_schema() -> None:
+    """The roots and patterns `combine` keeps are internal: a user or a spec can't pass them to `FileSystem`."""
+    assert '_also_within' not in inspect.signature(FileSystem).parameters
+    schema = AgentSpec.model_json_schema_with_capabilities([FileSystem])
+    assert list(schema['$defs']['spec_params_FileSystem']['properties']) == snapshot(
+        [
+            'root_dir',
+            'id',
+            'description',
+            'defer_loading',
+            'working_dir',
+            'cwd',
+            'allowed_patterns',
+            'denied_patterns',
+            'read_only_patterns',
+            'max_read_lines',
+            'max_read_chars',
+            'max_line_chars',
+            'max_image_side',
+            'max_media_bytes',
+            'max_list_results',
+            'max_search_results',
+            'max_find_results',
+            'read_only',
+            'content_hashes',
+            'tools',
+            'max_retries',
+            'protected_patterns',
+        ]
+    )
+
+
+@pytest.mark.parametrize('order', [1, -1])
+def test_unc_roots_that_posix_and_windows_normalize_differently_raise(order: int) -> None:
+    """`//srv/share/../share` is the share itself for POSIX but a directory inside it on Windows."""
+    roots = ['//srv/share/', '//srv/share/../share'][::order]
+    with pytest.raises(UserError, match='only be compared'):
+        _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
+
+
+@pytest.mark.parametrize('order', [1, -1])
+def test_drive_letter_roots_that_a_posix_workspace_resolves_differently_raise(order: int) -> None:
+    """`C:/..` and `C:/../..` are one directory for Windows but the working directory and its parent for POSIX."""
+    roots = ['C:/..', 'C:/../..'][::order]
+    with pytest.raises(UserError, match='only be compared'):
+        _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
+
+
+def test_plainly_equal_posix_roots_still_merge() -> None:
+    combined = _combined_file_system(FileSystem[None](root_dir='/srv/repo'), FileSystem[None](root_dir='/srv/repo/'))
+    assert combined.root_dir in ('/srv/repo', '/srv/repo/')
+
+
+class _SymlinkedWorkingDirBackend(LocalWorkspaceBackend):
+    """A backend that reports its working directory through a symlink, against the protocol's contract."""
+
+    def __init__(self, working_dir: Path, spelling: Path) -> None:
+        super().__init__(working_dir)
+        self._spelling = spelling
+
+    async def working_dir(self) -> str:
+        return str(self._spelling)
+
+
+async def test_a_wider_root_that_does_not_contain_the_real_working_directory_still_rejects_it(tmp_path: Path) -> None:
+    """The wider `root_dir='..'` alone rejects a working directory that is a symlink out of it, so combining must too."""
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (elsewhere / 'a.txt').write_text('hi\n')
+    (tmp_path / 'project').mkdir()
+    link = tmp_path / 'project' / 'link'
+    link.symlink_to(elsewhere)
+    backend = _SymlinkedWorkingDirBackend(elsewhere, link)
+    wide = FileSystem[None](root_dir='..')
+    for capabilities in ([wide], [wide, FileSystem[None]()]):
+        with pytest.raises(UserError, match='outside root_dir'):
+            await call_tool(capabilities, 'read_file', {'path': 'a.txt'}, workspace=backend)
+
+
+async def test_copying_a_combined_filesystem_keeps_the_wider_roots_protections(tmp_path: Path) -> None:
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    for copy in (
+        dataclasses.replace(combined, max_read_lines=100),
+        combined.with_authority('user'),
+    ):
+        result = await call_tool(
+            [copy], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+        )
+        assert (git / 'config').read_text() == '[core]\n', result

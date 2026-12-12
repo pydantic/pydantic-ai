@@ -157,6 +157,8 @@ Each helper returns a core `Toolset` capability wrapping the client-backed tools
 
 Each helper returns `None` when the client did not advertise the capability, so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering stays identical. The editor's `write_file` also has the same tool kind, so [`Permissions`](permissions.md) and [`PlanMode`](plan-mode.md) gate it like `FileSystem`'s.
 
+A local fallback like `FileSystem[None]()` or `Shell[None]()` has the default `id`, and session capabilities are supplied for each run, so it [replaces](../capabilities/custom.md) a `FileSystem` or `Shell` the agent was built with, including the ones [`Coder`](coder.md) adds, as any capability supplied for a run replaces its agent-level namesake. If the agent's own one has a configuration you need, give the fallback the same configuration, as it takes its place. Don't pass a helper's result beside the agent's own instead: the helper's tools have the local names, such as `read_file` and `run_command`, so they collide with an agent-level `FileSystem` or `Shell` that registers the same ones when the run starts.
+
 If a client advertises filesystem reads but not writes, `acp_filesystem` keeps editor-native reads and sends writes through the session's workspace (`ACPSessionConfig.workspace`), bounded by `session.cwd`; without one, they go to this machine at `session.cwd`. Use this only when that workspace shares the editor's disk; for a remote editor, those writes land on the agent's side.
 
 ## Tool approval

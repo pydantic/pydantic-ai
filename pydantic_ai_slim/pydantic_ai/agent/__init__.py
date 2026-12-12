@@ -6339,7 +6339,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
         if owner is None:
             owners[cap.id] = cap
             continue
-        _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
+        _reject_class_crossing_id(cap.id, {owner._combines_as(), cap._combines_as()})  # pyright: ignore[reportPrivateUsage]
         if not _declares_default_id(type(cap)):
             raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
     return set(owners)
