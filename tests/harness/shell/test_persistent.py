@@ -443,7 +443,7 @@ class TestShellTool:
             results.append(
                 await shell(
                     tmp_path,
-                    # The call waits out its timeout once nobody is left to publish a status.
+                    # The launcher's wait ends with the signal status when the supervisor is killed, before the timeout.
                     {'command': 'printf ready; sleep 30', 'timeout': 1.5},
                     capabilities=[Running(), recorder],
                 )
