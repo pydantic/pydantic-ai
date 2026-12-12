@@ -801,6 +801,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
     ('pydantic_ai_pax/ui/rendering/branding.py', 'print_banner'),
+    # The welcome banner's first launch records that it announced the version check, in the check's small cache file.
+    ('pydantic_ai/_version_check.py', 'announce'),
     # Tests' stand-ins, and the plugins tests write, set up or record what happened in small files.
     ('tests/pax/test_live_runtimes.py', 'folder'),
     ('tests/pax/test_shell_passthrough.py', 'hold'),

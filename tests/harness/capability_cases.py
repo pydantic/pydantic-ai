@@ -932,6 +932,11 @@ CASES: dict[str, CapabilityCase] = {
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
+    '_StandaloneSubAgents': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
     '_CompleteSummary': CapabilityCase(
         Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),

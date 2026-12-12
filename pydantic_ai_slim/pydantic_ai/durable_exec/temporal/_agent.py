@@ -25,6 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
+from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -67,7 +68,7 @@ from .._runtime_toolsets import (
 )
 from .._workspace import RejectWorkspaceInContainer
 from ._activity_execution import execute_activity
-from ._durability import serialization_user_error
+from ._durability import _replaying_history, serialization_user_error  # pyright: ignore[reportPrivateUsage]
 from ._model import TemporalModel, TemporalProviderFactory
 from ._run_context import (
     TemporalRunContext,
@@ -387,6 +388,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             super().override(model=self._temporal_model, toolsets=merged_toolsets, tools=[]),
             self._temporal_model.using_model(model),
             _utils.disable_threads(),
+            replay_scope(is_replaying=_replaying_history),
             _agent_graph.set_agent_graph_sleep(workflow.sleep),
         ):
             temporal_active_token = self._temporal_overrides_active.set(True)
