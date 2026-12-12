@@ -2,7 +2,7 @@
 # In-sandbox launcher for the Claude Code-compatible gh-aw shim runner.
 #
 # No workflow uses it: the workflows run the public `pydantic-ai` engine with
-# `pydantic_ai_gh_aw_shim.agent` (`.github/workflows/shared/engine-zai.md`).
+# `pydantic_ai_gh_aw_shim.agent` (`.github/workflows/shared/engine-refuseless.md`).
 # As a custom `engine.command`, it must be installed into gh-aw's exec-able
 # /tmp/gh-aw/bin/, because the checked-out workspace is mounted no-exec in the
 # AWF sandbox. It `uv run --script`s the staged runner stub with the agent's argv. The stub

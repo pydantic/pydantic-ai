@@ -7,7 +7,7 @@ pytest.importorskip('pydantic_monty')
 import io
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -79,20 +80,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-
-
-def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
-    """Speculative runs stream, so replay each response as one delta per part."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        for index, part in enumerate(respond(messages, info).parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-
-    return FunctionModel(respond, stream_function=stream)
+from tests.pax.function_models import streamed
 
 
 def fold_agent(model: FunctionModel, counters: SpeculationCounters, root: Path) -> Agent[None, str]:
@@ -1383,6 +1371,30 @@ class TestSandboxCallDisplay:
         assert await show.wrap_tool_execute(context(), call=call, tool_def=tool_def, args={}, handler=late) == 'late'
         # Nothing was held, so the claim reports nothing; emitting would fail, as this context has no stream.
         await show.on_event(context(), event=claimed(ready=True, elapsed_ms=1, launch_id=call.tool_call_id))
+
+    async def test_tool_return_is_unwrapped_for_sandbox_call_finished(self, tmp_path: Path) -> None:
+        """A sandbox call returning `ToolReturn` emits its unwrapped text and metadata on `SandboxCallFinishedEvent`."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await run_tool()'})])
+
+        agent = fold_agent(streamed(respond), SpeculationCounters(), tmp_path)
+
+        @agent.tool_plain
+        def run_tool() -> ToolReturn[str]:
+            """Return a `ToolReturn` carrying metadata."""
+            return ToolReturn('plain output', metadata={'exit_code': 3})
+
+        finished: list[SandboxCallFinishedEvent] = []
+        async with agent.run_stream_events('go') as events:
+            async for event in events:
+                if isinstance(event, SandboxCallFinishedEvent):
+                    finished.append(event)
+        [report] = finished
+        assert report.result.content == 'plain output'
+        assert report.result.metadata == {'exit_code': 3}
 
 
 async def test_guidance_mentions_raw_triple_quoted_multiline_shell_commands(tmp_path: Path) -> None:

@@ -579,6 +579,26 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._has_compact_history
 
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether a `compact_history` hook of `scope`, or of a capability holding or bundled by one, can run.
+
+        A request scoped to capabilities none of the run's is or holds is dropped, as one nothing could serve.
+        """
+        return self._handles_compact_history(ctx) and _serves_compaction_for(self, scope)
+
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+
+        Core calls it on the run's root capability. A single capability compacts whole when the request is for any
+        capability, allows a fallback, or is for one it is, wraps or is part of. Overridden by
+        [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] to pick among its children, in order.
+        """
+        scope = request.capabilities
+        serves = scope is None or request.fallback or _serves_compaction_for(self, scope)
+        return await self.compact_history(ctx, request) if serves else None
+
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
 
@@ -591,6 +611,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
         while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether an output tool call is refused while `'drain'` work runs or content is queued for the model.
+
+        Asked only when that holds. A durability capability answers `False` for a run its engine recorded before
+        the refusal existed, when the run ended on such an output, so the run replays as recorded.
         """
         return True
 
@@ -1134,10 +1162,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Return a filtered or modified list. The result flows into both the model's request
         parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
-        On a deferred capability this runs only once the capability is loaded, and then receives
-        every function tool, as an always-on capability does. There is nothing to govern
-        before that: an unloaded capability's tools are neither advertised to the model nor
-        callable, so no filtering here could change what the model can reach.
+        Once a deferred capability is loaded, this receives every function tool, as an always-on
+        capability does. Before the load it runs over the capability's own tools only, with
+        `ctx.capability_active` set to `False`: they're offered with `defer_loading` before the
+        load, so a tool it hides stays hidden there too, a description it rewrites is the one
+        offered, and the definitions don't change when the capability loads.
         """
         return tool_defs
 
@@ -2090,6 +2119,33 @@ def durable_container_spec(capabilities: Sequence[AbstractCapability[Any]]) -> D
     return None
 
 
+def _held_capabilities(capability: AbstractCapability[Any]) -> Generator[AbstractCapability[Any]]:
+    """`capability` and every capability it holds, through wrappers and combined capabilities."""
+    from .combined import CombinedCapability
+    from .wrapper import WrapperCapability
+
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _held_capabilities(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability.capabilities:
+            yield from _held_capabilities(child)
+
+
+def _serves_compaction_for(capability: AbstractCapability[Any], scope: Sequence[AbstractCapability[Any]]) -> bool:
+    """Whether `capability` compacts for a request scoped to the capabilities in `scope`.
+
+    It does when it is one of them, wraps one, like a plugin's guard, or is part of one, like a capability `Coder`
+    bundles: a combined capability is flattened into the agent's, so its children are what's left to match. Matched
+    by identity: the run's capabilities are the objects the agent was given, unless a `for_run` returned a new one.
+    """
+    held = list(_held_capabilities(capability))
+    return any(
+        any(target is candidate for candidate in held) or any(capability is part for part in _held_capabilities(target))
+        for target in scope
+    )
+
+
 def _combination_roots(capability: AbstractCapability[AgentDepsT]) -> Sequence[AbstractCapability[AgentDepsT]]:
     """Return the branches a surrounding combined capability retains after flattening."""
     from .combined import CombinedCapability, is_deferred_group
@@ -2308,8 +2364,19 @@ def _resolve_duplicates(
         _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
-        combined_duplicate = combined_duplicate.combine(surviving)
+        combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
     return combined_duplicate
+
+
+def _no_more_trusted(
+    combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
+) -> AbstractCapability[AgentDepsT]:
+    """`combined`, lowered to the least trusted of `merged`: combining never raises authority, whatever `combine` keeps."""
+    current = combined._effective_authority  # pyright: ignore[reportPrivateUsage]
+    lowest = current
+    for capability in merged:
+        lowest = _lower_authority(lowest, capability._effective_authority)  # pyright: ignore[reportPrivateUsage]
+    return combined if lowest == current else combined.with_authority(lowest)
 
 
 def _repeated_id_message(capability_id: str, capabilities: Sequence[AbstractCapability[Any]]) -> str:

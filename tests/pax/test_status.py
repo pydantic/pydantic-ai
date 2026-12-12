@@ -19,15 +19,20 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     ModelRequestContext,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     RunContext,
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
     TextPart,
     ToolCallPart,
     ToolCallPartDelta,
@@ -437,7 +442,8 @@ async def test_the_shell_shows_the_model_window_without_compaction(
 
 def test_tool_status_transitions() -> None:
     status = Status()
-    status.observe(PartStartEvent(index=0, part=NativeToolCallPart('web_search', {})))
+    status.observe(PartStartEvent(index=0, part=FilePart(content=BinaryContent(data=b'x', media_type='text/plain'))))
+    assert status.activity == 'ready'
     call = ToolCallPart('shell', {})
     status.observe(PartStartEvent(index=0, part=call))
     assert status.activity == 'tool: shell'
@@ -445,6 +451,100 @@ def test_tool_status_transitions() -> None:
     status.observe(FunctionToolCallEvent(part=call))
     assert status.activity == 'running: shell'
     status.observe(FunctionToolResultEvent(part=ToolReturnPart('shell', 'done')))
+    assert status.activity == 'working'
+
+
+def test_native_tool_status_transitions() -> None:
+    status = Status()
+    search = NativeToolCallPart('web_search', {'query': 'pydantic ai'}, 'ws1', provider_name='anthropic')
+    status.observe(PartStartEvent(index=0, part=search))
+    assert status.activity == 'tool: web_search (anthropic)'
+    assert status.streamed_chars == len(search.args_as_json_str())
+
+    status.observe(PartEndEvent(index=0, part=search))
+    assert status.activity == 'running: web_search (anthropic)'
+
+    status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('web_search', [], 'ws1', provider_name='anthropic'))
+    )
+    assert status.activity == 'working'
+
+    mcp = NativeToolCallPart(
+        'mcp_server:linear',
+        {'action': 'call_tool', 'tool_name': 'list_issues', 'tool_args': {'team': 'AI'}},
+        'mcp1',
+        provider_name='claude-agent',
+    )
+    status.observe(PartStartEvent(index=2, part=mcp))
+    assert status.activity == 'tool: linear/list_issues (claude-agent)'
+    status.observe(PartEndEvent(index=2, part=mcp))
+    assert status.activity == 'running: linear/list_issues (claude-agent)'
+
+    streaming_status = Status()
+    streaming_mcp = NativeToolCallPart('mcp_server:linear', None, 'mcp2', provider_name='claude-agent')
+    streaming_status.observe(PartStartEvent(index=0, part=streaming_mcp))
+    assert streaming_status.activity == 'tool: linear (claude-agent)'
+    assert streaming_status.streamed_chars == 0
+    streaming_mcp_args = '{"action":"call_tool","tool_name":"list_issues","tool_args":{"team":"AI"}}'
+    streaming_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=streaming_mcp_args)))
+    streaming_status.observe(
+        PartEndEvent(
+            index=0,
+            part=NativeToolCallPart('mcp_server:linear', streaming_mcp_args, 'mcp2', provider_name='claude-agent'),
+        )
+    )
+    assert streaming_status.activity == 'running: linear/list_issues (claude-agent)'
+    assert streaming_status.streamed_chars == len(streaming_mcp_args)
+
+    partial_status = Status()
+    partial_args = '{"query":"pyd'
+    partial_status.observe(
+        PartStartEvent(index=0, part=NativeToolCallPart('web_search', partial_args, 'ws2', provider_name='anthropic'))
+    )
+    assert partial_status.activity == 'tool: web_search (anthropic)'
+    assert partial_status.streamed_chars == len(partial_args)
+
+    replaced_status = Status()
+    replaced_start = NativeToolSearchCallPart(args=None, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_start))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == 0
+
+    replaced_delta = '{"query":"weather"}'
+    replaced_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=replaced_delta)))
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_final = NativeToolSearchCallPart(
+        args={'queries': ['weather']}, tool_call_id='ts1', provider_name='anthropic'
+    )
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('tool_search', [], 'ts1', provider_name='anthropic'))
+    )
+    assert replaced_status.activity == 'working'
+
+    reused = NativeToolSearchCallPart(args={'queries': ['time']}, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=reused))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta) + len(reused.args_as_json_str())
+
+    code = NativeToolCallPart('code_execution', {'code': 'print(1)'}, 'c1')
+    status.observe(PartStartEvent(index=4, part=code))
+    assert status.activity == 'tool: code_execution (provider)'
+    status.observe(PartEndEvent(index=4, part=code))
+    assert status.activity == 'running: code_execution (provider)'
+    status.observe(PartStartEvent(index=5, part=NativeToolReturnPart('code_execution', {'stdout': '1'}, 'c1')))
     assert status.activity == 'working'
 
 

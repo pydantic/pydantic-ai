@@ -1,4 +1,4 @@
-"""The lowest trust each `/sandbox` sandbox ran with, saved in `sessions.db` beside the history but not in it.
+"""The lowest trust each `/workspace` sandbox ran with, saved in `sessions.db` beside the history but not in it.
 
 Rewinding past the run that recorded a trust can't remove it there, and it only ever goes down.
 """
