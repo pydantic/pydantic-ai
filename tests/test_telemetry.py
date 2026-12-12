@@ -711,6 +711,34 @@ async def test_a_span_without_a_parent_starts_a_new_trace(instrumented: Instrume
     assert under.parent is not None and format(under.parent.span_id, '016x') == run_span_id
 
 
+async def test_a_decision_with_no_current_span_joins_the_run_trace(instrumented: Instrumented):
+    """Where no span is current, as in a durable unit on another worker, a decision goes under the run's span."""
+    instrumentation, exporter = instrumented(False)
+    contexts: list[RunContext[object]] = []
+
+    @dataclass
+    class Keeps(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            def keep(ctx: RunContext[object]) -> str:
+                contexts.append(ctx)
+                return 'kept'
+
+            return FunctionToolset([keep])
+
+    await Agent(TestModel(call_tools=['keep']), capabilities=[Keeps(), instrumentation]).run('go')
+    # A fresh context has no current span, as a unit running on another worker has none.
+    contextvars.Context().run(contexts[0].instrumentation.record_decision, 'example decided')
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    decided = spans['example decided']
+    assert decided.parent is not None
+    assert (format(decided.parent.trace_id, '032x'), format(decided.parent.span_id, '016x')) == span_ids(
+        spans['invoke_agent agent']
+    )
+
+
 async def test_parent_run_falls_back_to_the_current_span_when_the_run_span_is_unknown(instrumented: Instrumented):
     """A context built outside the run's contexts, as by hand here, has no run span stored.
 
