@@ -248,7 +248,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         )
 
     def _is_edit(self, call: ToolCallPart) -> bool:
-        """Whether a call from history was an edit: a `FileSystem` write, or a shell command matching `edit_commands`."""
+        """Whether a call from history was an edit: a `FileSystem` or ACP editor write, or a shell command matching `edit_commands`."""
         args = call.args_as_dict()
         if call.tool_kind in _FILE_EDIT_KINDS:
             return not self._exempt(args.get('path'))
