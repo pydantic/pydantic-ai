@@ -225,6 +225,8 @@ class TestRequireVerification:
         [
             'pytest -q',
             'uv run pytest tests/test_app.py',
+            'uv run --frozen pytest -x',
+            'uv run --frozen --no-sync pytest tests -x',
             'python -m pytest',
             'CI=1 pytest',
             'env CI=1 uv run pyright',
@@ -290,6 +292,8 @@ class TestRequireVerification:
             'uv run pytest -V',
             'uv run --frozen pytest -V',
             'python -m pytest -V',
+            'pytest -V -q',
+            'pytest -q -V',
             'ruff check --exit-zero',
             'echo "ok && pytest"',
             'git commit -m "fix parser; pytest passes"',

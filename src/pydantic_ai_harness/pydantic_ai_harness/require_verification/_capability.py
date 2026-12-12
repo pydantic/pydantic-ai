@@ -86,7 +86,9 @@ _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
 _PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
-_VERSION_ONLY = re.compile(r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+|npx\s+|python3?\s+-m\s+)?\S+\s+-V')
+_VERSION_ONLY = re.compile(
+    r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+|npx\s+|python3?\s+-m\s+)?\S+(?:\s+-[A-Za-z]+)*\s+-V(?:\s+-[A-Za-z]+)*'
+)
 """A step that only asks for a version: `pytest -V`, not `mvn -V verify`, where `-V` shows the version and builds."""
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
 _FD_DUPLICATION = re.compile(r'(?<!\d)\d*[<>]&(?:\d+|-)')
