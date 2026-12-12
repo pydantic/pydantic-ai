@@ -64,10 +64,10 @@ class ImageGenerationResult:
     """Provider API URL, if available.
 
     Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
-    so someone holding the history can confirm a guess at a low-entropy value. Put a password in a header or the
+    which lets someone holding the history confirm a guess at a low-entropy value. Put a password in a header or the
     `http_client`'s auth rather than the path or query. A value already in the `REDACTED-<8 hex>` form is recorded
-    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` when it may
-    hold either.
+    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` if it may
+    contain user info or a query.
     """
 
     def __post_init__(self) -> None:

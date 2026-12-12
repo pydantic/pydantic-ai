@@ -288,9 +288,7 @@ class Provider(ABC, Generic[InterfaceClient]):
                     await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url)})'  # pragma: lax no cover
-        )
+        return f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url)})'
 
 
 def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901

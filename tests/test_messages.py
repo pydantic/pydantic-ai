@@ -4781,14 +4781,16 @@ REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
     ],
 )
 def test_model_response_records_provider_url_without_credentials(url: str, recorded: str):
-    """Unit test: the malformed, invalid-UTF-8 and lone-surrogate cases are defensive branches of `redact_url` that no
-    provider response produces, so no recording reaches them. A run that carries a credential is covered end to end
-    in `test_run_with_credential_in_base_url` in `tests/test_server_state.py`."""
+    """Unit test: no recording has a credential or query in its base URL; the end-to-end run is
+    `test_run_with_credential_in_base_url` in `tests/test_server_state.py`."""
     assert ModelResponse(parts=[TextPart('hi')], provider_url=url).provider_url == recorded
 
 
 def test_model_response_provider_url_digests_equal_values_alike():
-    """Unit test: no provider response carries these query values, so there is nothing to record."""
+    """Unit test: invalid UTF-8 and lone surrogates are defensive branches of `redact_url`.
+
+    No provider response reaches them.
+    """
     assert ModelResponse(parts=[], provider_url='https://h/?k=%41').provider_url == (
         ModelResponse(parts=[], provider_url='https://h/?k=A').provider_url
     )
