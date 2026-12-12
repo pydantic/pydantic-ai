@@ -27,7 +27,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceError
 from pydantic_ai_harness._private_dir import check_private_dir
-from pydantic_ai_harness._workspace import METADATA_DIR, metadata_dir, secondary_workspace
+from pydantic_ai_harness._workspace import METADATA_DIR, metadata_dir, restrict_metadata_dir, secondary_workspace
 
 WORK_LOG_DIR = 'work-log'
 """The directory under `.pydantic-ai-harness` in the working directory that `WorkspaceWorkLogStore` writes to."""
@@ -291,8 +291,11 @@ class WorkspaceWorkLogStore:
 
     Entries are files under `.pydantic-ai-harness/work-log/<log>/` in the working directory, which
     holds a `.gitignore` so they stay out of version control. The agent's own file and shell tools
-    can read them there too. The `Workspace` protocol has no append, so each entry is its own file,
-    named after its `seq` and its key's digest: idempotency is checked from file names alone.
+    can read them there too. With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and
+    each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
+    `PermissionError` or, when `work-log` cannot be created in it, `WorkspaceError`. The `Workspace` protocol has no
+    append, so each entry is its own file, named after its `seq` and its key's digest: idempotency is checked from
+    file names alone.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
     per workspace: `read` loads the files it returns, so a search reads every entry file, one round
@@ -369,6 +372,7 @@ class WorkspaceWorkLogStore:
                     raise WorkspaceError(
                         f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.'
                     )
+                await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
             return seq
@@ -404,12 +408,15 @@ class WorkspaceWorkLogStore:
         directories = self._directories.setdefault(workspace, _RecentLogs())
         if (directory := directories.get(log_id)) is None:
             base = await metadata_dir(workspace, WORK_LOG_DIR)
+            await restrict_metadata_dir(workspace)
             path = posixpath.join(base, file_name(log_id))
             await workspace.make_dir(path)
             real_path = await workspace.realpath(path)
             if real_path != posixpath.join(await workspace.realpath(base), file_name(log_id)):
                 raise WorkspaceError(f'`{self.locate(log_id)}` in the workspace is a symlink, so it is not used.')
             directory = directories[log_id] = _LogDirectory(path, real_path)
+        else:
+            await restrict_metadata_dir(workspace)
         return directory
 
 
