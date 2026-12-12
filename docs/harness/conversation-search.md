@@ -120,6 +120,36 @@ agent = Agent(
 - **Errors.** A SQLite error, such as `database is locked` after the 30-second busy timeout, propagates like any other tool error. So does a `ValueError` for an in-scope run id holding a NUL character.
 - **Deleting runs.** Once the index exists, deleting a run needs FTS5, so a process whose SQLite lacks it cannot delete runs from that database. FTS5 can keep words of a deleted message in its own tables until it merges them away.
 
+### Logfire traces
+
+An instrumented agent already sends each run's message history to [Logfire](https://logfire.pydantic.dev): the agent run span carries it in `pydantic_ai.all_messages`, with the conversation in `gen_ai.conversation.id`. [`LogfireHistorySource`][pydantic_ai_harness.conversation_search.LogfireHistorySource] searches those spans through the Logfire query API, with the same Logfire configuration the instrumentation uses, so the agent can search its own past runs with nothing stored or indexed locally:
+
+```python {test="skip - queries Logfire"}
+import logfire
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import LogfireHistorySource
+
+logfire.configure(service_name='support-agent')  # LOGFIRE_API_KEY: a project API key that can send and query
+logfire.instrument_pydantic_ai()
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[ConversationSearch(LogfireHistorySource(), scope='all')],
+)
+```
+
+- **Same configuration as instrumentation.** By default the source uses what `logfire.configure()` set up for the agent's traces: its project API key (`LOGFIRE_API_KEY`), service name and deployment environment, read at the first search, so `configure()` can run after the agent is built. The key needs the `project:read_otlp` scope to search, and `project:write_otlp` if it also sends the traces; a write token can only send. It must belong to the project the agent sends to, or searches come back empty. Pass `logfire_instance=` for another `Logfire` instance, or your own `client` (an `AsyncLogfireQueryClient` with a read token) together with `service_name`.
+- **Scope.** Every query is restricted to the service, to the deployment environment the instance reports (runs with no environment when it reports none), and to the searching agent's own runs, so a production agent does not read staging runs and two agents in one service don't read each other's. The model never chooses the scope. `environment=[...]` widens or changes the environments (an empty list searches nothing). `agents='all'` searches every agent in the service, and a list of names searches those agents. An agent is searched under its `name`, or `'agent'` when it has none, as its traces record it, so unnamed agents in one service share their history; after a rename, pass `agents=['new-name', 'old-name']` to keep the earlier runs. An agent's name is often inferred from the variable it is assigned to, so renaming that variable is a rename too. An environment set only through `OTEL_RESOURCE_ATTRIBUTES` is not one the instance reports, so set it with `logfire.configure(environment=...)` or pass `environment=`, or searches come back empty. `scope='all'` is what lets an agent recall earlier conversations ("what did we decide last week?") across everything the source allows. Where one service serves several users who must not see each other's conversations, pass that user's `conversation_ids` as the allowlist when you build the agent; an empty `conversation_ids` searches nothing. `scope='conversation'` searches only the calling run's own conversation, which is what you want when earlier conversations are not the agent's to recall.
+- **Keys are project-wide.** A Logfire API key or read token can read every trace in its project, so the key, not the source, is the security boundary. Use it for your own agents, or with one project per tenant, and keep traces you would not show the model, such as other users' conversations, in another project.
+- **Ranking.** Logfire selects the runs whose stored history holds the query's words (words under three characters only count toward the ranking), and reads one run per conversation, since a later run carries the earlier runs' messages again. Conversations holding more of the query's distinct words come first, the newest on a tie, so a common word cannot push out an older conversation that holds the rare ones. Up to `max_runs` (default 20) are read, and their messages are ranked with BM25 like the other sources. Every message that reached Logfire is searchable; `max_scanned_messages` does not apply.
+- **What a match holds.** Messages are rebuilt from the trace format, which keeps text, tool calls and results, and thinking, not every field of the original parts; images and files appear as a placeholder. Thinking is kept but not searched, as in the other sources. A match's `run_id` is the run's span id. History is only there for as long as the project keeps its data (`lookback`, default 30 days).
+- **Needs message content in the traces.** With `InstrumentationSettings(include_content=False)` the run spans keep the message structure but no text, so a search matches little beyond tool names. Use `StepPersistence` with `SqliteIndexedHistorySource` instead. The source reads the run spans of instrumentation version 3 and later (the default); it finds nothing from an agent on the deprecated `InstrumentationSettings(version=2)`.
+- **Not recorded runs.** When the searching run isn't traced, or its traces leave out message content, the search result starts with a note saying so, since later searches won't find this conversation. Earlier runs are still searched.
+- **Compaction within a run.** Logfire stores each run's history as it stood when the run ended, so messages a compaction dropped during that run are not searchable; a later run holds the summary, not the originals. Use `StepPersistence` with `SqliteIndexedHistorySource` when an agent compacts within a run.
+- **Cost.** Each search is one Logfire query that reads the stored history of every in-scope run holding a query word, so a common word in a long history reads a lot. Up to `max_runs` whole histories are then rebuilt and ranked in a worker thread; lower `max_runs` to bound that work.
+
 ### Your own searchable source
 
 ```python
@@ -166,6 +196,8 @@ What the source is responsible for:
 The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`.
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
+
+To scope a source by the run that searches it, such as to its agent's own history, also give it a `for_run(ctx)` method (the [`RunScopedHistorySource`][pydantic_ai_harness.conversation_search.RunScopedHistorySource] protocol). Conversation search calls it before each search with the run context, searches the source it returns in a [`RunScope`][pydantic_ai_harness.conversation_search.RunScope], and puts the scope's `notice`, if any, at the top of the result.
 
 ## Scope
 
@@ -253,3 +285,9 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 ::: pydantic_ai_harness.conversation_search.HistoryMatch
 
 ::: pydantic_ai_harness.conversation_search.SqliteIndexedHistorySource
+
+::: pydantic_ai_harness.conversation_search.LogfireHistorySource
+
+::: pydantic_ai_harness.conversation_search.RunScopedHistorySource
+
+::: pydantic_ai_harness.conversation_search.RunScope

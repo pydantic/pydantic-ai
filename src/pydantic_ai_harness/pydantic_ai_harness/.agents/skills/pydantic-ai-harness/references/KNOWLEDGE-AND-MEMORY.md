@@ -252,6 +252,23 @@ own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHi
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
+To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
+`LogfireHistorySource()`. With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
+the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
+write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
+environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;
+an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in `configure()`). Or pass `client` (an
+`AsyncLogfireQueryClient` with a read token) and `service_name`. By default only the searching agent's own runs are
+searched (by `name`, `'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
+rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
+If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
+custom source can scope itself per run the same way by implementing `RunScopedHistorySource.for_run(ctx)`. A Logfire
+key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
+traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
+span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
+`StepPersistence` with `SqliteIndexedHistorySource` for agents that compact within a run. Optional:
+`lookback=timedelta(days=30)`, `max_runs=20` (whole conversations read and ranked per search).
+
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
   `HarnessDeprecationWarning` once per instance. There is no per-run store resolver or tenant
