@@ -18,7 +18,7 @@ from typing import Any, Literal
 from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, durable_operation, tool_call_span
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
@@ -139,7 +139,9 @@ class _Unit:
     @property
     def attribute_prefix(self) -> str:
         """The prefix of this unit's span attributes: `content` gets its own, so both can be recorded."""
-        return 'tool_output_limits.content' if self.suffix == '.content' else 'tool_output_limits'
+        return (
+            'pydantic_ai.tool_output_limits.content' if self.suffix == '.content' else 'pydantic_ai.tool_output_limits'
+        )
 
 
 _ActionName = Literal['truncate', 'spill', 'summarize']
@@ -228,6 +230,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         )
         ```
     """
+
+    telemetry_namespace = 'tool_output_limits'
 
     _: KW_ONLY
     bands: Sequence[Band] = field(default_factory=_default_bands)
@@ -585,7 +589,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return None
         reduction = await self._apply(ctx, call, action, unit)
         if isinstance(reduction, _Unreduced):
-            tool_call_span(ctx).set_attribute(f'{unit.attribute_prefix}.fallback_from', reduction.fallback_from)
+            ctx.instrumentation.annotate_tool_call({f'{unit.attribute_prefix}.fallback_from': reduction.fallback_from})
             return None
         # A `Truncate` whose `max_chars` the text already fits returns it unchanged: nothing was cut. A
         # fallback is still recorded: that the band's own action failed is what an operator needs to see.
@@ -597,8 +601,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], unit: _Unit, original_size: int, reduction: _Reduction
     ) -> None:
         """Say on the call's `execute_tool` span how a unit was reduced, in the unit its band was measured in."""
-        span = tool_call_span(ctx)
-        if not span.is_recording():
+        if not ctx.instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
             # Measuring the replacement can mean running a tokenizer.
             return
         prefix = unit.attribute_prefix
@@ -622,7 +625,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 pass
         if reduction.fallback_from is not None:
             attributes[f'{prefix}.fallback_from'] = reduction.fallback_from
-        span.set_attributes(attributes)
+        ctx.instrumentation.annotate_tool_call(attributes)
 
     async def _reduce_content(
         self,

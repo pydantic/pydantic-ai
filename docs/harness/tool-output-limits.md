@@ -467,14 +467,14 @@ its own: the tool call is already spanned, and the reduction happens inside it.
 
 | Attribute | Value |
 |---|---|
-| `tool_output_limits.action` | the action that produced the result, after any `then` fallback: `truncate`, `spill`, or `summarize` |
-| `tool_output_limits.original_size` | the measured size of the return, the number its band was matched on |
-| `tool_output_limits.reduced_size` | the size of what the model gets instead, in the same unit; absent when the tokenizer can't measure the replacement |
-| `tool_output_limits.size_unit` | `chars`, `tokens` (with `over_tokens=True`), or `bytes` for a binary return |
-| `tool_output_limits.fallback_from` | the band's own action, `spill`, `summarize`, or `truncate`, when it could not run; absent otherwise |
+| `pydantic_ai.tool_output_limits.action` | the action that produced the result, after any `then` fallback: `truncate`, `spill`, or `summarize` |
+| `pydantic_ai.tool_output_limits.original_size` | the measured size of the return, the number its band was matched on |
+| `pydantic_ai.tool_output_limits.reduced_size` | the size of what the model gets instead, in the same unit; absent when the tokenizer can't measure the replacement |
+| `pydantic_ai.tool_output_limits.size_unit` | `chars`, `tokens` (with `over_tokens=True`), or `bytes` for a binary return |
+| `pydantic_ai.tool_output_limits.fallback_from` | the band's own action, `spill`, `summarize`, or `truncate`, when it could not run; absent otherwise |
 
 A `ToolReturn`'s text `content` is reduced on its own, so its reduction is recorded under
-`tool_output_limits.content.*` with the same names. Nothing is recorded for a return no band applies
+`pydantic_ai.tool_output_limits.content.*` with the same names. Nothing is recorded for a return no band applies
 to (below every `over`), one a `Passthrough()` band keeps, or one a `Truncate` keeps because the
 text already fits its `max_chars`. A `then` that produces a result is recorded even when it cuts
 nothing (then both sizes are equal). When the default `Spill(then=Truncate())` can't write to its

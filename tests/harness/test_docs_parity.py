@@ -460,7 +460,6 @@ _TELEMETRY_PENDING = {
     'spend_limits': '#14250',
     'sub_agents': '#13153',
     'tool_call_judge': '#13585',
-    'tool_output_limits': '#13151',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}

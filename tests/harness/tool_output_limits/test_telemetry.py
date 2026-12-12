@@ -38,9 +38,13 @@ def agent_with_tool(
 
 
 def limits_attributes(exporter: InMemorySpanExporter) -> dict[str, AttributeValue]:
-    """The `tool_output_limits.*` attributes on the `execute_tool big_tool` span."""
+    """The `pydantic_ai.tool_output_limits.*` attributes on the `execute_tool big_tool` span."""
     [span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool big_tool']
-    return {key: value for key, value in (span.attributes or {}).items() if key.startswith('tool_output_limits.')}
+    return {
+        key: value
+        for key, value in (span.attributes or {}).items()
+        if key.startswith('pydantic_ai.tool_output_limits.')
+    }
 
 
 class FailingStore:
@@ -79,10 +83,10 @@ class TestToolOutputLimitsTelemetry:
                 TEXT,
                 snapshot(
                     {
-                        'tool_output_limits.action': 'truncate',
-                        'tool_output_limits.original_size': 500,
-                        'tool_output_limits.reduced_size': 50,
-                        'tool_output_limits.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 50,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
                     }
                 ),
                 id='truncate',
@@ -97,10 +101,10 @@ class TestToolOutputLimitsTelemetry:
                 'x' * 2_000,
                 snapshot(
                     {
-                        'tool_output_limits.action': 'truncate',
-                        'tool_output_limits.original_size': 500,
-                        'tool_output_limits.reduced_size': 25,
-                        'tool_output_limits.size_unit': 'tokens',
+                        'pydantic_ai.tool_output_limits.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 25,
+                        'pydantic_ai.tool_output_limits.size_unit': 'tokens',
                     }
                 ),
                 id='tokens',
@@ -110,10 +114,10 @@ class TestToolOutputLimitsTelemetry:
                 TEXT,
                 snapshot(
                     {
-                        'tool_output_limits.action': 'summarize',
-                        'tool_output_limits.original_size': 500,
-                        'tool_output_limits.reduced_size': 93,
-                        'tool_output_limits.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.action': 'summarize',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 93,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
                     }
                 ),
                 id='summarize',
@@ -123,11 +127,11 @@ class TestToolOutputLimitsTelemetry:
                 TEXT,
                 snapshot(
                     {
-                        'tool_output_limits.action': 'truncate',
-                        'tool_output_limits.original_size': 500,
-                        'tool_output_limits.reduced_size': 50,
-                        'tool_output_limits.size_unit': 'chars',
-                        'tool_output_limits.fallback_from': 'summarize',
+                        'pydantic_ai.tool_output_limits.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 50,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.fallback_from': 'summarize',
                     }
                 ),
                 id='failed-summary',
@@ -138,11 +142,11 @@ class TestToolOutputLimitsTelemetry:
                 TEXT,
                 snapshot(
                     {
-                        'tool_output_limits.action': 'truncate',
-                        'tool_output_limits.original_size': 500,
-                        'tool_output_limits.reduced_size': 500,
-                        'tool_output_limits.size_unit': 'chars',
-                        'tool_output_limits.fallback_from': 'spill',
+                        'pydantic_ai.tool_output_limits.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 500,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.fallback_from': 'spill',
                     }
                 ),
                 id='failed-spill-falls-back',
@@ -153,11 +157,11 @@ class TestToolOutputLimitsTelemetry:
                 TEXT,
                 snapshot(
                     {
-                        'tool_output_limits.action': 'truncate',
-                        'tool_output_limits.original_size': 500,
-                        'tool_output_limits.reduced_size': 50,
-                        'tool_output_limits.size_unit': 'chars',
-                        'tool_output_limits.fallback_from': 'spill',
+                        'pydantic_ai.tool_output_limits.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.original_size': 500,
+                        'pydantic_ai.tool_output_limits.reduced_size': 50,
+                        'pydantic_ai.tool_output_limits.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.fallback_from': 'spill',
                     }
                 ),
                 id='chain-of-failures',
@@ -166,13 +170,13 @@ class TestToolOutputLimitsTelemetry:
             pytest.param(
                 ToolOutputLimits[object](store=FailingStore()),
                 b'\x00' * 200_000,
-                snapshot({'tool_output_limits.fallback_from': 'spill'}),
+                snapshot({'pydantic_ai.tool_output_limits.fallback_from': 'spill'}),
                 id='binary-store-fails',
             ),
             pytest.param(
                 limits(Truncate()),
                 BINARY,
-                snapshot({'tool_output_limits.fallback_from': 'truncate'}),
+                snapshot({'pydantic_ai.tool_output_limits.fallback_from': 'truncate'}),
                 id='binary-under-bare-truncate',
             ),
             pytest.param(
@@ -180,10 +184,10 @@ class TestToolOutputLimitsTelemetry:
                 ToolReturn(return_value='small', content='y' * 300),
                 snapshot(
                     {
-                        'tool_output_limits.content.action': 'truncate',
-                        'tool_output_limits.content.original_size': 300,
-                        'tool_output_limits.content.reduced_size': 50,
-                        'tool_output_limits.content.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.content.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.content.original_size': 300,
+                        'pydantic_ai.tool_output_limits.content.reduced_size': 50,
+                        'pydantic_ai.tool_output_limits.content.size_unit': 'chars',
                     }
                 ),
                 id='separate-content',
@@ -193,11 +197,11 @@ class TestToolOutputLimitsTelemetry:
                 ToolReturn(return_value='small', content='y' * 200_000),
                 snapshot(
                     {
-                        'tool_output_limits.content.action': 'truncate',
-                        'tool_output_limits.content.original_size': 200000,
-                        'tool_output_limits.content.reduced_size': 4000,
-                        'tool_output_limits.content.size_unit': 'chars',
-                        'tool_output_limits.content.fallback_from': 'spill',
+                        'pydantic_ai.tool_output_limits.content.action': 'truncate',
+                        'pydantic_ai.tool_output_limits.content.original_size': 200000,
+                        'pydantic_ai.tool_output_limits.content.reduced_size': 4000,
+                        'pydantic_ai.tool_output_limits.content.size_unit': 'chars',
+                        'pydantic_ai.tool_output_limits.content.fallback_from': 'spill',
                     }
                 ),
                 id='separate-content-store-fails',
@@ -235,14 +239,14 @@ class TestToolOutputLimitsTelemetry:
         ]
         assert isinstance(value_preview, str) and isinstance(content_preview, str)
         assert limits_attributes(exporter) == {
-            'tool_output_limits.action': 'spill',
-            'tool_output_limits.original_size': 500,
-            'tool_output_limits.reduced_size': len(value_preview.encode()),
-            'tool_output_limits.size_unit': 'bytes',
-            'tool_output_limits.content.action': 'spill',
-            'tool_output_limits.content.original_size': 300,
-            'tool_output_limits.content.reduced_size': len(content_preview),
-            'tool_output_limits.content.size_unit': 'chars',
+            'pydantic_ai.tool_output_limits.action': 'spill',
+            'pydantic_ai.tool_output_limits.original_size': 500,
+            'pydantic_ai.tool_output_limits.reduced_size': len(value_preview.encode()),
+            'pydantic_ai.tool_output_limits.size_unit': 'bytes',
+            'pydantic_ai.tool_output_limits.content.action': 'spill',
+            'pydantic_ai.tool_output_limits.content.original_size': 300,
+            'pydantic_ai.tool_output_limits.content.reduced_size': len(content_preview),
+            'pydantic_ai.tool_output_limits.content.size_unit': 'chars',
         }
 
     async def test_a_tokenizer_that_rejects_the_replacement_leaves_the_result_alone(self, instrumented: Instrumented):
@@ -264,7 +268,7 @@ class TestToolOutputLimitsTelemetry:
         ]
         assert len(part.model_response_str()) == 100
         assert limits_attributes(exporter) == {
-            'tool_output_limits.action': 'truncate',
-            'tool_output_limits.original_size': 500,
-            'tool_output_limits.size_unit': 'tokens',
+            'pydantic_ai.tool_output_limits.action': 'truncate',
+            'pydantic_ai.tool_output_limits.original_size': 500,
+            'pydantic_ai.tool_output_limits.size_unit': 'tokens',
         }
