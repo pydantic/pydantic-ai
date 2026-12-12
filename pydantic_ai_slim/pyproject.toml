@@ -61,6 +61,9 @@ dependencies = [
     "anyio>=4.7.0",
     "griffelib>=2.0",
     "httpx2>=2.7",
+    # `idna>=3.15` is the first release that fixes CVE-2026-45409, where crafted input makes `idna.encode()` take
+    # quadratic time. `_ssrf.py` calls it on untrusted hosts, and it needs `uts46=True, transitional=False`.
+    "idna>=3.15",
     # `httpx2` verifies TLS with `truststore` on macOS and Windows, and on Linux before 2.15.1 or when passed a
     # `truststore` context; 0.10.5 locks `SSLContext.wrap_bio`, which anyio runs in worker threads, so concurrent
     # first requests no longer configure the shared context at once and crash (#12530).
