@@ -4488,6 +4488,25 @@ class TestDynamicCatalog:
         # `dynamic=True` so Anthropic/Bedrock place the cache breakpoint before this block.
         assert instructions.dynamic is True
 
+    async def test_code_mode_catalog_top_level_additional_properties_kwargs(self) -> None:
+        json_schema: dict[str, Any] = {
+            'type': 'object',
+            'properties': {'a': {'type': 'string'}},
+            'additionalProperties': {'type': 'integer'},
+        }
+
+        def _search(a: str, **kwargs: int) -> Any: ...
+
+        tool = Tool.from_schema(function=_search, name='search', description='A search.', json_schema=json_schema)
+        toolset = CodeModeToolset(wrapped=FunctionToolset([tool]), tool_selector='all', dynamic_catalog=True)
+        ctx = build_run_context(None)
+        await toolset.get_tools(ctx)
+        instructions = await toolset.get_instructions(ctx)
+
+        assert isinstance(instructions, InstructionPart)
+        catalog_lines = [line for line in instructions.content.splitlines() if 'def search' in line]
+        assert catalog_lines == snapshot(['async def search(*, a: str | None = None, **kwargs: int) -> Any:'])
+
     async def test_get_instructions_appends_to_upstream_string(self) -> None:
         class _UpstreamToolset(FunctionToolset[object]):
             async def get_instructions(self, ctx: RunContext[object]) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
