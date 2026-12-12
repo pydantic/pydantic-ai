@@ -94,6 +94,9 @@ def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
         return [_comparable(item, path) for item in value]
     if cls in (set, frozenset):
         return [_comparable(item, path) for item in sorted(value, key=repr)]
+    if cls is bytes:
+        # Immutable, so the object and its length stand for it: encoding a large payload on every snapshot costs milliseconds.
+        return _Opaque(value, f'[{len(value)} bytes]')
     items = _struct_fields(value)
     items = _subclass_items(value) if items is None else items
     if items is not None:
