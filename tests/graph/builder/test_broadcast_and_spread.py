@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import count
 from typing import Literal
 
 import anyio
@@ -10,7 +11,7 @@ import pytest
 
 from pydantic_graph import GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.graph_builder import EndMarker
-from pydantic_graph.join import reduce_list_append
+from pydantic_graph.join import reduce_list_append, reduce_sum
 
 from ..._inline_snapshot import snapshot
 
@@ -292,6 +293,63 @@ async def test_parallel_maps_with_downstream_join_id():
     graph = g.build()
     result = await graph.run(state=CounterState())
     assert sorted(result) == [[1, 2], [3]]
+
+
+async def test_nested_maps_initialize_downstream_join_once_per_run():
+    """Nested maps feeding one join initialize its state once per run, so a stateful factory advances once.
+
+    Each inner map used to build its own initial value before the reducer key was looked up, discarding every
+    initial value after the first and leaving the factory advanced further than the join's state.
+    """
+    g = GraphBuilder(input_type=list[list[int]], output_type=int)
+    seeds = count(100)
+    total = g.join(reduce_sum, initial_factory=seeds.__next__, parent_fork_id='batches')
+    fired: list[int] = []
+
+    @g.step
+    async def record(ctx: StepContext[None, None, int]) -> int:
+        fired.append(ctx.inputs)
+        return ctx.inputs
+
+    g.add(
+        g.edge_from(g.start_node).map(fork_id='batches').map(downstream_join_id=total.id).to(total),
+        g.edge_from(total).to(record),
+        g.edge_from(record).to(g.end_node),
+    )
+    graph = g.build()
+
+    # Three inner maps run, but only one initial value is used: 100 + 1 + 2
+    assert await graph.run(inputs=[[1], [], [2]]) == 103
+    assert fired == [103]
+    # The second run starts from the next initial value rather than one the first run discarded
+    assert await graph.run(inputs=[[], []]) == 101
+    assert fired == [103, 101]
+
+
+async def test_empty_inner_maps_fire_downstream_join_once_with_stateful_factory():
+    """Inner maps over empty iterables still fire the downstream join once, from one initial value per run."""
+    g = GraphBuilder(input_type=list[list[int]], output_type=int)
+    seeds = count(0)
+    total = g.join(reduce_sum, initial_factory=seeds.__next__, parent_fork_id='batches')
+    fired: list[int] = []
+
+    @g.step
+    async def record(ctx: StepContext[None, None, int]) -> int:
+        fired.append(ctx.inputs)
+        return ctx.inputs
+
+    g.add(
+        g.edge_from(g.start_node).map(fork_id='batches').map(downstream_join_id=total.id).to(total),
+        g.edge_from(total).to(record),
+        g.edge_from(record).to(g.end_node),
+    )
+    graph = g.build()
+
+    # An eagerly created reducer still fires the join once, even though no item reaches it
+    assert await graph.run(inputs=[[], [], []]) == 0
+    assert fired == [0]
+    assert await graph.run(inputs=[[], []]) == 1
+    assert fired == [0, 1]
 
 
 @pytest.mark.parametrize(

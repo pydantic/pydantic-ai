@@ -1106,9 +1106,10 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             )
         child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
         fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
-        self.active_reducers.setdefault(
-            (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
-        )
+        # Only build the initial value when this run of the parent fork has no state yet: several maps may target the
+        # same join, and constructing the state eagerly would advance a stateful `initial_factory` once per map.
+        if (reducer_key := (join_id, fork_run_id)) not in self.active_reducers:
+            self.active_reducers[reducer_key] = JoinState(join_node.initial_factory(), downstream_fork_stack)
 
     async def _map_async_iterable(
         self,
