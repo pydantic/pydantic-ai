@@ -627,6 +627,7 @@ xfail_strict = true
 # where it hung. The test keeps running.
 faulthandler_timeout = 120
 markers = [
+    "eval: `pydantic_evals.pytest` marker, used in the docs examples, which this suite does not load the plugin for",
     "modal_live: runs against a real Modal control plane; needs credentials",
     "e2b_live: runs against a real E2B sandbox; needs credentials",
     "render_live: runs against a real Render sandbox; needs credentials",
