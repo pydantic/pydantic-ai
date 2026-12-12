@@ -6,8 +6,10 @@ model output can't stall the event loop.
 
 from __future__ import annotations
 
+import itertools
 import math
-from collections.abc import Callable, Iterable, Iterator
+import struct
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextvars import ContextVar
 from typing import Any, cast
 
@@ -47,6 +49,8 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
     validator_class: Any = cast(Any, extend)(
         base_validator,
         {
+            # `jsonschema` compares every pair of items when it can't sort them, as for objects, which is quadratic.
+            'uniqueItems': _unique_items,
             'pattern': _pattern_keyword(matchers),
             'patternProperties': _pattern_properties_keyword(matchers),
             'additionalProperties': _additional_properties_keyword(matchers),
@@ -80,9 +84,18 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
 
 
 def _schema_problems(validator: Any, value: dict[str, Any], unresolvable: type[Exception]) -> list[str]:
-    """What's wrong with `value` according to `validator`, one line per problem."""
+    """What's wrong with `value` according to `validator`, one line per problem.
+
+    It lists at most `max_problems`, so output with many errors is still checked quickly.
+    """
+    max_problems = 20
     try:
-        return [_error_message(error) for error in sorted(validator.iter_errors(value), key=_error_path)]
+        found: Iterator[Any] = validator.iter_errors(value)
+        errors = list(itertools.islice(found, max_problems + 1))
+        problems = [_error_message(error) for error in sorted(errors[:max_problems], key=_error_path)]
+        if len(errors) > max_problems:
+            problems.append(f'(only the first {max_problems} problems are listed)')
+        return problems
     except unresolvable as e:
         raise exceptions.UserError(
             f'`StructuredDict(validate=True)` can only resolve references inside the schema, not {getattr(e, "ref", e)!r}.'
@@ -244,6 +257,52 @@ def _additional_keys(instance: dict[str, Any], schema: dict[str, Any], matchers:
     properties = schema.get('properties', {})
     patterns = [matchers[pattern] for pattern in schema.get('patternProperties', {})]
     return [key for key in instance if key not in properties and not any(match(key) for match in patterns)]
+
+
+def _unique_items(validator: Any, unique_items: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """`uniqueItems`, comparing a hashable form of each item rather than every pair of items."""
+    from jsonschema.exceptions import ValidationError
+
+    if not unique_items or not validator.is_type(instance, 'array'):
+        return
+    seen: set[Hashable] = set()
+    for item in cast(list[Any], instance):
+        key = _unique_key(item)
+        if key in seen:
+            yield ValidationError(f'{instance!r} has non-unique elements')
+            return
+        seen.add(key)
+
+
+def _unique_key(value: Any) -> Hashable:
+    """A hashable form of a JSON value that's equal for values JSON Schema considers equal.
+
+    As in `jsonschema`, `1` and `1.0` are equal, `true` and `1` are not, and object key order doesn't matter.
+    Numbers are keyed by their bytes, whose hash is randomized, because Python hashes integers deterministically and
+    chosen distinct integers would all collide. A number is keyed as a float when a float equals it, so `1` and `1.0`
+    match, and as an integer otherwise: the two are tagged apart so their bytes can't coincide.
+    """
+    if isinstance(value, bool):
+        return ('boolean', value)
+    if isinstance(value, int) and _as_float(value) == value:
+        value = float(value)
+    if isinstance(value, float):
+        return ('number', struct.pack('<d', value + 0.0))  # `+ 0.0` turns `-0.0` into `0.0`, which it equals.
+    if isinstance(value, int):
+        return ('integer', value.to_bytes(value.bit_length() // 8 + 1, 'little', signed=True))
+    if isinstance(value, dict):
+        return ('object', frozenset((key, _unique_key(item)) for key, item in cast(dict[Any, Any], value).items()))
+    if isinstance(value, list):
+        return ('array', tuple(_unique_key(item) for item in cast(list[Any], value)))
+    return value
+
+
+def _as_float(value: int) -> float | None:
+    """`value` as the nearest float, or `None` if it's beyond the float range."""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 def _non_finite_numbers(value: Any, path: str = '') -> list[tuple[str, float]]:
