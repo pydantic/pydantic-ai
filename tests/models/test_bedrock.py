@@ -6672,6 +6672,67 @@ async def test_bedrock_cache_messages_keeps_existing_previous_request_cache_poin
     ]
 
 
+async def test_bedrock_ergo_cache_points_instructions_and_tools(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """Ergo places instruction and tool-definition cache points from the legacy `bedrock_cache_*` settings."""
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    params = ModelRequestParameters(function_tools=[ToolDefinition(name='tool_one')])
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
+    ]
+    system_prompt, _ = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        messages, ModelRequestParameters(), BedrockModelSettings(bedrock_cache_instructions=True)
+    )
+    assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
+
+    tool_config = model._map_tool_config(  # pyright: ignore[reportPrivateUsage]
+        params, BedrockModelSettings(bedrock_cache_tool_definitions=True), []
+    )
+    assert tool_config and tool_config['tools'][-1] == {'cachePoint': {'type': 'default'}}
+
+
+async def test_bedrock_ergo_cache_unified_setting(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """The unified `cache=True` reaches Ergo's instruction and tool-definition checkpoints without a `ttl`."""
+    model = BedrockConverseModel('us.amazon.ergo-1.0', provider=bedrock_provider)
+    params = ModelRequestParameters(function_tools=[ToolDefinition(name='tool_one')])
+    settings, params = model.prepare_request(ModelSettings(cache=True), params)
+    bedrock_settings = cast(BedrockModelSettings, settings or {})
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
+    ]
+    system_prompt, _ = await model._map_messages(messages, params, bedrock_settings)  # pyright: ignore[reportPrivateUsage]
+    assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
+
+    tool_config = model._map_tool_config(params, bedrock_settings, [])  # pyright: ignore[reportPrivateUsage]
+    assert tool_config and tool_config['tools'][-1] == {'cachePoint': {'type': 'default'}}
+
+
+async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """Message checkpoints, user `CachePoint` markers, and TTL emission stay disabled for Ergo pending live probes."""
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+
+    messages_with_marker: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=['First chunk', CachePoint(ttl='5m'), 'Question'])])
+    ]
+    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        messages_with_marker, ModelRequestParameters(), BedrockModelSettings(bedrock_cache_messages=True)
+    )
+    assert bedrock_messages[0]['content'] == [{'text': 'First chunk'}, {'text': 'Question'}]
+
+    messages_with_system: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
+    ]
+    system_prompt, _ = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        messages_with_system, ModelRequestParameters(), BedrockModelSettings(bedrock_cache_instructions=True)
+    )
+    assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
+
+
 async def test_unified_cache_tool_points_skipped_for_nova(
     allow_model_requests: None, bedrock_provider: BedrockProvider
 ):

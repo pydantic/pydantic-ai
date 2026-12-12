@@ -1064,14 +1064,25 @@ class BedrockConverseModel(Model[BaseClient]):
         if self._has_provider_cache_settings(merged_settings):
             settings = cast(BedrockModelSettings, merged_settings)
             supports_prompt_caching = self.profile.get('bedrock_supports_prompt_caching', False)
+            supports_instruction_caching = self._supports_instruction_caching
             return (
-                settings.get('bedrock_cache_instructions') if supports_prompt_caching else None,
+                settings.get('bedrock_cache_instructions') if supports_instruction_caching else None,
                 settings.get('bedrock_cache_messages') if supports_prompt_caching else None,
                 settings.get('bedrock_cache_tool_definitions')
                 if self.profile.get('bedrock_supports_tool_caching', False)
                 else None,
             )
         return super()._effective_cache_settings(merged_settings)
+
+    @property
+    def _supports_instruction_caching(self) -> bool:
+        # Instruction checkpoints are gated separately from message checkpoints: models that cache
+        # system prompts and tool definitions but not whole message turns set
+        # `bedrock_supports_instruction_caching` without `bedrock_supports_prompt_caching`.
+        return self.profile.get(
+            'bedrock_supports_instruction_caching',
+            self.profile.get('bedrock_supports_prompt_caching', False),
+        )
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
@@ -2150,7 +2161,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if (
             system_prompt
             and (cache_instructions := settings.get('bedrock_cache_instructions'))
-            and self.profile.get('bedrock_supports_prompt_caching', False)
+            and self._supports_instruction_caching
         ):
             # After the literal instructions (or the system prompt when there are none), and after the append
             # blocks; see `instruction_cache_boundaries`. `_limit_cache_points` drops the second first.
