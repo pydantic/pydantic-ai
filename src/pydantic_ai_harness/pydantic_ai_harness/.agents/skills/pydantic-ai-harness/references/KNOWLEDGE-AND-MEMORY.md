@@ -251,7 +251,7 @@ own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHi
 `media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
 scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` and a
-`SearchableHistorySource`, the instructions also tell the model not to copy events, decisions or one-off details into
+`SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
 memory, since search can find them; `Memory` then holds lasting facts and preferences.
 
 Gotchas:
