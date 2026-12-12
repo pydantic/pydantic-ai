@@ -6,6 +6,7 @@ from typing import Any, cast
 
 from anthropic.types.beta import BetaContentBlockParam, BetaMessageParam, BetaTextBlockParam
 
+from ..._framing import system_frame
 from ..._utils import is_str_dict
 from ._cache_control import (
     ANTHROPIC_CACHEABLE_PARAM_TYPES,
@@ -15,14 +16,12 @@ from ._cache_control import (
 )
 from ._containers import is_tool_result_only
 
-_USER_ANCHOR_TEXT = '.'
-"""The minimal user turn a `system` entry is given when nothing else precedes it.
+_USER_ANCHOR_TEXT = '<pyai:continue/>'
+"""The neutral user turn required before a `system` entry with no movable text.
 
-The API takes a `system` entry only after a user turn (or an assistant turn ending in a server tool
-result), so an instruction enqueued after the model's last response has nothing legal to sit behind.
-A single period is the cheapest thing that satisfies the rule while asserting nothing on the user's
-behalf; the alternative is degrading the instruction to `<system>`-tagged text, which the recordings
-show the model reads as a preference it may overrule.
+A text-bearing entry can use its own instruction as a sealed user turn. An entry with `clear_at`, or
+one containing only tool-availability blocks, must stay native and needs a separate user turn. The
+application marker does not invent user content for the model to answer.
 """
 
 
@@ -206,31 +205,58 @@ def keep_cache_boundary_before(
 
 
 def anchor_system_messages(anthropic_messages: list[BetaMessageParam]) -> None:
-    """Give each `system` section a user turn to follow, if it doesn't already have one.
+    """Give each unanchored `system` section a user turn without demoting its text to user voice.
 
     This runs *after* `place_system_messages_before_generation`, on final positions, because an
     entry's predecessor isn't known until the slide has finished with it. Anchoring while mapping
     instead put the anchor between an assistant `tool_use` and the `tool_result` that answers it,
     whenever the two were separated by a system-only request: the slide then moved the entry past the
-    result and left the anchor stranded, and the API rejects that with `tool_use ids were found
-    without tool_result blocks immediately after`. Deciding here, the same history needs no anchor at
-    all — the entry lands behind the tool result, which is a user turn.
+    result and left the anchor stranded. The API rejects that with `tool_use ids were found without
+    tool_result blocks immediately after`.
 
-    Walking in reverse keeps the untouched indexes valid. A `system` entry behind another only has to
-    satisfy the rule as a section, so it defers to the entry ahead of it. An assistant turn ending in
-    a server tool result is a legal predecessor too, but it gets an anchor anyway rather than a live
-    verification we can't cheaply record: the cost is one wasted turn in a shape that needs a response
-    truncated right after a server tool call, and the alternative is an unproven exception.
+    A text-bearing entry without `clear_at` can be rendered as a sealed user turn. Tool-availability
+    blocks stay in their native entry, and `clear_at` entries stay intact so their lifetime is not
+    changed. Entries with no movable text use a neutral application marker instead. Walking in
+    reverse keeps untouched indexes valid; a system entry behind another defers to the entry ahead of
+    it, so the section as a whole needs only one preceding user turn.
     """
     for index in range(len(anthropic_messages) - 1, -1, -1):
+        message = anthropic_messages[index]
         # An effort-only entry can sit anywhere, so it neither moves nor needs an anchor.
-        if anthropic_messages[index]['role'] != 'system' or is_effort_entry(anthropic_messages[index]):
+        if message['role'] != 'system' or is_effort_entry(message):
             continue
         if index > 0 and anthropic_messages[index - 1]['role'] in ('user', 'system'):
             continue
-        anthropic_messages.insert(
-            index, {'role': 'user', 'content': [BetaTextBlockParam(text=_USER_ANCHOR_TEXT, type='text')]}
-        )
+
+        text_blocks: list[BetaTextBlockParam] = []
+        native_blocks: list[BetaContentBlockParam] = []
+        content = message['content']
+        if not message.get('clear_at') and isinstance(content, list):
+            for block in content:
+                # Preserve the union type before `is_str_dict` narrows `block` to `dict[str, Any]`.
+                block_param = block
+                if is_str_dict(block) and block.get('type') == 'text':
+                    text_blocks.append(
+                        cast(
+                            'BetaTextBlockParam',
+                            {**block, 'text': system_frame(block['text'], sealed=True)},
+                        )
+                    )
+                else:
+                    native_blocks.append(block_param)
+
+        if text_blocks:
+            user_turn: BetaMessageParam = {'role': 'user', 'content': text_blocks}
+            if native_blocks:
+                message['content'] = native_blocks
+                anthropic_messages.insert(index, user_turn)
+            else:
+                # With only text, the sealed user turn replaces the native system entry.
+                anthropic_messages[index] = user_turn
+        else:
+            anthropic_messages.insert(
+                index, {'role': 'user', 'content': [BetaTextBlockParam(text=_USER_ANCHOR_TEXT, type='text')]}
+            )
 
 
 def place_system_messages_before_generation(anthropic_messages: list[BetaMessageParam]) -> None:
