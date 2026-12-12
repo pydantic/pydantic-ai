@@ -108,6 +108,13 @@ def test_accepts_server_state_compares_query_values_by_digest(base_url: str, sto
     assert model.accepts_server_state(response(provider_url=stored_url)) is accepted
 
 
+def test_configured_digest_shaped_value_is_shown_and_recorded_as_is():
+    provider = OpenAIProvider(base_url='https://proxy.example/v1?key=REDACTED-0123abcd', api_key='k')
+    recorded = response(provider_url=provider.base_url).provider_url
+    assert recorded == provider.base_url == 'https://proxy.example/v1/?key=REDACTED-0123abcd'
+    assert 'REDACTED-0123abcd' in repr(provider)
+
+
 async def test_run_with_credential_in_base_url(allow_model_requests: None):
     credential_url = 'https://user:s3cret@proxy.example/v1/?key=abc'
     redacted_url = 'https://proxy.example/v1/?key=REDACTED-839e15dc'

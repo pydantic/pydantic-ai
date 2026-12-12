@@ -4794,6 +4794,7 @@ def test_model_response_provider_url_digests_equal_values_alike():
     )
     lone_surrogate = ModelResponse(parts=[], provider_url='https://h/?k=\ud800').provider_url
     assert lone_surrogate is not None and lone_surrogate.startswith('https://h/?k=REDACTED-')
+    assert ModelResponse(parts=[], provider_url=lone_surrogate).provider_url == lone_surrogate
 
 
 def test_model_response_provider_url_is_redacted_when_history_is_loaded():
