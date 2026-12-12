@@ -6,7 +6,7 @@ import copy
 import datetime
 import json
 import warnings
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
@@ -4714,6 +4714,40 @@ class _NoopValidationHook(AbstractCapability[Any]):
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
         return args
+
+
+class _NoopExecuteHook(AbstractCapability[Any]):
+    """Overrides an execute hook and changes nothing, as `ToolBudgets` and `RequireVerification` do."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return args
+
+
+@pytest.mark.parametrize('hook', [_NoopExecuteHook, _NoopValidationHook])
+def test_an_iterable_parameter_still_reaches_the_tool_whole_beside_a_hook(hook: type[AbstractCapability[Any]]) -> None:
+    """Pydantic hands a tool an `Iterable[int]` as a one-shot iterator: tracing the arguments must not drain it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('total', {'values': [1, 2, 3]}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)), hook()],
+    )
+    received: list[list[int]] = []
+
+    @agent.tool_plain
+    def total(values: Iterable[int]) -> str:
+        received.append(list(values))
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    assert received == [[1, 2, 3]]
 
 
 class _InjectCredential(AbstractCapability[Any]):

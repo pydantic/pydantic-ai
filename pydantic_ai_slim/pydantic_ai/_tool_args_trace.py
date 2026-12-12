@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, Final
 
 from pydantic import BaseModel, JsonValue
@@ -98,6 +98,9 @@ def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
     items = _subclass_items(value) if items is None else items
     if items is not None:
         return _Struct(cls, {str(key): _comparable(item, path) for key, item in items.items()})
+    if issubclass(cls, Iterator):
+        # Serializing a one-shot iterator, such as pydantic's `Iterable[int]` argument, would drain it before the tool runs.
+        return _Opaque(value, '[iterator]')
     return _Opaque(value, serialize_any(value))
 
 
