@@ -179,7 +179,8 @@ in, once saved), `output` its answer once `done` (`str` of a structured output),
 it `failed`. It fires when the fork ends, while the terminal holds the answer until no turn or
 command runs. A failure is printed and Pax goes on.
 
-`on_transcript_selection` receives a `TranscriptSelection`; see "Acting on selected text" in
+`on_transcript_selection` receives a `TranscriptSelection`; `host.transcript_blocks()` lists the answers
+the transcript shows. See "Acting on selected text" in
 [PLUGINS.md](../PLUGINS.md#acting-on-selected-text).
 
 `on_install_progress` receives an `InstallProgress` event while `/update now` installs a newer Pax with
