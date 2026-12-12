@@ -713,22 +713,6 @@ class TestResolveRedirectUrl:
         result = resolve_redirect_url('https://example.com/path', '//cdn.example.com/file.txt?token=abc#section')
         assert result == 'https://cdn.example.com/file.txt?token=abc#section'
 
-    @pytest.mark.parametrize(
-        ('location', 'expected'),
-        [
-            # A query-only reference replaces the query and keeps the path, rather than the directory index.
-            ('?new=2', 'https://example.com/a/file?new=2'),
-            # A fragment-only reference changes nothing the server sees, so the query has to survive too.
-            ('#section', 'https://example.com/a/file?old=1#section'),
-            # A network-path reference keeps its `;params` segment (RFC 3986 §3.3).
-            ('//other.example/path;param?x=1', 'https://other.example/path;param?x=1'),
-        ],
-        ids=['query-only', 'fragment-only', 'params-preserved'],
-    )
-    def test_relative_reference_keeps_the_parts_it_does_not_restate(self, location: str, expected: str) -> None:
-        """Reference resolution follows RFC 3986 section 5, so a partial reference keeps what it omits."""
-        assert resolve_redirect_url('https://example.com/a/file?old=1', location) == expected
-
 
 class TestResolveHostname:
     """Tests for resolve_hostname function."""
@@ -1741,7 +1725,7 @@ class TestSafeDownload:
             # A query-only or fragment-only reference keeps the current path, rather than resolving to the
             # directory index (RFC 3986 §5.3).
             ('?page=2', 'https://93.184.215.14/old-path/file.txt?page=2'),
-            ('#section', 'https://93.184.215.14/old-path/file.txt#section'),
+            ('#section', 'https://93.184.215.14/old-path/file.txt?old=1#section'),
             # A network-path reference keeps the scheme and its `;params` segment.
             ('//other.example/path;param?x=1', 'https://93.184.215.14/path;param?x=1'),
         ],
@@ -1765,7 +1749,7 @@ class TestSafeDownload:
         mock_client.get.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
-        response = await safe_download('https://example.com/old-path/file.txt')
+        response = await safe_download('https://example.com/old-path/file.txt?old=1')
         assert response.content == b'final content'
 
         second_call = mock_client.get.call_args_list[1]

@@ -13,7 +13,7 @@ import socket
 import zlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from urllib.parse import ParseResult, unquote, urljoin, urlparse, urlunparse
+from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx2
 
@@ -436,11 +436,6 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
     default_port = 443 if is_https else 80
     port = parsed.port or default_port
 
-    return hostname, _path_with_params(parsed), port, is_https
-
-
-def _path_with_params(parsed: ParseResult) -> str:
-    """Rebuild the path a request names, with the `;params` segment `urlparse` split off it, and its query and fragment."""
     path = parsed.path or '/'
     if parsed.params:
         path = f'{path};{parsed.params}'
@@ -448,7 +443,8 @@ def _path_with_params(parsed: ParseResult) -> str:
         path = f'{path}?{parsed.query}'
     if parsed.fragment:
         path = f'{path}#{parsed.fragment}'
-    return path
+
+    return hostname, path, port, is_https
 
 
 _ZONE_ID = re.compile(r'[A-Za-z0-9._~-]+')
