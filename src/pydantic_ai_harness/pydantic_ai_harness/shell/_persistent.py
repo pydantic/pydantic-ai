@@ -404,8 +404,9 @@ async def run_persistent_command(
 
     The wait is the launcher's: one workspace call that returns when the command exits or the wait ends. In a
     durable unit with a timeout of its own (a Temporal activity) the wait is cut to end in time for the call to
-    return before the unit times out. A durable unit emits no events, so the call stays that one workspace call; elsewhere
-    the output is emitted as it is written, from a task beside it.
+    return before the unit times out. Where the call emits no events (see `event_ctx`), it stays that one workspace call,
+    so a durable engine that records workspace calls replays the same ones; where it does, the output is emitted as it
+    is written, from a task beside it.
 
     A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
     except when the engine abandoned the unit to run it again: the next attempt attaches to the job. A retry did
@@ -493,8 +494,8 @@ async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: f
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
     """Wait for the job to exit for up to `timeout` seconds on the clock, ending in time for a unit with `time_left`.
 
-    The reads that build the result come after the wait, so it ends early by the time they are expected to take. A
-    durable unit's run context emits no events (see `event_ctx`), so those are the output tail and the exit status.
+    The reads that build the result come after the wait, so it ends early by the time they are expected to take: the
+    output tail and the exit status.
     """
     start = anyio.current_time()
     interval = POLL_MIN
