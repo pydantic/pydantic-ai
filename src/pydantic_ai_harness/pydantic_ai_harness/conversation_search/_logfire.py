@@ -288,7 +288,8 @@ class LogfireHistorySource:
                 in one service don't read each other's runs. `'all'` searches every agent in the service; a list of
                 names searches those agents, such as an agent's current and former name after a rename. An agent's
                 name is often inferred from the variable it is assigned to, so renaming that variable also hides
-                its earlier runs.
+                its earlier runs. The searching agent is only known inside a search, so with `'self'` the
+                `list_runs` and `run_history` methods return `[]` when called directly.
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
             lookback: How far back to search.
             max_runs: The most runs read per search, one per conversation, those holding the most query words first.
@@ -447,7 +448,11 @@ class LogfireHistorySource:
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
 
     async def list_runs(self) -> list[RunRecord]:
-        """Return the newest `MAX_LISTED_RUNS` runs in scope, oldest first, identified by their span id."""
+        """Return the newest `MAX_LISTED_RUNS` runs in scope, oldest first, identified by their span id.
+
+        With `agents='self'` the searching agent is only known inside a search, so called directly this returns `[]`;
+        pass `agents='all'` or a list of names to list runs outside a search.
+        """
         sql = (
             "SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
@@ -465,6 +470,8 @@ class LogfireHistorySource:
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Return the messages the run added, from its span's history. An unknown or out-of-scope `run_id` yields `[]`.
+
+        With `agents='self'`, called outside a search, every run is out of scope; pass `agents='all'` or names instead.
 
         The history is the run's as it stood when the run ended: if a compaction ran during the run, this holds its
         summary, not the messages it dropped.
