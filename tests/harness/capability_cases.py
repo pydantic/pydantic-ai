@@ -787,7 +787,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['BackgroundTools'],
         durable_steps=ECHO_STEPS,
         # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
-        # and run the suite. Not read from the tables, as importing one imports its engine's SDK.
+        # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
+        # `test_foreground_under_agrees_with_the_tables` checks it against them.
         foreground_under=('dbos',),
     ),
     'BenchmarkInstructions': CapabilityCase(

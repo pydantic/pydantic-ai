@@ -20,6 +20,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.conformance import CALLS as CORE_CALLS, SCENARIO_RUNS
+from pydantic_ai.durable_exec._support import ran_in_foreground
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
@@ -303,6 +304,28 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
     """
     with pytest.raises(ValueError, match=error):
         make()
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+def test_foreground_under_agrees_with_the_tables(engine: Engine) -> None:
+    """`BackgroundTools`' `foreground_under` names an engine exactly when it runs the suite and its table runs
+    `BackgroundTools.runs_in_background` in the foreground: `limited`, checked by `ran_in_foreground`.
+
+    The case can't read the tables itself, as importing one imports its engine's SDK, so a pending engine that joins
+    the suite fails here until the case says how it runs the calls. A pending engine runs no case, so it's never named.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    declared = engine in HARNESS_CASES['BackgroundTools'].foreground_under
+    if engine in PENDING_ENGINES:
+        assert not declared, f'{engine} runs no case yet, so `foreground_under` names it for nothing'
+        return
+    cell = _table(engine).support.get('BackgroundTools.runs_in_background', Support('supported'))
+    foreground = cell.level == 'limited' and cell.check is ran_in_foreground
+    assert declared == foreground, (
+        f'{engine} runs `BackgroundTools` in the {"foreground" if foreground else "background"} by its table, '
+        f'so its case {"must" if foreground else "must not"} list it in `foreground_under`'
+    )
 
 
 def test_every_scenario_names_its_owner() -> None:
