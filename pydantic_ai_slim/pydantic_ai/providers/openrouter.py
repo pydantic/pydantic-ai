@@ -67,9 +67,10 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     openrouter_supports_dynamic_instruction_cache: bool
     """Whether instruction cache boundaries can exclude later dynamic instruction blocks."""
     openrouter_max_cache_points: int | None
-    """Maximum number of `cache_control` breakpoints the downstream provider allows per request.
+    """Maximum number of `cache_control` breakpoints to send per request.
 
-    Anthropic enforces a limit of 4. When set, excess breakpoints are silently removed
+    Anthropic rejects more than 4. OpenAI GPT-5.6 and GPT-6 keep only a request's last 4, which would drop the
+    instruction breakpoint first, so the cap is 4 there too. When set, excess breakpoints are silently removed
     from messages (newest kept first). `None` means no limit."""
     openrouter_system_messages_precede_generation: bool
     """Whether the downstream provider keeps a mid-conversation `system` message only right before an assistant turn or at the end of the request.
