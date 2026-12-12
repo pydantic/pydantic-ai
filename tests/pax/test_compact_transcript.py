@@ -461,7 +461,7 @@ async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_exp
 
     collapsed = _rows(surface, width=100)
     assert collapsed == [
-        '> fix the bug',
+        '❯ fix the bug',
         '',
         '● Modified 2 files (app.py, new.py)',
         '● Ran 1 command (pytest -q) · ctrl+o to expand',
@@ -688,14 +688,14 @@ async def test_resume_history_replays_turns_in_compact_mode_with_ctrl_o(
     surface, renderer = _live(width=100, smooth=False)
     await render_history(messages, console=renderer.console, renderer=renderer)
     assert _rows(surface, width=100) == [
-        '> first task',
+        '❯ first task',
         '',
         '○ Thought (Checking files)',
         '● Explored 1 file (a.py) · ctrl+o to expand',
         '',
         'First done.',
         '',
-        '> second task',
+        '❯ second task',
         '',
         '● Called 1 tool (web_search) · ctrl+o to expand',
         '',
@@ -980,8 +980,8 @@ async def test_steering_and_plugin_rendered_parts_in_compact_mode() -> None:
     await renderer.on_stream_event(PartEndEvent(index=1, part=ThinkingPart('Plan APlan B')))
     await renderer.finish()
     rendered = '\n'.join(_rows(surface, width=100))
-    assert 'First' in rendered and '> steer text' in rendered and 'continued.' in rendered
-    assert '○ Thought (Plan A)' in rendered and '> steer thinking' in rendered and '○ Thought (Plan B)' in rendered
+    assert 'First' in rendered and '❯ steer text' in rendered and 'continued.' in rendered
+    assert '○ Thought (Plan A)' in rendered and '❯ steer thinking' in rendered and '○ Thought (Plan B)' in rendered
 
     # Mid-stream steering on a non-TTY console stays buffered cleanly.
     non_tty_out = io.StringIO()
@@ -995,7 +995,7 @@ async def test_steering_and_plugin_rendered_parts_in_compact_mode() -> None:
     await non_tty.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='Part two.')))
     await non_tty.on_stream_event(PartEndEvent(index=0, part=TextPart('Part one.Part two.')))
     await non_tty.finish()
-    assert non_tty_out.getvalue() == 'Part one.\n\n> steer non-tty\n\nPart two.\n\n'
+    assert non_tty_out.getvalue() == 'Part one.\n\n❯ steer non-tty\n\nPart two.\n\n'
 
     # Plugin-rendered PartStartEvent(TextPart) and PartStartEvent(ThinkingPart) on live and non-TTY consoles.
     def render_part_start(event: AgentStreamEvent) -> RenderableType | None:
@@ -1219,7 +1219,7 @@ async def test_active_thinking_surface_switches_in_flight_steering_and_off_surfa
     assert _rows(steer_surface, width=100) == [
         '● Ran 1 command (echo run) · ctrl+o to expand',
         '',
-        '> follow up',
+        '❯ follow up',
     ]
     console = Console(force_terminal=True, color_system='truecolor')
     steer_dot = (

@@ -99,7 +99,7 @@ async def test_a_runtime_without_a_terminal_serves_input_over_the_process_stores
     runtime.send_input('/exit')
 
     assert await runtime.run() == 'exit'
-    assert '> hello\n\nsuccess (no tool calls)' in output.getvalue()
+    assert '❯ hello\n\nsuccess (no tool calls)' in output.getvalue()
     saved = await process.conversations.get(conversation_id=runtime.session.summary.id)
     assert saved.summary.workspace == str((tmp_path / 'project').resolve())
 
@@ -195,7 +195,7 @@ async def test_closing_one_runtime_leaves_the_others_tasks_running(tmp_path: Pat
             a.send_input('hello')
             a.send_input('/exit')
             await run('a', a)
-            assert '> hello\n\nsuccess (no tool calls)' in a_output.getvalue()
+            assert '❯ hello\n\nsuccess (no tool calls)' in a_output.getvalue()
             # B's turn is still streaming, and its task is neither cancelled nor finished.
             assert [(record.status, record.outcome) for record in (background, foreign)] == [('running', None)] * 2
             assert [(record.outcome, record.user_stopped) for record in (own, earlier)] == [('cancelled', False)] * 2

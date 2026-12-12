@@ -393,7 +393,7 @@ async def test_shell_routes_steering_and_reports_expired_images(tmp_path: Path) 
             assert live.queued_messages == ('new direction',)
             live.feed('alt-enter')
             assert shell.images.notice == ''
-            assert '> new direction' in transcript.getvalue()
+            assert '❯ new direction' in transcript.getvalue()
             assert live.queued_messages == ()
             release.set()
         before_invalid = transcript.getvalue()
@@ -832,7 +832,7 @@ async def test_shell_echoes_steering_while_run_blocked(
     class Transcript(StringIO):
         def write(self, text: str) -> int:
             result = super().write(text)
-            if '> change direction' in self.getvalue():
+            if '❯ change direction' in self.getvalue():
                 echoed.set()
             return result
 
@@ -864,7 +864,7 @@ async def test_shell_echoes_steering_while_run_blocked(
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await echoed.wait()
                 assert not release.is_set()
-                assert transcript.getvalue().count(f'> {direction}') == 1
+                assert transcript.getvalue().count(f'❯ {direction}') == 1
                 assert shell.images.notice == ''
                 assert live.buffer.text == ''
                 assert live.queued_messages == ()
@@ -944,10 +944,10 @@ async def test_turn_drains_accepted_steering_before_finishing(
             release.set()
         assert completed.is_set()
     output = transcript.getvalue()
-    assert output.count('> first') == output.count('> second') == 1
-    assert output.index('> first') < output.index('> second')
+    assert output.count('❯ first') == output.count('❯ second') == 1
+    assert output.index('❯ first') < output.index('❯ second')
     if fail:
-        assert output.index('> second') < output.index('ValueError: final hook failed')
+        assert output.index('❯ second') < output.index('ValueError: final hook failed')
     monkeypatch.undo()
     assert not shell.steer('after turn')
 
