@@ -913,7 +913,7 @@ class ModelResponsePartsManager:
             assert isinstance(updated_part, ToolCallPartDelta), (
                 f'Expected an incomplete tool call, got {updated_part!r}'
             )
-        elif updated_part.provider_details is not None:
+        if not delta.provider_details and updated_part.provider_details is not None:
             updated_part = replace(updated_part, provider_details=updated_part.provider_details.copy())
         self._buffer_string_delta(part_index, current_args, args)
         return updated_part
@@ -933,7 +933,7 @@ class ModelResponsePartsManager:
         if delta.tool_name_delta or delta.tool_call_id or delta.provider_name or delta.provider_details:
             metadata_delta = replace(delta, args_delta=None)
             updated_part = metadata_delta.apply(existing_part)
-        elif updated_part.provider_details is not None:
+        if not delta.provider_details and updated_part.provider_details is not None:
             updated_part = replace(updated_part, provider_details=updated_part.provider_details.copy())
         self._buffer_string_delta(part_index, current_args, args)
         return updated_part
@@ -1084,7 +1084,12 @@ class ModelResponsePartsManager:
         """Apply a replayed stream event to the managed parts, so `get_parts()` reflects it."""
         if isinstance(event, PartStartEvent):
             # A shallow copy, so assigning to the event part's fields doesn't change the managed part.
-            self.handle_part(vendor_part_id=event.index, part=replace(event.part))
+            part = replace(event.part)
+            part_index = self._vendor_id_to_part_index.get(event.index)
+            if part_index is not None:
+                self._replace_part(part_index, part)
+            else:
+                self._append_part(part, event.index)
         elif isinstance(event, PartDeltaEvent):
             part_index = self._vendor_id_to_part_index.get(event.index)
             part = self._parts[part_index] if part_index is not None else None
