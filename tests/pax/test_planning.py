@@ -672,8 +672,8 @@ async def test_a_plan_change_without_a_tool_call_reads_no_plan() -> None:
 async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_panel() -> None:
     """Without a tracked store, the panel reads the run's `Planning` found by type, not the one the event names.
 
-    The listener is called directly: a run can't hold a second `Planning` (a repeated id keeps one, another id's
-    tools clash), and `LoadedPlugin.dispatch` carries Pax's session events, not capability events.
+    Dispatched with a hand-built context: a run can't hold the decoy `Planning` beside the real one (a repeated id
+    keeps one, another id's tools clash).
     """
     panels = PlanPanels[None](fallback_conversation=lambda: 'shown')
     own, decoy = InMemoryPlanStore(), InMemoryPlanStore()
@@ -690,6 +690,6 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_pane
     )
 
     event = PlanUpdatedEvent(item=forged, capability_id='decoy', tool_call_id='call')
-    await panels._changed(ctx, event)  # pyright: ignore[reportPrivateUsage]
+    await panels.on_event(ctx, event=event)
 
     assert [item.content for item in panels.take('call') or ()] == ['Real step']

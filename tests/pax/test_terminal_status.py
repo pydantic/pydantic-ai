@@ -34,7 +34,7 @@ from pydantic_ai_harness.planning import (
     TaskStatus,
 )
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin, _PlanProgress  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
@@ -452,17 +452,21 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
     assert reports(output) == [IDLE, WORKING, DONE]
 
 
-async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan() -> None:
-    """A plan event's `capability_id` is whatever its emitter set, so progress reads the run's `Planning` by type.
+async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plan event's `capability_id` is whatever its emitter set, so the title follows the run's `Planning` by type.
 
-    The listener is called directly: a run can't hold a second `Planning` (a repeated id keeps one, another id's
-    tools clash), and `LoadedPlugin.dispatch` carries Pax's session events, not capability events.
+    Dispatched with a hand-built context: a run can't hold the decoy `Planning` beside the real one (a repeated id
+    keeps one, another id's tools clash).
     """
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    conversation = Transcript(title='Auth refactor')
     plugin = load_plugin(
         TerminalStatusPlugin,
-        PluginHost(name='terminal_status', console=Console(file=_Tty()), conversation=Transcript(), settings={}),
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
     )
-    progress = next(cap for cap in plugin.capabilities if isinstance(cap, _PlanProgress))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel(), deps_type=type(None))))
+    await plugin.dispatch(TurnStart(text='prompt'))
     own, decoy = InMemoryPlanStore(), InMemoryPlanStore()
     await own.set_items([PlanItem(id='a', content='Real step', status=TaskStatus.in_progress)])
     forged = PlanItem(id='b', content='Forged step', status=TaskStatus.in_progress)
@@ -474,9 +478,11 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan() ->
         capabilities={'planning': Planning[None](store=own), 'decoy': Planning[None](store=decoy, id='decoy')},
     )
 
-    await progress._plan_changed(ctx, PlanUpdatedEvent(item=forged, capability_id='decoy'))  # pyright: ignore[reportPrivateUsage]
+    for capability in plugin.capabilities:
+        if isinstance(capability, AbstractCapability):
+            await capability.on_event(ctx, event=PlanUpdatedEvent(item=forged, capability_id='decoy'))
 
-    assert [item.content for item in progress.status.plan_items] == ['Real step']
+    assert titles(output)[-1] == 'Real step'
 
 
 @pytest.mark.parametrize(
