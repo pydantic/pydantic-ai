@@ -37,16 +37,102 @@ Only the last three are "agent retries" — they cost a model round trip each, b
 
 ## Retry multiplication
 
-The layers don't share budgets, but they stack: a retry at one layer wraps the attempts of every layer nearer the wire. If a logical call can issue up to `N` model requests — the initial attempt plus one follow-up per tool call and whatever the [tool](#tool-retries) and [output](#output-retries) retry budgets add — each model request can be attempted up to `F` times by [model fallback](#model-fallback-is-not-a-retry) or another capability raising `RetryModelRequest`, each of those is sent by a provider SDK client allowed up to `M` attempts, and each attempt travels on a transport allowed up to `K` attempts, so one logical call can put up to `N`×`F`×`M`×`K` wire requests on the network. Under [durable execution](durable_execution/overview.md) the step that runs the model request retries too, re-entering `M` and `K` each time — and on Temporal that retry count is unbounded unless you set `maximum_attempts` yourself.
+The layers don't share budgets, but they stack: a retry at one layer wraps the attempts of every layer nearer the wire. If a logical call can issue up to `N` model requests — the initial attempt plus one follow-up per tool call and whatever the [tool](#tool-retries) and [output](#output-retries) retry budgets add — each model request can be attempted up to `F` times by [model fallback](#model-fallback-is-not-a-retry) or another capability raising `RetryModelRequest`, each attempt can take up to `C` requests when the provider suspends a response and the agent continues it, each of those is sent by a provider SDK client allowed up to `M` attempts, and each attempt travels on a transport allowed up to `K` attempts, so one logical call can put up to `N`×`F`×`C`×`M`×`K` wire requests on the network. Under [durable execution](durable_execution/overview.md) the step that runs the model request retries too, re-entering `M` and `K` each time — and on Temporal that retry count is unbounded unless you set `maximum_attempts` yourself.
 
 - `N` — model requests per logical call: the initial attempt, one follow-up per tool call (even a successful tool call queues another request), and any retries the [tool](#tool-retries) and [output](#output-retries) budgets add
 - `F` — attempts per model request. The agent makes one attempt per model in a [`ModelFallback`](capabilities/model-fallback.md) chain, or `1` without one, times up to `max_attempts` per model with [`RetryOnModelErrors`](capabilities/retry-on-model-errors.md), plus any further attempts a capability asks for by raising [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest], up to 100 per request step. A `prepare_model_request` hook that moves an attempt to another model before anything is sent counts towards that ceiling too, but records no failed attempt or span. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] walks its own models inside a single one of those attempts, outside the ceiling, so a `FallbackModel` among `ModelFallback`'s models multiplies the two
+- `C` — requests per attempt at a model request: the initial request plus any continuation requests when the provider suspends a response — up to 10 generation continuations (such as Anthropic `pause_turn`), or up to 1000 polls of a background job (such as OpenAI background mode), so `C` is up to 11 or 1001. Each continuation is a separate wire request, so `M` and `K` apply to each one
 - `M` — attempts per model request inside the provider SDK client. The SDK determines this budget; for example, an OpenAI client configured with `max_retries=N` allows `1 + N` attempts, and [`ModelSettings['max_retries']`](#setting-the-sdk-retry-count-per-request) overrides it per request. See [provider SDK retries](#provider-sdk-retries) for the provider-specific settings.
 - `K` — attempts per request on the wire: the transport's stop strategy, so `stop_after_attempt(N)` allows `N` total attempts (`K = N`), not one plus retries — see [transport retries](#transport-retries)
 
-Every wire request pays its own latency — and bills tokens once the request reaches the model — so the worst case, not the happy path, is what your budgets must absorb. [`UsageLimits`][pydantic_ai.usage.UsageLimits] bounds only `N`: its `request_limit` (default `50`) counts the model responses committed to each run's history, and never sees the retry and fallback attempts, other `RetryModelRequest` attempts, SDK client retries and transport retries beneath them. Their tokens and cost do count towards its token and cost limits whenever the provider reports them, as it does for a response a fallback model rejected, but usually not for a request that failed. [`ModelSettings.timeout`][pydantic_ai.settings.ModelSettings.timeout] applies per attempt — a retrying SDK client re-arms it for every retry — and only on the [model classes that forward it](timeouts.md#bounding-how-long-a-step-takes). [`ModelSettings.request_timeout`][pydantic_ai.settings.ModelSettings.request_timeout] instead bounds all `M × K` attempts at a request to one model, on every model class: see [Model request deadlines](timeouts.md#model-request-deadlines). On a streamed request, [`ModelSettings.first_event_timeout`][pydantic_ai.settings.ModelSettings.first_event_timeout] bounds those attempts until the first output, but not the response that follows: see [Waiting for the first event](timeouts.md#waiting-for-the-first-event). See [Timeouts](timeouts.md#bounding-how-long-a-step-takes) for the time side.
+Every wire request pays its own latency — and bills tokens once the request reaches the model — so the worst case, not the happy path, is what your budgets must absorb. [`UsageLimits`][pydantic_ai.usage.UsageLimits] bounds only `N`: its `request_limit` (default `50`) counts the model responses committed to each run's history, and never sees the retry and fallback attempts, other `RetryModelRequest` attempts, continuation requests, SDK client retries and transport retries beneath them. Continuation requests are deliberately excluded: `request_limit` bounds agent steps, not wire requests. Their tokens and cost do count towards its token and cost limits whenever the provider reports them, as it does for a response a fallback model rejected, but usually not for a request that failed. [`ModelSettings.timeout`][pydantic_ai.settings.ModelSettings.timeout] applies per attempt — a retrying SDK client re-arms it for every retry — and only on the [model classes that forward it](timeouts.md#bounding-how-long-a-step-takes). [`ModelSettings.request_timeout`][pydantic_ai.settings.ModelSettings.request_timeout] instead bounds all `M × K` attempts at a request to one model, on every model class: see [Model request deadlines](timeouts.md#model-request-deadlines). On a streamed request, [`ModelSettings.first_event_timeout`][pydantic_ai.settings.ModelSettings.first_event_timeout] bounds those attempts until the first output, but not the response that follows: see [Waiting for the first event](timeouts.md#waiting-for-the-first-event). See [Timeouts](timeouts.md#bounding-how-long-a-step-takes) for the time side.
 
-A run with `retries={'output': 2}` (up to 3 model requests for the final answer alone), the OpenAI SDK's default `max_retries=2` (3 attempts per request), and a transport stopped by `stop_after_attempt(2)` (2 attempts per wire request) can put `3` × `1` × `3` × `2 = 18` requests on the network without a fallback model, and twice that with a fallback model of two models. Each of those carries its own `ModelSettings(timeout=10)` deadline — 180 seconds of request time in the worst case, before any backoff wait between retries.
+A run with `retries={'output': 2}` (up to 3 model requests for the final answer alone), the OpenAI SDK's default `max_retries=2` (3 attempts per request), and a transport stopped by `stop_after_attempt(2)` (2 attempts per wire request) can put `3` × `1` × `1` × `3` × `2 = 18` requests on the network without continuations or a fallback model, and twice that with a fallback model of two models. Each of those carries its own `ModelSettings(timeout=10)` deadline — 180 seconds of request time in the worst case, before any backoff wait between retries.
+
+### Bounding wire requests
+
+To cap the wire requests a run actually sends — including continuation segments — rather than only the agent steps `request_limit` counts, return a [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel] from [`get_wrapper_model`](capabilities/custom.md#wrapping-the-model). The continuation loop calls the wrapped model's `request` or `request_stream` once per segment after `prepare_model_request`, so counting and raising there vetoes each segment before it goes on the wire and cancels the server-side job:
+
+```python {title="wire_request_budget.py"}
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
+
+
+class WireRequestBudgetExceeded(RuntimeError):
+    """Raised before a wire request that would exceed the run budget is sent."""
+
+
+@dataclass
+class _BudgetedModel(WrapperModel):
+    cap: WireRequestBudget = field(repr=False)
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        self.cap._charge()
+        return await super().request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        self.cap._charge()
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            yield stream
+
+
+@dataclass
+class WireRequestBudget(AbstractCapability[Any]):
+    """Hard pre-send cap on wire requests per run, including continuations."""
+
+    limit: int
+    used: int = field(default=0, init=False)
+
+    def _charge(self) -> None:
+        if self.used >= self.limit:
+            raise WireRequestBudgetExceeded(f'Wire-request budget of {self.limit} exhausted')
+        self.used += 1
+
+    async def for_run(self, ctx: RunContext[Any]) -> WireRequestBudget:
+        return replace(self)  # (1)!
+
+    def get_wrapper_model(self, model: Model) -> Model:
+        return _BudgetedModel(model, cap=self)
+
+
+agent = Agent(
+    '{{ openai:medium }}',
+    model_settings={'max_retries': 0},  # (2)!
+    capabilities=[WireRequestBudget(limit=5)],
+)
+```
+
+1. Returns a fresh copy with `used=0` so each run gets its own budget.
+2. Disables SDK retries (`M = 1`), and pair with a non-retrying transport (`K = 1`) for a hard wire-request ceiling.
+
+Two caveats apply when you need a strict wire-request ceiling:
+
+- Use the [`ModelFallback`](capabilities/model-fallback.md) capability rather than [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel]: the wrapper sees a `FallbackModel` as one model, so its inner attempts are invisible, whereas each model tried by `ModelFallback` passes through the wrapper.
+- Google's [long decode](models/google.md#long-decode) continues inside the `google-genai` SDK, so those continuation requests don't pass through the wrapper.
+
 
 ## Choosing one retry owner
 
