@@ -80,6 +80,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
+from pydantic_ai._instrumentation import add_input_transformations_event
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from pydantic_ai.exceptions import (
@@ -91,6 +92,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     ERROR_OUTCOMES,
     InstructionPart,
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
@@ -127,6 +129,7 @@ from pydantic_ai.models._prompt_cache import (
     split_cache_setting,
     split_instruction_cache_points,
 )
+from pydantic_ai.models._stale_thinking_block_warning import AnthropicStaleThinkingBlockWarning
 from pydantic_ai.models._tool_choice import (
     FORCING_UNSUPPORTED_REASON,
     resolve_tool_choice,
@@ -386,6 +389,84 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
                 _inject_extra_headers,
                 unique_id=f'pydantic-ai-extra-headers-inject-{operation}',
             )
+
+
+# Models that bind thinking blocks to the prefix that produced them reject a replay once it changes, e.g. when the
+# framing announcement joins the system prompt on a retry. This is the same recovery `AnthropicModel` has, via the
+# `additionalModelRequestFields` Converse forwards to the model; see `anthropic/_thinking_binding.py`.
+_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
+_STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
+# What a response reports in `provider_details['input_transformations']` once its request had to drop a thinking
+# block, in the shape `AnthropicModel` reports. This is only the report: `sanitize_messages` keeps it on client history,
+# so it is never read back. Later requests read the mark below, which sanitization strips.
+_THINKING_DROPPED: dict[str, str] = {'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}
+_BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY = 'bedrock_dropped_stale_thinking_blocks'
+
+
+def _is_stale_thinking_block_error(profile: ModelProfile, error: ModelHTTPError) -> bool:
+    """Whether Bedrock rejected a replayed thinking block, from a model that binds them, as bound to another prefix."""
+    body = error.body
+    message = (
+        cast('Mapping[str, Any]', cast('Mapping[str, Any]', body).get('Error') or {}).get('Message')
+        if isinstance(body, Mapping)
+        else None
+    )
+    return (
+        error.status_code == 400
+        and profile.get('anthropic_binds_thinking_blocks', False)
+        and isinstance(message, str)
+        and _STALE_THINKING_BLOCK_MARKER in message
+    )
+
+
+def _with_drop_block(params: ConverseRequestTypeDef) -> ConverseRequestTypeDef | None:
+    """The request asking Bedrock to drop a replayed thinking block that no longer matches its prefix.
+
+    `None` when the caller set a `block_binding` of their own, since an explicit `'error'` is a caller asking to fail,
+    or a thinking type other than `adaptive`, since Anthropic accepts `block_binding` only alongside adaptive thinking.
+    """
+    fields: dict[str, Any] = dict(params.get('additionalModelRequestFields') or {})
+    thinking: dict[str, Any] = dict(fields.get('thinking') or {})
+    if 'block_binding' in thinking or thinking.get('type', 'adaptive') != 'adaptive':
+        return None
+    fields['anthropic_beta'] = list(dict.fromkeys([*(fields.get('anthropic_beta') or []), _THINKING_BINDING_BETA]))
+    fields['thinking'] = {'type': 'adaptive', **thinking, 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
+    return {**params, 'additionalModelRequestFields': fields}
+
+
+def _warn_stale_thinking_block_recovery(model_name: str) -> None:
+    warnings.warn(
+        f'{model_name!r} rejected a replayed thinking block: Claude binds each thinking block to the conversation '
+        'prefix that produced it, and that prefix changed between requests. Pydantic AI retried with '
+        "`prefix_mismatch_behavior='drop_block'`, so the run continued without that turn's reasoning, and later "
+        'requests ask for the drop up front. The cause is something earlier in the request that is not byte-stable '
+        'between turns, such as instructions carrying a per-request value, or a tool added, removed or reordered '
+        'mid-conversation. That same instability invalidates the prompt cache. To keep the retry and silence this '
+        "warning: `warnings.simplefilter('ignore', AnthropicStaleThinkingBlockWarning)`.",
+        AnthropicStaleThinkingBlockWarning,
+        stacklevel=3,
+    )
+
+
+def _history_dropped_stale_thinking_blocks(messages: Sequence[ModelMessage]) -> bool:
+    """Whether Bedrock already told us this conversation needs the drop on later requests.
+
+    Reads the mark Pydantic AI set in the response's reserved metadata, never `provider_details`, which
+    `sanitize_messages` keeps on client history that must not choose to drop blocks on a first request.
+    """
+    return any(
+        isinstance(message, ModelResponse)
+        and _utils.is_str_dict(namespace := (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY))
+        and namespace.get(_BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
+        for message in messages
+    )
+
+
+def _mark_dropped_stale_thinking_blocks(response: ModelResponse | StreamedResponse) -> None:
+    """Record in the response's reserved metadata that Bedrock dropped a stale thinking block from its request."""
+    metadata = response.metadata or {}
+    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY] = True
+    response.metadata = metadata
 
 
 async def _call_bedrock(
@@ -1377,8 +1458,8 @@ class BedrockConverseModel(Model[BaseClient]):
         )
         settings = cast(BedrockModelSettings, model_settings or {})
         if self._default_max_tokens(settings) is None:
-            response = await self._messages_create(messages, False, settings, model_request_parameters)
-            return await self._process_response(response)
+            response, dropped = await self._messages_create(messages, False, settings, model_request_parameters)
+            return await self._process_response(response, dropped_thinking=dropped)
         # The default `maxTokens` is the model's maximum output, which can take longer to generate than the client's read
         # timeout, and botocore retries a timed-out `Converse` request, generating the response again each time. So the
         # request is streamed behind the scenes, and the read timeout then limits the wait between chunks.
@@ -1456,7 +1537,7 @@ class BedrockConverseModel(Model[BaseClient]):
         model_request_parameters: ModelRequestParameters,
     ) -> AsyncGenerator[BedrockStreamedResponse]:
         """Send a `ConverseStream` request, and close its event stream on exit."""
-        response = await self._messages_create(messages, True, settings, model_request_parameters)
+        response, dropped = await self._messages_create(messages, True, settings, model_request_parameters)
         streamed_response = BedrockStreamedResponse(
             model_request_parameters=model_request_parameters,
             _model_name=self.model_name,
@@ -1467,6 +1548,9 @@ class BedrockConverseModel(Model[BaseClient]):
             _provider_url=self.base_url,
             _provider_response_id=response.get('ResponseMetadata', {}).get('RequestId', None),
         )
+        if dropped:
+            streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED]}
+            _mark_dropped_stale_thinking_blocks(streamed_response)
         streamed_response.canonical_system = self._canonical_system_stamp
         try:
             yield streamed_response
@@ -1486,7 +1570,9 @@ class BedrockConverseModel(Model[BaseClient]):
             return None
         return self.profile.get('anthropic_max_output_tokens')
 
-    async def _process_response(self, response: ConverseResponseTypeDef) -> ModelResponse:
+    async def _process_response(
+        self, response: ConverseResponseTypeDef, *, dropped_thinking: bool = False
+    ) -> ModelResponse:
         items: list[ModelResponsePart] = []
         if message := response['output'].get('message'):  # pragma: no branch
             for item in message['content']:
@@ -1507,6 +1593,8 @@ class BedrockConverseModel(Model[BaseClient]):
         provider_details: dict[str, Any] = {'finish_reason': raw_finish_reason}
         if 'trace' in response:
             provider_details['trace'] = response['trace']
+        if dropped_thinking:
+            provider_details['input_transformations'] = [_THINKING_DROPPED]
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
         model_response = ModelResponse(
@@ -1522,6 +1610,8 @@ class BedrockConverseModel(Model[BaseClient]):
         )
         # boto3 drops the Pydantic AI Gateway's cost from `usage`, but keeps its response header.
         fill_gateway_header_cost(model_response, response.get('ResponseMetadata', {}).get('HTTPHeaders'))
+        if dropped_thinking:
+            _mark_dropped_stale_thinking_blocks(model_response)
         return model_response
 
     def _map_reasoning_block(self, reasoning_content: ReasoningContentBlockOutputTypeDef) -> Iterator[ThinkingPart]:
@@ -1625,7 +1715,7 @@ class BedrockConverseModel(Model[BaseClient]):
         stream: Literal[True],
         model_settings: BedrockModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-    ) -> ConverseStreamResponseTypeDef:
+    ) -> tuple[ConverseStreamResponseTypeDef, bool]:
         pass
 
     @overload
@@ -1635,7 +1725,7 @@ class BedrockConverseModel(Model[BaseClient]):
         stream: Literal[False],
         model_settings: BedrockModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-    ) -> ConverseResponseTypeDef:
+    ) -> tuple[ConverseResponseTypeDef, bool]:
         pass
 
     async def _messages_create(
@@ -1644,7 +1734,7 @@ class BedrockConverseModel(Model[BaseClient]):
         stream: bool,
         model_settings: BedrockModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-    ) -> ConverseResponseTypeDef | ConverseStreamResponseTypeDef:
+    ) -> tuple[ConverseResponseTypeDef | ConverseStreamResponseTypeDef, bool]:
         settings = model_settings or BedrockModelSettings()
         system_prompt, bedrock_messages = await self._map_messages(messages, model_request_parameters, settings)
         inference_config = self._map_inference_config(settings)
@@ -1677,24 +1767,48 @@ class BedrockConverseModel(Model[BaseClient]):
         ):
             params['additionalModelRequestFields'] = additional_model_requests_fields
 
+        # A response in the history told us this conversation needs the drop, so ask for it up front.
+        params = self._with_remembered_drop(params, messages)
         # One client object for both registration and the call, in case the property is reassigned mid-request.
         client = self.client
+        try:
+            return await self._send_converse(client, params, stream, settings), False
+        except ModelHTTPError as e:
+            retry_params = _with_drop_block(params) if _is_stale_thinking_block_error(self.profile, e) else None
+            if retry_params is None:
+                raise
+        _warn_stale_thinking_block_recovery(self.model_name)
+        add_input_transformations_event('bedrock', [_THINKING_DROPPED])
+        return await self._send_converse(client, retry_params, stream, settings), True
+
+    def _with_remembered_drop(
+        self, params: ConverseRequestTypeDef, messages: list[ModelMessage]
+    ) -> ConverseRequestTypeDef:
+        """The request, asking for the drop up front when a response in the history recorded one."""
+        if self.profile.get('anthropic_binds_thinking_blocks', False) and _history_dropped_stale_thinking_blocks(
+            messages
+        ):
+            return _with_drop_block(params) or params
+        return params
+
+    async def _send_converse(
+        self,
+        client: BedrockRuntimeClient,
+        params: ConverseRequestTypeDef,
+        stream: bool,
+        settings: BedrockModelSettings,
+    ) -> ConverseResponseTypeDef | ConverseStreamResponseTypeDef:
         with _map_api_errors(
             self.model_name,
             self._provider.model_id_namespace,
             strict_schema_limits=self._classifies_schema_too_complex(),
         ):
             if stream:
-                model_response = await _call_bedrock(
-                    client, client.converse_stream, params, settings.get('extra_headers')
-                )
-            else:
-                model_response = await _call_bedrock(client, client.converse, params, settings.get('extra_headers'))
-                if 'output' not in model_response:
-                    raise ModelAPIError(
-                        model_name=self.model_name, message=_MISSING_RESPONSE_FIELD.format(field='output')
-                    )
-        return model_response
+                return await _call_bedrock(client, client.converse_stream, params, settings.get('extra_headers'))
+            model_response = await _call_bedrock(client, client.converse, params, settings.get('extra_headers'))
+            if 'output' not in model_response:
+                raise ModelAPIError(model_name=self.model_name, message=_MISSING_RESPONSE_FIELD.format(field='output'))
+            return model_response
 
     @staticmethod
     def _add_settings_params(params: ConverseRequestTypeDef, model_settings: BedrockModelSettings) -> None:

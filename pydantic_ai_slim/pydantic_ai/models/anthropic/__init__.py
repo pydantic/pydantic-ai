@@ -222,6 +222,7 @@ try:
         Content as WebFetchToolResultBlockParamContent,
     )
 
+    from .._stale_thinking_block_warning import AnthropicStaleThinkingBlockWarning
     from . import _batch, _computer
     from ._bedrock_count_tokens import count_tokens_via_bedrock
     from ._betas import extends_max_output
@@ -332,7 +333,6 @@ try:
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
     from ._thinking_binding import (
         ANTHROPIC_THINKING_BINDING_BETA,
-        AnthropicStaleThinkingBlockWarning,
         drop_stale_thinking_blocks,
         is_stale_thinking_block_error,
         mark_history_to_drop_stale_thinking_blocks_for_count_tokens,
