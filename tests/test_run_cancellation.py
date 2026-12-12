@@ -1013,11 +1013,11 @@ async def test_a_handler_run_in_another_task_ends_cancelled_when_the_consumer_st
             open_streams -= 1
 
     async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
-        async for _ in events:
-            streaming.set()
-            if interrupt == 'failing event handler':
-                raise RuntimeError('the handler failed')
-            await asyncio.Event().wait()
+        await anext(aiter(events))
+        streaming.set()
+        if interrupt == 'failing event handler':
+            raise RuntimeError('the handler failed')
+        await asyncio.Event().wait()
 
     agent = Agent(FunctionModel(stream_function=stream), capabilities=[Inside(), InAnotherTask()])
     with no_leaked_tasks():
