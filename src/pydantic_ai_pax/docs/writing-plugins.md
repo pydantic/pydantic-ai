@@ -670,7 +670,8 @@ Save/requeue in after-turn mode, or Keep queue position in the delivery choice,
 restores its stable ID and reserved ordering slot. Stop editing (Esc) restores the
 unchanged entry, or removes it if cleared; explicit Steer/send is a different action.
 
-Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
+Alt+M (Option+M when the terminal sends Option as Alt) or
+Alt+Enter (Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
 through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
 steers the oldest queued follow-up while preserving the draft, and its hint

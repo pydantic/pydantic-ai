@@ -492,11 +492,11 @@ class LivePrompt:
         self.paint()
 
     def effective_key(self, key: str) -> str:
-        """Fold Ctrl+Enter into Enter, or into the steer binding where Ctrl+Enter steers.
+        """Map Alt+M to the steer binding and Ctrl+Enter to steer or Enter.
 
         Windows Terminal sends Ctrl+Enter as Ctrl+J unless it reports modified keys, so Ctrl+J steers there too.
         """
-        if self.ctrl_enter_steers and key in ('ctrl-enter', 'ctrl-j'):
+        if key == 'alt-m' or (self.ctrl_enter_steers and key in ('ctrl-enter', 'ctrl-j')):
             return canonical_key(self.bindings().steer)
         return 'enter' if key == 'ctrl-enter' else key
 
