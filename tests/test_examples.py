@@ -1235,6 +1235,19 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
             'steps': ['Mix the ingredients', 'Bake at 350°F for 30 minutes'],
         },
     ),
+    # docs/multi-agent-applications.md: extract, decide, write
+    'Order A-1001 arrived with a cracked screen.': ToolCallPart(tool_name='get_order', args={'order_id': 'A-1001'}),
+    # docs/multi-agent-applications.md: shared typed state
+    'Acme Coffee charged me twice for the same order.': ToolCallPart(tool_name='find_disputed_charges', args={}),
+    (
+        'Complaint: Acme Coffee charged me twice for the same order.\n\nCharges:\n'
+        '{"charge_id":"ch_1","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_3","amount":"12.00","merchant":"Corner Books"}'
+    ): ToolCallPart(tool_name='final_result', args={'charge_ids': ['ch_2']}),
+    '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}': ToolCallPart(
+        tool_name='final_result', args={'eligible': True, 'reason': 'A duplicate of ch_1.'}
+    ),
     'What is 123 / 456?': ToolCallPart(
         tool_name='divide',
         args={'numerator': '123', 'denominator': '456'},
@@ -2137,6 +2150,15 @@ async def model_logic(  # noqa: C901
         )
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'joke_factory':
         return ModelResponse(parts=[TextPart('Did you hear about the toothpaste scandal? They called it Colgate.')])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_order':
+        # docs/multi-agent-applications.md: the extraction agent classifies the email once it has read the order
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'order_id': 'A-1001', 'problem': 'damaged'})]
+        )
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'find_disputed_charges':
+        return ModelResponse(parts=[ToolCallPart(tool_name='check_eligibility', args={})])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'check_eligibility':
+        return ModelResponse(parts=[TextPart('We have opened a dispute for the duplicate Acme Coffee charge.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_jokes':
         args = {'response': []}
         return ModelResponse(
