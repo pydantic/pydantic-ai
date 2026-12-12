@@ -6,10 +6,11 @@ without the marker, or every later step would move one position along.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
-from typing import Any
 
 import pytest
+from aws_durable_execution_sdk_python.config import StepConfig
 from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.lambda_service import Operation as SDKOperation
 from aws_durable_execution_sdk_python.state import CheckpointedResult
@@ -144,7 +145,9 @@ def test_a_failed_marker_fails_later_asks_in_the_invocation() -> None:
     """The failed marker took its position, so asking again in this invocation would record it one position late."""
 
     class MarkerFails(FakeDurableContext):
-        def step(self, func: Any, name: str | None = None, config: Any = None) -> Any:
+        def step(
+            self, func: Callable[..., object], name: str | None = None, config: StepConfig | None = None
+        ) -> object:
             if name == MARKER:
                 raise ValueError('checkpoint failed')
             return super().step(func, name=name, config=config)
