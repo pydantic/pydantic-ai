@@ -1,5 +1,5 @@
 ---
-description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics and RAG."
+description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics, RAG and industrial devices."
 ---
 
 # Third-Party Capabilities
@@ -25,6 +25,12 @@ Capabilities for querying and analyzing structured data help agents answer quest
 Pydantic AI demonstrates the retrieval pattern in the [RAG example](../examples/rag.md), where a search tool is registered against a vector database. The following community-developed packages provide reusable implementations of this pattern as capabilities, bundling retrieval tools with citation handling and instructions:
 
 * [`haiku.rag`](https://github.com/ggozad/haiku.rag) - Local-first document RAG for Pydantic AI agents, backed by embedded [LanceDB](https://lancedb.com/) with no database server required. `RAGCapability` provides hybrid vector and full-text search, optional reranking, structure-aware context expansion, citations to page numbers and section headings, and model-written Python executed in a [Monty](https://github.com/pydantic/monty) sandbox over a virtual document filesystem, so a question that needs counting, aggregation or traversal across the corpus is answered by code the model writes, with search available from inside it. Each document's [`DoclingDocument`](https://docling-project.github.io/docling/concepts/docling_document/) structure is preserved, which is what the context expansion, the page and section citations and the sandbox's document filesystem resolve against. Retrieved figures are passed to vision-capable models as images, and with a multimodal embedder they share the text vector space, so a text query can retrieve a figure and an image can be the query. `EvidenceCompactionCapability` keeps multi-turn requests smaller by retaining previously cited evidence while replacing uncited earlier search results, and `CitationPolicyCapability` requires answers to explicitly declare whether, and by what, they are grounded. `RAGCapability` supports deferred loading and [agent specs](../agent-spec.md), so it can be loaded via [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] / [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec]. The package also exposes lower-level [toolsets](../toolsets.md) through `create_search_toolset()` and `create_document_toolset()`.
+
+## Devices & Industrial Protocols {#devices-industrial-protocols}
+
+Capabilities that connect agents to physical devices over field protocols:
+
+* [`pydantic-ai-modbus`](https://github.com/mfatgg/pydantic-ai-modbus) - `ModbusDevice` gives agents a `read_points` tool for one Modbus TCP device, described by a typed register map (a TOML file or Python objects). The model addresses points by name and does not see register addresses; values are decoded, scaled and checked against each point's valid range, and every reading comes back with a status. The package sends read requests and has no write path. It includes a simulated device for tests and works with [agent specs](../agent-spec.md), so it can be loaded via [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] / [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec].
 
 To add your package to this page, open a pull request.
 
