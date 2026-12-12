@@ -53,7 +53,7 @@ The model does not receive the refund instructions or the `refund_status` tool d
 
 If the capability's instructions change after it loads — a dynamic [`@refunds.instructions`][pydantic_ai.capabilities.Capability.instructions] function returns something new, or the instructions in code are edited between runs of a conversation — the change is [appended](../agent.md#appending-instruction-changes) to message history as an update for the block `capability:refunds`, holding the capability's complete instructions, or a diff against the text the model last received when that's shorter. The earlier statement isn't rewritten, so the cached prompt is kept. A capability whose instructions become empty, or that the agent no longer has, is withdrawn the same way. A `before_model_request` hook that leaves a loaded capability's parts out of `instruction_parts` doesn't affect it: the instructions are delivered as they resolved, changes included. To withdraw the block, keep its parts with empty content. Every loaded capability's changes are tracked, whatever the [`on_change`][pydantic_ai.messages.InstructionPart.on_change] policy of its instructions: a loaded capability's instructions are never in the prefix, so there is nothing to rewrite. An instruction function that returns something different on every request, such as the current time, appends an update to every request.
 
-Already-loaded capabilities stay loaded for the rest of the run — the model never needs to re-open one. A `load_capability` tool call for a capability that is already active is answered with a successful result confirming it is already active, and its instructions aren't stated again; a call for one that an earlier call in the same response already loads is answered with a retry prompt. A call with an id that isn't an on-demand capability is answered with a retry prompt listing the ids the model can load.
+Already-loaded capabilities stay loaded for the rest of the run, so the model never needs to re-open one, unless a [per-step function](#per-step) stops returning it. A `load_capability` tool call for a capability that is already active is answered with a successful result confirming it is already active, and its instructions aren't stated again; a call for one that an earlier call in the same response already loads is answered with a retry prompt. A call with an id that isn't an on-demand capability is answered with a retry prompt listing the ids the model can load.
 
 Searching cannot reveal a capability-owned tool: it stays hidden until its capability loads. In runs that also have searchable deferred tools, the catalog explicitly steers the model to load the capability rather than search for its tools; in capability-only runs — where no search surface exists — the catalog omits any mention of searching.
 
@@ -63,7 +63,7 @@ Loading activates the whole bundle, not just instructions: the capability's func
     The `load_capability` tool name is reserved whenever any on-demand capability is present. Capability `id` values must be stable — set one explicitly unless the capability derives a stable `id` itself, as [`MCP`][pydantic_ai.capabilities.MCP] does from its server URL. See [Resumable across runs](#resumable-across-runs).
 
 !!! note "Loaded instructions are system voice"
-    A loaded capability's instructions are stated in a mid-conversation system message, where the model supports one (Anthropic's `system` role on models that accept it, OpenAI's `system` message), and as `<system>`-tagged text in the same turn as the tool result everywhere else. Models treat that voice as yours, and hold to it against a user asking for an exception or a tool result claiming to replace it, where instructions in a tool result can lose. Like other [instruction changes](../agent.md#appending-instruction-changes), they stay in server-side history: a [UI adapter](../ui/overview.md) doesn't send them to the client, and when a client sends its history back, the next request states the capability's current instructions again on the request holding the load (the `load_capability` result, or the record [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] leaves), where server-held history states them, and appends later changes after its latest message. Every request built from the same client history then carries them in the same place, so the cached prefix holds as long as the instructions don't change. Their text always comes from the capability: the client's history decides only which loads it holds. Only history that went through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], as a UI adapter's does, gets a statement restored: server-held history, including history saved by an earlier version, is never rewritten, and text a load's instructions gain later is appended after the latest message. A client's history can't tell a load whose instructions were empty from one whose statement it dropped, so there the statement of a capability whose instructions were empty at the load moves onto the load's request once, when they first gain text.
+    A loaded capability's instructions are stated in a mid-conversation system message, where the model supports one (Anthropic's `system` role on models that accept it, OpenAI's `system` message), and as `<system>`-tagged text in the same turn as the tool result everywhere else. Models treat that voice as yours, and hold to it against a user asking for an exception or a tool result claiming to replace it, where instructions in a tool result can lose. Like other [instruction changes](../agent.md#appending-instruction-changes), they stay in server-side history: a [UI adapter](../ui/overview.md) doesn't send them to the client, and when a client sends its history back (which we recommend against: [keep the history on the server](../ui/overview.md#keeping-the-history-on-the-server)), the next request states the capability's current instructions again on the request holding the load (the `load_capability` result, or the record [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] leaves), where server-held history states them, and appends later changes after its latest message. Every request built from the same client history then carries them in the same place, so the cached prefix holds as long as the instructions don't change. Their text always comes from the capability: the client's history decides only which loads it holds. Only history that went through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], as a UI adapter's does, gets a statement restored: server-held history, including history saved by an earlier version, is never rewritten, and text a load's instructions gain later is appended after the latest message. A client's history can't tell a load whose instructions were empty from one whose statement it dropped, so there the statement of a capability whose instructions were empty at the load moves onto the load's request once, when they first gain text.
 
     That makes a capability's `get_instructions` and `get_description` the operator's channel: never return content you don't control through them, such as files read from an untrusted workspace, since the model gives it your authority.
 
@@ -82,8 +82,10 @@ Every part of a capability bundle activates together as a single unit:
 | Instructions (static or dynamic) | Not sent | Stated in a system message after the `load_capability` tool result; included in subsequent requests |
 | Function tools | Not exposed | Exposed on the next request |
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
-| Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire | Fire after the capability is loaded |
+| Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire, except `prepare_tools` (below) | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
+
+A capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] shapes its own tools before the load too. Where the deferred definitions are offered before the load (Anthropic, see [Cross-provider behavior](#cross-provider-behavior)), they're the ones the capability exposes once loaded: a tool its `prepare_tools` hides isn't offered and a description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions don't change when it loads. Before the load, the hook receives only the capability's own tools, with `ctx.capability_active` set to `False`; once loaded, it receives every function tool.
 
 ## When to use it
 
@@ -521,7 +523,7 @@ How a load from code behaves:
 - **It takes effect on the model request that follows.** That request states the capability's instructions in a system message, as after the model's own load, and its tools, model settings, and hooks are active from then on. From a tool or tool hook, or from `after_model_request` on a response with tool calls, that's the next request, and the load is recorded after the tool results. From `before_run`, it's the run's first request, so the model has the capability from the start without an extra turn. From `before_model_request`, the request being prepared gets the capability's tools and instructions, but its model settings, native tools and hooks were resolved before the hook ran, so they apply from the next request.
 - **It never causes a model request.** The load rides along with the run's next model request, so if a tool's step ends the run instead (because a tool call needs approval or is deferred, or the run produces its output), the load is discarded. Resuming the run doesn't run that tool again, so to have the capability after an approval, load it from the tool that needed approval or from a tool hook such as `after_tool_execute`, which run when the run resumes. A load made by a tool attempt that then raises `ModelRetry` still counts.
 - **It's recorded in message history** without a `load_capability` call: the request it takes effect on gets a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `loaded` and the tool call that loaded it, if any, in `tool_call_id`, followed by the [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] revealing its tools that the model's `load_capability` call also leaves after its result, if the capability has tools. The model never sees the `CapabilityLoadDeltaPart` itself, only the capability's instructions and tools. So it works whether or not the request has a `load_capability` tool, [survives resuming the conversation](#resumable-across-runs), and appears in `ctx.loaded_capability_ids` from the next step. Loads made before the same model request, including from parallel tool calls, each get their own record, in the order they were made. Content the tool enqueues with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] goes right after its result, ahead of the records.
-- **Older versions and compaction:** Pydantic AI versions without `CapabilityLoadDeltaPart` can't load a history that contains one. Like any load, a load from code ends at a compaction that removes its record. Pydantic AI Harness's compaction strategies record every load they remove again right after the summary (or ahead of the kept messages), the model's and code's alike, as a `CapabilityLoadDeltaPart` ([details](https://pydantic.dev/docs/ai/harness/compaction/#on-demand-capabilities-across-compaction)).
+- **Older versions and compaction:** Pydantic AI versions without `CapabilityLoadDeltaPart` can't load a history that contains one. Like any load, a load from code ends at a compaction that removes its record. After a compaction, whether a `compact_history` hook ran it or the provider did inside a model request, Pydantic AI records each load it removed again, the model's and code's alike, as a `CapabilityLoadDeltaPart` ([details](https://pydantic.dev/docs/ai/harness/compaction/#on-demand-capabilities-across-compaction)). For compaction inside a model request this needs the response's `run_id`, so a history rebuilt without it, such as by a [UI adapter](../ui/overview.md) or a store that drops message metadata, still resets loads ([#17183](https://github.com/pydantic/pydantic-ai/issues/17183)).
 - **It loads a capability once.** It returns `True` if it queued the load, and `False` if the capability is already active or already being loaded: by an earlier `ctx.load_capability()` call, including one from a parallel tool call, or by the model's own `load_capability` call in the same response. In that last case, the capability only loads if the model's call succeeds.
 
 `ctx.load_capability()` raises a [`UserError`][pydantic_ai.exceptions.UserError] if the capability isn't registered in the run, if it's a non-deferred member of a [deferred group](#deferring-several-capabilities-as-one) that isn't loaded yet (load the group instead), if it's called where no model request follows (from `after_model_request` on a response without tool calls, or only an output tool's, or from an `after_node_run` or `after_run` hook, for example), or if it's called from an output tool, including an output function, which ends the run.
@@ -692,7 +694,7 @@ This gates the skill's tools as a bundle. To let the model find individual tools
 
 If your team keeps runbooks in a database rather than in files, make each runbook a deferred [`Capability`][pydantic_ai.capabilities.Capability] and read its body in an instructions function registered with [`@capability.instructions`][pydantic_ai.capabilities.Capability.instructions]. The function receives the [`RunContext`][pydantic_ai.tools.RunContext], so it can query the database connection you pass as `deps`.
 
-The example below builds the catalog from the `runbooks` table when the agent is created, so every run sends the same catalog and it stays in the cached prefix; a runbook added to the table appears once the agent is rebuilt. The body of a runbook is read only after the model loads it, and again on each later request of the run, so an edited runbook reaches the next run without a redeploy. An edit made after the model loaded the runbook is [appended](../agent.md#appending-instruction-changes) to the conversation as an update. Like any loaded capability's instructions, a runbook's body is stated in the system voice, so anyone who can write to the table can instruct the model with your authority: limit write access to people you would let edit your agent's instructions.
+The example below builds the catalog from the `runbooks` table when the agent is created, so every run sends the same catalog and it stays in the cached prefix; a runbook added to the table appears once the agent is rebuilt. To pick up runbooks while a run is going, build them per step instead; see [Capabilities that change during a run](#per-step). The body of a runbook is read only after the model loads it, and again on each later request of the run, so an edited runbook reaches the next run without a redeploy. An edit made after the model loaded the runbook is [appended](../agent.md#appending-instruction-changes) to the conversation as an update. Like any loaded capability's instructions, a runbook's body is stated in the system voice, so anyone who can write to the table can instruct the model with your authority: limit write access to people you would let edit your agent's instructions.
 
 An in-memory SQLite database stands in for yours, the instructions function prints each runbook it reads, and a [`FunctionModel`][pydantic_ai.models.function.FunctionModel] stands in for a real model that loads the `db-failover` runbook:
 
@@ -762,3 +764,87 @@ db.close()
 ```
 
 The first request sends only the catalog, so no runbook body is read. After the model loads `db-failover`, the second request reads that runbook's body and sends it to the model; `cert-renewal` is never read. With an async database driver, make the instructions function `async def` and `await` the query.
+
+## Capabilities that change during a run {#per-step}
+
+A [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] calls its function once per run by default. With `per_run_step=True`, like [`DynamicToolset(per_run_step=True)`][pydantic_ai.toolsets.DynamicToolset], it calls it again ahead of each step of the run, and the on-demand capabilities it returns can change from one step to the next. Use it when what the model may load depends on what has happened in the conversation so far, for example a workflow that only becomes available once the customer is verified.
+
+The function may only return on-demand capabilities (`defer_loading=True`, each with its own `id`), or a [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] of them, or `None`:
+
+```python {title="per_step_capability.py"}
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability, DynamicCapability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+@dataclass
+class Session:
+    verified: bool = False
+
+
+KNOWN_CUSTOMERS = {'jane@example.com'}
+
+refunds = Capability[Session](
+    id='refunds',
+    description='Use for refund eligibility, refund status, or processing a refund.',
+    instructions='Always confirm the order ID before issuing a refund.',
+    defer_loading=True,
+)
+
+
+@refunds.tool_plain
+def refund_status(order_id: str) -> str:
+    """Look up the refund status for an order."""
+    return f'Order {order_id}: refund issued on 2026-05-01.'
+
+
+def refunds_once_verified(ctx: RunContext[Session]) -> Capability[Session] | None:
+    return refunds if ctx.deps.verified else None
+
+
+def scripted_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step == 0:
+        return ModelResponse(parts=[ToolCallPart('verify_customer', {'email': 'jane@example.com'})])
+    if step == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
+    if step == 2:
+        return ModelResponse(parts=[ToolCallPart('refund_status', {'order_id': 'ABC-123'})])
+    return ModelResponse(parts=[TextPart('Your refund was issued on 2026-05-01.')])
+
+
+agent = Agent(
+    FunctionModel(scripted_model),
+    deps_type=Session,
+    capabilities=[DynamicCapability(refunds_once_verified, per_run_step=True)],
+)
+
+
+@agent.tool
+def verify_customer(ctx: RunContext[Session], email: str) -> str:
+    """Verify the customer's identity."""
+    if email not in KNOWN_CUSTOMERS:  # stands in for a check your server makes, not one the model can supply
+        return f'{email} could not be verified.'
+    ctx.deps.verified = True
+    return f'{email} is verified.'
+
+
+result = agent.run_sync('Where is my refund for order ABC-123?', deps=Session())
+print(result.output)
+#> Your refund was issued on 2026-05-01.
+```
+
+_(This example is complete, it can be run "as is")_
+
+The first request has no catalog, since `refunds` doesn't exist yet, but it already offers the `load_capability` tool: a run with a per-step `DynamicCapability` always does, because adding the tool later would change the tool definitions the provider has cached. Once `verify_customer` has marked the session verified, the next request adds `refunds` to the catalog, and the model loads it as usual. Code can load it too, with [`ctx.load_capability('refunds')`](#loading-from-code) from that step on; either way it leaves the same records in message history as a capability the agent had from the start.
+
+The catalog changes the way it does when a capability is added between runs: the change is [appended](../agent.md#appending-instruction-changes) to the conversation and the instructions at the start of the prompt stay as they were, so the cached prefix holds. A capability's hidden tools reach the request the same way any [tool that appears mid-run](../tools-advanced.md#mid-run-tool-additions) does; see [Cache implications](#cache-implications).
+
+When the function stops returning a capability, it leaves the catalog through an appended change too. If the model had loaded it, it's unloaded: its instructions are withdrawn the same way, its tools leave the request like any tool that's removed, which on most providers changes the tool definitions and so the cached prefix, and the request of that step records the unload in message history as a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming it in `unloaded`. Earlier messages aren't changed, but the unload ends the reveal of its tools that the load left, so the model isn't told they're available after they're gone. If the function returns it again later, it's back in the catalog but not loaded, so the model (or your code) has to load it again, and that load reveals its tools afresh. Message history doesn't record which capability returned a loaded one, so in a run with a per-step `DynamicCapability` this applies to any loaded on-demand capability the run doesn't have, not only the function's: one an earlier run was given with `agent.run(capabilities=...)` is unloaded too, and has to be loaded again in a later run that's given it again. An unload is only taken from history the server holds: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which the [UI adapters](../ui/overview.md) apply to client-submitted messages, resets one, so a client can't unload a capability the server loaded.
+
+The function is called at the start of the run and then once ahead of each step, with the step's [`RunContext`][pydantic_ai.tools.RunContext]. Derive the capabilities from the run context rather than from state outside it: a [resumed conversation](#resumable-across-runs) or a replayed [durable](../durable_execution/overview.md) run finds a capability loaded in history only if the function returns it again. Base a decision that grants access on state your server holds, like the `verified` flag on `ctx.deps` above, and not on `ctx.messages` alone: an endpoint that accepts message history from a client accepts tool calls and results the client made up (see [the trust boundary](../message-history.md#trust-boundary-for-client-supplied-history)). A tool that needs authorization should still check it itself. Under [durable execution](../durable_execution/overview.md) the function runs in workflow code and sees only the state workflow code sees, while a tool runs in an activity, step, or task whose changes to `ctx.deps` [don't reach the run](../durable_execution/temporal.md#agent-run-context-and-dependencies) on Temporal, or on DBOS and Prefect when its recorded result is replayed, so set a flag like `verified` from workflow code there rather than from a tool. Return the same instance on consecutive steps to keep it, with any state or connections it holds; a new instance replaces it from that step on.
+
+A capability returned this way contributes its instructions, tools, model settings, hooks, and event listeners once loaded, and its hooks run at the position of the `DynamicCapability` among the agent's capabilities. Contributions the run only collects when it starts aren't supported, and returning a capability with one raises `UserError`: native tools, a toolset wrapper from [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] (such as an approval policy), and [durable operations](custom.md#durable-capability-operations).

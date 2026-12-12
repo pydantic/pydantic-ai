@@ -31,6 +31,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai.capabilities import FileUnderstanding
+from pydantic_ai.messages import DocumentMediaType
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -47,6 +48,7 @@ with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
@@ -464,6 +466,33 @@ def _openai_chat_without_documents() -> Model:
     )
 
 
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_on_another_server_keeps_office_documents():
+    """A server with a provider of its own, like Ollama, keeps Office files; only the `openai` provider narrows them."""
+    model = OpenAIChatModel('llama3.2', provider=OllamaProvider(base_url='http://localhost:11434/v1'))
+
+    assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_user_profile_can_keep_office_documents():
+    """A user's `profile=` can opt back in, for a server behind `OpenAIProvider(base_url=...)` that reads Office files."""
+    office: frozenset[DocumentMediaType] = frozenset(
+        {
+            'application/pdf',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }
+    )
+    model = OpenAIChatModel(
+        'gpt-5',
+        provider=OpenAIProvider(api_key='test'),
+        profile=OpenAIModelProfile(supported_document_media_types=office),
+    )
+
+    assert model.profile.get('supported_document_media_types') == office
+
+
 def _openai_responses() -> Model:
     return OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='test'))
 
@@ -558,7 +587,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_OFFICE,
                     'audio': False,
                     'video': False,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -574,7 +603,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_OFFICE,
                     'audio': True,
                     'video': False,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -767,7 +796,12 @@ GEMINI_IMAGES = [
     ],
 )
 def test_adapter_file_input_flags(make_model: Callable[[], Model], expected: dict[str, object]):
-    """Each adapter turns off the kinds of file its message mapping refuses, so a tool's file of that kind is noted."""
+    """The resolved profile's file-input flags, so a tool's file the model can't read is noted.
+
+    They are narrowed by what each adapter's message mapping can't encode and, for Chat Completions on
+    `OpenAIProvider`, by what OpenAI's API rejects: Office documents, which a user's `profile=` can opt back into
+    (`test_openai_chat_user_profile_can_keep_office_documents`, `test_openai_chat_on_another_server_keeps_office_documents`).
+    """
     assert file_input_flags(make_model()) == expected
 
 
@@ -820,12 +854,29 @@ def test_adapter_narrowing_applies_over_the_user_profile():
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
-def test_vertex_reads_tiff_where_the_gemini_api_does_not():
-    gemini_api = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
-    vertex = GoogleModel('gemini-3-flash-preview', provider=GoogleCloudProvider(project='test', location='us-central1'))
+def test_tiff_support_differs_by_gemini_family_and_transport():
+    """Gemini 2.5 rejected TIFF on the Gemini API only; Gemini 3 reads it on both; older models weren't probed."""
+    vertex = GoogleCloudProvider(project='test', location='us-central1')
+    gemini_2_0_api = GoogleModel('gemini-2.0-flash', provider=GoogleProvider(api_key='test'))
+    gemini_2_5_api = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
+    gemini_2_5_vertex = GoogleModel('gemini-2.5-flash', provider=vertex)
+    gemini_3_api = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
+    gemini_3_vertex = GoogleModel('gemini-3-flash-preview', provider=vertex)
 
-    assert 'image/tiff' not in gemini_api.profile.get('supported_image_media_types', ())
-    assert 'image/tiff' in vertex.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' not in gemini_2_0_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' not in gemini_2_5_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_2_5_vertex.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_3_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_3_vertex.profile.get('supported_image_media_types', ())
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_gateway_gemini_3_keeps_tiff_out():
+    """TIFF was recorded only on Google's own APIs, so a gateway serving Gemini 3 still judges it unreadable."""
+    model = OpenRouterModel('google/gemini-3-flash-preview', provider=OpenRouterProvider(api_key='test'))
+
+    assert 'image/tiff' not in model.profile.get('supported_image_media_types', ())
+    assert 'image/png' in model.profile.get('supported_image_media_types', ())
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')

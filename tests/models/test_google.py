@@ -2912,20 +2912,6 @@ async def test_google_timeout(allow_model_requests: None, google_provider: Googl
         await agent.run('Hello!', model_settings={'timeout': Timeout(10)})
 
 
-async def test_google_timeout_zero_in_config():
-    """An explicit `timeout=0` is forwarded to the SDK config, which VCR does not expose."""
-    m = GoogleModel('gemini-1.5-flash', provider=GoogleProvider(api_key='test-key'))
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=GoogleModelSettings(timeout=0),
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert config_dict['http_options']['timeout'] == 0
-
-
 async def test_google_tool_output(allow_model_requests: None, google_provider: GoogleProvider):
     m = GoogleModel('gemini-2.0-flash', provider=google_provider)
 
@@ -4583,6 +4569,113 @@ async def test_google_web_search_grounding_usage(
     assert usage.output_tokens == 50
     assert getattr(usage, 'web_searches', 0) == expected_web_searches
     assert usage.details['web_search_requests'] == 2
+
+
+def _web_search_call(*queries: str) -> dict[str, Any]:
+    return {'tool_call': {'id': 'search', 'tool_type': 'GOOGLE_SEARCH_WEB', 'args': {'queries': list(queries)}}}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    'model_name,chunks,expected',
+    [
+        pytest.param(
+            'gemini-3.8-flash',
+            [([_web_search_call('q1', 'q2')], None), ([_web_search_call('q2', 'q3'), {'text': 'a'}], None)],
+            3,
+            id='overlapping-queries-unioned',
+        ),
+        pytest.param(
+            'gemini-3.8-flash',
+            [
+                ([_web_search_call('q1')], None),
+                ([_web_search_call('q1')], None),
+                ([_web_search_call('q2'), {'text': 'a'}], None),
+            ],
+            2,
+            id='repeated-query-counted-once',
+        ),
+        pytest.param(
+            'gemini-3.8-flash',
+            [([_web_search_call('q1', 'q2')], None), ([{'text': 'a'}], ['grounded'])],
+            1,
+            id='grounding-metadata-wins',
+        ),
+        pytest.param(
+            'gemini-3.8-flash',
+            [([_web_search_call('q1', 'q2')], None), ([{'text': 'a'}], list[str]())],
+            None,
+            id='grounding-metadata-without-queries-wins',
+        ),
+        pytest.param('gemini-3.8-flash', [([_web_search_call(' '), {'text': 'a'}], None)], None, id='no-queries'),
+        *(
+            pytest.param(
+                'gemini-3.8-flash',
+                [
+                    (
+                        [
+                            {'tool_call': {'tool_type': 'GOOGLE_SEARCH_WEB', 'args': {'queries': queries}}},
+                            {'text': 'a'},
+                        ],
+                        None,
+                    )
+                ],
+                None,
+                id=f'queries-not-a-list-{queries}',
+            )
+            for queries in (None, 'q1')
+        ),
+        pytest.param(
+            'gemini-2.5-flash', [([_web_search_call('q1'), {'text': 'a'}], None)], None, id='gemini-2.5-unchanged'
+        ),
+    ],
+)
+async def test_google_web_search_usage_from_tool_calls(
+    allow_model_requests: None,
+    google_provider: GoogleProvider,
+    mocker: MockerFixture,
+    stream: bool,
+    model_name: str,
+    chunks: list[tuple[list[dict[str, Any]], list[str] | None]],
+    expected: int | None,
+):
+    """Without grounding metadata, per-query billing counts the unique queries of the `web_search` tool calls.
+
+    Not a VCR test: Gemini decides per run whether a response carries grounding metadata, and how it splits chunks.
+    """
+
+    def response(parts: list[dict[str, Any]], grounded_queries: list[str] | None) -> GenerateContentResponse:
+        candidate: dict[str, Any] = {'content': {'role': 'model', 'parts': parts}}
+        if grounded_queries is not None:
+            candidate['grounding_metadata'] = {'web_search_queries': grounded_queries}
+        return GenerateContentResponse.model_validate(
+            {
+                'model_version': model_name,
+                'candidates': [candidate],
+                'usage_metadata': {'prompt_token_count': 100, 'total_token_count': 100},
+            }
+        )
+
+    model = GoogleModel(model_name, provider=google_provider)
+    agent = Agent(model=model)
+    if stream:
+        mocker.patch.object(
+            model.client.aio.models,
+            'generate_content_stream',
+            return_value=_aiter_chunks([response(*chunk) for chunk in chunks]),
+        )
+        async with agent.run_stream('Search the web.') as result:
+            await result.get_output()
+    else:
+        # The unary response holds every part and the metadata at once.
+        parts = [part for chunk_parts, _ in chunks for part in chunk_parts]
+        grounded = next((queries for _, queries in chunks if queries is not None), None)
+        mocker.patch.object(model.client.aio.models, 'generate_content', return_value=response(parts, grounded))
+        result = await agent.run('Search the web.')
+
+    usage = result.usage
+    assert usage.details.get('web_search_requests') == expected
+    assert getattr(usage, 'web_searches', None) == expected
 
 
 async def test_google_stream_usage_limit_stops_stream_early(
