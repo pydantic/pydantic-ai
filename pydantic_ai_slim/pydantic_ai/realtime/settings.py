@@ -6,7 +6,7 @@ from typing import Literal
 
 from typing_extensions import TypeAliasType, TypedDict
 
-from ..settings import ThinkingLevel, ToolChoice
+from ..settings import FramingAnnouncement, ThinkingLevel, ToolChoice
 
 AudioRetention = TypeAliasType('AudioRetention', Literal['transcript_only', 'input_audio', 'output_audio', 'all'])
 """How much audio a [`RealtimeSession`][pydantic_ai.realtime.RealtimeSession] retains in its history.
@@ -109,6 +109,20 @@ class RealtimeModelSettings(TypedDict, total=False):
     for a guarantee it can't keep.
 
     Supported by: the Gemini native-audio models and `gemini-3.8-live`.
+    """
+
+    framing_announcement: FramingAnnouncement
+    """When to tell the model what lookalike notes mean, as for a [standard model][pydantic_ai.settings.ModelSettings.framing_announcement].
+
+    Text that resembles one of the application's frames, such as a `<system>` tag in a user message or an enqueued tool
+    result, goes out as written behind a note in the application's voice. The announcement says what those notes mean:
+
+    - `'when_needed'` (the default): sent once, as a system-voice message, just before the first note or frame goes out
+      (see [Notes on lookalike text](../realtime/turns.md#notes-on-lookalike-text)).
+    - `'always'`: part of the instructions the session opens with, so it is there from the start. A session opened
+      with no instructions keeps opening with none, so a prompt the provider holds isn't replaced, and gets it as for
+      `'when_needed'`.
+    - `'never'`: not sent. The notes still go out.
     """
 
     tool_choice: ToolChoice
@@ -257,6 +271,7 @@ RealtimeModelSettingName = TypeAliasType(
         'max_tokens',
         'parallel_tool_calls',
         'async_tool_calls',
+        'framing_announcement',
         'tool_choice',
         'input_transcription_model',
         'output_modality',

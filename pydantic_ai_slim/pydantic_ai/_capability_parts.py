@@ -465,6 +465,19 @@ def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> li
     )
 
 
+def neutralized_structured_body(part: CapabilityPart) -> CapabilityPart:
+    """`part` with the framing tags in a lone `StructuredContent` body neutralized, if it's below operator authority.
+
+    A lookalike note can't name the author of tags in a structured body (see `_body_lookalikes`), so the live channel's
+    delivery of one neutralizes them as `render_capability_parts_for_live_channel` does.
+    """
+    if isinstance(part.model_content(), StructuredContent):
+        neutralized = _neutralized(part)
+        assert isinstance(neutralized, CapabilityPart)
+        return neutralized
+    return part
+
+
 def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with the framing tags in its body neutralized, if it's a capability part below operator authority."""
     if not isinstance(part, CapabilityPart) or effective_authority(part) == 'operator':

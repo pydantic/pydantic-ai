@@ -276,6 +276,16 @@ class InstructionChangeContext(SystemPromptContext):
     """
 
 
+@dataclass
+class NoteContext(SystemPromptContext):
+    """The announcement of what lookalike notes mean, or a note about text that resembles an application frame.
+
+    System-voice context that goes ahead of the text turn it covers, without asking for a response. Delivered as any other
+    `SystemPromptContext`, except by GPT-Live, which puts it on a developer-role item for the backend rather than in the
+    silent `thinking` context, so its voice model doesn't see it.
+    """
+
+
 DEFAULT_MAX_RECONNECTS = 50
 """The `ReconnectPolicy.max_reconnects` default."""
 

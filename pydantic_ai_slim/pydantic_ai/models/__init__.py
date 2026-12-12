@@ -3303,6 +3303,22 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return [*messages[:first_request_idx], replace(first_request, parts=parts), *messages[first_request_idx + 1 :]]
 
 
+def _with_announcement_instruction(  # pyright: ignore[reportUnusedFunction]
+    model_request_parameters: ModelRequestParameters, *, system_role: bool
+) -> ModelRequestParameters:
+    """`model_request_parameters` with the announcement of what lookalike notes mean ahead of the instructions.
+
+    For a realtime session opened with `framing_announcement='always'`: its connection sends the instruction parts as
+    the session's instructions, and a standard run's `'always'` puts the same text first, so the application's own
+    instructions keep the last word. `system_role` is whether the realtime model has a mid-conversation system role.
+    """
+    announcement = _FrameworkInstructionPart(content=lookalike_note_announcement(system_role=system_role))
+    return replace(
+        model_request_parameters,
+        instruction_parts=[announcement, *(model_request_parameters.instruction_parts or [])],
+    )
+
+
 def _with_framing_announcement(
     params: ModelRequestParameters, model_settings: ModelSettings | None
 ) -> ModelRequestParameters:

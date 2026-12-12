@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Adds `'framing_announcement'` to `RealtimeModelSettingName` for the new `framing_announcement` realtime setting. Additive: no member is removed or renamed.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16530"
+}
