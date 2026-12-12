@@ -31,6 +31,7 @@ from pydantic_ai_harness.experimental.acp import (
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanMode
+from pydantic_ai_harness.require_verification import RequireVerification, VerificationRequiredPart
 from tests.harness._tool_calls import call_tool
 from tests.harness.experimental.acp._acp_clients import RecordingClient
 
@@ -226,6 +227,28 @@ async def test_guards_see_the_editor_write_as_a_file_write(tmp_path: Path, guard
     else:
         assert isinstance(result.output, DeferredToolRequests)
         assert [call.tool_name for call in result.output.approvals] == ['write_file']
+
+
+async def test_require_verification_counts_the_editor_write_as_an_edit(tmp_path: Path) -> None:
+    """A `RequireVerification` run that wrote code through the editor is sent back to verify it."""
+    agent = Agent(
+        _write_once('app.py'),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            Toolset(ACPFileSystemToolset[None](client=RecordingClient(), session_id='sid', cwd=str(tmp_path))),
+            RequireVerification(),
+        ],
+    )
+
+    result = await agent.run('go')
+
+    assert [
+        part.attempt
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, VerificationRequiredPart)
+    ] == [1]
 
 
 @pytest.mark.parametrize(
