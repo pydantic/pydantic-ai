@@ -109,6 +109,7 @@ def create_api_app(
     model_settings: ModelSettings | None = None,
     instructions: str | None = None,
     sdk_version: Literal[5, 6, 7] = BUNDLED_UI_SDK_VERSION,
+    include_usage: bool = True,
 ) -> Starlette:
     """Create API app for the web chat UI.
 
@@ -131,6 +132,8 @@ def create_api_app(
         sdk_version: Vercel AI SDK version to target on the chat endpoint: 5, 6, or 7. Defaults to
             `7` to match the bundled v7 UI, which enables tool-approval streaming (7 emits the same
             wire as 6, since v7's data-stream protocol equals v6's).
+        include_usage: Whether each reply's message metadata reports its token usage, as
+            [`VercelAIAdapter.include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage] does.
 
     Returns:
         A Starlette application with the API endpoints.
@@ -200,8 +203,7 @@ def create_api_app(
             deps=deps,
             model_settings=model_settings,
             instructions=instructions,
-            # For the chat UI's token usage display, which otherwise has to estimate the counts.
-            include_usage=True,
+            include_usage=include_usage,
         )
         return streaming_response
 

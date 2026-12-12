@@ -1,6 +1,6 @@
 # UI Adapters
 
-Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_ui_web.py` and `test_ui_tool_visibility.py` in `tests/`.
+Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_vercel_ai_usage.py`, `test_ui_web.py` and `test_ui_tool_visibility.py` in `tests/`.
 
 Other guides own the neighbouring code. Read the one that matches the change:
 
@@ -59,7 +59,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 ### What is sent to the client
 
-- `dump_messages()` and the streams leave out `instructions`, `provider_url`, `model_name` and the reserved metadata. Message metadata carries only `timestamp` (#5279). Two things do go out: a part's own `provider_name` and `provider_details`, which the round trip needs, and `provider_response_id`, inside the default id `VercelAIAdapter.dump_messages()` gives an assistant message. `RUN_FINISHED` usage names the provider and model, so it is behind `include_usage` (#8627). Vercel AI's `include_usage` adds `run_usage` to message metadata, outbound only: token counts per run, keyed by a UUID derived from the run id so the id itself isn't sent, and never read back from the client (#5174).
+- `dump_messages()` and the streams leave out `instructions`, `provider_url`, `model_name` and the reserved metadata. Message metadata carries only `timestamp` (#5279). Two things do go out: a part's own `provider_name` and `provider_details`, which the round trip needs, and `provider_response_id`, inside the default id `VercelAIAdapter.dump_messages()` gives an assistant message. `RUN_FINISHED` usage names the provider and model, so it is behind `include_usage` (#8627). Vercel AI's `include_usage` adds `run_usage` to message metadata, outbound only: token counts per run, keyed by a UUID derived from the run id so the id itself isn't sent, and never read back from the client (#5174). `to_web()` turns it on by default for the chat page's usage display; `to_web(include_usage=False)` keeps the counts on the server.
 - Error text from a conversation store is replaced with a fixed message, since it can hold queries or hostnames (#12326). A run's own exception text is sent (#14648 is open on that).
 - `ui_visibility` is read from the stamp on the part, never from the current tool definition, so a reload shows what the stream showed (#14645). An unknown value raises rather than sends. A `'private'` call that needs an approval is shown as `'redacted'`.
 - A `CustomEvent` is forwarded only when its class allows it. An event whose class this process never imported is not forwarded, since its opt-out travels on the class.
