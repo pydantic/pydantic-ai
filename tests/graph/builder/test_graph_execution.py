@@ -116,21 +116,27 @@ async def test_map_to_end_node_cancels_pending(cancel_outer: bool):
 async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     """Sending an `EndMarker` in place of a join's output ends the run and cancels the task an earlier join started.
 
-    Both joins finalize in the same pass, so that task is only scheduled, not yet running, when the end arrives: it has
-    to cancel itself once it starts. The caller's code inside `graph.iter()` keeps running after the end.
+    Both joins finalize in the same pass. The caller's code inside `graph.iter()` keeps running after the end.
     """
     g = GraphBuilder(output_type=str)
     release = Event()
     cancelled: list[list[int]] = []
 
     @g.step
-    async def items(ctx: StepContext[None, None, None]) -> list[int]:
-        return [1]
+    async def items(ctx: StepContext[None, None, None]) -> int:
+        return 1
 
-    # A join that receives its last item finalizes on its own, so the caller drops every item task: each join then
-    # fires on the initial value its map's `downstream_join_id` gave it, and both finalize together once no task runs.
-    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', parent_fork_id='left_items')
-    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', parent_fork_id='right_items')
+    @g.step
+    async def left_branch(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    @g.step
+    async def right_branch(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    # Both joins synchronize the same fork run, so the last branch to finish completes it for both.
+    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', parent_fork_id='branches')
+    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', parent_fork_id='branches')
 
     @g.step
     async def tail(ctx: StepContext[None, None, list[int]]) -> str:
@@ -143,8 +149,9 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
 
     g.add(
         g.edge_from(g.start_node).to(items),
-        g.edge_from(items).map(fork_id='left_items', downstream_join_id=left.id).to(left),
-        g.edge_from(items).map(fork_id='right_items', downstream_join_id=right.id).to(right),
+        g.edge_from(items).to(left_branch, right_branch, fork_id='branches'),
+        g.edge_from(left_branch).to(left),
+        g.edge_from(right_branch).to(right),
         g.edge_from(left, right).to(tail),
         g.edge_from(tail).to(g.end_node),
     )
@@ -156,9 +163,7 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
             async for batch in run:
                 # The run ends on the `EndMarker` sent below, which `graph.iter()` doesn't yield back.
                 assert not isinstance(batch, EndMarker)
-                if any(task.node_id in (left.id, right.id) for task in batch):
-                    run.override_next([task for task in batch if task.node_id not in (left.id, right.id)])
-                elif any(task.node_id == tail.id for task in batch):
+                if any(task.node_id == tail.id for task in batch):
                     join_outputs += 1
                     if join_outputs == 2:
                         run.override_next(EndMarker('ended'))
@@ -169,7 +174,42 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
 
     assert run.output == 'ended'
     assert resumed_after_end
-    assert cancelled == [[]]
+    assert cancelled == [[1]]
+
+
+async def test_task_started_after_the_run_ended_cancels_itself():
+    """A task still scheduled when the run ends cancels itself once it starts, at its first checkpoint.
+
+    Whether a task is scheduled or already running when the end arrives depends on scheduling, so this drives
+    `_run_tracked_task` directly, as `test_tracked_task_send_after_sender_closed_is_swallowed` does.
+    """
+    g = GraphBuilder(output_type=int)
+    ran = False
+
+    @g.step
+    async def produce(ctx: StepContext[None, None, None]) -> int:
+        nonlocal ran
+        await anyio.lowlevel.checkpoint()
+        ran = True  # pragma: no cover
+        return 42  # pragma: no cover
+
+    g.add(g.edge_from(g.start_node).to(produce), g.edge_from(produce).to(g.end_node))
+    graph = g.build()
+
+    def next_task_id() -> TaskID:
+        return TaskID('task:1')
+
+    def next_node_run_id() -> NodeRunID:  # pragma: no cover
+        return NodeRunID('node-run:0')
+
+    async with create_task_group() as task_group:
+        iterator = _GraphIterator(graph, None, None, task_group, next_node_run_id, next_task_id)
+        iterator.ended = True
+        task_group.start_soon(iterator._run_tracked_task, GraphTask(produce.id, None, (), next_task_id()))  # pyright: ignore[reportPrivateUsage]
+
+    iterator.iter_stream_sender.close()
+    iterator.iter_stream_receiver.close()
+    assert not ran
 
 
 async def test_map_non_iterable_raises_error():
@@ -1117,7 +1157,7 @@ async def test_join_finalizes_when_override_next_drops_every_map_item(second_map
 
     @g.step
     async def process(ctx: StepContext[None, None, int]) -> int:
-        return ctx.inputs
+        return ctx.inputs  # pragma: no cover
 
     @g.step
     async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
@@ -1198,7 +1238,7 @@ async def test_reduce_first_value_cancelled_map_does_not_fire_its_join():
     async def process(ctx: StepContext[None, None, int]) -> int:
         map_started.set()
         await never.wait()
-        return ctx.inputs
+        return ctx.inputs  # pragma: no cover
 
     @g.step
     async def after_first(ctx: StepContext[None, None, str]) -> str:
@@ -1206,7 +1246,7 @@ async def test_reduce_first_value_cancelled_map_does_not_fire_its_join():
 
     @g.step
     async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
-        return f'collect={ctx.inputs}'
+        return f'collect={ctx.inputs}'  # pragma: no cover
 
     first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='race')
     collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')

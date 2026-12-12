@@ -865,7 +865,9 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             if ready is not None:
                 yield ready
             elif fork_run_ids is not None and not self.active_tasks:
-                fork_run_ids = None
+                # No task is left to complete a run the filter missed, so no later result would pick its reducer. Each
+                # map's run is recorded until its result, which leaves no known graph needing this backstop.
+                fork_run_ids = None  # pragma: lax no cover
             else:
                 return
 
