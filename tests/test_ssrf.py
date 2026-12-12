@@ -326,9 +326,8 @@ class TestIsPrivateIp:
     def test_domain_key_folds_unicode_and_punycode(self, host: str, entry: str) -> None:
         """The two spellings of an internationalized name key the same.
 
-        Asserted on `_domain_key` rather than through `safe_download`, because a raw unicode
-        `Host` header cannot be sent at all (`httpx2.Request` raises `UnicodeEncodeError` on
-        it), so such a URL is unreachable for reasons that have nothing to do with matching.
+        Pins the key function itself. `test_domain_lists_use_the_browser_encoding_of_deviation_characters`
+        drives the same matching through `safe_download`.
         """
         assert _domain_key(host) == _domain_key(entry)
 
@@ -2195,6 +2194,7 @@ class TestSafeDownload:
             ('http://fa\u00df.de/', 'xn--fa-hia.de'),
             ('http://\u03b1\u03c2.gr/', 'xn--mxa8a.gr'),
             ('http://xn--fa-hia.de/', 'xn--fa-hia.de'),
+            ('http://\uff45xample.com/', 'example.com'),  # a fullwidth "e"
         ],
     )
     async def test_unicode_host_is_dialed_in_the_encoding_the_lists_compare(
@@ -2212,8 +2212,24 @@ class TestSafeDownload:
         assert mock_client.get.call_args.kwargs['headers']['Host'] == dialed
 
     async def test_unencodable_unicode_host_is_a_value_error(self, mock_dns: AsyncMock) -> None:
+        """`extract_host_and_port` refuses the host before any request is built, so no recording can reach it."""
         with pytest.raises(ValueError, match='not a valid internationalized domain name'):
             await safe_download('http://' + '\u00df' * 64 + '.example/')
+
+    @pytest.mark.parametrize('entry', ['\u2603.net', '\u2603.NET.'])
+    async def test_blocked_entry_uts46_refuses_keys_like_its_punycode_spelling(
+        self, entry: str, mock_dns: AsyncMock
+    ) -> None:
+        """UTS 46 rejects a symbol label, which the stdlib codec encodes: its punycode URL must stay blocked."""
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download('http://xn--n3h.net/', blocked_domains=[entry])
+
+    async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
+        """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
+        host = '.'.join(['\u00df' * 50] * 6)
+        assert _domain_key(host) == host
+        with pytest.raises(ValueError, match='not a valid internationalized domain name'):
+            await safe_download(f'http://{host}/')
 
     async def test_domain_key_falls_back_on_unencodable_host(self, mock_dns: AsyncMock) -> None:
         """A label the IDNA codec rejects is compared as-is rather than raising."""

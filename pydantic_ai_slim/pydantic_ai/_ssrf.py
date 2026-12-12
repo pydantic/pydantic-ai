@@ -605,6 +605,10 @@ def resolve_redirect_url(current_url: str, location: str) -> str:
 _IDNA_LABEL_SEPARATORS = ('\u3002', '\uff0e', '\uff61', '\u2024', '\ufe52')
 
 
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be, so a longer host is refused before the encoder spends time on it."""
+
+
 def _idna_ascii(host: str) -> str:
     """Encode a hostname to ASCII under UTS 46 non-transitional rules, which is how browsers read it.
 
@@ -612,8 +616,11 @@ def _idna_ascii(host: str) -> str:
     `fa\u00df.de` as `fass.de`, a different domain from the `xn--fa-hia.de` a browser opens for it.
 
     Raises:
-        UnicodeError: If a label is empty, too long or not allowed in a domain name.
+        UnicodeError: If the host is longer than a DNS name, or a label is empty, too long or not allowed in a
+            domain name.
     """
+    if len(host) > _MAX_HOST_LENGTH:
+        raise UnicodeError('host is longer than a DNS name')
     # UTS 46 leaves the dot leader and the small full stop unmapped, which the stdlib codec read as `.`.
     for separator in _IDNA_LABEL_SEPARATORS:
         host = host.replace(separator, '.')
@@ -653,7 +660,14 @@ def _domain_key(host: str) -> str:
     try:
         key = _idna_ascii(host)
     except UnicodeError:
-        return host
+        if len(host) > _MAX_HOST_LENGTH:
+            return host
+        # A label UTS 46 refuses, such as `\u2603.net`, still has the punycode spelling the stdlib codec gives
+        # it, which a URL written in punycode keys to. Keying the entry as-is would let that URL past a blocklist.
+        try:
+            key = host.encode('idna').decode('ascii')
+        except UnicodeError:
+            return host
     # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
     return key if separator else key.rstrip('.')
 
