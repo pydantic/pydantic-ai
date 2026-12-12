@@ -1705,7 +1705,10 @@ class TestBedrock:
         assert exc_info.value.__cause__ is error
 
     async def test_transport_error_redacts_echoed_header_value(self, bedrock_provider: BedrockProvider):
-        """`http.client` echoes a header value it rejects, such as a key with a trailing newline; the message omits it."""
+        """`http.client` echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+        Not a VCR test: a cassette can't replay a botocore error raised before any request, so `invoke_model` is patched.
+        """
         model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
         error = HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'"))
 
