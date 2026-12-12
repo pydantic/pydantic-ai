@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Adds the built-in `annotations` plugin to `DEFAULT_PLUGINS`, disabled by default. Existing configurations load the same plugins as before; it runs only after `/plugins enable annotations`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17521"
+}
