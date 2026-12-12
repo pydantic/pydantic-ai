@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
 from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
 from opentelemetry.trace import StatusCode, get_current_span
-from pydantic_core import ValidationError, to_json
+from pydantic import JsonValue
+from pydantic_core import ValidationError, from_json, to_json
 
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
@@ -71,7 +72,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .abstract import (
-    _ARGUMENT_CHANGING_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     CapabilityOrdering,
     RawToolArgs,
@@ -80,6 +81,7 @@ from .abstract import (
     WrapOutputProcessHandler,
     WrapRunHandler,
     WrapToolExecuteHandler,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -257,10 +259,15 @@ class Instrumentation(AbstractCapability[Any]):
     @property
     def _can_change_executed_args(self) -> bool:
         # Its own `wrap_tool_execute` only observes the call.
-        return any(
-            getattr(type(self), hook)
-            is not getattr(Instrumentation if hook == 'wrap_tool_execute' else AbstractCapability, hook)
-            for hook in _ARGUMENT_CHANGING_HOOKS
+        return type(self).before_tool_execute is not AbstractCapability.before_tool_execute or (
+            type(self).wrap_tool_execute is not Instrumentation.wrap_tool_execute
+        )
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        # Its own `on_tool_validate_error` re-raises.
+        return _overrides_any(self, AbstractCapability, _VALIDATED_ARGS_HOOKS[:3]) or (
+            type(self).on_tool_validate_error is not Instrumentation.on_tool_validate_error
         )
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
@@ -695,7 +702,7 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(ctx, call)
+        attributes = self._tool_span_attributes(ctx, call, arguments=call.args_as_json_str())
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
@@ -722,7 +729,7 @@ class Instrumentation(AbstractCapability[Any]):
         raise error
 
     def _tool_span_attributes(
-        self, ctx: RunContext[Any], call: ToolCallPart, *, include_arguments: bool = True
+        self, ctx: RunContext[Any], call: ToolCallPart, *, arguments: str | None
     ) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
@@ -736,7 +743,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
             'gen_ai.tool.call.id': call.tool_call_id,
-            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content and include_arguments else {}),
+            **({names.tool_arguments_attr: arguments} if include_content and arguments is not None else {}),
             **get_agent_run_baggage_attributes(),
             **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
@@ -879,11 +886,33 @@ class Instrumentation(AbstractCapability[Any]):
         handler: WrapToolExecuteHandler,
     ) -> Any:
         root_capability = ctx.root_capability
-        # Unless a capability can change the arguments the tool runs with, they go on the span when it starts.
-        # Otherwise they are recorded when the call ends, so a span exported while the call runs never holds a
-        # value a hook removed.
-        arguments_at_start = root_capability is not None and not root_capability._can_change_executed_args
-        attributes = self._tool_span_attributes(ctx, call, include_arguments=arguments_at_start)
+        # What the arguments show of what the model sent depends on who can change them (`_mask_argument`): the
+        # model's own when nobody can; the masked arguments at start when only validation hooks can, since they
+        # are final once the span opens; and, when an execute hook can, nothing until the call ends, so a span
+        # exported while the call runs never holds a value that hook removes.
+        can_change_executed = root_capability is None or root_capability._can_change_executed_args
+        can_change_validated = root_capability is None or root_capability._can_change_validated_args
+        include_content = self.settings.include_content
+
+        def serialize_args(tool_args: dict[str, Any]) -> str:
+            # Value by value: one that JSON cannot encode becomes its text, and is not the model's value.
+            return safe_to_json(
+                {key: serialize_any(redact_binary_content(value, self.settings)) for key, value in tool_args.items()}
+            ).decode()
+
+        model_args = (
+            _json_value(serialize_args(call.args_as_dict()))
+            if include_content and (can_change_validated or can_change_executed)
+            else None
+        )
+        arguments_at_start: str | None = None
+        if not can_change_executed and include_content:
+            arguments_at_start = (
+                _masked_arguments_json(call, model_args, _json_value(serialize_args(args)))
+                if can_change_validated
+                else call.args_as_json_str()
+            )
+        attributes = self._tool_span_attributes(ctx, call, arguments=arguments_at_start)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
@@ -892,9 +921,6 @@ class Instrumentation(AbstractCapability[Any]):
         if (answered_by := ctx._answered_by) is not None:  # pyright: ignore[reportPrivateUsage]
             # Identity, not content, so it's recorded whatever `include_content` says.
             attributes['pydantic_ai.approval.answered_by'] = answered_by
-
-        def serialize_args(tool_args: dict[str, Any]) -> str:
-            return safe_to_json(serialize_any(redact_binary_content(tool_args, self.settings))).decode()
 
         async def call_with_bound_span(span: Span) -> Any:
             if ctx.tool_call_approved:
@@ -908,7 +934,9 @@ class Instrumentation(AbstractCapability[Any]):
                 self._instrumentation_names.tool_arguments_attr,
                 call,
                 args,
-                active=not arguments_at_start and self.settings.include_content and span.is_recording(),
+                model_args,
+                active=can_change_executed and include_content and span.is_recording(),
+                shortcut=not can_change_validated,
             )
             try:
                 # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
@@ -1003,6 +1031,41 @@ class Instrumentation(AbstractCapability[Any]):
         )
 
 
+_REDACTED = '[REDACTED]'
+
+
+def _mask_argument(model: JsonValue, executed: JsonValue) -> JsonValue:
+    """What a recorded argument shows of the value the model sent, given the value the tool received.
+
+    A key the tool did not receive, a list of another length and a value that is not the same JSON value show
+    `'[REDACTED]'`. A key only the tool received is left out. Nothing the tool received is shown that the model
+    did not send.
+    """
+    if isinstance(model, dict) and isinstance(executed, dict):
+        return {
+            key: _mask_argument(value, executed[key]) if key in executed else _REDACTED for key, value in model.items()
+        }
+    if isinstance(model, list) and isinstance(executed, list) and len(model) == len(executed):
+        return [_mask_argument(m, e) for m, e in zip(model, executed)]
+    # The leaf rule: the one place that decides between showing the model's value and `'[REDACTED]'`.
+    return model if isinstance(model, bool) == isinstance(executed, bool) and model == executed else _REDACTED
+
+
+def _json_value(serialized: str) -> JsonValue:
+    return from_json(serialized)
+
+
+def _masked_arguments_json(call: ToolCallPart, model_args: JsonValue, executed: JsonValue) -> str:
+    """The `execute_tool` span's arguments: the model's own JSON string unless `executed` differs from it."""
+    if isinstance(executed, dict) and isinstance(model_args, dict) and len(executed) == 1:
+        # A tool with a single model parameter receives the model's arguments under its name.
+        [(key, value)] = executed.items()
+        if isinstance(value, dict) and list(model_args) != [key]:
+            executed = value
+    masked = _mask_argument(model_args, executed)
+    return call.args_as_json_str() if masked == model_args else safe_to_json(masked).decode()
+
+
 class _ExecutedArgsRecorder:
     """Records the arguments a tool call ran with on its `execute_tool` span, once the call ends.
 
@@ -1015,15 +1078,19 @@ class _ExecutedArgsRecorder:
         attribute: str,
         call: ToolCallPart,
         args: dict[str, Any],
+        model_args: JsonValue,
         *,
         active: bool,
+        shortcut: bool,
     ) -> None:
         self._serialize = serialize
         self._attribute = attribute
         self._call = call
+        self._model_args = model_args
         self._active = active
         self._args = args
-        self._validated_json = serialize(args) if active else ''
+        # With no validation hook, arguments that serialize like the validated ones are the model's call.
+        self._validated_json = serialize(args) if active and shortcut else None
         self._handed_over_json: str | None = None
 
     def record(self, final_args: dict[str, Any], handed_over: bool) -> None:
@@ -1038,11 +1105,11 @@ class _ExecutedArgsRecorder:
         # Without a hand-over a hook raised, and the tool never ran: the last object a hook was handed holds
         # what the hooks left, including an edit made in place before the raise.
         executed_json = self._handed_over_json if self._handed_over_json is not None else self._serialize(self._args)
-        # The model's own JSON unless an execute hook changed what the tool ran with.
-        span.set_attribute(
-            self._attribute,
-            self._call.args_as_json_str() if executed_json == self._validated_json else executed_json,
-        )
+        if executed_json == self._validated_json:
+            arguments = self._call.args_as_json_str()
+        else:
+            arguments = _masked_arguments_json(self._call, self._model_args, _json_value(executed_json))
+        span.set_attribute(self._attribute, arguments)
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:

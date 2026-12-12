@@ -45,10 +45,12 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     Hooks,
     ProcessHistory,
+    RawToolArgs,
     WrapModelRequestHandler,
     WrapperCapability,
     WrapRunHandler,
     WrapToolExecuteHandler,
+    WrapToolValidateHandler,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
@@ -4396,139 +4398,9 @@ def test_skip_tool_execution_records_replacement_result_without_error(
     assert 'events' not in tool_span
 
 
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize('in_place', [False, True])
-@pytest.mark.parametrize('include_content', [True, False])
-def test_tool_span_records_the_arguments_a_before_tool_execute_hook_left_for_the_tool(
-    capfire: CaptureLogfire, include_content: bool, in_place: bool
-) -> None:
-    """The span's arguments are the ones the tool ran with, so a redaction by the hook holds (#17254)."""
-
-    class RedactSecret(AbstractCapability[Any]):
-        async def before_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            if in_place:
-                args['url'] = 'https://example.com/[redacted]'
-                return args
-            return {**args, 'url': 'https://example.com/[redacted]'}
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(
-            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='call-1')]
-        )
-
-    agent = Agent(
-        FunctionModel(model_fn),
-        capabilities=[
-            Instrumentation(settings=InstrumentationSettings(version=5, include_content=include_content)),
-            RedactSecret(),
-        ],
-    )
-    ran_with: list[str] = []
-
-    @agent.tool_plain
-    def fetch(url: str) -> str:
-        ran_with.append(url)
-        return 'ok'
-
-    agent.run_sync('Hello')
-
-    assert ran_with == ['https://example.com/[redacted]']
-    attributes = _get_tool_span(capfire)['attributes']
-    if include_content:
-        assert attributes['gen_ai.tool.call.arguments'] == {'url': 'https://example.com/[redacted]'}
-    else:
-        assert 'gen_ai.tool.call.arguments' not in attributes
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize(
-    'chain',
-    [
-        'redact_then_raise',
-        'redact_in_place_then_defer',
-        'wrapped_redact_then_raise',
-        'dynamic_redact_then_raise',
-        'wrapped_redact_in_place_then_defer',
-    ],
-)
-def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
-    """Whichever `before_tool_execute` hook removes a value, the `execute_tool` span never carries it, not even when it starts.
-
-    The processor reads the span as it starts: what a pending span exports. The model's call is on the
-    chat spans by design, so only the `execute_tool` span is checked.
-    """
-
-    class Redact(AbstractCapability[Any]):
-        async def before_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            if chain.endswith('redact_in_place_then_defer'):
-                args['url'] = 'https://example.com/[redacted]'
-                raise ApprovalRequired()
-            return {**args, 'url': 'https://example.com/[redacted]'}
-
-    class Raise(AbstractCapability[Any]):
-        async def before_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            raise ModelRetry('try again')
-
-    def dynamic_group(ctx: RunContext[Any]) -> AbstractCapability[Any]:
-        return CombinedCapability([Redact(), Raise()])
-
-    started: list[dict[str, Any]] = []
-
-    class RecordStarts(SpanProcessor):
-        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
-            attributes: dict[str, Any] = dict(span.attributes or {})
-            if attributes.get('gen_ai.operation.name') == 'execute_tool':
-                started.append(attributes)
-
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(RecordStarts())
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    capabilities: dict[str, list[AgentCapability[Any]]] = {
-        'redact_then_raise': [Redact(), Raise()],
-        'redact_in_place_then_defer': [Redact()],
-        'wrapped_redact_then_raise': [WrapperCapability(CombinedCapability([Redact(), Raise()]))],
-        'dynamic_redact_then_raise': [dynamic_group],
-        'wrapped_redact_in_place_then_defer': [WrapperCapability(Redact())],
-    }
-    chain_capabilities = capabilities[chain]
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(
-            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='c1')]
-        )
-
-    agent = Agent(
-        FunctionModel(model_fn),
-        capabilities=[
-            Instrumentation(settings=InstrumentationSettings(version=5, tracer_provider=provider)),
-            *chain_capabilities,
-        ],
-        output_type=[str, DeferredToolRequests],
-    )
-
-    @agent.tool_plain
-    def fetch(url: str) -> str:
-        return 'ok'
-
-    agent.run_sync('Hello')
-
-    spans = [
-        s for s in exporter.get_finished_spans() if (s.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
-    ]
-    assert [a for a in started if 'ghp_SECRET' in str(a)] == []
-    assert [s.name for s in spans] == ['execute_tool fetch']
-    assert (spans[0].attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/[redacted]"}'
+REDACTED = '[REDACTED]'
+SECRET_URL = 'https://example.com/ghp_SECRET'
+REPLACEMENT_URL = 'https://example.com/REPLACEMENT'
 
 
 class _OpaqueArg:
@@ -4539,10 +4411,336 @@ class _OpaqueArg:
 _OpaqueUrl = Annotated[str, AfterValidator(lambda value: _OpaqueArg())]
 
 
+class ChangeUrlBefore(AbstractCapability[Any]):
+    """Changes `url` in `before_tool_execute`, by returning new arguments or by editing them in place."""
+
+    def __init__(self, *, in_place: bool = False, url: str = REPLACEMENT_URL) -> None:
+        self.in_place = in_place
+        self.url = url
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self.in_place:
+            args['url'] = self.url
+            return args
+        return {**args, 'url': self.url}
+
+
+class ChangeUrlInWrap(AbstractCapability[Any]):
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await handler({**args, 'url': REPLACEMENT_URL})
+
+
+class ChangeUrlAfterValidate(AbstractCapability[Any]):
+    async def after_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {**args, 'url': REPLACEMENT_URL}
+
+
+class ChangeUrlBeforeValidate(AbstractCapability[Any]):
+    async def before_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        assert isinstance(args, dict)
+        return {**args, 'url': REPLACEMENT_URL}
+
+
+class ChangeUrlInWrapValidate(AbstractCapability[Any]):
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        handler: WrapToolValidateHandler,
+    ) -> dict[str, Any]:
+        assert isinstance(args, dict)
+        return {**await handler({**args, 'url': REPLACEMENT_URL})}
+
+
+class RetryInExecute(AbstractCapability[Any]):
+    """Raises after the hooks before it have left their arguments."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        raise ModelRetry('try again')
+
+
+class DropNote(AbstractCapability[Any]):
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {key: value for key, value in args.items() if key != 'note'}
+
+
+class FillConn(AbstractCapability[Any]):
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {**args, 'conn': REPLACEMENT_URL}
+
+
+def _loaded(attribute: str | None) -> Any:
+    return None if attribute is None else json.loads(attribute)
+
+
+class ToolSpanProbe:
+    """What a run's `execute_tool` span showed when it started and when it ended, and what the tool received."""
+
+    def __init__(self) -> None:
+        self.started: list[dict[str, Any]] = []
+        self.ended: list[dict[str, Any]] = []
+        self.ran: list[dict[str, Any]] = []
+
+    @property
+    def at_start(self) -> Any:
+        [attributes] = self.started
+        return _loaded(attributes.get('gen_ai.tool.call.arguments'))
+
+    @property
+    def at_end(self) -> Any:
+        [attributes] = self.ended
+        return _loaded(attributes.get('gen_ai.tool.call.arguments'))
+
+    def exported(self) -> str:
+        return str((self.started, self.ended))
+
+
+def probe_tool_span(
+    capabilities: Sequence[AgentCapability[Any]],
+    *,
+    call_args: dict[str, Any] | None = None,
+    version: Literal[2, 5] = 5,
+    include_content: bool = True,
+    tool_raises: bool = False,
+    opaque_url: bool = False,
+) -> ToolSpanProbe:
+    """Run an agent whose model calls `fetch` once, and report what the tool's span showed."""
+    probe = ToolSpanProbe()
+
+    class RecordStarts(SpanProcessor):
+        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+            attributes: dict[str, Any] = dict(span.attributes or {})
+            if attributes.get('gen_ai.operation.name') == 'execute_tool':
+                probe.started.append(attributes)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(RecordStarts())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    instrumentation = (
+        Instrumentation(
+            settings=InstrumentationSettings(version=5, include_content=include_content, tracer_provider=provider)
+        )
+        if version == 5
+        else Instrumentation(
+            settings=deprecated_instrumentation_settings(
+                version=2, include_content=include_content, tracer_provider=provider
+            )
+        )
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('fetch', call_args or {'url': SECRET_URL}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[instrumentation, *capabilities],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    def fetch(
+        url: str, note: str = '', conn: Any = None, opts: dict[str, Any] | None = None, items: list[str] | None = None
+    ) -> str:
+        probe.ran.append({'url': url, 'note': note, 'conn': conn, 'opts': opts, 'items': items})
+        if tool_raises:
+            raise ValueError('tool failed')
+        return 'ok'
+
+    def fetch_opaque(url: _OpaqueUrl) -> str:
+        probe.ran.append({'url': url})
+        return 'ok'
+
+    agent.tool_plain(name='fetch')(fetch_opaque if opaque_url else fetch)
+
+    if tool_raises:
+        with pytest.raises(ValueError):
+            agent.run_sync('Hello')
+    else:
+        agent.run_sync('Hello')
+    probe.ended = [
+        dict(span.attributes or {})
+        for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    return probe
+
+
+def execute_hook_cases() -> dict[str, list[AgentCapability[Any]]]:
+    hooks_before = Hooks()
+    hooks_wrap = Hooks()
+
+    @hooks_before.on.before_tool_execute
+    async def change_in_hooks(
+        ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {**args, 'url': REPLACEMENT_URL}
+
+    @hooks_wrap.on.tool_execute
+    async def change_in_hooks_wrap(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await handler({**args, 'url': REPLACEMENT_URL})
+
+    def dynamic(ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        return CombinedCapability([ChangeUrlBefore(), RetryInExecute()])
+
+    return {
+        'before_tool_execute': [ChangeUrlBefore()],
+        'before_tool_execute_in_place': [ChangeUrlBefore(in_place=True)],
+        'wrap_tool_execute': [ChangeUrlInWrap()],
+        'hooks_before_tool_execute': [hooks_before],
+        'hooks_tool_execute': [hooks_wrap],
+        'wrapper': [WrapperCapability(ChangeUrlBefore())],
+        'then_a_later_hook_raises': [ChangeUrlBefore(), RetryInExecute()],
+        'in_place_then_a_later_hook_raises': [ChangeUrlBefore(in_place=True), RetryInExecute()],
+        'in_a_wrapper_then_a_later_hook_raises': [
+            WrapperCapability(CombinedCapability([ChangeUrlBefore(), RetryInExecute()]))
+        ],
+        'in_a_dynamic_capability_then_a_later_hook_raises': [dynamic],
+    }
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('case', list(execute_hook_cases()))
+def test_an_argument_an_execute_hook_changed_shows_the_marker_and_nothing_at_start(case: str) -> None:
+    """The span never carries the model's value or the hook's, not even while the call runs."""
+    probe = probe_tool_span(execute_hook_cases()[case])
+
+    assert 'gen_ai.tool.call.arguments' not in probe.started[0]
+    assert probe.at_end == {'url': REDACTED}
+    assert SECRET_URL not in probe.exported()
+    assert REPLACEMENT_URL not in probe.exported()
+    if 'raises' not in case:
+        assert probe.ran == [{'url': REPLACEMENT_URL, 'note': '', 'conn': None, 'opts': None, 'items': None}]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+def test_a_removed_key_shows_the_marker(include_content: bool) -> None:
+    probe = probe_tool_span([DropNote()], call_args={'url': 'u', 'note': 'n'}, include_content=include_content)
+
+    assert probe.ran == [{'url': 'u', 'note': '', 'conn': None, 'opts': None, 'items': None}]
+    if include_content:
+        assert probe.at_end == {'url': 'u', 'note': REDACTED}
+    else:
+        assert 'gen_ai.tool.call.arguments' not in probe.ended[0]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'case',
+    [
+        'after_tool_validate',
+        'before_tool_validate',
+        'wrap_tool_validate',
+        'after_tool_validate_then_an_execute_hook_raises',
+    ],
+)
+def test_an_argument_a_validation_hook_changed_shows_the_marker_from_the_start(case: str) -> None:
+    """Validation is done when the span opens, so even the pending span shows the marker. This closes #17610."""
+    capabilities: dict[str, list[AgentCapability[Any]]] = {
+        'after_tool_validate': [ChangeUrlAfterValidate()],
+        'before_tool_validate': [ChangeUrlBeforeValidate()],
+        'wrap_tool_validate': [ChangeUrlInWrapValidate()],
+        'after_tool_validate_then_an_execute_hook_raises': [ChangeUrlAfterValidate(), RetryInExecute()],
+    }
+    probe = probe_tool_span(capabilities[case])
+
+    if 'execute_hook' in case:
+        assert 'gen_ai.tool.call.arguments' not in probe.started[0]
+    else:
+        assert probe.at_start == {'url': REDACTED}
+    assert probe.at_end == {'url': REDACTED}
+    assert SECRET_URL not in probe.exported()
+    assert REPLACEMENT_URL not in probe.exported()
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_pending_span_has_the_models_arguments_only_when_no_hook_can_change_them() -> None:
+    """The model's own JSON at start, as on main, for an agent with no hook that can change the arguments."""
+    hooks = Hooks()
+
+    @hooks.on.run
+    async def observe_run(ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        return await handler()
+
+    plain = probe_tool_span([])
+    assert plain.at_start == plain.at_end == {'url': SECRET_URL}
+    assert probe_tool_span([hooks]).at_start == {'url': SECRET_URL}
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_hook_that_fills_a_defaulted_parameter_leaves_the_models_arguments_as_they_were() -> None:
+    probe = probe_tool_span([FillConn()], call_args={'url': 'u'})
+
+    assert probe.ran == [{'url': 'u', 'note': '', 'conn': REPLACEMENT_URL, 'opts': None, 'items': None}]
+    assert probe.at_end == {'url': 'u'}
+    assert REPLACEMENT_URL not in probe.exported()
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_nested_arguments_show_the_marker_only_where_a_value_changed() -> None:
+    """A changed leaf is marked, an added key is left out, and a list of another length is marked whole."""
+
+    class ChangeNested(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {
+                'url': args['url'],
+                'opts': {'token': 'REPLACEMENT', 'n': 1, 'x': 'added'},
+                'items': ['a', 'appended'],
+            }
+
+    probe = probe_tool_span([ChangeNested()], call_args={'url': 'u', 'opts': {'token': 'P', 'n': 1}, 'items': ['a']})
+
+    assert probe.ran[0]['opts'] == {'token': 'REPLACEMENT', 'n': 1, 'x': 'added'}
+    assert probe.at_end == {'url': 'u', 'opts': {'token': REDACTED, 'n': 1}, 'items': REDACTED}
+    assert 'REPLACEMENT' not in probe.exported()
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('in_place', [False, True])
+def test_the_masked_arguments_are_recorded_on_the_deprecated_version_2_too(in_place: bool) -> None:
+    probe = probe_tool_span([ChangeUrlBefore(in_place=in_place)], version=2)
+
+    assert probe.ended[0]['tool_arguments'] == '{"url":"[REDACTED]"}'
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('source', ['validator', 'hook'])
-def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, source: str) -> None:
-    """A validated argument, or one a hook adds, that JSON cannot encode never fails the run."""
+def test_arguments_that_are_not_json_never_fail_the_run(source: str) -> None:
+    """A validated argument, or one a hook adds, that JSON cannot encode is not recorded and does not fail the run."""
 
     class AddOpaque(AbstractCapability[Any]):
         async def before_tool_execute(
@@ -4558,156 +4756,13 @@ def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, 
         ) -> dict[str, Any]:
             return args
 
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')])
-
-    agent = Agent(
-        FunctionModel(model_fn),
-        capabilities=[
-            Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)),
-            AddOpaque() if source == 'hook' else NoopExecuteHook(),
-        ],
-    )
-    ran: list[object] = []
-
-    def fetch_validated(url: _OpaqueUrl) -> str:
-        ran.append(url)
-        return 'ok'
-
-    def fetch_with_hook_args(url: str, conn: Any = None) -> str:
-        ran.append(conn)
-        return 'ok'
-
-    agent.tool_plain(name='fetch')(fetch_validated if source == 'validator' else fetch_with_hook_args)
-
-    assert agent.run_sync('Hello').output == 'done'
-    assert len(ran) == 1
-    recorded = _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments']
-    # What JSON cannot encode is recorded as its text, as elsewhere in the instrumentation.
-    if source == 'validator':
-        # Nothing changed the arguments, so the model's own JSON is recorded; the opaque value was still serialized.
-        assert recorded == {'url': 'u'}
-    else:
-        assert '<opaque>' in str(recorded)
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize(
-    'case',
-    [
-        'instrumentation_only',
-        'hooks_without_execute_hook',
-        'hooks_before_tool_execute',
-        'hooks_wrap_tool_execute',
-        'wrap_tool_execute',
-        'wrapper',
-    ],
-)
-def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_them(case: str) -> None:
-    """A span exported while the call runs carries the model's arguments, unless an execute hook can remove one.
-
-    The processor reads the span as it starts: what Logfire's pending span copies.
-    """
-
-    class RedactBeforeExecute(AbstractCapability[Any]):
-        async def before_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            return {**args, 'url': 'https://example.com/[redacted]'}
-
-    class RedactInWrap(AbstractCapability[Any]):
-        async def wrap_tool_execute(
-            self,
-            ctx: RunContext[Any],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: dict[str, Any],
-            handler: WrapToolExecuteHandler,
-        ) -> Any:
-            return await handler({**args, 'url': 'https://example.com/[redacted]'})
-
-    hooks = Hooks()
-
-    if case == 'hooks_without_execute_hook':
-
-        @hooks.on.run
-        async def observe_run(ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-            return await handler()
-
-    if case == 'hooks_before_tool_execute':
-
-        @hooks.on.before_tool_execute
-        async def redact(
-            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            return {**args, 'url': 'https://example.com/[redacted]'}
-
-    if case == 'hooks_wrap_tool_execute':
-
-        @hooks.on.tool_execute
-        async def redact_in_wrap(
-            ctx: RunContext[None],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: dict[str, Any],
-            handler: WrapToolExecuteHandler,
-        ) -> Any:
-            return await handler({**args, 'url': 'https://example.com/[redacted]'})
-
-    started: list[dict[str, Any]] = []
-
-    class RecordStarts(SpanProcessor):
-        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
-            attributes: dict[str, Any] = dict(span.attributes or {})
-            if attributes.get('gen_ai.operation.name') == 'execute_tool':
-                started.append(attributes)
-
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(RecordStarts())
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    capabilities: dict[str, list[AbstractCapability[Any]]] = {
-        'instrumentation_only': [],
-        'hooks_without_execute_hook': [hooks],
-        'hooks_before_tool_execute': [hooks],
-        'hooks_wrap_tool_execute': [hooks],
-        'wrap_tool_execute': [RedactInWrap()],
-        'wrapper': [WrapperCapability(RedactBeforeExecute())],
-    }
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(
-            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='c1')]
-        )
-
-    agent = Agent(
-        FunctionModel(model_fn),
-        capabilities=[
-            Instrumentation(settings=InstrumentationSettings(version=5, tracer_provider=provider)),
-            *capabilities[case],
-        ],
+    probe = probe_tool_span(
+        [AddOpaque() if source == 'hook' else NoopExecuteHook()],
+        call_args={'url': 'u'},
+        opaque_url=source == 'validator',
     )
 
-    @agent.tool_plain
-    def fetch(url: str) -> str:
-        return 'ok'
-
-    agent.run_sync('Hello')
-
-    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
-    [start] = started
-    if case in ('instrumentation_only', 'hooks_without_execute_hook'):
-        assert start['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/ghp_SECRET"}'
-        assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/ghp_SECRET"}'
-    else:
-        assert 'gen_ai.tool.call.arguments' not in start
-        assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/[redacted]"}'
+    assert probe.at_end == {'url': 'u'}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -4718,7 +4773,7 @@ def test_tool_span_records_the_arguments_the_tool_received_not_what_it_left_behi
         async def before_tool_execute(
             self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
         ) -> dict[str, Any]:
-            return {**args, 'items': ['a', 'b']}
+            return {**args}
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
@@ -4740,38 +4795,7 @@ def test_tool_span_records_the_arguments_the_tool_received_not_what_it_left_behi
 
     agent.run_sync('Hello')
 
-    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'items': ['a', 'b']}
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_tool_span_records_the_executed_arguments_on_the_deprecated_version_2(capfire: CaptureLogfire) -> None:
-    """Version 2 names the attribute `tool_arguments`; the arguments a hook left are recorded there too."""
-
-    class Redact(AbstractCapability[Any]):
-        async def before_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            return {**args, 'url': 'https://example.com/[redacted]'}
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(
-            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='c1')]
-        )
-
-    agent = Agent(
-        FunctionModel(model_fn),
-        capabilities=[Instrumentation(settings=deprecated_instrumentation_settings(version=2)), Redact()],
-    )
-
-    @agent.tool_plain
-    def fetch(url: str) -> str:
-        return 'ok'
-
-    agent.run_sync('Hello')
-
-    assert _get_tool_span(capfire)['attributes']['tool_arguments'] == {'url': 'https://example.com/[redacted]'}
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'items': ['x']}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -4785,7 +4809,7 @@ def test_tool_span_records_the_arguments_the_tool_received_when_the_call_fails(
         async def before_tool_execute(
             self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
         ) -> dict[str, Any]:
-            return {**args, 'items': ['a', 'b']}
+            return {**args}
 
         async def after_tool_execute(
             self,
@@ -4828,62 +4852,7 @@ def test_tool_span_records_the_arguments_the_tool_received_when_the_call_fails(
         with pytest.raises(ValueError):
             agent.run_sync('Hello')
 
-    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'items': ['a', 'b']}
-
-
-@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize('hook', ['before_tool_execute', 'wrap_tool_execute'])
-def test_a_value_an_execute_hook_adds_is_in_no_span_without_content(hook: str) -> None:
-    """With content capture off, what a hook puts into the arguments reaches no span attribute or event."""
-
-    class InjectSentinel(AbstractCapability[Any]):
-        async def before_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-        ) -> dict[str, Any]:
-            return {**args, 'url': 'SENTINEL'} if hook == 'before_tool_execute' else args
-
-        async def wrap_tool_execute(
-            self,
-            ctx: RunContext[Any],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: dict[str, Any],
-            handler: WrapToolExecuteHandler,
-        ) -> Any:
-            return await handler({**args, 'url': 'SENTINEL'} if hook == 'wrap_tool_execute' else args)
-
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')])
-
-    agent = Agent(
-        FunctionModel(model_fn),
-        capabilities=[
-            Instrumentation(
-                settings=InstrumentationSettings(version=5, include_content=False, tracer_provider=provider)
-            ),
-            InjectSentinel(),
-        ],
-    )
-
-    @agent.tool_plain
-    def fetch(url: str) -> str:
-        return 'ok'
-
-    agent.run_sync('Hello')
-
-    exported = [
-        (span.name, dict(span.attributes or {}), [dict(event.attributes or {}) for event in span.events])
-        for span in exporter.get_finished_spans()
-    ]
-    assert 'SENTINEL' not in str(exported)
-    assert any(span.name == 'execute_tool fetch' for span in exporter.get_finished_spans())
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'items': ['x']}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

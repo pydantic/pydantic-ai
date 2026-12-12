@@ -38,7 +38,8 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
-    _ARGUMENT_CHANGING_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentModel,
     RawOutput,
@@ -48,6 +49,7 @@ from .abstract import (
     _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
 )
@@ -339,9 +341,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        return any(
-            getattr(type(self), hook) is not getattr(CombinedCapability, hook) for hook in _ARGUMENT_CHANGING_HOOKS
-        ) or any(c._can_change_executed_args for c in self._dispatch)
+        return _overrides_any(self, CombinedCapability, _EXECUTED_ARGS_HOOKS) or any(
+            c._can_change_executed_args for c in self._dispatch
+        )
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        return _overrides_any(self, CombinedCapability, _VALIDATED_ARGS_HOOKS) or any(
+            c._can_change_validated_args for c in self._dispatch
+        )
 
     @property
     def has_wrap_run_event_stream(self) -> bool:

@@ -1450,23 +1450,30 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
 
 
 @pytest.mark.parametrize(
-    'hook',
+    ('hook', 'predicate'),
     [
-        'before_tool_validate',
-        'wrap_tool_validate',
-        'after_tool_validate',
-        'before_tool_execute',
-        'wrap_tool_execute',
+        ('before_tool_execute', '_can_change_executed_args'),
+        ('wrap_tool_execute', '_can_change_executed_args'),
+        ('before_tool_validate', '_can_change_validated_args'),
+        ('wrap_tool_validate', '_can_change_validated_args'),
+        ('after_tool_validate', '_can_change_validated_args'),
+        ('on_tool_validate_error', '_can_change_validated_args'),
     ],
 )
-def test_a_subclass_that_overrides_an_argument_hook_can_change_executed_args(hook: str):
-    """A unit test: the predicate `Instrumentation` reads has no run to go through for a bare subclass."""
+def test_a_subclass_that_overrides_an_argument_hook_can_change_the_arguments(hook: str, predicate: str):
+    """A unit test: the predicates `Instrumentation` reads have no run to go through for a bare subclass.
+
+    A hook counts only toward its own predicate: a validation hook leaves the other one false.
+    """
     override = {hook: getattr(AbstractCapability, hook)}
     combined = type('RewritesInCombined', (CombinedCapability,), override)
     wrapper = type('RewritesInWrapper', (WrapperCapability,), override)
+    other = '_can_change_executed_args' if predicate == '_can_change_validated_args' else '_can_change_validated_args'
 
     plain = CombinedCapability([])
-    assert not plain._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
-    assert not WrapperCapability(plain)._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
-    assert combined([])._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
-    assert wrapper(plain)._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    for capability in (plain, WrapperCapability(plain)):
+        assert not capability._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+        assert not capability._can_change_validated_args  # pyright: ignore[reportPrivateUsage]
+    for capability in (combined([]), wrapper(plain)):
+        assert getattr(capability, predicate)
+        assert not getattr(capability, other)

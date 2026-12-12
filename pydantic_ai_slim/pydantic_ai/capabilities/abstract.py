@@ -290,14 +290,16 @@ class _CapabilityAuthority:
     """
 
 
-_ARGUMENT_CHANGING_HOOKS = (
-    'before_tool_validate',
-    'wrap_tool_validate',
-    'after_tool_validate',
-    'before_tool_execute',
-    'wrap_tool_execute',
-)
+_EXECUTED_ARGS_HOOKS = ('before_tool_execute', 'wrap_tool_execute')
 """The hooks that can change the arguments a tool runs with, read by `_can_change_executed_args`."""
+
+_VALIDATED_ARGS_HOOKS = ('before_tool_validate', 'wrap_tool_validate', 'after_tool_validate', 'on_tool_validate_error')
+"""The hooks that can change the arguments validation produces, read by `_can_change_validated_args`."""
+
+
+def _overrides_any(capability: object, base: type, hooks: tuple[str, ...]) -> bool:
+    """Whether `capability`'s class overrides any of `hooks` that `base` defines."""
+    return any(getattr(type(capability), hook) is not getattr(base, hook) for hook in hooks)
 
 
 @dataclass(init=False)
@@ -568,17 +570,24 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        """Whether this capability overrides a tool validation or execution hook, which can change the arguments a tool runs with.
+        """Whether this capability overrides `before_tool_execute` or `wrap_tool_execute`, which can change the arguments a tool runs with.
 
         It does not see a toolset from `get_wrapper_toolset` whose `call_tool` rewrites them.
 
-        `Instrumentation` puts a call's arguments on its `execute_tool` span when the span starts, unless this
-        is true for the run's capabilities: a value such a hook removes must not be on a span that is already
-        exported while the call runs.
+        `Instrumentation` puts no arguments on a call's `execute_tool` span when the span starts if this is true
+        for the run's capabilities, and records them, masked, when the call ends: a value such a hook removes
+        must not be on a span that is already exported while the call runs.
         """
-        return any(
-            getattr(type(self), hook) is not getattr(AbstractCapability, hook) for hook in _ARGUMENT_CHANGING_HOOKS
-        )
+        return _overrides_any(self, AbstractCapability, _EXECUTED_ARGS_HOOKS)
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        """Whether this capability overrides `before_tool_validate`, `wrap_tool_validate`, `after_tool_validate` or `on_tool_validate_error`, which can change the arguments validation produces.
+
+        Validation is done when the `execute_tool` span opens, so `Instrumentation` puts the masked arguments on
+        the span when it starts if this is true and `_can_change_executed_args` is not.
+        """
+        return _overrides_any(self, AbstractCapability, _VALIDATED_ARGS_HOOKS)
 
     @property
     def _has_prepare_model_request(self) -> bool:
