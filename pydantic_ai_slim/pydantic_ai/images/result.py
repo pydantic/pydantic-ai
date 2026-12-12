@@ -65,13 +65,14 @@ class ImageGenerationResult:
 
     Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
     so someone holding the history can confirm a guess at a low-entropy value. Put a password in a header or the
-    `http_client`'s auth rather than the query. A value already in the `REDACTED-<8 hex>` form is recorded as is.
-    A fragment is kept. A URL too malformed to split is recorded as just `REDACTED` when it may hold either.
+    `http_client`'s auth rather than the path or query. A value already in the `REDACTED-<8 hex>` form is recorded
+    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` when it may
+    hold either.
     """
 
     def __post_init__(self) -> None:
         if self.provider_url is not None:
-            self.provider_url = redact_url(self.provider_url, keep_digests=True)
+            self.provider_url = redact_url(self.provider_url)
 
     @property
     def image(self) -> BinaryImage:
