@@ -40,6 +40,7 @@ from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.pax.cli_runner import CliRunner
 from tests.pax.test_app_edges import inputs
 from tests.pax.test_coder_plugin import _ReportedInput  # pyright: ignore[reportPrivateUsage]
@@ -595,8 +596,9 @@ class _RecordCompactions(AbstractCapability[None]):
         return result
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The chain is listed before `coder`, whose `ClearToolResults` answers whenever it has old tool results to clear.
+    """The chain is listed before `coder`, whose `ClearToolResults` answers past 70% of the window whenever it has old tool results to clear.
 
     The first handler to answer a compaction request wins, so with `coder` first the summarizer never ran in a tool loop.
     """
@@ -634,3 +636,4 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         ],
     )
     assert 'summarizing' in recorded.handlers
+    assert 'clear_tool_results' in recorded.handlers[: recorded.handlers.index('summarizing')]

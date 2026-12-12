@@ -214,8 +214,9 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   and are never rebuilt.
 - **Shipped plugins register first, in declared order.** The menu's alphabetical
   order is for scanning only. Registration order is the order instructions,
-  renderers, and status segments are consulted in, so `coder`'s guidance leads
-  the prompt.
+  renderers, and status segments are consulted in. `compaction` is listed first so its
+  chain answers before `coder`'s tool-result clearing; it adds no instructions, so
+  `coder`'s guidance still leads the prompt.
 - **Integrations are deferred.** Only the coding loop and run plumbing are eager.
   The agent docs capability (`pax_customization`) and every hosted integration
   plugin pass `defer_loading=True` on the capability they build (on the one a
