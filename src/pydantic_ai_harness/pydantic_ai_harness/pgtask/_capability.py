@@ -10,9 +10,11 @@ except ImportError as _import_error:
         'you can use the `pgtask` optional group -- `pip install "pydantic-ai-harness[pgtask]"`'
     ) from _import_error
 
+import asyncio
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
@@ -23,7 +25,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
+from ._context import ENGINE_NAME, PatchAnswers, RecordingFailed, TaskSteps, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
 
@@ -31,6 +33,33 @@ PGTaskParallelExecutionMode = Literal['sequential', 'parallel_ordered_events']
 """Tool-call execution modes usable with pgtask: a subset of `ParallelExecutionMode`. `'parallel'` is
 excluded because a recurring step name is numbered in the order the steps are reached, which must be
 the same on replay."""
+
+
+async def _record_patch_answer(steps: TaskSteps, patch_id: str) -> bool:
+    """Answer whether this task takes the patch, and record the answer, or read the one an earlier attempt recorded.
+
+    A step is found by its name and occurrence, so a step the patch adds can take the place of a recorded step with the
+    same name. A task can only have been recorded past this point without the patch if an earlier attempt ran the code
+    before it, so the first attempt takes the patch. A later attempt that finds no answer recorded keeps the old path:
+    either an earlier attempt passed this point without the patch, or one with it stopped before asking, and the old
+    path still works then. A resume after a sleep or a signal is a new attempt too. The answer is recorded under a name
+    only this patch uses, which shifts no other step.
+    """
+
+    async def decide() -> bool:
+        return steps.task.attempt == 1
+
+    return await steps.step(f'pydantic_ai:patch:{patch_id}', decide)
+
+
+def _settle_patch_answer(answers: PatchAnswers, patch_id: str, recording: asyncio.Task[bool]) -> None:
+    # A failed recording took the marker's occurrence already, so recording again in this attempt would record it as
+    # occurrence 1, which no later attempt finds. The attempt fails instead, and the task's next attempt records it in
+    # the marker's place.
+    if recording.cancelled() or recording.exception() is not None:
+        answers[patch_id] = RecordingFailed()
+    else:
+        answers[patch_id] = recording.result()
 
 
 @dataclass(init=False)
@@ -115,6 +144,24 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         assert steps is not None
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
+
+    async def _patched(self, patch_id: str) -> bool:
+        steps = current_task_steps()
+        # Only asked in the durable context, which guarantees a task.
+        assert steps is not None
+        answers = steps.patch_answers
+        answer = answers.get(patch_id)
+        if isinstance(answer, bool):
+            return answer
+        if isinstance(answer, RecordingFailed):
+            raise RuntimeError(
+                f'Recording the answer for replay patch {patch_id!r} failed earlier in this attempt of the task, '
+                'so it can only be asked again when the task is retried.'
+            )
+        if answer is None:
+            answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(steps, patch_id))
+            answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))
+        return await asyncio.shield(answer)
 
     def get_default_run_id(self) -> str | None:
         steps = current_task_steps()
