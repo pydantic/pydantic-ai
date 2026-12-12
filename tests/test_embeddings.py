@@ -87,7 +87,7 @@ with try_import() as cohere_imports_successful:
 
 with try_import() as bedrock_imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
-    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+    from botocore.exceptions import ClientError, EndpointConnectionError, HTTPClientError, ReadTimeoutError
     from urllib3 import HTTPResponse
 
     from pydantic_ai.embeddings.bedrock import (
@@ -1702,6 +1702,19 @@ class TestBedrock:
         with patch.object(model.client, 'invoke_model', side_effect=error):
             with pytest.raises(ModelAPIError) as exc_info:
                 await model.embed(['test'], input_type='query')
+        assert exc_info.value.__cause__ is error
+
+    async def test_transport_error_redacts_echoed_header_value(self, bedrock_provider: BedrockProvider):
+        """`http.client` echoes a header value it rejects, such as a key with a trailing newline; the message omits it."""
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error = HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'"))
+
+        with patch.object(model.client, 'invoke_model', side_effect=error):
+            with pytest.raises(ModelConnectionError) as exc_info:
+                await model.embed(['test'], input_type='query')
+        assert (
+            exc_info.value.message == "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"
+        )
         assert exc_info.value.__cause__ is error
 
     async def test_count_tokens_not_implemented(self, bedrock_provider: BedrockProvider):

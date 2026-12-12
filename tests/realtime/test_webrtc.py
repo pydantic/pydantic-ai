@@ -61,7 +61,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.openai import OpenAIProvider
-    from pydantic_ai.realtime._openai_webrtc import parse_call_id
+    from pydantic_ai.realtime._openai_webrtc import hang_up_call, parse_call_id
     from pydantic_ai.realtime.azure import AzureRealtimeModel
     from pydantic_ai.realtime.openai import OpenAIRealtimeModel, OpenAIRealtimeModelSettings
     from pydantic_ai.realtime.openai_live import OpenAILiveModel
@@ -1252,3 +1252,26 @@ def test_chaining_a_hang_up_error_never_repeats_or_loops() -> None:
     looped.__context__, inner.__context__ = inner, looped
     _chain_context(looped, session_error)
     assert looped.__context__ is inner and inner.__context__ is looped
+
+
+async def test_hang_up_call_redacts_echoed_header_value():
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def reject_header(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(reject_header)) as client:
+        with pytest.raises(ModelConnectionError) as exc_info:
+            await hang_up_call(
+                http_client=client,
+                hangup_url='http://localhost/hangup',
+                headers={'Authorization': 'Bearer sk-SECRET-KEY-1234'},
+                model_name='gpt-realtime',
+                ended_code='call_not_found',
+            )
+
+    assert exc_info.value.message == "Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, httpx2.LocalProtocolError)

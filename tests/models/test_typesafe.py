@@ -2924,6 +2924,18 @@ async def test_connection_error(allow_model_requests: None):
     assert result.response.model_name == 'test'
 
 
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it."""
+
+    def reject_header(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await Agent(mock_model(reject_header), output_type=bool, instructions='Is this fine?').run('anything')
+    assert 'SECRET' not in exc_info.value.message
+    assert "Illegal header value '[redacted]'" in exc_info.value.message
+
+
 async def test_transport_status_error(allow_model_requests: None):
     """A status a retrying transport gave up on is raised as `ModelHTTPError`, which `FallbackModel` falls back on."""
 
