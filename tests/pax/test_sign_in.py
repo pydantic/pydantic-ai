@@ -5,7 +5,6 @@ import io
 import os
 import socket
 import subprocess
-import sys
 import threading
 import webbrowser
 from collections.abc import AsyncIterator, Callable
@@ -50,7 +49,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Asked, Back, Finish, ScriptedDialogs
 from tests.pax.menu_script import UNTIL_CLOSED, Script
-from tests.pax.planted_programs import which_in_working_directory
+from tests.pax.planted_programs import simulate_windows_webbrowser
 
 pytestmark = pytest.mark.anyio
 
@@ -400,11 +399,7 @@ async def test_no_fallback_browser_comes_from_the_working_directory(
     monkeypatch.delenv('BROWSER', raising=False)
     if browsers is not None:
         monkeypatch.setenv('BROWSER', os.pathsep.join(browsers))
-    monkeypatch.setattr(webbrowser, '_tryorder', None)
-    monkeypatch.setattr(webbrowser, '_browsers', {})
-    monkeypatch.setattr(webbrowser, 'sys', SimpleNamespace(platform='win32', audit=sys.audit))
-    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which_in_working_directory))
-    monkeypatch.setattr(webbrowser, 'WindowsDefault', webbrowser.BaseBrowser, raising=False)
+    simulate_windows_webbrowser(monkeypatch, webbrowser.BaseBrowser)
     monkeypatch.setattr(subprocess, 'Popen', handed.append)
     monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform='win32'))
     shown: list[str] = []

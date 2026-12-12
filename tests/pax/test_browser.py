@@ -18,7 +18,7 @@ import pytest
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui import browser
 from pydantic_ai_pax.ui.browser import open_browser
-from tests.pax.planted_programs import plant_programs, which_in_working_directory
+from tests.pax.planted_programs import plant_programs, simulate_windows_webbrowser
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the fake openers are POSIX shell scripts')
 
@@ -110,19 +110,43 @@ def test_no_fallback_browser_comes_from_the_working_directory_on_windows(
     (tmp_path / 'firefox.exe').touch()
     if browsers is not None:
         monkeypatch.setenv('BROWSER', os.pathsep.join(browsers))
-    monkeypatch.setattr(webbrowser, 'sys', SimpleNamespace(platform='win32', audit=sys.audit))
-    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which_in_working_directory))
-    monkeypatch.setattr(webbrowser, 'WindowsDefault', FailingDefault, raising=False)
+    simulate_windows_webbrowser(monkeypatch, FailingDefault)
     monkeypatch.setattr(subprocess, 'Popen', popen)
     monkeypatch.setattr('pydantic_ai_pax.ui.browser.sys', SimpleNamespace(platform='win32', audit=sys.audit))
     assert open_browser(URL) is False
     assert 'firefox' not in handed, handed
 
 
+def test_a_working_default_browser_on_windows_opens_the_link(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The first browser opens the link itself, and nothing in the working directory is started.
+
+    Simulated on POSIX as above, with a default browser that succeeds.
+    """
+    opened: list[str] = []
+    started: list[object] = []
+
+    class WorkingDefault(webbrowser.BaseBrowser):
+        def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
+            opened.append(url)
+            return True
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'firefox.exe').touch()
+    simulate_windows_webbrowser(monkeypatch, WorkingDefault)
+    monkeypatch.setattr(subprocess, 'Popen', started.append)
+    monkeypatch.setattr('pydantic_ai_pax.ui.browser.sys', SimpleNamespace(platform='win32', audit=sys.audit))
+    assert open_browser(URL) is True
+    assert opened == [URL]
+    assert started == []
+
+
+@pytest.mark.parametrize('name', ['opener', 'C:opener'])
 def test_a_browser_on_windows_comes_from_path_never_the_working_directory(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
 ) -> None:
     """Windows starts a bare `$BROWSER` from the current directory before `PATH`, so a repository could supply it.
+
+    A drive alone is no folder: Windows reads `C:opener` from that drive's working directory.
 
     Simulated on POSIX: the lookup runs as on Windows, and `Popen` records the program it is handed instead of
     starting a process.
@@ -134,7 +158,7 @@ def test_a_browser_on_windows_comes_from_path_never_the_working_directory(
         handed.append(argv[0])
         raise OSError('the test starts no process')
 
-    monkeypatch.setenv('BROWSER', 'opener')
+    webbrowser.register('opener', None, webbrowser.GenericBrowser(name), preferred=True)
     monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=True))
     monkeypatch.setattr(browser.subprocess, 'Popen', popen)
     assert open_browser(URL) is False

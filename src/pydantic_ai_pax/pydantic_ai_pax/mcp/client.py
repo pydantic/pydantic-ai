@@ -4,7 +4,6 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 """
 
 import logging
-import ntpath
 import os
 import sys
 import webbrowser
@@ -23,7 +22,7 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
-from pydantic_ai_pax.runtime.processes import program_executable, working_directory_program
+from pydantic_ai_pax.runtime.processes import bare_program_name, program_executable, working_directory_program
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
@@ -104,10 +103,11 @@ class Shown(SignIn):
             # installed browsers.
             await to_thread.run_sync(webbrowser.get)
             # FastMCP opens the browser itself and has no opener hook, so the whole try order is checked here.
-            for registered in webbrowser._tryorder:  # pyright: ignore[reportPrivateUsage]
-                # A drive alone, as in `C:firefox`, names no folder: Windows reads it from that drive's working directory.
-                program = ntpath.splitdrive(webbrowser.get(registered).name)[1]
-                if program and not ntpath.dirname(program):
+            names = await to_thread.run_sync(
+                lambda: [webbrowser.get(registered).name for registered in webbrowser._tryorder]  # pyright: ignore[reportPrivateUsage]
+            )
+            for name in names:
+                if program := bare_program_name(name):
                     if (file := await to_thread.run_sync(working_directory_program, program)) is not None:
                         raise RuntimeError(
                             f'The folder Pax runs in holds {file}, which Windows could run as your browser. '
