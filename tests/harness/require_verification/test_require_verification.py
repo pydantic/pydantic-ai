@@ -1013,6 +1013,9 @@ def test_skipping_the_options_of_a_runner_slices_the_words_once() -> None:
     """A `<tool> run` with many options is skipped by index, so the cost is linear in its length and not quadratic.
 
     Counting slices stands in for timing, which would flake: dropping one option per slice copies the rest each time.
+
+    It imports the private `_after_runner` because `_verifies` builds its own word list, so the count can only be
+    taken on this function.
     """
     from pydantic_ai_harness.require_verification._capability import _after_runner  # pyright: ignore[reportPrivateUsage]
 
