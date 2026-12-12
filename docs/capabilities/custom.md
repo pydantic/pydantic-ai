@@ -1059,7 +1059,7 @@ print([part.content for part in request.parts if isinstance(part, UserPromptPart
 #> ['Write to me at [email].']
 ```
 
-Return new message and part objects for what you change, as `dataclasses.replace` does here, rather than mutating the ones the history holds. [`ProcessHistory`](process-history.md) runs a history processor function as this hook. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it once over the history it's seeded with, before it connects. [Which hook to use for the history](../hooks.md#which-hook-when) compares it with compaction and request-only changes.
+Return new message and part objects for what you change, as `dataclasses.replace` does here, rather than mutating the ones the history holds. [`ProcessHistory`](process-history.md) runs a history processor function as this hook. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it over the history it's seeded with, before it connects, then after each exchange and as it closes. [Which hook to use for the history](../hooks.md#which-hook-when) compares it with compaction and request-only changes.
 
 #### Changing what the model sees: steering messages and reminders {#steering-messages-and-reminders}
 

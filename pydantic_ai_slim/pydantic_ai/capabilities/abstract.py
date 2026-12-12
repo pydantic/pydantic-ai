@@ -1449,7 +1449,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
         is sent the same processed history, and the next step processes the history again, as it then stands.
         A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
-        it once over the history it's seeded with, before it connects.
+        it over the history it's seeded with, before it connects, then after each exchange and as it closes, over its
+        previous result plus what the session recorded since.
 
         Compaction has a hook of its own,
         [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], which runs per attempt,

@@ -20,7 +20,7 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager, AsyncExitStack
 from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from time import time_ns
 from types import TracebackType
@@ -162,6 +162,7 @@ from ._instrumentation import (
     SessionInstrumentation,
 )
 from ._lifecycle import LifecycleEvent, RealtimeFrame, ResponseStarted, StaleEvent
+from ._processed_history import ProcessedHistory
 from ._retained_audio import RetainedAudioBudget
 from ._utils import (
     InstructionChangeContext,
@@ -813,6 +814,7 @@ class RealtimeSession:
         _resolve_instructions: Callable[[RunContext[Any], AbstractToolset[Any]], Awaitable[list[InstructionPart]]]
         | None = None,
         _appending_system_prompts: Mapping[str, _system_prompt.SystemPromptRunner[Any]] | None = None,
+        _process_history: Callable[[RunContext[Any], list[ModelMessage]], Awaitable[list[ModelMessage]]] | None = None,
     ) -> None:
         self._connection = connection
         self._tool_manager = tool_manager
@@ -955,6 +957,15 @@ class RealtimeSession:
         # The request holding the agent's system prompt that the agent opens a fresh conversation with (and
         # already configured the connection with), recorded first as a standard run's first request holds it.
         self._opening = _opening_request
+        # The agent's history processors (`process_history` hooks), which ran over the seed before the session
+        # connected, and run again after each exchange and as the session closes (see `_process_history_while_due`).
+        # `None` without any: then history is read straight from the core, and the processed history is never read.
+        self._process_history = _process_history
+        self._processed_history = ProcessedHistory(self._seeded)
+        self._history_processing: asyncio.Task[None] | None = None
+        self._process_history_again = False
+        self._history_processing_failed = False
+        """Whether a run of the history processors failed: they don't run again, as a standard run doesn't retry them."""
         # When the provider's VAD reported the user's current speech segment starting, in OTel's
         # nanosecond clock, so the `user speech` span can be backdated to it (see
         # `_record_user_speech_span`). `None` while nobody is speaking.
@@ -1085,6 +1096,7 @@ class RealtimeSession:
             annotate_response=self._annotate_response,
             tool_kinds=self._tool_kinds,
             tool_ui_visibilities=self._tool_ui_visibilities,
+            message_swapped=self._message_swapped if self._process_history is not None else None,
         )
 
     def _run_event_buffer(self) -> RealtimeEventBuffer:
@@ -1100,29 +1112,39 @@ class RealtimeSession:
         return event_buffer
 
     def _replayable_messages(self) -> Sequence[ModelMessage]:
-        """The conversation for a reconnect to replay, with a system prompt sent mid-session kept where it was sent."""
-        messages = self._replay_instruction_changes(self._core.replayable_messages())
+        """The conversation for a reconnect to replay, with a system prompt sent mid-session kept where it was sent.
+
+        What the history processors made of it, as a standard run sends its processed history.
+        """
+        sent = self._core.replayable_messages()
+        messages = sent if self._process_history is None else self._core.replayable_messages(self._history_view)
+        messages = self._replay_instruction_changes(messages, sent)
         if self._opening is not None or any(isinstance(message, ModelRequest) for message in self._seeded):
             # The first request is one the session opened with, so only its standing system prompt is taken for one.
             return messages
         return replay_recorded_system_prompts_in_place(messages)
 
-    def _replay_instruction_changes(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+    def _replay_instruction_changes(self, messages: list[ModelMessage], sent: list[ModelMessage]) -> list[ModelMessage]:
         """Replace each instruction change the session sent with the system prompt it was sent as.
 
         The new connection is opened with the instructions this one was, so their changes since have to come back as
-        they were delivered, where they were delivered, unless the connection carries them over itself.
+        they were delivered, where they were delivered, unless the connection carries them over itself. `sent` is the
+        provider's conversation, and `messages` what the history processors made of it.
         """
         if not self._instruction_changes:
             return messages
         replays = self._connection._replays_instruction_changes  # pyright: ignore[reportPrivateUsage]
         replayed: list[ModelMessage] = []
-        for index, message in enumerate(messages):
-            if not any(message is change for change in self._instruction_changes):
+        for message in messages:
+            # `in` matches equal messages as well as the change itself, so a history processor's copy of a change is
+            # still taken for it rather than replayed as what it holds.
+            if message not in self._instruction_changes:
                 replayed.append(message)
-            elif replays:
+            elif replays and message in sent:
                 assert isinstance(message, ModelRequest)
-                text = self._render_instruction_change(messages[:index], message)
+                # Rendered against the conversation the provider had, so it's exactly what was sent. (A change the
+                # provider refused was taken out of it: it was never delivered.)
+                text = self._render_instruction_change(sent[: sent.index(message)], message)
                 replayed.append(
                     replace(message, parts=[SystemPromptPart(text, timestamp=message.timestamp or now_utc())])
                 )
@@ -1170,8 +1192,9 @@ class RealtimeSession:
                 # Only cleared on close, which cancels a refresh under way and starts no other.
                 assert ctx is not None
                 history = self._core.conversation_so_far()
-                # As for a tool (see `_execute_tool`): the context is built once at connect.
-                ctx.messages[:] = history
+                # As for a tool (see `_execute_tool`): the context is built once at connect. The instruction changes
+                # delivered, and what's rendered below, are read off `history`: the conversation the provider has.
+                ctx.messages[:] = self._history_view(history)
                 run_context = replace(ctx, run_step=max(ctx.run_step, self._tool_run_step))
             try:
                 # The refresh can start from whatever context processed the response, so a run an instruction or
@@ -1302,6 +1325,11 @@ class RealtimeSession:
             # for a teardown that is waiting for it, so there is nothing to wait for from this side.
             return
 
+        if (current := asyncio.current_task()) is not None and current in (self._history_processing, self._teardown):
+            # A history processor closing the session (through `ctx.realtime_session`): the teardown waits for a run
+            # after an exchange to finish, and runs the last one itself, so neither can wait for the teardown.
+            return
+
         # `asyncio.shield` lets a cancelled caller stop waiting while the teardown continues; the
         # shielded scope makes an outer *anyio* cancellation — level-triggered, re-raised at every
         # checkpoint — wait for the teardown instead of abandoning it (see `agent_docs/concurrency.md`).
@@ -1370,6 +1398,7 @@ class RealtimeSession:
         # may be nothing here but the background tasks.
         pump_tasks = (self._pump_task,) if self._pump_task is not None else ()
         await cancel_and_drain(*self._background_tasks, *pump_tasks, msg='Realtime session exited')
+        await self._finish_history_processing()
         # A WebRTC sideband doesn't own the provider session: ending it would end the browser's call. A
         # provider that already went away is the connection's to recognize, which it can do for certain.
         # A cancelled session closes promptly instead of waiting on the provider.
@@ -1392,11 +1421,12 @@ class RealtimeSession:
         # is dropped rather than turned into a span ending at teardown.
         self._user_speech_started_at = None
 
+        messages = self.all_messages()
         self._traceparent_value = self._session_instrumentation.end_session_span(
             error,
             usage=self._span_usage,
-            messages=self.all_messages(),
-            new_message_index=len(self._seeded) if self._seeded else None,
+            messages=messages,
+            new_message_index=self._new_message_index(messages) if self._seeded else None,
             final_result=self._final_result_text(),
             audio_chunks_dropped=self._audio_tap_drops,
             transcript_items_dropped=self._transcript_tap_drops,
@@ -1437,6 +1467,7 @@ class RealtimeSession:
         self._resolve_instructions = None
         self._appending_system_prompts = {}
         self._instruction_refresh = None
+        self._history_processing = None
 
     async def _record_final_usage(self) -> None:
         """End the provider session, recording the usage it reports only as it ends.
@@ -1562,13 +1593,13 @@ class RealtimeSession:
         `new_message_index` is the seeded/recorded boundary, so `result.new_messages()` and
         `new_messages()` agree. `_output_tool_name` stays `None`: plain text never came from a tool.
         """
-        state.message_history = self.all_messages()
+        messages = state.message_history = self.all_messages()
         state.conversation_revision = self._current_conversation_revision()
         return AgentRunResult(
             self._final_result_text() or '',
             None,
             state,
-            len(self._seeded),
+            self._new_message_index(messages),
             self._traceparent_value,
         )
 
@@ -1625,7 +1656,8 @@ class RealtimeSession:
             return self._reported_context_window_used
         if not self._profile.get('response_usage_covers_context', True):
             return None
-        return context_window_fraction(self.all_messages(), self._profile.get('context_window'))
+        # The provider's conversation, which the history processors don't change.
+        return context_window_fraction(self._core.all_messages(), self._profile.get('context_window'))
 
     def stream_audio(self) -> AsyncIterator[bytes]:
         """Stream model audio chunks ready for playback.
@@ -1862,12 +1894,119 @@ class RealtimeSession:
         conversation off to a standard agent run. Images streamed with `send()` are recorded according
         to `retain_images_every_n`, bounded by `retain_images_max`, and audio retained by
         `audio_retention` is bounded by `retain_audio_max_seconds`.
+
+        With history processors (`process_history` hooks), this is what they made of the history after the last
+        exchange, followed by what the session recorded since. Once the session has closed, all of it is processed.
         """
-        return self._core.all_messages()
+        return self._history_view(self._core.all_messages())
 
     def new_messages(self) -> list[ModelMessage]:
         """A snapshot of the messages created during this session (excluding the seeded history)."""
-        return self._core.new_messages()
+        if self._process_history is None:
+            return self._core.new_messages()
+        messages = self.all_messages()
+        return messages[self._new_message_index(messages) :]
+
+    def _new_message_index(self, messages: list[ModelMessage]) -> int:
+        """Where the messages this session created start in `messages`, a snapshot of `all_messages()`."""
+        if self._process_history is None or self._run_id is None:
+            return len(self._seeded)
+        # As a standard run finds it once history processors may have rewritten the history before it: at the first
+        # message this run recorded.
+        return _agent_graph._first_run_id_index(messages, self._run_id)  # pyright: ignore[reportPrivateUsage]
+
+    def _history_view(self, raw: list[ModelMessage]) -> list[ModelMessage]:
+        """`raw`, a history the core built, as the history processors last left it (see `ProcessedHistory.view`)."""
+        return raw if self._process_history is None else self._processed_history.view(raw)
+
+    def _message_swapped(self, old: ModelMessage, new: ModelMessage | None) -> None:
+        """The core swapped a recorded message for an updated copy (a cut, evicted audio), or took it out (`None`)."""
+        if self._processed_history.swapped(old, new):
+            self._schedule_history_processing()
+
+    def _schedule_history_processing(self) -> None:
+        """Run the history processors over what the session recorded since they last ran, in the background.
+
+        One run at a time: asked again while one is under way, they run again after it, over everything new by then.
+        The session goes on recording meanwhile.
+        """
+        if self._process_history is None or self._closed or self._history_processing_failed:
+            return
+        if self._history_processing is not None and not self._history_processing.done():
+            self._process_history_again = True
+            return
+        self._history_processing = asyncio.create_task(
+            self._process_history_while_due(), name='realtime session history processing'
+        )
+
+    async def _finish_history_processing(self) -> None:
+        """Process everything left unprocessed as the session closes, so its result and hand-off are fully processed.
+
+        A session closed by cancellation stops processing instead, as a cancelled run does.
+        """
+        if self._process_history is None:
+            return
+        task = self._history_processing
+        if isinstance(self._closing_error, asyncio.CancelledError):
+            if task is not None:
+                await cancel_and_drain(task, msg='Realtime session exited')
+            return
+        if task is not None:
+            await asyncio.wait((task,))
+        if not self._history_processing_failed:
+            await self._process_history_while_due()
+
+    async def _process_history_while_due(self) -> None:
+        """Run the history processors until nothing new is left for them, parking a failure as the session's.
+
+        The session keeps what they last made of its history when they fail. Closing, the failure is raised from
+        `close()` like any other the session parked, so it goes through the run's `on_run_error`, as one before the
+        session connected does.
+        """
+        while True:
+            self._process_history_again = False
+            try:
+                await self._run_history_processors()
+            except Exception as e:
+                self._history_processing_failed = True
+                self._park_error(e, abandons_exchange=False)
+                return
+            if not self._process_history_again:
+                return
+
+    async def _run_history_processors(self) -> None:
+        process_history, processed = self._process_history, self._processed_history
+        assert process_history is not None
+        # (Only cleared once the teardown is done with processing.)
+        ctx = self._tool_manager.ctx
+        assert ctx is not None
+        run = processed.start_run(self._core.all_messages())
+        if run is None:
+            return
+        # A copy of the run's context, with its own `messages`: the session's is shared with the tools under way and the
+        # instruction refresh, which set it to the history they run on.
+        #
+        # The processors get copies of the messages and their parts: a processor that sets a field in place mustn't
+        # edit the core's records, or leave the message looking passed through, so that a late update to it (a cut)
+        # brings back what it edited out. A copy that comes back unchanged, holding the very objects it was handed, is
+        # put back as the message it copies, so it's still passed through. What the fields hold isn't copied (a tool's
+        # return value may not be copyable, or comparable), as a standard run doesn't copy its history at all.
+        copies = [replace(message, parts=[copy(part) for part in message.parts]) for message in run.messages]
+        originals = {
+            id(message_copy): (message, _held(message_copy)) for message_copy, message in zip(copies, run.messages)
+        }
+        run_context = replace(ctx, messages=list(copies), run_step=max(ctx.run_step, self._tool_run_step))
+        try:
+            output = await process_history(run_context, list(copies))
+        except BaseException:
+            processed.abandon_run()
+            raise
+        messages = [_passed_through(message, originals) for message in output]
+        # What the model has loaded and had revealed isn't refreshed from the result, as it is from the processed
+        # seed: the provider's conversation keeps the turns that loaded and revealed them, so the model keeps their
+        # tools, and the session can't take a tool back from it mid-session anyway (see `_advertised_tools`).
+        if processed.finish_run(run, messages):
+            self._process_history_again = True
 
     @property
     def conversation(self) -> Conversation:
@@ -2859,7 +2998,8 @@ class RealtimeSession:
         Concatenates the text/transcript of the last `ModelResponse` that carries any, so a response
         that only made a tool call falls through to the spoken reply that followed it.
         """
-        for message in reversed(self.all_messages()):
+        # The model's own words, as a standard run's output is, rather than what the history processors made of them.
+        for message in reversed(self._core.all_messages()):
             if isinstance(message, ModelResponse) and (text := message.text):
                 return text
         return None
@@ -2932,7 +3072,7 @@ class RealtimeSession:
                     # nothing) no matter how long the call has been going. Update in place, so contexts
                     # already handed out — `replace()` below keeps the same list object — see the update
                     # too.
-                    ctx.messages[:] = self._core.conversation_so_far()
+                    ctx.messages[:] = self._history_view(self._core.conversation_so_far())
                     # A run step here is one model turn: `_tool_run_step` increments when a
                     # `ModelResponse` is finalized, so this re-prepares the *local* manager once per
                     # turn — refreshing prepare hooks, availability filters, and retry state exactly
@@ -3550,6 +3690,7 @@ class RealtimeSession:
                     self._usage_limits.check_per_request_input_tokens(effect.usage.input_tokens)
             elif isinstance(effect, ExchangeOver):
                 self._queue_put(RealtimeTurnCompleteEvent())
+                self._schedule_history_processing()
                 # Only the exchange boundary is marked: each response is already a `chat` span, so a marker
                 # per response would say nothing the trace doesn't show, while the turn boundary — where the
                 # model is actually done — has no span of its own.
@@ -3815,3 +3956,21 @@ class RealtimeSession:
             self._stream_exhausted = True
             return True
         return False
+
+
+def _held(message: ModelMessage) -> list[object]:
+    """What `message` and its parts hold, to tell whether a processor set any of their fields in place."""
+    held: list[object] = [getattr(message, message_field.name) for message_field in fields(message)]
+    for part in message.parts:
+        held.extend(getattr(part, part_field.name) for part_field in fields(part))
+    return held
+
+
+def _passed_through(message: ModelMessage, originals: dict[int, tuple[ModelMessage, list[object]]]) -> ModelMessage:
+    """The message the processors' copy `message` was made from, if it still holds what it was handed; or `message`."""
+    if (handed_out := originals.get(id(message))) is None:
+        return message
+    original, held = handed_out
+    holds = _held(message)
+    unchanged = len(holds) == len(held) and all(now is then for now, then in zip(holds, held))
+    return original if unchanged else message

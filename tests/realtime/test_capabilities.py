@@ -610,10 +610,16 @@ async def test_empty_processed_seed_uses_agent_system_prompt() -> None:
     """A seed emptied by a history processor opens the session with the agent's system prompt."""
     agent: Agent[None, str] = Agent(system_prompt='Agent system prompt.', deps_type=type(None))
     model = _RecordingModel()
+    runs: list[int] = []
+
+    def drop_the_seed(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Only the seed is dropped: the processors also run over what the session records, as it closes.
+        runs.append(len(messages))
+        return [] if len(runs) == 1 else messages
 
     async with agent.realtime(
         model,
-        capabilities=[ProcessHistory(lambda messages: [])],
+        capabilities=[ProcessHistory(drop_the_seed)],
         message_history=_SECRET_HISTORY,
     ).session() as session:
         async for _event in session:
@@ -788,10 +794,10 @@ async def test_cancelled_session_new_messages_follow_processed_history() -> None
             await asyncio.sleep(0)
             return result  # pragma: no cover
 
-    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
-        return messages[1:]
+    def drop_secret(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [message for message in messages if message is not _SECRET_HISTORY[0]]
 
-    agent = Agent(capabilities=[ProcessHistory(drop_first), CancelAfterRun()], deps_type=type(None))
+    agent = Agent(capabilities=[ProcessHistory(drop_secret), CancelAfterRun()], deps_type=type(None))
     model = _RecordingModel(connection_events=[OutputTranscript(text='answer', is_final=True), ResponseDone()])
     sessions: list[RealtimeSession] = []
     with pytest.raises(RunCancelled) as exc_info:

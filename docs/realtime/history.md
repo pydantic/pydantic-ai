@@ -39,8 +39,8 @@ text agent the history is [handed off](#handing-off-to-a-text-agent) to sees onl
 
 Pass `message_history=` to seed a new session. Replayable text, speech transcripts, thinking text,
 tool rounds, and supported images are projected into provider conversation items.
-[History processors](../message-history.md#processing-message-history) run once over the history before
-it's seeded; see [Capabilities and hooks](capabilities.md#processing-seeded-history).
+[History processors](../message-history.md#processing-message-history) run over the history before it's seeded,
+and again over what the session records; see [Capabilities and hooks](capabilities.md#processing-seeded-history).
 
 ```python
 from pydantic_ai import Agent
@@ -288,5 +288,5 @@ With transcription disabled:
 
 If a future session must be portable across providers or models, retain transcripts. To filter or
 transform unsupported parts, filter `message_history` before passing it, or use a
-[history processor](capabilities.md#processing-seeded-history), which runs once over the history
-before it's seeded.
+[history processor](capabilities.md#processing-seeded-history), which runs over the history
+before it's seeded, and over what the session records.

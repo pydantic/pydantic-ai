@@ -2731,6 +2731,11 @@ class _RealtimeSessionResolution(Generic[AgentDepsT]):
         default_factory=dict[str, '_system_prompt.SystemPromptRunner[AgentDepsT]']
     )
     """The dynamic system prompts registered with `on_change='append'`, by `dynamic_ref`, re-evaluated mid-session."""
+    process_history: (
+        Callable[[RunContext[AgentDepsT], list[_messages.ModelMessage]], Awaitable[list[_messages.ModelMessage]]] | None
+    ) = None
+    """The run's history processors (`process_history` hooks), which run again over what the session records; `None`
+    without any."""
 
 
 def _accepts_message_history(answer_webrtc_offer: Callable[..., Any]) -> bool:

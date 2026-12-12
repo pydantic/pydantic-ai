@@ -24,7 +24,8 @@ A recorded message is never edited in place, so a snapshot already handed out do
 for an updated copy, in the same position, when the provider's copy changes after the fact: when retained
 audio is evicted, and when a barge-in cuts off a response that had already ended (generation outruns
 playback, so the reply the user speaks over has usually finished), whether the session cut it or the provider
-reports what was heard.
+reports what was heard. The session is told of each swap (`message_swapped`), and of a recorded message taken out of
+history, so a view of history built from these messages can follow.
 """
 
 from __future__ import annotations as _annotations
@@ -501,6 +502,7 @@ class SessionCore:
         annotate_response: Callable[[ModelResponse], None] | None = None,
         tool_kinds: Mapping[str, ToolPartKind] | None = None,
         tool_ui_visibilities: Mapping[str, ToolUIVisibility] | None = None,
+        message_swapped: Callable[[ModelMessage, ModelMessage | None], None] | None = None,
     ) -> None:
         self._model_name = model_name
         self._provider_name = provider_name
@@ -529,6 +531,8 @@ class SessionCore:
             self._opening.append(opening)
         self._annotate_response = annotate_response
         """Adds what instrumentation knows about each response's parts (its tools' OTel metadata) before it's recorded."""
+        self._message_swapped = message_swapped
+        """Told when a recorded message is swapped for an updated copy, or taken out of history (`None`)."""
         self._tool_kinds: Mapping[str, ToolPartKind] = tool_kinds if tool_kinds is not None else {}
         """The `tool_kind` of each tool that has one, by name, which promotes a call to its typed subclass as the graph does."""
         self._tool_ui_visibilities: Mapping[str, ToolUIVisibility] = (
@@ -1384,6 +1388,7 @@ class SessionCore:
         parts[index] = updated
         # The same audio object, so the retained-audio budget still tracks it, and eviction still finds it.
         response.message = replace(message, parts=parts, state='interrupted')
+        self._swapped(message, response.message)
 
     def _open_response(self, response_id: str | None) -> _Response | None:
         """The open response content names; content naming none (Azure Voice Live's text) goes to the only one open."""
@@ -1534,6 +1539,7 @@ class SessionCore:
             # Dropped altogether, so what it carried (an evicted image, say) isn't kept alive for nothing.
             if (input_ := self._inputs.pop(input_id, None)) is not None and self._unplaced.pop(input_id, None) is None:
                 self._unplace(input_)
+                self._swapped(input_.request, None)
         self._settle(input_ids, 'void')
 
     def _settle(self, input_ids: Sequence[InputId], outcome: _Obligation) -> None:
@@ -1581,16 +1587,18 @@ class SessionCore:
         budget = self._audio_budget
         while excess > 0 and self._recorded_audio:
             entry = self._recorded_audio[0]
+            message = entry.message
             if isinstance(entry, _Response):
-                assert entry.message is not None
-                stripped, freed = budget.strip(entry.message, excess)
+                assert message is not None
+                stripped, freed = budget.strip(message, excess)
                 assert isinstance(stripped, ModelResponse)
                 entry.message = stripped
             else:
-                assert entry.message is not None
-                stripped, freed = budget.strip(entry.message, excess)
+                assert message is not None
+                stripped, freed = budget.strip(message, excess)
                 assert isinstance(stripped, ModelRequest)
                 entry.message = stripped
+            self._swapped(message, stripped)
             excess -= freed
             if not freed or not _has_audio(stripped):
                 self._recorded_audio.popleft()
@@ -1638,6 +1646,7 @@ class SessionCore:
             # Over within the frame it started in: recorded already, so taken back. (Its usage counted toward the
             # session as it came; one that made tool calls stays, as its calls are refused one by one.)
             response.refused = True
+            self._swapped(response.message, None)
             response.message = None
             self._unplace(response)
             for item_id in [item_id for item_id, (recorded, _) in self._recorded_items.items() if recorded is response]:
@@ -1671,9 +1680,14 @@ class SessionCore:
                 self._obligations[input_id] = 'void'
         self._settled_calls.update(self._call_response)
 
+    def _swapped(self, old: ModelMessage, new: ModelMessage | None) -> None:
+        if self._message_swapped is not None:
+            self._message_swapped(old, new)
+
     def release_annotator(self) -> None:
-        """Drop the response annotator, which holds a bound method back to the session."""
+        """Drop the response annotator and the swap hook, which hold bound methods back to the session."""
         self._annotate_response = None
+        self._message_swapped = None
 
     def set_conversation_id(self, conversation_id: str) -> None:
         """The conversation id the session resolved late: what the core records from now on, and has recorded, carries it."""
@@ -1710,18 +1724,25 @@ class SessionCore:
             else:
                 yield entry.request
 
-    def replayable_messages(self) -> list[ModelMessage]:
+    def replayable_messages(
+        self, view: Callable[[list[ModelMessage]], list[ModelMessage]] | None = None
+    ) -> list[ModelMessage]:
         """The provider's conversation as far as it went, for a reconnect to replay on a new connection.
 
         Unlike `all_messages()`, this holds nothing back: a spoken turn still waiting for its transcript is in it
         with what it has, and so is everything after it. A response under way isn't: the old connection takes it
         along. Inputs sent that the provider hadn't acknowledged yet come last, as sent: the old connection may
         never have delivered them, and the reply the reconnect asks for again answers them.
+
+        `view` rewrites the messages before the pruned tool calls are taken out, while they are still the recorded
+        messages themselves (taking the calls out copies the messages that hold them).
         """
         messages: list[ModelMessage] = [*self._seeded, *self._opening]
         for entry in self._placed:
             messages.extend(self._entry_messages(entry))
         messages.extend(input_.request for input_ in self._unplaced.values())
+        if view is not None:
+            messages = view(messages)
         if not self._pruned_calls:
             return messages
         # Tool calls the connection deleted from the provider's conversation stay deleted on the new one.

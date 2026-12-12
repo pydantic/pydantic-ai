@@ -16,7 +16,7 @@ load exactly the same way as in a regular run; nothing realtime-specific is requ
 | `for_agent`, `for_run`, `get_instructions` | Runs during setup; instructions are resolved at connect and [again before each model turn](#instructions-that-change). |
 | `get_toolset`, `get_wrapper_toolset`, `prepare_tools` | Contributes, wraps, and prepares local tools before connecting. |
 | `get_native_tools` | Contributes native tools before connecting; a dynamic native-tool function is resolved once against the connect-time context. |
-| `process_history` | Runs once over the seeded history before connecting; see [processing seeded history](#processing-seeded-history). |
+| `process_history` | Runs over the seeded history before connecting, then after each exchange and as the session closes; see [processing history](#processing-seeded-history). |
 | Tool validation/execution hooks | Runs around each local function-tool call. |
 | `handle_deferred_tool_calls` | Resolves deferred requests inline; see [deferred and approval-required tools](tools.md#deferred-and-approval-required-tools). |
 | Graph node, other model-request, `get_wrapper_model`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
@@ -152,13 +152,15 @@ differences:
 - On [ElevenLabs Agents](elevenlabs.md#elevenlabs-agents), the change is a contextual update, which the agent
   takes as background information rather than as a change to its prompt.
 
-## Processing seeded history
+## Processing history {#processing-seeded-history}
 
-[History processors](../message-history.md#processing-message-history) run over the history a session is
-[seeded](history.md#seeding-a-session) with: [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory], and any
-capability's [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook, run once, before
-the session connects. So a filter or redaction that a standard run applies before each model request also applies to
-what the provider is seeded with:
+[History processors](../message-history.md#processing-message-history), meaning
+[`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] and any capability's
+[`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook, run over a session's history
+where a standard run would run them before a model request: once over the history the session is
+[seeded](history.md#seeding-a-session) with, before it connects, then again after each exchange, and a last time as
+the session closes. So a filter or redaction that a standard run applies also applies to what the provider is seeded
+with, and to the history the session hands back:
 
 ```python {title="realtime_seeded_history.py"}
 import re
@@ -199,11 +201,13 @@ async def main():
         await session.wait_for_reply()
 ```
 
-The processors run in capability order, inside `wrap_run`, after `before_run` and after the history's dynamic system
-prompts are re-evaluated, so they see and can redact the current content. As in a standard run, what `for_run` and
-`before_run` hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the processors get, and
-a [deferred](#deferred-capability-loading) processor runs once the seeded history has loaded it. With no history to
-seed, they don't run, and a seed they empty opens the session as one
+### Seeded history
+
+Over the seed, the processors run in capability order, inside `wrap_run`, after `before_run` and after the history's
+dynamic system prompts are re-evaluated, so they see and can redact the current content. As in a standard run, what
+`for_run` and `before_run` hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the
+processors get, and a [deferred](#deferred-capability-loading) processor runs once the seeded history has loaded it.
+With no history to seed, they don't run, and a seed they empty opens the session as one
 [started without history](history.md#reading-session-history) does, with the agent's system prompts, where a standard
 run raises because its processed history can't be empty. If one raises, the session doesn't connect, and the error goes
 through `on_run_error`.
@@ -214,11 +218,48 @@ changed it, where in a standard run it would see the processors' changes so far.
 What they return is the session's seed: what the provider is seeded with, the start of
 [`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages], and what a
 [reconnect](lifecycle.md#reconnecting) replays without running them again. The instructions of the capabilities the
-seed [loaded](#deferred-capability-loading) are resolved from it. A session can't rewrite the provider's conversation
-before each response, so the messages it records after connecting aren't processed. That includes the
-[instruction changes](#instructions-that-change) it delivers after a response: a dynamic system prompt with
-`on_change='append'` that a processor changed in the seed is compared with what the processor left, so it's delivered
-again, as it resolves.
+seed [loaded](#deferred-capability-loading) are resolved from it. A dynamic system prompt with `on_change='append'`
+that a processor changed in the seed is compared with what the processor left, so it's
+[delivered again](#instructions-that-change) after the first response, as it resolves.
+
+### What the session records
+
+Once an exchange is over, when [`RealtimeTurnCompleteEvent`][pydantic_ai.realtime.RealtimeTurnCompleteEvent] is
+streamed, the processors run again, in the background, over what they returned the last time followed by what the
+session recorded since, as a standard run's next request starts from its processed history. They run one at a time,
+and the session keeps recording while they do: what it records meanwhile goes to the next run. Each run gets a copy of
+the run context whose [`messages`][pydantic_ai.tools.RunContext.messages] is the history it processes. The messages
+and their parts are copies, so a processor that sets their fields in place changes what it returns, not what the
+session recorded. What the fields hold, such as a tool's return value, isn't copied.
+
+Until a run is done, [`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages] returns what the processors
+returned the last time, followed by the messages recorded since, as recorded. A tool's
+[`ctx.messages`][pydantic_ai.tools.RunContext.messages], the instructions
+[resolved before each model turn](#instructions-that-change), and the history a [reconnect](lifecycle.md#reconnecting)
+replays read the same history. As the session closes, the processors run over whatever they haven't seen yet, and the
+session waits for them, so its [result][pydantic_ai.realtime.RealtimeSession.result] and a
+[hand-off to a text agent](history.md#handing-off-to-a-text-agent) get a fully processed history.
+[`new_messages()`][pydantic_ai.realtime.RealtimeSession.new_messages] starts at the first message the session recorded,
+as a standard run's does, wherever the processors left it.
+
+A reply the user [barges in on](turns.md#barge-in) is usually cut off after its exchange is over, because generation
+outruns playback. If the processors passed that reply through, its cut-off copy takes its place in what they returned;
+if they rebuilt it, the latest exchange is processed again, with the cut-off copy. The
+[instruction changes](#instructions-that-change) the session delivers are recorded in its history too, and a
+processor's copy of one is still taken for the change it records: a reconnect replays it as it was sent, and it isn't
+delivered again.
+
+The provider's own conversation stays as the model heard it: the processors change the history the session hands
+back, not what the model remembers. So a processor that drops the turn that loaded a
+[deferred capability](#deferred-capability-loading) doesn't take that capability's tools away mid-session.
+
+If a processor raises after an exchange, its error is raised from `async for`, as a [tool's
+failure](lifecycle.md#errors) is, and the session keeps what the processors returned before. They don't run again, as a
+standard run doesn't retry a processor that raised. If one raises as the session closes, the error goes through
+`on_run_error`, as one before connecting does. A session closed by cancellation stops them rather than running them
+again.
+
+### WebRTC signaling
 
 [WebRTC signaling](deployment.md#browser-webrtc-server-sideband) resolves the same configuration a session connects
 with, so the processors also run, outside any run, when
