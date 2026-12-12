@@ -427,16 +427,15 @@ class TestOwnerOnlySpills:
         assert oct(outside.stat().st_mode & 0o777) == '0o644'
 
     async def test_a_symlinked_subdirectory_fails_before_the_write(self, tmp_path: Path):
-        (tmp_path / 'work').mkdir()
-        outside = tmp_path / 'elsewhere'
-        outside.mkdir()
-        workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'work'))
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         store = WorkspaceOverflowStore()
         await store.write(workspace, 'other/first', b'x')
-        (tmp_path / 'work' / '.pydantic-ai-harness' / 'tool-output' / 'run').symlink_to(outside)
-        with pytest.raises((OSError, PermissionError)):
+        directory = tmp_path / '.pydantic-ai-harness' / 'tool-output'
+        (directory / 'run').symlink_to(directory / 'other')
+        with pytest.raises(OSError) as error:
             await store.write(workspace, 'run/call.0', b'data')
-        assert list(outside.iterdir()) == []
+        assert error.value.errno in (errno.ENOTDIR, errno.ELOOP)
+        assert sorted(path.name for path in (directory / 'other').iterdir()) == ['first']
 
     async def test_a_symlinked_metadata_directory_is_refused(self, tmp_path: Path):
         (tmp_path / 'work').mkdir()
