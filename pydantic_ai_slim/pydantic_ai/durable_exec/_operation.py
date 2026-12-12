@@ -428,7 +428,9 @@ class ParameterTransports:
     # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
     # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
     # defaults: a model nested in such an argument dumps by alias, which `revalidate_function_call`
-    # always reads back, as Pydantic validates by alias.
+    # always reads back, as Pydantic validates by alias. `round_trip` also dumps each argument whose
+    # schema has computed fields, without them, keeping the fields a file item's caller set: an engine
+    # turns it on only where the change to what it records can't break the replay of a run in flight.
     _function_args_by_alias: ClassVar[bool | None] = True
     _function_args_round_trip: ClassVar[bool] = False
 

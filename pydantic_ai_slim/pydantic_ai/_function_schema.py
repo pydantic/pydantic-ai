@@ -34,7 +34,7 @@ from ._utils import (
     run_in_executor,
     takes_run_context,
 )
-from .messages import ToolReturn
+from .messages import ToolReturn, _keeps_set_file_fields  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from .tools import DocstringFormat, ObjectJsonSchema
@@ -101,6 +101,10 @@ class FunctionSchema:
     """
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
+    computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
+    """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
+    computed_kwargs_serializer: SchemaSerializer | None = None
+    """A serializer for the arguments `**kwargs` takes, when its schema has computed fields."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
@@ -160,6 +164,11 @@ class FunctionSchema:
         carry fields like `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the
         computed fields are added back from the plain dump.
 
+        With `round_trip`, each argument whose parameter has computed fields is dumped too, so they're left out, as
+        `validator` may reject them, like a model with `extra='forbid'` does. A `FileUrl`, `BinaryContent` or
+        `UploadedFile` keeps the `media_type` and `identifier` its caller set, which `round_trip` would leave out with
+        its computed fields.
+
         A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
         replaced by its value. A secret whose place in the JSON-mode dump can't be found, like one inside a `Json`
@@ -170,13 +179,18 @@ class FunctionSchema:
             or self.json_kwargs_serializer
             or self.secret_parameter_serializers
             or self.secret_kwargs_serializer
+            or (round_trip and (self.computed_parameter_serializers or self.computed_kwargs_serializer))
         ):
             return args_dict
         masked: list[str] = []
-        dumped = {
-            name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
-            for name, value in args_dict.items()
-        }
+        token = _keeps_set_file_fields.set(round_trip)
+        try:
+            dumped = {
+                name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
+                for name, value in args_dict.items()
+            }
+        finally:
+            _keeps_set_file_fields.reset(token)
         if masked and not self.warned_of_masked_secret:
             self.warned_of_masked_secret = True
             warnings.warn(
@@ -196,11 +210,13 @@ class FunctionSchema:
         if name in self.parameter_fields or name == self.single_arg_name:
             json_serializer = self.json_parameter_serializers.get(name)
             secret_serializer = self.secret_parameter_serializers.get(name)
+            computed_serializer = self.computed_parameter_serializers.get(name)
             moves_secrets = name in self.secret_moving_parameters
         else:
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
+            computed_serializer = self.computed_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
-        serializer = json_serializer or secret_serializer
+        serializer = json_serializer or secret_serializer or (computed_serializer if round_trip else None)
         if serializer is None:
             return value
         dump_round_trip = round_trip or json_serializer is not None
@@ -331,6 +347,9 @@ def function_schema(
         arguments, core_config, _is_secret_schema
     )
     secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(arguments)
+    computed_parameter_serializers, computed_kwargs_serializer = _argument_serializers(
+        arguments, core_config, lambda node: bool(node.get('computed_fields'))
+    )
 
     if single_arg_keys is not None:
         # For a single model-like arg the tool's JSON schema *is* the model's, so its property names
@@ -390,6 +409,8 @@ def function_schema(
         secret_kwargs_serializer=secret_kwargs_serializer,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
+        computed_parameter_serializers=computed_parameter_serializers,
+        computed_kwargs_serializer=computed_kwargs_serializer,
     )
 
 

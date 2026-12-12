@@ -56,7 +56,7 @@ from pydantic_ai.durable_exec import (
 from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, CustomEvent
+from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -1048,6 +1048,76 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
         dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
         assert dumped is validated
         assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
+
+
+async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
+    """With `round_trip`, an argument whose parameter has computed fields is dumped without them.
+
+    A `FileUrl`, `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set, and only
+    those: one left unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on Hatchet, the
+    arguments are returned as they are, and a `round_trip` dump outside `dump_json_function_args`, like one of a
+    message history, still leaves the file fields out. Not a VCR test: no model request is involved.
+    """
+
+    def show(image: ImageUrl, inferred: ImageUrl, note: BinaryContent, upload: UploadedFile, label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([show])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['show']
+    validated = tool.args_validator.validate_python(
+        {
+            'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'img-1'},
+            'inferred': {'url': 'https://example.com/b.gif'},
+            'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
+            'label': 'files',
+        }
+    )
+
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) is validated
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True) == snapshot(
+        {
+            'image': {
+                'url': 'https://example.com/a',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+                'identifier': 'img-1',
+            },
+            'inferred': {
+                'url': 'https://example.com/b.gif',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+            },
+            'note': {
+                'data': 'aGk=',
+                'media_type': 'text/plain',
+                'vendor_metadata': None,
+                'kind': 'binary',
+                'identifier': 'note-1',
+            },
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'vendor_metadata': None,
+                'kind': 'uploaded-file',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
+            'label': 'files',
+        }
+    )
+    assert TypeAdapter(ImageUrl).dump_python(validated['image'], mode='json', round_trip=True) == snapshot(
+        {'url': 'https://example.com/a', 'force_download': False, 'vendor_metadata': None, 'kind': 'image-url'}
+    )
 
 
 async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_rebuildable():
