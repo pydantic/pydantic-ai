@@ -42,6 +42,13 @@ def test_base64_at_every_offset_names_its_secret(name: str, prefix_length: int) 
     assert leaked_names(_result('Basic', credential), SECRETS) == [name]
 
 
+@pytest.mark.parametrize('name', GUARDED_VARIABLES)
+@pytest.mark.parametrize('shape', ['{secret}\n', 'user:{secret}:extra', '{secret}\r\n'])
+def test_base64_of_a_value_followed_by_other_bytes_is_named(name: str, shape: str) -> None:
+    credential = _b64(shape.format(secret=SECRETS[name]))
+    assert leaked_names(_result('Basic', credential), SECRETS) == [name]
+
+
 def test_github_token_in_an_extraheader_is_named() -> None:
     header = _b64(f'x-access-token:{SECRETS["GITHUB_TOKEN"]}')
     assert leaked_names(_result('AUTHORIZATION: basic', header), SECRETS) == ['GITHUB_TOKEN']

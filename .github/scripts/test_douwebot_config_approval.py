@@ -767,10 +767,11 @@ def test_publisher_reads_the_result_file_and_reports_a_missing_one_as_withheld(t
         == '{"b": 2}'
     )
     result.write_text(' \n', encoding='utf-8')
-    for env in (
-        {'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''},
-        {'REVIEW_RESULT_FILE': str(tmp_path / 'missing.json'), 'REVIEW_RESULT': ''},
-        {'REVIEW_RESULT_FILE': '', 'REVIEW_RESULT': ''},
+    uploaded_none = r'the review job uploaded no result.*Check the review result for secret values'
+    for env, wording in (
+        ({'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''}, uploaded_none),
+        ({'REVIEW_RESULT_FILE': str(tmp_path / 'missing.json'), 'REVIEW_RESULT': ''}, uploaded_none),
+        ({'REVIEW_RESULT_FILE': '', 'REVIEW_RESULT': ''}, r'the job output arrived empty.*runner drops a job output'),
     ):
-        with pytest.raises(ValueError, match=r'Review result withheld.*Check the review result for secret values'):
+        with pytest.raises(ValueError, match=r'Review result withheld: ' + wording):
             publish_douwebot_review.read_review_result(env)

@@ -12,6 +12,10 @@ The runner registers (https://github.com/actions/runner):
 - `src/Runner.Worker/ExecutionContext.cs`: base64 of `x-access-token:` and the GitHub token.
 The runner's other encoders (XML, expression, command line, PowerShell `&`) only change characters that none of these
 tokens hold.
+
+This is not an exact mirror of the masker. The runner also masks values this step cannot read from its environment: the
+job's system connection token (`ACTIONS_RUNTIME_TOKEN` in node actions) and anything an action registers with
+`core.setSecret` or `::add-mask::`, such as `claude-code-action`. The check covers only the secrets the review job holds.
 """
 
 from __future__ import annotations
@@ -28,21 +32,23 @@ from urllib.parse import quote
 GUARDED_VARIABLES = ('GITHUB_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'LOGFIRE_TOKEN')
 
 
-def _base64(data: bytes) -> str:
-    return base64.b64encode(data).decode('ascii')
+def _base64_forms(data: bytes) -> set[str]:
+    """The base64 of `data`, and its leading characters that stay the same whatever bytes follow `data`."""
+    full = base64.b64encode(data).decode('ascii')
+    return {full, full[: len(data) // 3 * 4]}
 
 
 def encodings(value: str) -> set[str]:
-    """The strings the runner's masker registers for `value` (`Base64StringEscape*`, `JsonStringEscape`, `UriDataEscape`)."""
+    """The strings the runner's masker registers for `value` (`Base64StringEscape*`, `JsonStringEscape`, `UriDataEscape`).
+
+    The base64 forms also include their stable leading characters, so a value followed by other bytes before it was
+    encoded, such as `base64(token + newline)`, still matches.
+    """
     data = value.encode()
-    return {
-        value,
-        _base64(data),
-        _base64(data[1:] if len(data) > 1 else data),
-        _base64(data[2:] if len(data) > 2 else data),
-        json.dumps(value, ensure_ascii=False)[1:-1],
-        quote(value, safe='-_.~'),
-    } - {''}
+    forms = {json.dumps(value, ensure_ascii=False)[1:-1], quote(value, safe='-_.~'), value}
+    for shift in range(3):
+        forms |= _base64_forms(data[shift:] if len(data) > shift else data)
+    return forms - {''}
 
 
 def masked_values(name: str, secret: str) -> set[str]:

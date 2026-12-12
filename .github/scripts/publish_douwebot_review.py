@@ -97,11 +97,17 @@ def read_review_result(env: Mapping[str, str]) -> str:
     else:
         result = env['REVIEW_RESULT']
     if not result.strip():
-        raise ValueError(
-            'Review result withheld: none reached the publisher. The review job fails its '
-            '`Check the review result for secret values` step on a result that holds a secret value, and the runner '
-            'drops a job output that holds one. Read the review job and its artifact.'
-        )
+        if path:
+            reason = (
+                'the review job uploaded no result. Its `Check the review result for secret values` step fails that '
+                'job on a result that holds a secret value; read that job and its artifact.'
+            )
+        else:
+            reason = (
+                'the job output arrived empty. The runner drops a job output that holds a masked secret value; '
+                'read the job that produced it.'
+            )
+        raise ValueError(f'Review result withheld: {reason}')
     return result
 
 
