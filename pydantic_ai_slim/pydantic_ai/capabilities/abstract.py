@@ -433,6 +433,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     """
 
     @classmethod
+    def _combines_as(cls) -> type[AbstractCapability[Any]]:
+        """The class this one's instances count as when ids are matched: itself, unless it's a private subclass.
+
+        A capability whose `combine` returns a private subclass of it, to carry state its public signature leaves
+        out, overrides this to name the public class, so the combined instance still combines with new ones.
+        """
+        return cls
+
+    @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Combine capabilities that resolved to the same `id` into the one the run will use.
 
@@ -2360,12 +2369,12 @@ def _resolve_duplicates(
         identity = duplicate.capability
         while spans_layers and isinstance(identity, WrapperCapability) and identity.id == identity.wrapped.id:
             identity = identity.wrapped
-        identity_types.add(type(identity))
+        identity_types.add(identity._combines_as())
     _reject_class_crossing_id(capability_id, identity_types)
     # With a single survivor there is nothing to settle, so `combine` isn't called.
     combined_duplicate = surviving[-1]
     if len(surviving) > 1:
-        _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
+        _reject_class_crossing_id(capability_id, {survivor._combines_as() for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
         # Positions follow the layers, so the last layer's occurrences are the tail of `duplicates`.

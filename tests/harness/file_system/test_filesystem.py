@@ -6,6 +6,7 @@ import dataclasses
 import errno
 import gc
 import hashlib
+import inspect
 import ntpath
 import os
 import posixpath
@@ -24,9 +25,11 @@ from types import SimpleNamespace
 import anyio
 import anyio.lowlevel
 import pytest
+from inline_snapshot import snapshot
 from PIL import Image
 
 from pydantic_ai import Agent
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -3831,6 +3834,50 @@ async def test_a_combined_filesystem_that_was_itself_combined_keeps_every_origin
         [combined], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
     )
     assert (git / 'config').read_text() == '[core]\n', result
+
+
+async def test_a_copy_of_a_combined_filesystem_keeps_the_wider_roots_protection(tmp_path: Path) -> None:
+    """`dataclasses.replace`, which capabilities use to make adjusted copies, keeps what `combine` recorded."""
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    combined = replace(_combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]()), max_read_lines=10)
+    result = await call_tool(
+        [combined], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+    )
+    assert (git / 'config').read_text() == '[core]\n', result
+
+
+def test_what_combine_records_stays_off_the_signature_and_the_spec_schema() -> None:
+    """The roots and patterns `combine` keeps are internal: a user or a spec can't pass them to `FileSystem`."""
+    assert '_also_within' not in inspect.signature(FileSystem).parameters
+    schema = AgentSpec.model_json_schema_with_capabilities([FileSystem])
+    assert list(schema['$defs']['spec_params_FileSystem']['properties']) == snapshot(
+        [
+            'root_dir',
+            'id',
+            'description',
+            'defer_loading',
+            'working_dir',
+            'cwd',
+            'allowed_patterns',
+            'denied_patterns',
+            'read_only_patterns',
+            'max_read_lines',
+            'max_read_chars',
+            'max_line_chars',
+            'max_image_side',
+            'max_media_bytes',
+            'max_list_results',
+            'max_search_results',
+            'max_find_results',
+            'read_only',
+            'content_hashes',
+            'tools',
+            'max_retries',
+            'protected_patterns',
+        ]
+    )
 
 
 @pytest.mark.parametrize('order', [1, -1])

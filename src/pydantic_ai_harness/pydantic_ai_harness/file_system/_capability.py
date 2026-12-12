@@ -6,9 +6,9 @@ import ntpath
 import posixpath
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, fields
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
@@ -221,13 +221,11 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
     _toolset: FileSystemToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one toolset, built on first use; it resolves the boundary per workspace on its first operation there."""
 
-    _also_within: tuple[tuple[str, AccessPatterns], ...] = field(default=(), kw_only=True, repr=False, compare=False)
-    """Set by `combine`: the root and patterns of each combined instance whose root is not this one's.
+    _also_within: ClassVar[tuple[tuple[str, AccessPatterns], ...]] = ()
+    """The root and patterns of each combined instance whose root is not this one's: none, as only `combine` sets them.
 
-    An init field only so that `dataclasses.replace` keeps it; every root here must also contain the working directory.
-
-    Patterns match paths relative to their own root, so a protection written for a wider root (the default
-    `**/.git`, say) can match a path that the narrower combined root sees under another name.
+    `combine` returns a `_ConjoinedFileSystem`, which carries them as a field, so they stay off `FileSystem`'s
+    signature and spec schema.
     """
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
@@ -309,7 +307,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             or any(cls._stated_values([fs], 'read_only_patterns', lambda stated: stated.read_only_patterns))
         ]
         _require_patterns_on_their_root(patterned, root_dir)
-        merged = replace(
+        merged = _conjoined(
             file_systems[-1],
             cwd=None,
             root_dir=root_dir,
@@ -383,6 +381,35 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             )
             self._toolset._also_within = self._also_within  # pyright: ignore[reportPrivateUsage]
         return self._toolset
+
+
+@dataclass
+class _ConjoinedFileSystem(FileSystem[AgentDepsT]):
+    """A `FileSystem` that `combine` made, carrying the roots and patterns of the instances it combined.
+
+    A private subclass, so this state stays off `FileSystem`'s signature and spec schema; `dataclasses.replace` keeps
+    both the class and the field. It's still a `FileSystem` to `combine` and to capability ids.
+    """
+
+    _also_within: tuple[tuple[str, AccessPatterns], ...] = field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        default=(), kw_only=True, repr=False, compare=False
+    )
+    """The root and patterns of each combined instance whose root is not this one's.
+
+    Every root here must also contain the working directory. Patterns match paths relative to their own root, so a
+    protection written for a wider root (the default `**/.git`, say) can match a path that the narrower combined root
+    sees under another name.
+    """
+
+    @classmethod
+    def _combines_as(cls) -> type[AbstractCapability[Any]]:
+        return FileSystem
+
+
+def _conjoined(file_system: FileSystem[AgentDepsT], **changes: Any) -> _ConjoinedFileSystem[AgentDepsT]:
+    """`dataclasses.replace(file_system, **changes)`, as a `_ConjoinedFileSystem`, which `replace` can't make."""
+    stated = {f.name: getattr(file_system, f.name) for f in fields(file_system) if f.init and f.name != '_also_within'}
+    return _ConjoinedFileSystem(**{**stated, **changes})
 
 
 _DRIVE_LETTER = re.compile(r'^[A-Za-z]:')
