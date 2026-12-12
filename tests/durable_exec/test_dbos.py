@@ -4687,6 +4687,29 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
     assert await run_workflow() == expected
 
 
+async def test_dbos_child_workflow_tool_traces_with_the_run_tracer(dbos: DBOS, capfire: CaptureLogfire) -> None:
+    """A tool in a child workflow gets the tracer of the worker's instrumented agent, as a step's tool does."""
+
+    async def lookup(ctx: RunContext[object]) -> str:
+        with ctx.tracer.start_as_current_span('lookup work'):
+            return 'ok'
+
+    agent = Agent(
+        TestModel(),
+        deps_type=object,
+        name='dbos_child_workflow_tracer',
+        tools=[Tool(lookup, metadata={'dbos': {'child_workflow': {}}})],
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('run')).output
+
+    await run_workflow()
+    assert 'lookup work' in [span['name'] for span in capfire.exporter.exported_spans_as_dict()]
+
+
 @dataclass(kw_only=True)
 class DBOSCheckpointEvent(CapabilityEvent, namespace='dbos_test', name='checkpoint'):
     label: str

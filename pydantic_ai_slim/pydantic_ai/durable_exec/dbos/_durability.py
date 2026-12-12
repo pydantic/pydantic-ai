@@ -36,7 +36,7 @@ from pydantic_ai.durable_exec._base import (
     toolset_selects_child_workflow,
 )
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams, ToolsetCallToolId, ToolsetKind
-from pydantic_ai.durable_exec._run_context import DurableRunContext
+from pydantic_ai.durable_exec._run_context import DurableRunContext, restore_tracer
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
@@ -454,6 +454,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         deps: Any,
     ) -> CallToolResult:
         ctx = DurableRunContext.restore(serialized_ctx, deps=deps, agent=self._agent, engine_spec=self.engine_spec)
+        # The live tracer doesn't cross into the child workflow: resolve the worker agent's, as an activity does.
+        restore_tracer(ctx, self._agent)
         if ctx.workspace.attached:
             # Workspace calls are steps of the child workflow, so parallel tools replay their own results.
             ctx.workspace = DurableWorkspace(ctx.workspace, durability=self, ctx=ctx)
