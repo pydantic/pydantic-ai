@@ -6,7 +6,7 @@ import re
 
 # The HTTP clients (`httpx`/`h11` say "Illegal", `http.client` says "Invalid") echo the whole rejected header value,
 # which is usually the `Authorization` header holding the API key.
-_ECHOED_HEADER_VALUE = re.compile(r"((?:Illegal|Invalid) header value) b?(['\"]).*\2", re.DOTALL)
+_ECHOED_HEADER_VALUE = re.compile(r"((?:Illegal|Invalid) header value) b?(['\"]).*\2")
 
 
 def transport_error_message(e: Exception) -> str:

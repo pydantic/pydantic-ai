@@ -54,6 +54,7 @@ with try_import() as imports_successful:
         CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        HTTPClientError,
         MetadataRetrievalError,
         ReadTimeoutError,
     )
@@ -306,6 +307,11 @@ def _raise(kind: Literal['connect', 'timeout', 'pool']) -> Handler:
         raise error_class2('failed', request=request)
 
     return handler
+
+
+def _reject_header(request: Any) -> Any:
+    """What the HTTP client raises for a header value it can't send, echoing the value, as for a key with a trailing newline."""
+    raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
 
 
 class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
@@ -1503,6 +1509,13 @@ CASES = [
         categories=_NOT_FOUND,
         attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
         stream=True,
+    ),
+    Case(
+        id='mistral-echoed-header-value-redacted',
+        model=_mistral,
+        handler=_reject_header,
+        categories={ModelConnectionError},
+        attrs={'message': "Illegal header value '[redacted]'"},
     ),
     Case(
         id='mistral-rate-limit',
@@ -3239,6 +3252,12 @@ def _bedrock_error(
             {ModelConnectionError},
             {'phase': 'connect'},
             id='connection',
+        ),
+        pytest.param(
+            lambda: HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'")),
+            {ModelConnectionError},
+            {'message': "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"},
+            id='echoed-header-value-redacted',
         ),
         pytest.param(
             lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
