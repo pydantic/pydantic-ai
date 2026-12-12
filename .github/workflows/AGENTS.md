@@ -304,6 +304,10 @@ approval. The head still needs a clean approval of its own. PR Bots uses a read-
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.
+The publisher keeps an approval's body to the plain approval text: if the reviewer still returns discussion with an
+`APPROVE` verdict, `publish_douwebot_review.py` posts it as a separate pull request comment marked as not a finding,
+with a `<!-- douwebot:note … -->` marker. Neither gate reads that comment, so it never blocks and nothing requires a
+reply. Discussion on any other verdict stays in the review body.
 A clean OpenCode fallback approval satisfies the same gate as a Claude approval. The review body and receipt identify the engine that served the review: `engine=claude`, `engine=opencode` for OpenCode Go, or `engine=opencode-refuseless` for OpenCode on Refuseless. Older reviews carry `engine=opencode-zai`, from the GLM Coding Plan, or `engine=opencode-deepinfra`, from before the Coding Plan replaced DeepInfra. The gate still reads both.
 An `engine=opencode-zai` review from before the Coding Plan moved to `glm-5.4` names `glm-5.3-flash` in its attribution.
 The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_ATTRIBUTIONS` in `publish_douwebot_review.py` lists the earlier ones.

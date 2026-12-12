@@ -16,6 +16,7 @@ import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
 from douwebot_opencode_run import OPENCODE_GO, REFUSELESS
 from publish_douwebot_review import (
+    APPROVAL_BODY,
     EARLIER_REVIEW_ATTRIBUTIONS,
     REVIEW_ENGINES,
     Finding,
@@ -504,14 +505,21 @@ def _douwebot_review(
     inline: bool = True,
     engine: ReviewEngine | None = None,
 ) -> dict[str, Any]:
-    """A review as the trusted publisher posts it, so the skip filter follows the publisher's wording."""
+    """A review as the trusted publisher posts it, so the skip filter follows the publisher's wording.
+
+    An approval with discussion is built as the publisher posted it before it moved that discussion to a note: text
+    after `APPROVAL_BODY` in the review body, which heads reviewed back then still carry.
+    """
+    body = json.loads(publication(result, head, 7, inline=inline, engine=engine))['body']
+    if result.verdict == 'APPROVE' and result.discussion:
+        body = body.replace(APPROVAL_BODY, f'{APPROVAL_BODY}\n\n{result.discussion}', 1)
     return {
         'id': review_id,
         'user': {'login': 'github-actions[bot]', 'type': 'Bot'},
         'commit_id': REVIEWED_HEAD,
         'state': state,
         'html_url': f'review-{review_id}',
-        'body': json.loads(publication(result, head, 7, inline=inline, engine=engine))['body'],
+        'body': body,
     }
 
 
@@ -736,7 +744,11 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
         assert entry['integrity'].startswith('sha512-'), path
     version = manifest['dependencies']['@opencode/cli']
-    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
+    assert (
+        locked['node_modules/@opencode/cli']['version']
+        == locked['node_modules/@opencode/cli-linux-x64']['version']
+        == version
+    )
 
 
 @pytest.mark.skipif(shutil.which('jq') is None, reason='the step reads the payload with jq')
@@ -745,9 +757,7 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     [(None, 'true'), ({'fork': True}, 'true'), ({'fork': False}, 'false')],
     ids=['head-repo-gone', 'fork', 'same-repository'],
 )
-def test_at_claude_counts_a_gone_head_repository_as_a_fork(
-    tmp_path: Path, repo: dict[str, bool] | None, is_fork: str
-):
+def test_at_claude_counts_a_gone_head_repository_as_a_fork(tmp_path: Path, repo: dict[str, bool] | None, is_fork: str):
     """`at-claude` skips a pull request unless `get-pr-info` reports that it is not from a fork."""
     workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
     (step,) = [step for step in workflow['jobs']['get-pr-info']['steps'] if step.get('id') == 'pr-info']

@@ -69,7 +69,9 @@ def publication(
     body = REVIEW_BODIES[result.verdict]
     if result.verdict == 'REQUEST_CHANGES' and not inline:
         body = 'Blocking findings are recorded below.'
-    if result.discussion:
+    # The review gates read any text after an approval's fixed body as a finding, so an approval's discussion goes in a
+    # note of its own (`approval_note`), and the approval stays exactly `APPROVAL_BODY`.
+    if result.discussion and result.verdict != 'APPROVE':
         body += '\n\n' + result.discussion
     if not inline:
         for comment in comments:
@@ -85,6 +87,23 @@ def publication(
         'comments': [comment.model_dump() for comment in comments] if inline else [],
     }
     return json.dumps(payload)
+
+
+def approval_note(result: ReviewResult, head: str, run_id: int, *, engine: ReviewEngine | None) -> str | None:
+    """The pull request comment that carries an approval's discussion, or None when there is none to post.
+
+    Reviewers sometimes add a summary to an approval although the prompt asks them not to. Text in the review body
+    would fail `Gate: clean douwebot approval` on this head for good, since every marked review counts, so it is posted
+    beside the approval instead, where people still read it.
+    """
+    if result.verdict != 'APPROVE' or not result.discussion.strip():
+        return None
+    attribution = f'\n\n{REVIEW_ENGINES[engine]}' if engine is not None else ''
+    body = (
+        f'Note from the douwebot approval of `{head[:10]}` (not a finding):\n\n{result.discussion}{attribution}'
+        f'\n\n<!-- douwebot:note run={run_id} head={head} -->'
+    )
+    return json.dumps({'body': body})
 
 
 def main() -> None:
@@ -113,6 +132,21 @@ def main() -> None:
             text=True,
         )
         if posted.returncode == 0:
+            note = approval_note(result, head, int(env['GITHUB_RUN_ID']), engine=engine)
+            if note is not None:
+                issue = f'repos/{env["GITHUB_REPOSITORY"]}/issues/{int(env["PR_NUMBER"])}/comments'
+                # The note is informational and the approval is already posted, so a failure here must not fail the job.
+                noted = subprocess.run(
+                    ['gh', 'api', '--method', 'POST', '--input', '-', issue],
+                    input=note,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if noted.returncode != 0:
+                    print(noted.stdout, file=sys.stderr)
+                    print(noted.stderr, file=sys.stderr)
+                    print('::warning::Could not post the approval note; the approval itself was posted.')
             return
         if inline and result.comments and '(HTTP 422)' in posted.stderr:
             print('GitHub rejected the inline review; retrying with findings in the review body.')

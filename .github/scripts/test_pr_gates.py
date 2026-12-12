@@ -19,7 +19,7 @@ import pytest
 import review_gates
 import yaml
 from pr_gates import ChangedFile, GateError, GhCli, compatibility_waiver, run
-from publish_douwebot_review import Finding, ReviewResult, publication
+from publish_douwebot_review import APPROVAL_BODY, Finding, ReviewResult, publication
 from publish_pr_review_checks import CheckResult, review_payload as pr_review_checks_payload
 from pydantic import BaseModel, Field
 
@@ -995,6 +995,11 @@ def test_only_resolved_optional_findings_on_an_approval_stay_clean(
     # An unverified review carries a marker for a run that is not a successful PR Bots publication.
     run = 21 if state == 'UNVERIFIED' else 20
     payload = json.loads(publication(result, HEAD, run, engine='claude'))
+    if discussion and verdict == 'APPROVE':
+        # The publisher now posts an approval's discussion as a separate note; the gate still fails an approval whose
+        # body carries one, as reviews published before that change do.
+        assert discussion not in payload['body']
+        payload['body'] = payload['body'].replace(APPROVAL_BODY, f'{APPROVAL_BODY}\n\n{discussion}', 1)
     parent = review(9, state='APPROVED' if state == 'UNVERIFIED' else state, body=payload['body'])
     comment = review_gates.ReviewComment(
         created_at=POSTED,
@@ -2855,18 +2860,20 @@ def test_publisher_engine_attribution_preserves_the_gate(engine: publish_douwebo
     body = json.loads(publication(result, HEAD, 20, engine=engine))['body']
     assert f'engine={engine}' in body
     assert not verdicts(ReviewGitHub(current_reviews=[review(body=body)]))['douwebot'].failures
+    clean = body
+    # An approval's discussion is published as a separate note, so the approval itself stays clean.
     finding = result.model_copy(update={'discussion': 'Extra discussion'})
-    body = json.loads(publication(finding, HEAD, 20, engine=engine))['body']
+    assert json.loads(publication(finding, HEAD, 20, engine=engine))['body'] == clean
+    # The gate still fails an approval whose body carries extra text, as reviews published before that change do.
+    body = clean.replace(APPROVAL_BODY, f'{APPROVAL_BODY}\n\nExtra discussion', 1)
     assert verdicts(ReviewGitHub(current_reviews=[review(body=body)]))['douwebot'].failures
-    duplicated = result.model_copy(update={'discussion': publish_douwebot_review.REVIEW_ENGINES[engine]})
-    body = json.loads(publication(duplicated, HEAD, 20, engine=engine))['body']
+    body = clean.replace(APPROVAL_BODY, f'{APPROVAL_BODY}\n\n{publish_douwebot_review.REVIEW_ENGINES[engine]}', 1)
     assert verdicts(ReviewGitHub(current_reviews=[review(body=body)]))['douwebot'].failures
     body = body.replace('\n\n' + publish_douwebot_review.REVIEW_ENGINES[engine], '')
     assert verdicts(ReviewGitHub(current_reviews=[review(body=body)]))['douwebot'].failures
-    legacy = publication(
-        result.model_copy(update={'discussion': publish_douwebot_review.REVIEW_ENGINES[engine]}), HEAD, 20, engine=None
-    )
-    assert verdicts(ReviewGitHub(current_reviews=[review(body=json.loads(legacy)['body'])]))['douwebot'].failures
+    legacy = json.loads(publication(result, HEAD, 20, engine=None))['body']
+    legacy = legacy.replace(APPROVAL_BODY, f'{APPROVAL_BODY}\n\n{publish_douwebot_review.REVIEW_ENGINES[engine]}', 1)
+    assert verdicts(ReviewGitHub(current_reviews=[review(body=legacy)]))['douwebot'].failures
 
 
 @pytest.mark.parametrize(
@@ -2936,10 +2943,14 @@ def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.Monke
     }.items():
         monkeypatch.setenv(key, value)
     posted: list[str] = []
+    notes: list[str] = []
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if args[-1].startswith('"'):
             return subprocess.CompletedProcess(args, 0, f'open at {OLD_HEAD if moved and posted else HEAD}', '')
+        if args[-1] == 'repos/o/r/issues/7/comments':
+            notes.append(str(kwargs['input']))
+            return subprocess.CompletedProcess(args, 0, '', '')
         assert args[-1] == 'repos/o/r/pulls/7/reviews'
         payload = kwargs['input']
         assert isinstance(payload, str)
@@ -2963,9 +2974,65 @@ def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.Monke
         assert fallback['comments'] == []
         assert fallback['commit_id'] == HEAD
         assert fallback['event'] == verdict
-        assert all(text in fallback['body'] for text in ['a.py:999', 'Finding details', 'Existing discussion'])
+        assert all(text in fallback['body'] for text in ['a.py:999', 'Finding details'])
+        # An approval's discussion goes in a note beside it; any other verdict keeps it in the review body.
+        if verdict == 'APPROVE':
+            assert 'Existing discussion' not in fallback['body']
+            assert len(notes) == 1 and 'Existing discussion' in json.loads(notes[0])['body']
+        else:
+            assert 'Existing discussion' in fallback['body'] and not notes
         parent = review(body=fallback['body'], state='APPROVED' if verdict == 'APPROVE' else 'CHANGES_REQUESTED')
         assert verdicts(ReviewGitHub(current_reviews=[parent]))['douwebot'].failures
+
+
+def test_approval_discussion_is_a_note_and_the_approval_stays_clean():
+    # #16317: an approval whose body carried a summary failed `Gate: clean douwebot approval` on its head for good.
+    result = ReviewResult(verdict='APPROVE', comments=[], discussion='Summary of what this head fixes.')
+    body = json.loads(publication(result, HEAD, 20, engine='claude'))['body']
+    assert body.startswith(f'{APPROVAL_BODY}\n\nReviewer: ')
+    assert not verdicts(ReviewGitHub(current_reviews=[review(body=body, state='APPROVED')]))['douwebot'].failures
+    note = publish_douwebot_review.approval_note(result, HEAD, 20, engine='claude')
+    assert note is not None
+    note_body = json.loads(note)['body']
+    assert 'Summary of what this head fixes.' in note_body
+    assert note_body.endswith(f'<!-- douwebot:note run=20 head={HEAD} -->')
+    assert (
+        publish_douwebot_review.approval_note(result.model_copy(update={'discussion': ' '}), HEAD, 20, engine=None)
+        is None
+    )
+    assert (
+        publish_douwebot_review.approval_note(
+            result.model_copy(update={'verdict': 'REQUEST_CHANGES'}), HEAD, 20, engine=None
+        )
+        is None
+    )
+
+
+def test_a_failed_approval_note_does_not_fail_the_publish_job(monkeypatch: pytest.MonkeyPatch):
+    result = ReviewResult(verdict='APPROVE', comments=[], discussion='Summary.')
+    for key, value in {
+        **ENV,
+        'GITHUB_RUN_ID': '20',
+        'PR_NUMBER': '7',
+        'REVIEW_RESULT': result.model_dump_json(),
+    }.items():
+        monkeypatch.setenv(key, value)
+    reviews: list[str] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[-1].startswith('"'):
+            return subprocess.CompletedProcess(args, 0, f'open at {HEAD}', '')
+        if args[-1] == 'repos/o/r/issues/7/comments':
+            response = subprocess.CompletedProcess(args, 1, '', 'gh: Error (HTTP 502)')
+            if kwargs.get('check'):
+                response.check_returncode()
+            return response
+        reviews.append(str(kwargs['input']))
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', fake_run)
+    publish_douwebot_review.main()
+    assert len(reviews) == 1
 
 
 @pytest.mark.parametrize(
