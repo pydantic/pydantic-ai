@@ -29,7 +29,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
-from pydantic_ai._approval_tickets import ApprovalTickets
+from pydantic_ai._approval_tickets import ApprovalTickets, args_digest
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
@@ -848,6 +848,23 @@ def _ticket_conversation(conversation_id: str | None) -> str | None:
     return None if conversation_id == 'new' else conversation_id
 
 
+def _tool_calls_by_id(messages: Sequence[ModelMessage]) -> dict[str, ToolCallPart]:
+    """The tool calls in `messages`, output tools included, by ID, to check approval tickets against.
+
+    Raises a `UserError` for two different calls that share an ID, as one could borrow the other's ticket.
+    """
+    calls: dict[str, ToolCallPart] = {}
+    parts = [part for message in messages if isinstance(message, ModelResponse) for part in message.parts]
+    for part in parts:
+        if not isinstance(part, ToolCallPart):
+            continue
+        earlier = calls.setdefault(part.tool_call_id, part)
+        # `==` alone isn't enough: Python has `True == 1`, which a tool can tell apart and a ticket does.
+        if earlier is not part and (earlier != part or args_digest(earlier) != args_digest(part)):
+            raise UserError(f'Tool call ID {part.tool_call_id!r} is used by more than one tool call.')
+    return calls
+
+
 @dataclass
 class _ServerSystemPromptReinjector(ReinjectSystemPrompt[AgentDepsT]):
     """The reinjector `manage_system_prompt='server'` adds, which keeps the server's own system prompts in the history.
@@ -1157,8 +1174,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by]: the scope, or
     `'system:expiry'` for an expired ticket.
 
-    Only the deferred tool results that come with the request are checked: ones passed to a run method are
-    trusted. A valid ticket can be sent again until it expires, after the call ran, since nothing records
+    Only the deferred tool results that come with the request are checked, by the run and by
+    [`deferred_tool_results`][pydantic_ai.ui.UIAdapter.deferred_tool_results] itself: ones you build and pass to a run
+    method are trusted. A valid ticket can be sent again until it expires, after the call ran, since nothing records
     that it was used. With the history on the server, with
     [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history] or a
     [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store], approvals are checked against the
@@ -1260,6 +1278,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
     _approval_conversation: tuple[str | None] | None = field(default=None, init=False, repr=False)
     """The conversation the last run bound its approval tickets to, as the one tuple element; `None` before a run."""
+    _approval_history: Sequence[ModelMessage] | None = field(default=None, init=False, repr=False)
+    """The `message_history` the last run was given, whose calls an approval can answer too."""
     _resubmitted_turn: _ServerHeldTurn | None = field(default=None, init=False, repr=False)
     """The turn the run's result replaces a stored one with, when the client resubmitted a message."""
 
@@ -1396,6 +1416,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         rather than when it is called, so the error reaches the client as a protocol error event
         instead of escaping the streaming response. Any other exception escapes as it normally
         would, so a bug in an implementation still surfaces as a server error.
+
+        With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], the built-in adapters check each approval's
+        ticket before returning it, against [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] and the calls
+        in [`messages`][pydantic_ai.ui.UIAdapter.messages], and raise `UserError` for one without a valid ticket. So a
+        worker that passes these to `Agent.run()` itself gets checked results too.
         """
         return None
 
@@ -1432,28 +1457,18 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             return self._approval_conversation[0]
         return _ticket_conversation(self.conversation_id)
 
-    def _checked_deferred_tool_results(
-        self, message_history: Sequence[ModelMessage] | None, conversation_id: str | None
-    ) -> DeferredToolResults | None:
-        """The request's [`deferred_tool_results`][pydantic_ai.ui.UIAdapter.deferred_tool_results], with each approval's ticket checked.
+    def _check_approval_tickets(self, results: DeferredToolResults | None) -> DeferredToolResults | None:
+        """The `results` a request carries, with each approval's ticket checked.
 
-        Without a `history_signer`, or with the history on the server, they're returned as they are.
+        Without a `history_signer`, or with the history on the server, they're returned as they are. Checking results
+        that were checked before changes nothing: a run checks again what `deferred_tool_results` returns, as a custom
+        adapter's isn't checked, and one read before the run was checked against the adapter's own conversation.
         """
-        results = self.deferred_tool_results
         if results is None or (tickets := self._approval_tickets) is None:
             return results
-        calls: dict[str, ToolCallPart] = {}
-        for message in [*(message_history or []), *self.messages]:
-            if not isinstance(message, ModelResponse):
-                continue
-            for part in message.parts:
-                if not isinstance(part, ToolCallPart):
-                    continue
-                # A call sharing an ID with another, output tools included, could borrow the signed one's ticket.
-                if (earlier := calls.setdefault(part.tool_call_id, part)) is not part and earlier != part:
-                    raise UserError(f'Tool call ID {part.tool_call_id!r} is used by more than one tool call.')
+        calls = _tool_calls_by_id([*(self._approval_history or ()), *self.messages])
         return tickets.redeem(
-            results, self._approval_tokens(), calls=calls, conversation_id=_ticket_conversation(conversation_id)
+            results, self._approval_tokens(), calls=calls, conversation_id=self._approval_conversation_id()
         )
 
     def sanitize_messages(
@@ -1870,6 +1885,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         self._check_conversation_store_run(message_history, conversation_id, usage)
         self._warn_on_history_signer_setup()
         self._approval_conversation = (_ticket_conversation(conversation_id),)
+        self._approval_history = message_history
 
         # A `UserError` rejecting the request is handed back as a failing stream so it reaches
         # `transform_stream`'s error handling; the early return keeps the run setup below, like
@@ -1877,7 +1893,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         # is only loaded in `stream_events`, so a request it rejects has been through that setup.
         try:
             if deferred_tool_results is None:
-                deferred_tool_results = self._checked_deferred_tool_results(message_history, conversation_id)
+                deferred_tool_results = self._check_approval_tickets(self.deferred_tool_results)
             message_history = self._run_message_history(message_history, deferred_tool_results)
         except UserError as e:
             # Rebound because Python clears the `except ... as` name when the block exits, leaving

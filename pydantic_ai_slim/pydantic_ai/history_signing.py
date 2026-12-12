@@ -59,10 +59,13 @@ class HMACHistorySigner(HistorySigner):
     """A [`HistorySigner`][pydantic_ai.history_signing.HistorySigner] that signs with HMAC-SHA256.
 
     ```python
+    import os
+
     from pydantic_ai.history_signing import HMACHistorySigner
 
-    new_key = bytes.fromhex('11' * 32)  # Load your keys from a secret store.
-    old_key = bytes.fromhex('22' * 32)
+    # Each is 32 random bytes in hex, such as from `secrets.token_hex(32)`.
+    new_key = bytes.fromhex(os.environ['HISTORY_SIGNING_KEY'])
+    old_key = bytes.fromhex(os.environ['OLD_HISTORY_SIGNING_KEY'])
     signer = HMACHistorySigner(keys={'2026-11': new_key, '2026-05': old_key})
     ```
 

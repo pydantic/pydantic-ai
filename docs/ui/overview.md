@@ -461,6 +461,8 @@ A run that fails or is stopped isn't saved, so the rules under "Runs that don't 
 Keeping the history on the server, ideally with a [conversation store](#saving-to-a-conversation-store), is the way to make sure an approval answers a call the server asked about. When the client has to hold the history, a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer] gives approvals some provenance without server-side state: the adapter signs a ticket for each call a run asks to have approved, and accepts an approval or denial only with its ticket.
 
 ```py {title="signed_approvals.py"}
+import os
+
 from fastapi import FastAPI
 from starlette.requests import Request
 from starlette.responses import Response
@@ -473,7 +475,9 @@ agent = Agent('{{ openai:medium }}')
 
 app = FastAPI()
 
-signer = HMACHistorySigner(keys={'2026-11': bytes.fromhex('11' * 32)})  # (1)!
+signer = HMACHistorySigner(
+    keys={'2026-11': bytes.fromhex(os.environ['HISTORY_SIGNING_KEY'])}  # (1)!
+)
 
 
 @app.post('/chat')
@@ -488,13 +492,13 @@ async def chat(request: Request) -> Response:
     )
 ```
 
-1. Load the keys from a secret store. The first key signs and all of them verify, so you can rotate keys by putting a new one first and dropping the old one once its tickets have expired.
+1. A secret of at least 32 random bytes, such as from `secrets.token_hex(32)`, with no default, so the app doesn't start without one: anyone who knows the key can sign tickets. The first key signs and all of them verify, so you can rotate keys by putting a new one first and dropping the old one once its tickets have expired.
 2. The user your own authentication identified.
 
 The Vercel AI adapter sends the ticket as the approval request's `signature`, which AI SDK v6 and later send back with the answer. The AG-UI adapter makes it the interrupt's `id`, which the `resume` entry sends back, and sets the interrupt's `expiresAt`. A ticket binds:
 
 - **the call**: its ID, tool name and arguments, so an approval only counts for a call the server asked about, with the arguments the model proposed. Editing them, with `editedArgs` on AG-UI or [`ToolApproved.override_args`][pydantic_ai.tools.ToolApproved.override_args], is not supported with approval tickets: an approval that changes the arguments is rejected, so a call is approved or denied as proposed.
-- **the conversation**: the Vercel AI chat `id` or AG-UI `threadId`, or the `conversation_id` you pass to the run, which the answer is checked against as well. An adapter with no `conversation_id`, such as a custom one that doesn't set it, binds no conversation: its tickets still bind the call and its arguments, and any conversation the same user opens can use them.
+- **the conversation**: the Vercel AI chat `id` or AG-UI `threadId`, or the `conversation_id` you pass to the run, which the answer is checked against as well. An adapter with no `conversation_id`, such as a custom one that doesn't set it, binds no conversation: its tickets still bind the call and its arguments, and any conversation the same user opens can use them. The same goes for the ID `new`, which names no conversation.
 - **the user**: [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], which the signature covers without the ticket carrying it. Without a scope, a run warns, and tickets are bound to the conversation only.
 - **the agent**: its `name`, which the signature covers like the user, so a ticket from another agent that shares the signer's key isn't valid on this one. Give agents that share a key different names; an unnamed agent binds none.
 - **the time**: a ticket expires after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], 24 hours by default.
@@ -503,9 +507,9 @@ A request whose approval or denial has no ticket, one this signer didn't issue f
 
 This is best-effort provenance for client-held history, with limits:
 
-- **Replay.** Nothing records that a ticket was used, so a client can send a valid ticket again, after the call ran, until it expires. Only a server that holds the history can make an approval single-use: use a conversation store for that.
+- **Replay.** Nothing records that a ticket was used, so a client can send a valid ticket again, after the call ran, until it expires. A [conversation store](#saving-to-a-conversation-store) rejects an answer to a call that's no longer pending, but two requests sent at the same time can both run the tool before either is saved. Make a tool's side effects [safe to repeat](../deferred-tools.md#human-in-the-loop-tool-approval) where running it twice would do harm.
 - **Only approvals.** The rest of the history the client sends, including earlier tool calls and their results, is still under its control, as described above. Results for [external tools](../deferred-tools.md#external-tool-execution) aren't signed.
-- **Only the request's answers.** `deferred_tool_results` you pass to a run method yourself are trusted and not checked.
+- **Only the request's answers.** The adapter's [`deferred_tool_results`][pydantic_ai.ui.UIAdapter.deferred_tool_results] are checked as they're read, so they can be handed to a worker that calls the agent itself. Results you build yourself and pass to a run method are trusted and not checked.
 - **Reloaded conversations.** [`dump_messages`][pydantic_ai.ui.UIAdapter.dump_messages] doesn't sign, so an approval of a call that a dumped conversation shows as awaiting one is rejected.
 
 With the history on the server, through `manage_message_history='server'` or a conversation store, approvals are checked against the stored history, and the signer is ignored with a warning.

@@ -15,7 +15,7 @@ import pytest
 from dirty_equals import IsStr
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied, _utils
-from pydantic_ai._approval_tickets import ApprovalTickets, args_digest
+from pydantic_ai._approval_tickets import ApprovalTickets, args_digest, conversation_digest
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.history_signing import HistorySigner, HMACHistorySigner
@@ -118,10 +118,12 @@ def _user() -> UIMessage:
     return UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
 
 
-async def _vercel_chunks(adapter: VercelAIAdapter[None, str | DeferredToolRequests]) -> list[dict[str, Any]]:
+async def _vercel_chunks(
+    adapter: VercelAIAdapter[None, str | DeferredToolRequests], *, conversation_id: str | None = None
+) -> list[dict[str, Any]]:
     return [
         json.loads(encoded.removeprefix('data: '))
-        async for encoded in adapter.encode_stream(adapter.run_stream())
+        async for encoded in adapter.encode_stream(adapter.run_stream(conversation_id=conversation_id))
         if '[DONE]' not in encoded
     ]
 
@@ -149,6 +151,7 @@ async def _vercel_answer(
     path: str = 'a.txt',
     tool_name: str = 'delete_file',
     approved: bool = True,
+    conversation_id: str | None = None,
     **kwargs: Any,
 ) -> list[str]:
     """Send the approval of `tool_call_id` as `useChat` does, and return the stream's error texts."""
@@ -165,7 +168,8 @@ async def _vercel_answer(
         ],
     )
     adapter = _vercel_adapter(agent, SubmitMessage(id=chat_id, messages=[_user(), responded]), signer, **kwargs)
-    return [chunk['errorText'] for chunk in await _vercel_chunks(adapter) if chunk['type'] == 'error']
+    chunks = await _vercel_chunks(adapter, conversation_id=conversation_id)
+    return [chunk['errorText'] for chunk in chunks if chunk['type'] == 'error']
 
 
 @requires_vercel
@@ -188,7 +192,7 @@ async def test_vercel_approval_request_carries_a_ticket():
             'tool_call_id': 'del-1',
             'tool_name': 'delete_file',
             'args_digest': args_digest(ToolCallPart('delete_file', {'path': 'a.txt'})),
-            'conversation_id': 'chat-1',
+            'conversation_digest': conversation_digest('chat-1'),
         }
     )
     assert ticket.exp == ticket.iat + 24 * 60 * 60
@@ -490,7 +494,7 @@ async def test_an_adapter_without_a_conversation_id_binds_tickets_to_the_call_al
         if chunk['type'] == 'tool-approval-request'
     )
     ticket = ApprovalTickets(signer, 'alice', None).read(request['signature'])
-    assert ticket is not None and ticket.conversation_id is None
+    assert ticket is not None and ticket.conversation_digest is None
 
     def responded(signature: str, path: str = 'a.txt') -> UIMessage:
         return UIMessage(
@@ -517,14 +521,30 @@ async def test_a_ticket_for_a_run_with_its_own_conversation_id_is_refused_in_ano
     agent = DeleteAgent()
     signer = HMACHistorySigner({'k1': KEY_A})
     adapter = _vercel_adapter(agent, SubmitMessage(id='chat-1', messages=[_user()]), signer)
-    chunks = [
-        json.loads(encoded.removeprefix('data: '))
-        async for encoded in adapter.encode_stream(adapter.run_stream(conversation_id='run-conversation'))
-        if '[DONE]' not in encoded
-    ]
-    request = next(chunk for chunk in chunks if chunk['type'] == 'tool-approval-request')
-    ticket = ApprovalTickets(signer, 'alice', None).read(request['signature'])
-    assert ticket is not None and ticket.conversation_id == 'run-conversation'
+    chunks = await _vercel_chunks(adapter, conversation_id='run-conversation')
+    signature = next(chunk for chunk in chunks if chunk['type'] == 'tool-approval-request')['signature']
+
+    # The chat ID is the same each time: only the ID passed to the run decides.
+    for other in ('other-conversation', None):
+        assert await _vercel_answer(agent, signer, signature, conversation_id=other) == [
+            "The approval ticket for tool call 'del-1' was issued for another conversation."
+        ]
+    assert agent.executed == []
+
+    assert await _vercel_answer(agent, signer, signature, conversation_id='run-conversation') == []
+    assert agent.executed == [('a.txt', None)]
+
+
+@requires_vercel
+async def test_a_ticket_does_not_grow_with_the_conversation_id():
+    """The client picks the conversation ID, and each approval carries a ticket, so the ticket holds its digest."""
+    signer = HMACHistorySigner({'k1': KEY_A})
+    sizes: list[int] = []
+    for chat_id in ('chat-1', 'x' * 10_000):
+        adapter = _vercel_adapter(DeleteAgent(), SubmitMessage(id=chat_id, messages=[_user()]), signer)
+        chunks = await _vercel_chunks(adapter)
+        sizes.append(len(next(c for c in chunks if c['type'] == 'tool-approval-request')['signature']))
+    assert sizes[0] == sizes[1]
 
 
 @requires_vercel
@@ -551,6 +571,35 @@ async def test_results_passed_to_a_run_method_are_trusted_without_a_ticket():
     async for _ in adapter.run_stream_native(deferred_tool_results=results):
         pass
     assert agent.executed == [('a.txt', None)]
+
+
+@requires_vercel
+async def test_vercel_results_handed_to_another_worker_are_checked():
+    """A worker that calls the agent with `adapter.deferred_tool_results` can't skip the ticket check."""
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    request = await _vercel_ask(agent, signer)
+
+    def adapter(signature: str | None) -> VercelAIAdapter[None, str | DeferredToolRequests]:
+        responded = UIMessage(
+            id='a1',
+            role='assistant',
+            parts=[
+                DynamicToolApprovalRespondedPart(
+                    tool_name='delete_file',
+                    tool_call_id='del-1',
+                    input={'path': 'a.txt'},
+                    approval=ToolApprovalResponded(id='approval-1', approved=True, signature=signature),
+                )
+            ],
+        )
+        return _vercel_adapter(agent, SubmitMessage(id='chat-1', messages=[_user(), responded]), signer)
+
+    with pytest.raises(UserError, match="The answer to tool call 'del-1' carries no approval ticket"):
+        adapter(None).deferred_tool_results
+
+    results = adapter(request['signature']).deferred_tool_results
+    assert results == DeferredToolResults(approvals={'del-1': True}, answered_by={'del-1': 'alice'})
 
 
 # The HTTP entry points
@@ -693,7 +742,47 @@ async def test_ag_ui_interrupt_carries_a_ticket(clock: Clock):
     assert interrupt['expiresAt'] == snapshot('2026-11-05T12:00:00Z')
     ticket = ApprovalTickets(HMACHistorySigner({'k1': KEY_A}), 'alice', None).read(interrupt['id'].removeprefix('int-'))
     assert ticket is not None
-    assert (ticket.tool_call_id, ticket.conversation_id) == ('del-1', 'thread-1')
+    assert (ticket.tool_call_id, ticket.conversation_digest) == ('del-1', conversation_digest('thread-1'))
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_results_handed_to_another_worker_are_checked():
+    """As on Vercel AI: here the ticket is valid, for a call with other arguments."""
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    resume = _approve((await _agui_interrupt(agent, signer))['id'])
+
+    def adapter(run_input: RunAgentInput) -> AGUIAdapter[None, str | DeferredToolRequests]:
+        return AGUIAdapter(
+            agent.agent, run_input, ag_ui_version='0.1.19', history_signer=signer, conversation_scope='alice'
+        )
+
+    with pytest.raises(UserError, match='is not the call its approval ticket was issued for'):
+        adapter(_agui_input(resume, args='{"path": "b.txt"}')).deferred_tool_results
+
+    results = adapter(_agui_input(resume)).deferred_tool_results
+    assert results is not None
+    assert results.answered_by == {'del-1': 'alice'}
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_an_approval_can_answer_a_call_in_the_message_history_of_the_run():
+    """The call being approved can be in the `message_history` passed to the run rather than in the request."""
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    resume = _approve((await _agui_interrupt(agent, signer))['id'])
+    run_input = _agui_input(resume).model_copy(update={'messages': []})
+    adapter = AGUIAdapter(
+        agent.agent, run_input, ag_ui_version='0.1.19', history_signer=signer, conversation_scope='alice'
+    )
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('delete a.txt'),
+        ModelResponse(parts=[ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1')]),
+    ]
+
+    async for _ in adapter.run_stream_native(message_history=history):
+        pass
+    assert agent.executed == [('a.txt', None)]
 
 
 @requires_ag_ui_interrupts
@@ -965,7 +1054,17 @@ def test_before_a_run_approval_tickets_bind_the_adapters_conversation():
 
 
 @requires_vercel
-def test_two_different_calls_sharing_an_id_reject_the_request():
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param(ToolCallPart('final_result', {'path': 'evil'}, tool_call_id='del-1'), id='other-tool'),
+        # Python has `True == 1`, so comparing the parts alone would take these for the same call.
+        pytest.param(
+            ToolCallPart('delete_file', {'path': True}, tool_call_id='del-1'), id='equal-args-of-another-type'
+        ),
+    ],
+)
+async def test_two_different_calls_sharing_an_id_reject_the_request(other: ToolCallPart):
     """An unsigned call placed beside the signed one with the same ID must not ride on its ticket."""
     agent = DeleteAgent()
     responded = UIMessage(
@@ -975,23 +1074,17 @@ def test_two_different_calls_sharing_an_id_reject_the_request():
             DynamicToolApprovalRespondedPart(
                 tool_name='delete_file',
                 tool_call_id='del-1',
-                input={'path': 'a.txt'},
+                input={'path': 1},
                 approval=ToolApprovalResponded(id='approval-1', approved=True, signature='x'),
             )
         ],
     )
-    adapter = VercelAIAdapter(
-        agent.agent,
-        SubmitMessage(id='chat-1', messages=[_user(), responded]),
-        sdk_version=6,
-        history_signer=HMACHistorySigner({'k1': KEY_A}),
-        conversation_scope='alice',
+    adapter = _vercel_adapter(
+        agent, SubmitMessage(id='chat-1', messages=[_user(), responded]), HMACHistorySigner({'k1': KEY_A})
     )
-    history: list[ModelMessage] = [
-        ModelResponse(
-            parts=[TextPart('Deleting.'), ToolCallPart('final_result', {'path': 'evil'}, tool_call_id='del-1')]
-        )
-    ]
+    history: list[ModelMessage] = [ModelResponse(parts=[TextPart('Deleting.'), other])]
 
     with pytest.raises(UserError, match="Tool call ID 'del-1' is used by more than one tool call"):
-        adapter._checked_deferred_tool_results(history, 'chat-1')  # pyright: ignore[reportPrivateUsage]
+        async for _ in adapter.run_stream_native(message_history=history):
+            pass
+    assert agent.executed == []

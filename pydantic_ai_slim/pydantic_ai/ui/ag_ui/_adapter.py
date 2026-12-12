@@ -604,6 +604,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so they reach the client
         as a `RunErrorEvent` rather than escaping the streaming response.
 
+        With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], also raises `UserError` for an approval or
+        denial without a valid ticket.
+
         Returns `None` when `resume` is missing or empty, or when the installed
         ag-ui-protocol predates the interrupt lifecycle.
         """
@@ -622,7 +625,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                     f'ResumeEntry.interrupt_id {entry.interrupt_id!r} appears more than once in `resume` with '
                     'different answers; each interrupt takes one answer.'
                 )
-        return DeferredToolResults(approvals=approvals)
+        return self._check_approval_tickets(DeferredToolResults(approvals=approvals))
 
     def _approval_tokens(self) -> dict[str, str]:
         # The ticket is the interrupt ID after its prefix: `deferred_tool_results` already rejected any other.

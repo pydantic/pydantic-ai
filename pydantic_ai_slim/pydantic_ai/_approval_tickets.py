@@ -56,6 +56,17 @@ def args_digest(call: ToolCallPart) -> str:
     return hashlib.sha256(b'pai-args\x01' + canonical_json(call.args_as_dict())).hexdigest()
 
 
+def conversation_digest(conversation_id: str | None) -> str | None:
+    """The SHA-256 of a conversation ID, in hex, or `None` for none.
+
+    A ticket carries this rather than the ID, which the client picks: each approval a run asks for has its own ticket,
+    so a long ID would be sent back once per approval.
+    """
+    if conversation_id is None:
+        return None
+    return hashlib.sha256(b'pai-conversation\x01' + conversation_id.encode()).hexdigest()
+
+
 class ApprovalTicket(BaseModel):
     """The payload of an approval ticket: what the server asked to have approved, in which conversation, and until when."""
 
@@ -67,7 +78,7 @@ class ApprovalTicket(BaseModel):
     tool_name: str
     args_digest: str
     run_id: str
-    conversation_id: str | None
+    conversation_digest: str | None
     iat: int
     """When the ticket was issued, in seconds since the epoch."""
     exp: int | None
@@ -118,7 +129,7 @@ class ApprovalTickets:
             tool_name=call.tool_name,
             args_digest=args_digest(call),
             run_id=run_id,
-            conversation_id=conversation_id,
+            conversation_digest=conversation_digest(conversation_id),
             iat=int(issued_at.timestamp()),
             exp=int(expires_at.timestamp()) if expires_at is not None else None,
         )
@@ -194,7 +205,7 @@ class ApprovalTickets:
                 f'The approval ticket for tool call {tool_call_id!r} is not valid: this server did not issue it for '
                 f'this call and user.'
             )
-        if ticket.conversation_id != conversation_id:
+        if ticket.conversation_digest != conversation_digest(conversation_id):
             raise UserError(f'The approval ticket for tool call {tool_call_id!r} was issued for another conversation.')
         call = calls.get(tool_call_id)
         if call is None or call.tool_name != ticket.tool_name or args_digest(call) != ticket.args_digest:

@@ -409,6 +409,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         approvals, since no single answer can be taken from them. It is resolved inside the run stream
         (see [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so it reaches the
         client as an `error` chunk rather than escaping the streaming response.
+
+        With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], also raises `UserError` for an approval or
+        denial without a valid ticket.
         """
         if self.sdk_version < 6:
             return None
@@ -426,7 +429,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     f'Tool call {tool_call_id!r} has more than one `approval-responded` part with different '
                     'answers; each tool call takes one answer.'
                 )
-        return DeferredToolResults(approvals=approvals) if approvals else None
+        return self._check_approval_tickets(DeferredToolResults(approvals=approvals)) if approvals else None
 
     def _approval_tokens(self) -> dict[str, str]:
         return {
