@@ -291,7 +291,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
 class PlanMode(CombinedCapability[AgentDepsT]):
     """Planning mode that bundles `Planning`, filters mutating built-in tools while active, and exits in-run on approval.
 
-    While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+    While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
     `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other

@@ -1,9 +1,9 @@
 """How Render runs each capability case and scenario: the cells of its support table measured so far.
 
 Render doesn't run `DurableEngineSuite` yet (#12291), so it lists every cell measured elsewhere, `supported` ones
-included: `BackgroundTools`' scenarios, which its own engine tests measure, and `Timers`' refusal, which it makes under
-every engine. `scripts/durable_exec_support.py` renders the docs table from it, showing every other cell as untested.
-Plain data: it imports nothing from Render's SDK.
+included: `BackgroundTools`' scenarios and `FunctionToolset.returns_file_shaped_data`, which its own engine tests
+measure, and `Timers`' refusal, which it makes under every engine. `scripts/durable_exec_support.py` renders the docs
+table from it, showing every other cell as untested. Plain data: it imports nothing from Render's SDK.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ RECOVERY = Recovery(
 )
 
 SUPPORT: Mapping[str, Support] = {
+    'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'BackgroundTools.runs_in_background': Support('supported'),
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
     'Timers': Support(

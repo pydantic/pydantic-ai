@@ -190,8 +190,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     holds it, and `'deny'` refuses it with a `ToolReturnPart` whose `outcome` is `'denied'`, even when it was
     approved. Calls no rule matches follow the mode.
 
-    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`,
-    recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
+    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`
+    and the ACP editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
     `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
@@ -466,7 +466,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'full':
             return None
         if tool_def.tool_kind in WRITE_TOOL_KINDS:
-            # The file tools only reach files inside their root, so `'auto'` lets them write.
+            # The `FileSystem` tools only reach files inside their root, so `'auto'` lets them write. The ACP editor's
+            # `write_file` has the same kind but its reach is the client's, and `'auto'` lets it write too.
             path = args.get('path')
             if mode == 'read-only' and not allowed and isinstance(path, str):
                 return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')

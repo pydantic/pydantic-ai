@@ -546,6 +546,21 @@ async def test_connection_error(allow_model_requests: None):
     assert exc_info.value.phase == 'connect'
 
 
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    agent = Agent(mock_model(handler), output_type=Ticket)
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await agent.run('Charged twice.')
+    assert exc_info.value.message == "LocalProtocolError: Illegal header value '[redacted]'"
+
+
 async def test_timeout_error(allow_model_requests: None):
     def handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ReadTimeout('slow')

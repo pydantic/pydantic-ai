@@ -162,7 +162,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when the first browser is a program named without a folder and its file is in the folder Pax runs in |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -327,8 +327,9 @@ servers), from the folder up to the repository root. Only names are checked, nev
 - **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
-  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  their text as the repository's data, not as yours. `SubAgents` doesn't load the folder's agent
+  definitions at all, and Pax prints a one-line notice.
+  Use it to look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
   <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
   answer, so Pax asks again next time.
 
@@ -461,9 +462,10 @@ which loads no plugins.
 Install with `uv tool install --compile-bytecode pydantic-ai-pax` and Pax can update itself.
 `updates.channel` picks where it looks:
 
-- `stable` (default): the newest release on PyPI. Once a day, after Pydantic AI's
-  banner has announced its [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check),
-  a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
+- `stable` (default): the newest release on PyPI. Pax's first launch announces Pydantic AI's
+  [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check) under its banner,
+  if no Pydantic AI banner has already announced it and neither `PYDANTIC_AI_NO_VERSION_CHECK` nor `DO_NOT_TRACK` is set.
+  After that, at most once a day, a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
   adding Pax's version to its `User-Agent`;
   every other lookup, `/update` included, and one the check can't answer, asks PyPI directly.
 - `main`: the newest build from the `main` branch. For each `main` commit that changes
@@ -893,8 +895,9 @@ then move through the suggestions. Editing recalled text keeps the walk when it
 protects a nonempty original draft; otherwise editing ends the walk (see
 [Input history](#input-history)). Esc closes the suggestions, and Tab brings them back.
 Enter submits a prompt when idle and queues a separate follow-up turn when busy.
-To steer the active run instead, press Alt+Enter (Option+Enter; Ctrl+Enter on
-Windows, see [Windows Terminal](#windows-terminal)). With a typed
+To steer the active run instead, press Alt+M (Option+M if your terminal
+[sends Option as Alt](#option-keys-on-macos)) or
+Alt+Enter (Option+Enter; Ctrl+Enter on [Windows](#windows-terminal)). With a typed
 draft, this immediately shows the message in the transcript and enqueues it for
 the run's next model request. It does not interrupt the current response or
 cancel in-flight tools. Messages already queued stay queued. With an empty
@@ -906,7 +909,7 @@ skipped over. Ctrl+N sends the oldest queued follow-up the same way, one per
 press, and leaves the draft untouched, so you can keep typing. While running
 with a draft or a queued message, the input box shows the queue and steer
 shortcuts, plus Ctrl+N when a message is queued and the terminal is wide enough.
-If Option+Enter queues like Enter, see
+If Option+Enter queues like Enter, try Option+M after setting up
 [Option keys on macOS](#option-keys-on-macos).
 Shift+Enter inserts a newline when the terminal reports it separately from Enter.
 Ctrl+J inserts a newline in the editor (it steers on Windows, see
@@ -1646,7 +1649,7 @@ has omitted usage information.
 
 Run `/input` to choose Mac, PC, or neutral key labels and configure **Send**,
 **Steer**, **Newline**, **Question**, and **Queue**. The launch hints name `/input`.
-The defaults stay Enter to send or queue, Alt/Option+Enter to steer, a
+The defaults are Enter to send or queue, Alt+Enter to steer, a
 distinctly reported Shift+Enter to insert a newline, F2 to focus waiting
 composer questions or approvals, and F4 to open queue actions and delivery
 controls. On macOS laptops with default function-key settings, F2 and F4
@@ -1655,7 +1658,7 @@ require holding Fn (`Fn+F2` / `Fn+F4`), so you can remap them in `/input`
 Option as Alt; see [Option keys on macOS](#option-keys-on-macos)). Ctrl+J inserts a
 newline, including in custom question answers, except on
 [Windows](#windows-terminal), where Ctrl+Enter and Ctrl+J steer with whatever
-key you bind to **Steer**.
+key you bind to **Steer**. Alt+M always steers, even if you remap **Steer**.
 
 Mac labels use Return, Option, and Cmd, including modified Return bindings.
 PC labels name the Super key Win; neutral labels call it Super.
@@ -1668,7 +1671,7 @@ Text typed or pasted during testing stays in the draft; control keys are tested,
 not executed. No probe runs without this explicit action.
 
 If Shift+Enter or Option+Enter reports Enter, it is indistinguishable from Enter
-on that connection. Test Ctrl+J for newline or another offered binding before
+on that connection. Test Ctrl+J for newline or Alt+M for steering before
 remapping. Ctrl+M, Ctrl+Enter and Ctrl+Shift+Enter act as Enter (Ctrl+Enter
 steers on Windows), so they cannot be bound separately; `/set` rejects bindings that collide. In `/input`, choosing a
 key another action holds swaps the two, so Enter can become the newline and Alt+Enter send; resetting one action
@@ -1963,10 +1966,10 @@ Pax asks the terminal to report modified keys, so Option+Enter (steer) works in
 Herdr, and in iTerm2 even with its default Option key setting because Enter has
 no composed character.
 
-Alt/Option letter bindings offered in `/input` (`alt-a`, `alt-q`, `alt-s`,
-`alt-n`, and word editing such as Option+B / Option+F / Option+Backspace) need
+Option+M (steer), the letter bindings in `/input` (`alt-a`, `alt-q`, `alt-s`,
+`alt-n`) and word editing such as Option+B / Option+F / Option+Backspace need
 the terminal to send Option as Meta/Alt. Without that setting, macOS composes a
-character such as `å` or `œ` instead of sending the shortcut to Pax:
+character such as `µ`, `å` or `œ` instead of sending the shortcut to Pax:
 
 - Terminal.app: turn on Settings > Profiles > Keyboard > Use Option as Meta key.
 - iTerm2: set Settings > Profiles > Keys > Left Option key to *Esc+*.
@@ -1992,8 +1995,8 @@ reports it separately from Enter, such as Windows Terminal 1.25 or later.
 Older terminals send Shift+Enter as Enter, so there a newline needs a paste or
 a terminal that reports modified keys.
 SSH does not forward `WT_SESSION`, so a remote session started from Windows
-Terminal has no working steer chord. Set `WT_SESSION` on the remote host, for
-example with `export WT_SESSION=1` in the shell you start Pax from.
+Terminal can use Alt+M to steer. To use Ctrl+Enter instead, set `WT_SESSION`
+on the remote host with `export WT_SESSION=1` before starting Pax.
 
 ### Interrupting a turn
 
@@ -2156,6 +2159,12 @@ nothing. The command, output, and status are saved for the next prompt as on thi
 
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
+
+When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
+`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
+rather than run it here, where the agent's commands don't. A workspace that only a capability function
+returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+another workspace capability is registered after the function.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
@@ -4663,8 +4672,8 @@ when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-pl
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
-On Windows, a stdio server's command and the editor's program come from absolute
-`PATH` directories other than Pax's working directory, as for
+On Windows, a stdio server's command and the editor's program, when named without a
+folder, such as `npx` or `C:npx`, come from absolute `PATH` directories other than Pax's working directory, as for
 [hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
 is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
 servers working. A `.cmd` server runs through `cmd.exe`, which looks for the

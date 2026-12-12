@@ -650,6 +650,25 @@ def _douwebot_review(
         ),
         pytest.param(
             _douwebot_review(
+                10,
+                'DISMISSED',
+                ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion=''),
+                inline=False,
+            ),
+            False,
+            '',
+            id='dismissed-body-findings',
+        ),
+        pytest.param(
+            _douwebot_review(
+                11, 'DISMISSED', ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion='')
+            ),
+            True,
+            'review-11',
+            id='dismissed-inline-findings',
+        ),
+        pytest.param(
+            _douwebot_review(
                 8,
                 'CHANGES_REQUESTED',
                 ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion=''),

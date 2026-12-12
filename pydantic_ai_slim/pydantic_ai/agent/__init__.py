@@ -2246,6 +2246,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _request_initial_compaction(state, compact)
 
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
+        warn_near_request_limit = usage_limits is None
         usage_limits = usage_limits or _usage.UsageLimits()
 
         # `model_id` is the string the run's model was selected from, if any — carried through to
@@ -2560,6 +2561,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             enter_model=model_resources.enter_selected_model,
             get_model_settings=model_settings_resolver.resolve,
             usage_limits=usage_limits,
+            warn_near_request_limit=warn_near_request_limit,
             max_output_retries=effective_output_toolset_max_retries,
             end_strategy=self.end_strategy,
             output_schema=output_schema,
