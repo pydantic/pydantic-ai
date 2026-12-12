@@ -50,6 +50,9 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
             'pattern': _pattern_keyword(matchers),
             'patternProperties': _pattern_properties_keyword(matchers),
             'additionalProperties': _additional_properties_keyword(matchers),
+            # `jsonschema` checks each item or property against a list of the evaluated ones, which is quadratic.
+            'unevaluatedItems': _unevaluated_items,
+            'unevaluatedProperties': _unevaluated_properties,
         },
     )
     # An empty registry resolves references inside the schema and never fetches a remote one.
@@ -218,6 +221,56 @@ def _pattern_properties_keyword(matchers: _PatternMatchers) -> Callable[..., Ite
                     yield from validator.descend(value, subschema, path=key, schema_path=pattern)
 
     return pattern_properties
+
+
+def _unevaluated_items(validator: Any, unevaluated_items: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """`unevaluatedItems` as `jsonschema` checks it, looking each index up in a set rather than a list.
+
+    `jsonschema` works out the evaluated indexes in linear time, then tests every item against that list, which made
+    a 40,000-item array take seconds to check.
+    """
+    from jsonschema._utils import find_evaluated_item_indexes_by_schema  # pyright: ignore[reportPrivateUsage]
+    from jsonschema.exceptions import ValidationError
+
+    if not validator.is_type(instance, 'array'):
+        return
+    evaluated = set(cast(list[int], find_evaluated_item_indexes_by_schema(validator, instance, schema)))
+    unevaluated = [item for index, item in enumerate(instance) if index not in evaluated]
+    if unevaluated:
+        names, verb = _extras(unevaluated)
+        yield ValidationError(f'Unevaluated items are not allowed ({names} {verb} unexpected)')
+
+
+def _unevaluated_properties(validator: Any, unevaluated_properties: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """`unevaluatedProperties` as `jsonschema` checks it, looking each key up in a set rather than a list."""
+    from jsonschema._utils import find_evaluated_property_keys_by_schema  # pyright: ignore[reportPrivateUsage]
+    from jsonschema.exceptions import ValidationError
+
+    if not validator.is_type(instance, 'object'):
+        return
+    evaluated = set(cast(list[str], find_evaluated_property_keys_by_schema(validator, instance, schema)))
+    # As in `jsonschema`, a key is listed once for each error its value has under `unevaluatedProperties`.
+    unevaluated = [
+        key
+        for key in instance
+        if key not in evaluated
+        for _ in validator.descend(instance[key], unevaluated_properties, path=key, schema_path=key)
+    ]
+    if not unevaluated:
+        return
+    if unevaluated_properties is False:
+        names, verb = _extras(sorted(unevaluated, key=str))
+        yield ValidationError(f'Unevaluated properties are not allowed ({names} {verb} unexpected)')
+    else:
+        names, verb = _extras(unevaluated)
+        yield ValidationError(
+            f'Unevaluated properties are not valid under the given schema ({names} {verb} unevaluated and invalid)'
+        )
+
+
+def _extras(extras: list[Any]) -> tuple[str, str]:
+    """The names and verb of `jsonschema`'s message for unexpected items or properties."""
+    return ', '.join(repr(extra) for extra in extras), 'was' if len(extras) == 1 else 'were'
 
 
 def _additional_properties_keyword(matchers: _PatternMatchers) -> Callable[..., Iterator[Any]]:
