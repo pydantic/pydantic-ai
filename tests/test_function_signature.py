@@ -934,7 +934,9 @@ def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch:
     """Each `$ref` to a non-object def resolves it again, so the chain grows exponentially unless it is bounded."""
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
     within_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
-    assert 'Any' not in str(within_budget.params['x'].type)
+    assert str(within_budget.params['x'].type) == snapshot(
+        'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[str]]] | None'
+    )
 
     # Depth 10 expands to about 2**10 resolutions without the bound.
     over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
