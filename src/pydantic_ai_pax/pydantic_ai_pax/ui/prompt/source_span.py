@@ -10,6 +10,7 @@ SelectedSpan = tuple[TextPart, int, int]
 _WORD = re.compile(r'\w+')
 _ESCAPED_BRACKET = re.compile(r'\\[\[\]]')
 _BRACKET = re.compile(r'[\[\]]')
+_NO_CLOSER = ''
 
 
 def _hidden_ranges(source: str) -> list[range]:
@@ -22,7 +23,7 @@ def _hidden_ranges(source: str) -> list[range]:
     hidden: list[range] = []
     open_brackets = skip_to = 0
     closers: dict[str, str] = {'(': ')', '[': ']'}
-    absent = {''}
+    absent = {_NO_CLOSER}
     for bracket in _BRACKET.finditer(scan):
         at = bracket.start()
         if at < skip_to:
@@ -31,7 +32,7 @@ def _hidden_ranges(source: str) -> list[range]:
             open_brackets += 1
         elif open_brackets:
             open_brackets -= 1
-            closer = closers.get(scan[at + 1 : at + 2], '')
+            closer = closers.get(scan[at + 1 : at + 2], _NO_CLOSER)
             end = -1 if closer in absent else scan.find(closer, at + 2)
             if end != -1:
                 hidden.append(range(at + 2, end))

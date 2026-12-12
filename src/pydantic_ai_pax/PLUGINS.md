@@ -3519,6 +3519,7 @@ class QuoteSelection(Plugin):
 `host.transcript_blocks()` lists the answers of this conversation that the transcript shows, each
 with its response, part index, and part. Both cover finished assistant text only: not thinking,
 tool output, or a part still streaming (a part counts once it ends, even while its response and the turn go on), and not text the compact view folded into its summary.
+`Session.locate_part(part)` finds the response and part index of a `TextPart`: the response holding that very part, else the latest holding an equal one (after a resume or compaction copy).
 A handler still running when the session closes is cancelled. Unloading a plugin while its handler runs ends the plugin after the handler finishes. Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
 the Markdown source is not reported. The selection is copied to the clipboard either way.
 
