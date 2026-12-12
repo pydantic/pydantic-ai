@@ -110,7 +110,7 @@ A reviewer of a PR that touches the area verifies:
 8. **Concurrency.** Cases run concurrently in one task group. New per-case state lives in the case's own objects or a `ContextVar`, not in a module global. Background online work is tracked so `wait_for_evaluations()` sees it.
 9. **Durable online evaluation.** A change to `OnlineEvaluation` keeps one dispatch per durable run, and follows [durable_exec/AGENTS.md](../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md) when a definition in `scripts/durable_exec_contract.json` changes.
 10. **Numbers.** New report math handles an empty report, a single case, NaN, inf and a zero denominator, with a test for each it can meet.
-11. **Judge prompts and models.** A judge prompt change keeps text content from closing or reopening a section: the tag numbering in `_section_tag_suffix` still covers every string the prompt carries. No model name changes as a side effect.
+11. **Judge prompts and models.** A judge prompt change keeps text content from closing or reopening a section: the tag numbering in `_section_tag_suffix` still covers every string in the input, output and expected-output sections. No model name changes as a side effect.
 12. **Docs.** A user-visible change updates the page under `docs/evals/`, and this file when a rule above moves.
 13. **Related work.** A PR that adds or changes public API names the open PRs, issues and features that touch the same concept, found by searching its API words, or says none were found and where it searched. Flag a proposal that adds a second way to do what an existing evaluator, report method, Logfire hosted scorer or open PR already does.
 
