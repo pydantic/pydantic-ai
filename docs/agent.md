@@ -1281,6 +1281,33 @@ except UsageLimitExceeded as e:
 
 Tools and [capabilities](capabilities/overview.md) can read the run's limits from [`ctx.usage_limits`][pydantic_ai.tools.RunContext.usage_limits] (alongside [`ctx.usage`][pydantic_ai.tools.RunContext.usage] for usage so far), so a budget-aware tool or capability can disclose or adapt to the remaining budget without being configured with a duplicate copy of the limits. It reflects what the run is already enforcing and is read-only by convention.
 
+##### Raising the request limit for long agentic runs {#raising-the-request-limit}
+
+A run that's passed no `usage_limits` gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose `request_limit` is 50. That's a backstop against a model that loops on tool calls, but coding, research and other long agentic runs that read, search, edit and re-run can legitimately make more requests. To let one run longer, pass a higher limit:
+
+```python {title="long_run_limit.py"}
+from pydantic_ai import Agent, UsageLimits
+
+agent = Agent('{{ anthropic:medium }}')
+
+result = agent.run_sync(
+    'Find and fix the failing tests.',
+    usage_limits=UsageLimits(request_limit=200),
+)
+print(result.output)
+#> Fixed the two failing tests in `test_parser.py`.
+```
+
+A run on the default limits that is about to make its 40th request, 80% of the limit, emits a [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning], once per run, so reaching the limit isn't a surprise. A run you pass `usage_limits` to never emits it, whatever its `request_limit`. In a [durable](durable_execution/overview.md) run, a request that Temporal replays doesn't warn again. Under Temporal and the harness's AWS Lambda engine, a filter that turns the warning into an error is dropped, since the error would fail the workflow task and retry it forever; under other engines it's raised as usual. To keep the default limit without the warning, use a warnings filter:
+
+```python {title="silence_request_limit_warning.py"}
+import warnings
+
+from pydantic_ai import RequestLimitApproachingWarning
+
+warnings.filterwarnings('ignore', category=RequestLimitApproachingWarning)
+```
+
 ##### Wrapping up before the request limit {#wrapping-up-before-the-request-limit}
 
 A run that reaches its `request_limit` raises instead of returning output, even when the model has already gathered what it needs. To have the model wrap up in time, a [capability](capabilities/custom.md) can compare the requests made so far with the limit, tell the model how many requests it has left, and take its function tools away on the last request, so the only thing left for it to do is produce its output:
@@ -1509,6 +1536,7 @@ and read it after completion via [`AgentRun.metadata`][pydantic_ai.agent.AgentRu
 [`StreamedRunResult.metadata`][pydantic_ai.result.StreamedRunResult].
 The resolved metadata is attached to the [`RunContext`][pydantic_ai.tools.RunContext] during the run and,
 when instrumentation is enabled, added to the run span attributes for observability tools.
+To also record chosen keys on every model request and tool execution span of the run, see [run metadata on model and tool spans](logfire.md#run-metadata-on-model-and-tool-spans).
 
 Configure metadata on an [`Agent`][pydantic_ai.agent.Agent] or pass it to a run.
 Both accept either a static dictionary or a callable that receives the [`RunContext`][pydantic_ai.tools.RunContext].
@@ -1543,6 +1571,36 @@ print(result.output)
 print(result.metadata)
 #> {'tenant': 'tenant-123', 'num_requests': 1}
 ```
+
+#### Run user ID
+
+Pass `user_id` to say which end user a run is for. Tools, hooks and other code read it as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id], and it is carried into [durable execution](durable_execution/overview.md) activities, tasks and steps.
+
+```python {title="run_user_id.py"}
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('{{ openai:medium }}')
+
+OPEN_TICKETS = {'user-42': 3}
+
+
+@agent.tool
+def open_ticket_count(ctx: RunContext) -> str:
+    count = OPEN_TICKETS.get(ctx.user_id or '', 0)
+    return f'{ctx.user_id} has {count} open tickets.'
+
+
+result = agent.run_sync('How many open tickets do I have?', user_id='user-42')
+print(result.output)
+#> You have 3 open tickets.
+```
+
+`user_id` is accepted by `run`, `run_sync`, `run_stream`, `run_stream_sync`, `run_stream_events`, `iter`, [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history] and [`realtime()`](realtime/overview.md), and by the server-side entry points of the [UI adapters](ui/overview.md). It's identity, not authority: it names the user, but doesn't change what anyone or anything is allowed to do.
+
+- **Set it from your own authentication.** It's only ever taken from the run argument, never from message history, [run metadata](#run-metadata) or anything a client sends. The UI adapters take it as a server-side argument and ignore any `user_id` in the request body, `forwarded_props` or message metadata.
+- **Runs started from a run inherit it.** A tool or [delegate](harness/subagents.md) that calls `agent.run(...)` without its own `user_id` gets the outer run's, fixed for that run. An explicit `user_id` on the nested run wins. Runs started elsewhere, such as in another process, aren't affected: pass `user_id` to each.
+
+If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
 
 #### Concurrency Limiting
 

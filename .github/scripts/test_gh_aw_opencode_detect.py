@@ -41,8 +41,8 @@ def detection_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('GH_AW_PROMPT', str(prompt))
     monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
     monkeypatch.setenv('OPENCODE_API_KEY', 'fake-key')
-    # Detection stays on Go unless a test configures a Coding Plan account or `PR_REVIEW_MODEL_CHAIN`.
-    monkeypatch.delenv('ZAI_API_KEY', raising=False)
+    # Detection stays on Go unless a test configures a Refuseless key or `PR_REVIEW_MODEL_CHAIN`.
+    monkeypatch.delenv('REFUSELESS_API_KEY', raising=False)
     monkeypatch.delenv('MISTRAL_API_KEY', raising=False)
     monkeypatch.delenv('PR_REVIEW_MODEL_CHAIN', raising=False)
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
@@ -116,8 +116,14 @@ def usage_summary(directory: Path) -> dict[str, int]:
 
 
 GO_OUTPUTS = 'provider=opencode-go\nplan=OpenCode Go\n'
-ZAI_OUTPUTS = 'provider=zai-coding-plan\nplan=the Coding Plan\n'
+REFUSELESS_OUTPUTS = 'provider=refuseless\nplan=Refuseless\n'
 MISTRAL_OUTPUTS = 'provider=mistral\nplan=Mistral Vibe\n'
+GO_THEN_REFUSELESS_CHAIN = json.dumps(
+    [
+        {'model': 'opencode-go/deepseek-v4.1-flash', 'secret': 'OPENCODE_API_KEY'},
+        {'model': 'refuseless/deepseek-v4.1-flash-fast', 'secret': 'REFUSELESS_API_KEY'},
+    ]
+)
 
 
 def test_verdict_splits_reasons_into_the_full_result(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,9 +299,23 @@ def test_retry_recovers_from_an_incomplete_stream(
     assert json.loads((detection_dir / 'detection_result.json').read_text()) == CLEAN
 
 
-def test_go_refusal_runs_detection_on_the_coding_plan(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Detection that Go refused before its first step runs on the Coding Plan within the same attempt and deadline."""
-    monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
+def test_default_chain_starts_detection_on_refuseless(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the Refuseless key and no configured chain, detection starts on Refuseless."""
+    monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    invoked = answer(monkeypatch, 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN))
+
+    gh_aw_opencode_detect.main()
+
+    (refuseless,) = invoked
+    assert isinstance(refuseless['args'], list)
+    assert refuseless['args'][4] == 'refuseless/deepseek-v4.1-flash-fast'
+    assert json.loads((detection_dir / 'detection_result.json').read_text()) == CLEAN
+
+
+def test_go_refusal_runs_detection_on_refuseless(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Detection that Go refused before its first step runs on Refuseless within the same attempt and deadline."""
+    monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_THEN_REFUSELESS_CHAIN)
     clock = [1000.0]
     invoked = answer(monkeypatch, 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN), refused_runs=1, clock=clock)
     stub = SimpleNamespace(monotonic=lambda: clock[0], time_ns=douwebot_opencode_run.time.time_ns)
@@ -304,26 +324,30 @@ def test_go_refusal_runs_detection_on_the_coding_plan(detection_dir: Path, monke
 
     gh_aw_opencode_detect.main()
 
-    go, zai = invoked
-    assert isinstance(go['args'], list) and isinstance(zai['args'], list)
-    assert (go['args'][4], zai['args'][4]) == ('opencode-go/deepseek-v4.1-flash', 'zai-coding-plan/glm-5.4')
-    env = TypeAdapter(dict[str, str]).validate_python(zai['env'])
-    assert env['ZHIPU_API_KEY'] == 'zai-key'
-    assert 'OPENCODE_API_KEY' not in env and 'ZAI_API_KEY' not in env
-    assert isinstance(go['timeout'], float) and isinstance(zai['timeout'], float)
-    assert zai['timeout'] == pytest.approx(go['timeout'] - 60)
+    go, refuseless = invoked
+    assert isinstance(go['args'], list) and isinstance(refuseless['args'], list)
+    assert (go['args'][4], refuseless['args'][4]) == (
+        'opencode-go/deepseek-v4.1-flash',
+        'refuseless/deepseek-v4.1-flash-fast',
+    )
+    env = TypeAdapter(dict[str, str]).validate_python(refuseless['env'])
+    assert env['REFUSELESS_API_KEY'] == 'refuseless-key'
+    assert 'OPENCODE_API_KEY' not in env
+    assert isinstance(go['timeout'], float) and isinstance(refuseless['timeout'], float)
+    assert refuseless['timeout'] == pytest.approx(go['timeout'] - 60)
     streams = (detection_dir.parent / 'runner-temp').glob('gh-aw-opencode-detector-*.ndjson')
     assert [stream.name for stream in streams] == ['gh-aw-opencode-detector-1.ndjson']
     assert json.loads((detection_dir / 'detection_result.json').read_text()) == CLEAN
     assert status(detection_dir) == 'THREAT_DETECTION_STATUS: reason=result_recorded exit=0'
-    assert outputs(detection_dir) == ZAI_OUTPUTS
+    assert outputs(detection_dir) == REFUSELESS_OUTPUTS
 
 
-def test_coding_plan_failure_names_its_error_type(
+def test_refuseless_failure_names_its_error_type(
     detection_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Detection that the Coding Plan fails names its error type in the job log, then concludes as an engine error."""
-    monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
+    """Detection that Refuseless fails names its error type in the job log, then concludes as an engine error."""
+    monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_THEN_REFUSELESS_CHAIN)
     monkeypatch.setenv('GH_AW_HARNESS_MAX_RETRIES', '0')
 
     def failed_run(
@@ -345,11 +369,11 @@ def test_coding_plan_failure_names_its_error_type(
         gh_aw_opencode_detect.main()
 
     assert capsys.readouterr().out.splitlines()[-3:] == [
-        'OpenCode run on zai-coding-plan/glm-5.4 on the Coding Plan failed with error type provider.auth, status 401.',
+        'OpenCode run on refuseless/deepseek-v4.1-flash-fast on Refuseless failed with error type provider.auth, status 401.',
         'OpenCode threat detection attempt 1 failed: CalledProcessError',
         'THREAT_DETECTION_STATUS: reason=engine_error exit=2',
     ]
-    assert outputs(detection_dir) == ZAI_OUTPUTS
+    assert outputs(detection_dir) == REFUSELESS_OUTPUTS
 
 
 @pytest.mark.parametrize('deadline_seconds', [gh_aw_opencode_detect.DEADLINE_SECONDS, 0])

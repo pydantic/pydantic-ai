@@ -78,6 +78,9 @@ class HatchetRunContext(DurableRunContext[AgentDepsT]):
                 if key.endswith('capability_ids'):
                     items = {replacements.get(item, item) for item in items}
                 serialized[key] = sorted(items)
+        # A tool contributed by a capability without an explicit `id` is stamped with its synthetic key.
+        if isinstance(tool_capability_id := serialized.get('_tool_capability_id'), str):
+            serialized['_tool_capability_id'] = replacements.get(tool_capability_id, tool_capability_id)
         return serialized
 
     @classmethod
