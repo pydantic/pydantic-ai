@@ -670,7 +670,7 @@ A [`StructuredContent`][pydantic_ai.StructuredContent] item in a user prompt is 
 
 Pydantic AI supports two ways to provide guidance to the model: [`system_prompt`](../agent.md#system-prompts) (stored in the message history as [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s) and [`instructions`](../agent.md#instructions) (injected fresh on every request, never persisted). When you control the server side, `instructions` is the recommended default.
 
-The rest of this section only matters if you use `system_prompt`. If you only use `instructions`, there's nothing to configure — they're always applied regardless of the AG-UI message history.
+The `manage_system_prompt` setting below only matters if you use `system_prompt`. If you only use `instructions`, it doesn't affect you, since they're always applied regardless of the AG-UI message history.
 
 For `system_prompt`, you choose who owns it with the `manage_system_prompt` parameter on [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter]:
 
@@ -696,6 +696,8 @@ async def run_agent(request: Request) -> Response:
         request, agent=agent, manage_system_prompt='client'
     )
 ```
+
+On a model without a mid-conversation system role, set [`framing_announcement='always'`](../message-history.md#when-the-announcement-is-sent) if your app sends mid-conversation system prompts or uses [append-on-change instructions](../agent.md#appending-instruction-changes): AG-UI frontends don't send those back, so with the default `'when_needed'` the announcement can drop out of the system prompt and change the cached prefix on later turns.
 
 ## Channels
 

@@ -396,7 +396,7 @@ The [`framing_announcement`][pydantic_ai.settings.ModelSettings.framing_announce
 
 The announcement is about 120 words on a model without a mid-conversation system role, about 185 on the ones that get `<system verified>` blocks, and about 60 as a system message. With `'when_needed'`, a conversation that never has anything to explain doesn't pay for it. Whether it's needed is decided from the history alone, so once it's in, it stays in the same place on every later request: the cached prefix changes once, at that request, and is stable again from there, as long as the history keeps what needed it. `'always'` sends it from the first request, so the prefix never changes for it, at the cost of sending it in every conversation.
 
-Use `'always'` in an [AG-UI](ui/ag-ui.md) or [Vercel AI](ui/vercel-ai.md) app: their frontends don't send mid-conversation system prompts back, so with `'when_needed'` the announcement drops out of the next turn's system prompt and the cached prefix changes every turn.
+On a model without a mid-conversation system role, use `'always'` in an [AG-UI](ui/ag-ui.md) or [Vercel AI](ui/vercel-ai.md) app if it sends mid-conversation system prompts or uses [append-on-change instructions](agent.md#appending-instruction-changes): their frontends don't send those back, so with `'when_needed'` the announcement can drop out of the system prompt and change the cached prefix on later turns.
 
 ```python {title="framing_announcement.py"}
 from pydantic_ai import Agent
