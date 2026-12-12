@@ -36,7 +36,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.experimental.acp._session import ACPSession
-from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
+from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem, FileSystemToolset
 
 
 class _WorkspaceFileWriter(Protocol):
@@ -96,7 +96,7 @@ class ACPFileSystemToolset(FunctionToolset[AgentDepsT]):
         self._cwd = cwd
         self._local_writer = local_writer
         self.add_function(self.read_file, name='read_file')
-        self.add_function(self.write_file, name='write_file')
+        self.add_function(self.write_file, name='write_file', tool_kind=WRITE_FILE_KIND)
 
     def _absolute(self, path: str) -> str:
         if self._cwd is None or os.path.isabs(path):
