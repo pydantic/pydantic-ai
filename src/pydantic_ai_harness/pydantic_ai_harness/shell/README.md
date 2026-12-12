@@ -94,8 +94,8 @@ exit metadata follow the captured output so they remain in the retained tail.
 `allowed_commands` and `denied_commands` are mutually exclusive: set one, not
 both. `denied_commands` defaults to a list of destructive commands (`rm`,
 `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`, `halt`, `poweroff`,
-`init`). The executable name is extracted with `shlex`, so arguments don't
-bypass the check.
+`init`). The check looks at the first word of the command, extracted with `shlex`; a command
+that can't be parsed is refused. It is a best-effort filter, not a sandbox.
 
 An empty `allowed_commands` collection does not select allowlist mode: the
 configured `denied_commands` (by default the built-in denylist) remain active.

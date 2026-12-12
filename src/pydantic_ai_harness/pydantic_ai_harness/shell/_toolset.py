@@ -480,7 +480,12 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
         try:
             tokens = shlex.split(command)
-        except ValueError:
+        except ValueError as exc:
+            if self._allowed_commands or self._denied_commands:
+                raise PermissionError(
+                    f'The command could not be parsed to check it against the command filter ({exc}). '
+                    f'Rewrite it without unbalanced quotes or escapes. Command: {command!r}'
+                ) from exc
             return
         if not tokens:
             return
