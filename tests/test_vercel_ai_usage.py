@@ -11,7 +11,15 @@ from typing import Any, cast
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests
@@ -112,7 +120,7 @@ async def test_usage_is_not_sent_by_default():
 async def test_usage_reports_the_model_calls_of_the_run():
     """The run's entry sums the token counts of its model calls, leaves zero counts out, and counts the calls.
 
-    The entry is keyed by a token derived from the run's id rather than the id itself, which stays on the server.
+    The entry is keyed by a token derived from the run's id rather than the id itself, which the stream doesn't send.
     """
     runs = _Runs(
         [
@@ -292,6 +300,27 @@ async def test_dump_messages_has_no_usage_for_a_response_without_a_run():
     [message] = VercelAIAdapter.dump_messages([response], include_usage=True)
 
     assert message.metadata == snapshot({'pydantic_ai': {'timestamp': '2026-04-15T12:00:45Z'}})
+
+
+async def test_dump_messages_has_no_usage_for_a_response_the_client_is_sent_nothing_of():
+    """A response holding only a `'private'` tool call gets no message, so it has nothing to carry its usage on.
+
+    The stream counted it in the run's entry, so a page reloaded from this history shows less than was streamed.
+    """
+    call = ToolCallPart('lookup_secret', {}, tool_call_id='secret-1', ui_visibility='private')
+    result = ToolReturnPart('lookup_secret', 'hidden', tool_call_id='secret-1', ui_visibility='private')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hi')], run_id='run-1'),
+        ModelResponse(parts=[call], usage=RequestUsage(input_tokens=10, output_tokens=2), run_id='run-1'),
+        ModelRequest(parts=[result], run_id='run-1'),
+        ModelResponse(parts=[TextPart('Done.')], usage=RequestUsage(input_tokens=20, output_tokens=3), run_id='run-1'),
+    ]
+
+    dumped = VercelAIAdapter.dump_messages(history, include_usage=True)
+
+    assert [(message.role, list(_run_usage(message.metadata).values())) for message in dumped] == snapshot(
+        [('user', []), ('assistant', [{'input_tokens': 20, 'output_tokens': 3, 'total_tokens': 23, 'requests': 1}])]
+    )
 
 
 def _http_request(request: SubmitMessage) -> Request:

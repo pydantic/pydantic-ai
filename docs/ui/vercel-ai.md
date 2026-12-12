@@ -282,7 +282,7 @@ With [`include_usage=True`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usa
 }
 ```
 
-Each entry is one run's usage: `input_tokens`, `output_tokens` and `total_tokens`, `cache_read_tokens`, `cache_write_tokens` and `output_reasoning_tokens`, and `requests`, the number of model calls. These follow [`RunUsage`][pydantic_ai.usage.RunUsage], so the cache and reasoning counts are already included in `input_tokens` and `output_tokens`. Zero counts are left out, and a run whose model calls report no tokens has no entry, so a frontend can tell usage that wasn't reported from usage that was zero. The key is a UUID derived from the run's ID, which stays on the server.
+Each entry is one run's usage: `input_tokens`, `output_tokens` and `total_tokens`, `cache_read_tokens`, `cache_write_tokens` and `output_reasoning_tokens`, and `requests`, the number of model calls. These follow [`RunUsage`][pydantic_ai.usage.RunUsage], so the cache and reasoning counts are already included in `input_tokens` and `output_tokens`. Zero counts are left out, and a run whose model calls report no tokens has no entry, so a frontend can tell usage that wasn't reported from usage that was zero. The key is a UUID derived from the run's ID rather than the ID itself, so the usage report adds no run ID to what the client is sent.
 
 A message can hold more than one entry. A run resumed after a [tool approval](#tool-approval) continues the assistant message the approval is on, and the AI SDK merges message metadata, so that run's entry joins the earlier one rather than replacing it. Add the entries up for the message's usage:
 
@@ -291,7 +291,7 @@ const runUsage = message.metadata?.pydantic_ai?.run_usage ?? {}
 const totalTokens = Object.values(runUsage).reduce((sum, run) => sum + (run.total_tokens ?? 0), 0)
 ```
 
-[`dump_messages(include_usage=True)`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.dump_messages] writes the same for stored history: each response's usage, under the key of the run that made it, so a page reloaded from that history adds up to what was streamed. A response without a [`run_id`][pydantic_ai.messages.ModelResponse.run_id] gets no entry. [`load_messages`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.load_messages] never reads `run_usage` back, since the client controls it.
+[`dump_messages(include_usage=True)`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.dump_messages] writes the same for stored history: each response's usage, under the key of the run that made it, so a page reloaded from that history adds up to what was streamed. Two kinds of response have no entry: one without a [`run_id`][pydantic_ai.messages.ModelResponse.run_id], and one the client is sent nothing of, such as a response holding only a `'private'` tool call, which has no message to carry its usage. [`load_messages`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.load_messages] never reads `run_usage` back, since the client controls it.
 
 Only a run that finishes reports its usage: one that errors or is cancelled sends no message metadata at all. Usage is off by default because the counts tell the client how much each run sent the model, including instructions and tool definitions the client never sees.
 

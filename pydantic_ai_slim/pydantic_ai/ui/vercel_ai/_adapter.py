@@ -1231,7 +1231,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             include_usage: Whether each assistant message's metadata reports its response's token usage, in the
                 shape [`include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage] streams it, keyed
                 by the run the response came from. A response without a `run_id` has no run to key it by, and
-                gets none.
+                gets none. Nor does a response the client is sent nothing of, such as one holding only a
+                `'private'` tool call: it has no message to carry its usage.
 
         Returns:
             A list of UIMessage objects in Vercel AI format
