@@ -466,7 +466,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'full':
             return None
         if tool_def.tool_kind in WRITE_TOOL_KINDS:
-            # The file tools only reach files inside their root, so `'auto'` lets them write.
+            # The `FileSystem` tools only reach files inside their root, so `'auto'` lets them write. The ACP editor's
+            # `write_file` has the same kind but its reach is the client's, and `'auto'` lets it write too.
             path = args.get('path')
             if mode == 'read-only' and not allowed and isinstance(path, str):
                 return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')
