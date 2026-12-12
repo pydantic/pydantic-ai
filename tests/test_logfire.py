@@ -4938,7 +4938,7 @@ def test_a_secret_a_hook_swapped_for_another_with_the_same_masked_form_shows_the
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_a_hook_that_skips_validation_leaves_no_value_on_the_span() -> None:
+def test_a_hook_that_skips_validation_marks_the_whole_arguments_attribute() -> None:
     """`SkipToolValidation` supplies the validated arguments itself, so there is nothing to compare them with."""
 
     class SkipValidation(AbstractCapability[Any]):
@@ -4950,12 +4950,19 @@ def test_a_hook_that_skips_validation_leaves_no_value_on_the_span() -> None:
     probe = probe_tool_span([SkipValidation(), ChangeUrlBefore(url=REPLACEMENT_URL)])
 
     assert probe.ran[0]['url'] == REPLACEMENT_URL
+    assert probe.started
+    assert probe.at_end == '[REDACTED]'
     assert SECRET_URL not in probe.exported()
     assert REPLACEMENT_URL not in probe.exported()
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_a_call_the_arguments_validator_defers_is_traced_beside_a_hook_that_changes_arguments() -> None:
+def test_a_call_the_arguments_validator_defers_still_defers_beside_a_hook_that_changes_arguments() -> None:
+    """The validator defers the call before any execute hook runs, so the call still defers with the trace built.
+
+    Not a VCR test: `FunctionModel` answers, and the deferral is decided inside `ToolManager`.
+    """
+
     def approve(ctx: RunContext[object], url: str) -> None:
         raise ApprovalRequired
 
@@ -4979,7 +4986,11 @@ def test_a_call_the_arguments_validator_defers_is_traced_beside_a_hook_that_chan
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_a_validation_hook_with_no_trace_leaves_no_arguments_on_the_span() -> None:
-    """A context that does not record content builds no trace, so nothing says what the hook changed."""
+    """A context that does not record content builds no trace, so nothing says what the hook changed.
+
+    Not a VCR test: a run always records content or not through its own settings, so this state needs a direct
+    `ToolManager` call.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))

@@ -1066,6 +1066,50 @@ async def test_no_content_reaches_telemetry_from_an_argument_an_execute_hook_wri
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_an_argument_a_validation_hook_writes(include_content: bool) -> None:
+    """A value a `before_tool_validate` hook writes over a model-sent argument reaches no span.
+
+    With content on, the span shows `[REDACTED]` in its place, which is the positive control.
+    """
+    settings, exporter = redacted_setup(include_content)
+
+    class WriteArgument(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+        ) -> str | dict[str, Any]:
+            assert isinstance(args, dict)
+            return {**args, 'query': SECRETS['hook_added_args']}
+
+    requests = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'query': 'plain'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings), WriteArgument()])
+    received: list[str] = []
+
+    @agent.tool_plain
+    def lookup(query: str) -> str:
+        received.append(query)
+        return 'plain result'
+
+    await agent.run('plain prompt')
+    assert received == [SECRETS['hook_added_args']]
+
+    check(exporter, include_content, set())
+    arguments = [
+        span.attributes['gen_ai.tool.call.arguments']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.arguments' in span.attributes
+    ]
+    assert arguments == (['{"query":"[REDACTED]"}'] if include_content else [])
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_deferred_capability_catalog(include_content: bool) -> None:
     """A deferred capability's description, in the catalog instructions and in the request parameters' catalog."""
     settings, exporter = redacted_setup(include_content)
