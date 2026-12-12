@@ -627,6 +627,15 @@ async def _unused(scope: Scope, receive: Receive, send: Send) -> None:  # pragma
     pass
 
 
+async def test_a_served_port_accepts_connections_before_its_task_starts() -> None:
+    """`serve` returns before uvicorn's task runs, so the socket must already listen: a connection is not refused."""
+    served = WebServer.serve(lambda port: _unused, host='127.0.0.1', port=0)
+    try:
+        socket.create_connection(('127.0.0.1', served.port), timeout=5).close()
+    finally:
+        await served.stop()
+
+
 async def test_windows_keeps_its_port_exclusive(monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows' `SO_REUSEADDR` would let another program bind the same port, so it is left off there."""
     monkeypatch.setattr(server_module.sys, 'platform', 'win32')
