@@ -160,6 +160,13 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         assert bridge is not None
         await bridge.wait(f'{self.name}__sleep', Duration(seconds=max(1, math.ceil(seconds))))
 
+    async def _patched(self, patch_id: str) -> bool:
+        """Answer from what the execution recorded where it's first asked: see `StepBridge.patched`."""
+        bridge = current_bridge()
+        # Only asked in the durable context, which guarantees a bridge.
+        assert bridge is not None
+        return await bridge.patched(patch_id)
+
     def get_default_run_id(self) -> str | None:
         bridge = current_bridge()
         return bridge.next_run_id(self.name) if bridge is not None else None
