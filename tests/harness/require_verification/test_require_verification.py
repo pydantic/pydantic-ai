@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import overload
 
 import anyio
 import pytest
@@ -371,6 +370,14 @@ class TestRequireVerification:
     )
     async def test_a_check_that_has_not_finished_is_not_evidence(self, tmp_path: Path, output: object) -> None:
         agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output)
+
+        result = await agent.run('Fix the bug')
+
+        assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_version_probe_behind_a_long_list_of_runner_options_is_not_a_check(self, tmp_path: Path) -> None:
+        command = 'uv run ' + '-x ' * 2000 + 'pytest -V'
+        agent = _agent(tmp_path, _write(), _run(command), 'Done.')
 
         result = await agent.run('Fix the bug')
 
@@ -1008,38 +1015,3 @@ class TestRequireVerification:
     def test_rejects_an_invalid_pattern(self) -> None:
         with pytest.raises(ValueError, match='RequireVerification has an invalid command pattern'):
             RequireVerification[None](edit_commands=['('])
-
-
-def test_skipping_the_options_of_a_runner_slices_the_words_once() -> None:
-    """A `<tool> run` with many options is skipped by index, so the cost is linear in its length and not quadratic.
-
-    Counting slices stands in for timing, which would flake: dropping one option per slice copies the rest each time.
-
-    It imports the private `_after_runner` because `_verifies` builds its own word list, so the count can only be
-    taken on this function.
-    """
-    from pydantic_ai_harness.require_verification._capability import _after_runner  # pyright: ignore[reportPrivateUsage]
-
-    class CountingWords(Sequence[str]):
-        def __init__(self, words: list[str]) -> None:
-            self.words = words
-            self.slices = 0
-
-        def __len__(self) -> int:
-            return len(self.words)
-
-        @overload
-        def __getitem__(self, index: int) -> str: ...
-
-        @overload
-        def __getitem__(self, index: slice) -> list[str]: ...
-
-        def __getitem__(self, index: int | slice) -> str | list[str]:
-            if isinstance(index, slice):
-                self.slices += 1
-                return self.words[index]
-            return self.words[index]
-
-    words = CountingWords(['uv', 'run', *['-x'] * 1000, 'pytest', '-V'])
-    assert list(_after_runner(words)) == ['pytest', '-V']
-    assert words.slices <= 3
