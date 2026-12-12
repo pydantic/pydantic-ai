@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import httpx2
 import pytest
@@ -309,7 +309,7 @@ def _raise(kind: Literal['connect', 'timeout', 'pool']) -> Handler:
     return handler
 
 
-def _reject_header(request: Any) -> Any:
+def _reject_header(request: httpx2.Request) -> NoReturn:
     """What the HTTP client raises for a header value it can't send, echoing the value, as for a key with a trailing newline."""
     raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
 
