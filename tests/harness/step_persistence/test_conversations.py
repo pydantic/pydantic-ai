@@ -5,7 +5,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import tracemalloc
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -426,18 +425,24 @@ async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypa
     def large(count: int) -> list[ModelMessage]:
         return [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(count)]
 
+    updates: list[str] = []
+    connect = sqlite3.connect
+
+    def traced_connect(database: Path, timeout: float = 5.0) -> sqlite3.Connection:
+        conn = connect(database, timeout=timeout)
+        conn.set_trace_callback(lambda statement: updates.append(statement) if statement.startswith('UPDATE') else None)
+        return conn
+
+    monkeypatch.setattr(conversations_module.sqlite3, 'connect', traced_connect)
+
     async def grow(summary: ConversationSummary, history: list[ModelMessage]) -> tuple[ConversationSummary, bool]:
         history.append(ModelRequest(parts=[UserPromptPart('next')]))
-        tracemalloc.start()
-        try:
-            summary = await store.save(summary=summary, messages=history)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
+        updates.clear()
+        summary = await store.save(summary=summary, messages=history)
         loaded = await other.get(conversation_id=summary.id)
         assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
-        # A rewrite allocates at least the 200 KB history; a kept prefix about one message.
-        return summary, peak < 100_000
+        # The UPDATE carries the text it writes: a rewrite carries the 200 KB history, a kept prefix about one message.
+        return summary, max(map(len, updates)) < 100_000
 
     first = large(20)
     a = await store.save(summary=ConversationSummary(workspace='/w'), messages=first)
