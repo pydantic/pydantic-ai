@@ -274,7 +274,12 @@ async def test_output_over_the_limit_stops_the_command(docker: FakeDocker, conta
     assert docker.pid_files(backend.ref.id) == set()
 
 
-async def test_cancelling_a_command_stops_it_in_the_container(docker: FakeDocker, container_dir: Path) -> None:
+async def test_cancelling_a_command_stops_it_in_the_container(
+    docker: FakeDocker, container_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stop runs in a shielded scope bounded by this grace; a stalled runner must not cut it short before it
+    # removes the PID file.
+    monkeypatch.setattr('pydantic_ai_harness.docker_container._backend._STOP_TIMEOUT', READINESS_WAIT_TIMEOUT)
     backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
     await backend.working_dir()
     assert backend.ref is not None
