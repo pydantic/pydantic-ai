@@ -28,7 +28,7 @@ from pydantic_ai_harness.experimental.acp import (
     acp_filesystem,
     acp_terminal,
 )
-from pydantic_ai_harness.file_system import WRITE_FILE_KIND
+from pydantic_ai_harness.file_system import WRITE_FILE_KIND, WriteFileCallPart
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_harness.require_verification import RequireVerification, VerificationRequiredPart
@@ -197,16 +197,18 @@ async def test_write_file_has_the_write_file_tool_kind() -> None:
     assert tools['read_file'].tool_def.tool_kind is None  # reads need no guard
 
 
-@pytest.mark.parametrize('guard', ['read-only', 'protected-path', 'plan-mode'])
+@pytest.mark.parametrize('guard', ['auto', 'read-only', 'protected-path', 'plan-mode'])
 async def test_guards_see_the_editor_write_as_a_file_write(tmp_path: Path, guard: str) -> None:
-    """`Permissions` and `PlanMode` gate the editor-backed `write_file` like `FileSystem`'s own."""
+    """`Permissions` and `PlanMode` gate the editor-backed `write_file` like `FileSystem`'s own; `'auto'` lets it run."""
     client = RecordingClient()
     capabilities: list[AbstractCapability[None]] = [
         LocalWorkspace(tmp_path),
         Toolset(ACPFileSystemToolset[None](client=client, session_id='sid', cwd=str(tmp_path))),
     ]
     path = 'out.txt'
-    if guard == 'read-only':
+    if guard == 'auto':
+        capabilities.append(Permissions('auto'))
+    elif guard == 'read-only':
         capabilities.append(Permissions('read-only'))
     elif guard == 'protected-path':
         path = '.pax/settings.json'  # relative: the toolset resolves it against `cwd`
@@ -222,6 +224,14 @@ async def test_guards_see_the_editor_write_as_a_file_write(tmp_path: Path, guard
 
     result = await agent.run('go')
 
+    if guard == 'auto':
+        assert result.output == 'done'
+        assert client.writes == [(str(tmp_path / path), 'data', 'sid')]  # the client decides the write's reach
+        calls = [
+            part for message in result.all_messages() for part in message.parts if isinstance(part, WriteFileCallPart)
+        ]
+        assert [call.typed_args for call in calls] == [{'path': path, 'content': 'data'}]  # promoted by its kind
+        return
     assert client.writes == []  # the write never reached the editor
     if guard == 'plan-mode':
         assert result.output == 'done'
