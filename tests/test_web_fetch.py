@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import sys
 import time
@@ -19,6 +20,8 @@ import pytest
 from markdownify import MarkdownConverter, markdownify
 
 from pydantic_ai._utils import run_in_executor, using_thread_executor
+from pydantic_ai.agent import Agent
+from pydantic_ai.capabilities import WebFetch
 from pydantic_ai.common_tools.web_fetch import (
     _HTML_CONVERSION_LIMITER,  # pyright: ignore[reportPrivateUsage]
     _MAX_HTML_CONVERSION_COST,  # pyright: ignore[reportPrivateUsage]
@@ -28,14 +31,23 @@ from pydantic_ai.common_tools.web_fetch import (
     web_fetch_tool,
 )
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 _CPU_SECONDS_BUDGET = 60
 """What a conversion may cost. It's counted in CPU time, which a slow algorithm uses up but a stalled runner doesn't."""
 
 
-def _html_response(html: str, *, content_type: str = 'text/html; charset=utf-8') -> httpx2.Response:
-    """Helper to create a mock HTML response."""
+def _html_response(html: str | bytes, *, content_type: str = 'text/html; charset=utf-8') -> httpx2.Response:
+    """Helper to create a mock HTML response, from text or from the raw bytes of the body."""
+    if isinstance(html, bytes):
+        return httpx2.Response(
+            200,
+            content=html,
+            headers={'content-type': content_type},
+            request=httpx2.Request('GET', 'https://example.com'),
+        )
     return httpx2.Response(
         200,
         text=html,
@@ -880,6 +892,18 @@ class TestWebFetchLocalTool:
             with pytest.raises(ModelRetry, match='Failed to decode'):
                 await tool('https://example.com')
 
+    async def test_unknown_header_charset_decodes_as_utf8(self):
+        """A header charset Python doesn't know falls back to UTF-8 rather than failing the fetch."""
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response('<p>café</p>', content_type='text/plain; charset=no-such-charset'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+            assert isinstance(result, dict)
+            assert result['content'] == '<p>café</p>'
+
     async def test_declared_charset_is_honored(self):
         """The body is decoded with the charset the server declares, with undecodable bytes replaced."""
         response = httpx2.Response(
@@ -893,6 +917,92 @@ class TestWebFetchLocalTool:
 
         assert isinstance(result, dict)
         assert result['content'] == 'caf\xe9'
+
+    @pytest.mark.parametrize(
+        'declaration',
+        [
+            '<meta charset="latin-1">',
+            '<meta http-equiv="Content-Type" content="text/html; charset=latin-1">',
+        ],
+    )
+    async def test_meta_charset_is_honored_when_content_type_has_no_charset(self, declaration: str):
+        """Without a header charset, an HTML page's own declaration decides, in either form."""
+        body = f'<html><head>{declaration}</head><body><p>café</p></body></html>'.encode('latin-1')
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == 'café'
+
+    async def test_meta_charset_is_ignored_outside_html(self):
+        """A plain-text file showing a meta tag as content is still decoded as UTF-8."""
+        body = '<meta charset="latin-1"> café'.encode()
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/plain'),
+        ):
+            assert await _fetch_page() == '<meta charset="latin-1"> café'
+
+    @pytest.mark.parametrize(
+        ('label', 'codec', 'text'),
+        [
+            ('windows-1252', 'cp1252', 'café'),
+            ('x-sjis', 'shift_jis', '日本語'),
+            ('gb2312', 'gbk', '中文'),
+            ('x-mac-cyrillic', 'mac_cyrillic', 'Привет'),
+            ('windows-874', 'cp874', 'ไทย'),
+        ],
+    )
+    async def test_web_encoding_labels_are_honored(self, label: str, codec: str, text: str):
+        """WHATWG labels resolve to the encoding the standard names, including ones Python's alias table lacks."""
+        body = f'<html><head><meta charset="{label}"></head><body><p>{text}</p></body></html>'.encode(codec)
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == text
+
+    async def test_rejected_meta_charset_never_reaches_the_codec_registry(self):
+        """CPython caches failed codec lookups without a bound, so a page-chosen label is resolved without one."""
+        body = '<html><head><meta charset="no-such-charset-1234"></head><body><p>café</p></body></html>'.encode()
+        with (
+            patch(
+                'pydantic_ai.common_tools.web_fetch.safe_download',
+                new_callable=AsyncMock,
+                return_value=_html_response(body, content_type='text/html'),
+            ),
+            patch('codecs.lookup', wraps=codecs.lookup) as lookup,
+        ):
+            assert await _fetch_page() == 'café'
+
+        assert all('1234' not in str(call.args[0]) for call in lookup.call_args_list)
+
+    @pytest.mark.parametrize('charset', ['rot_13', 'idna', 'punycode', 'utf-16', 'utf-16le', 'no-such-charset'])
+    async def test_non_web_meta_charset_falls_back_to_utf8(self, charset: str):
+        """A page can only pick a web encoding; anything else, and a declared UTF-16, is decoded as UTF-8.
+
+        `punycode` takes quadratic time on a large body, and a page whose `<meta>` tag could be read isn't UTF-16.
+        """
+        body = f'<html><head><meta charset="{charset}"></head><body><p>café</p></body></html>'.encode()
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == 'café'
+
+    async def test_meta_charset_after_the_first_kilobyte_is_ignored(self):
+        """Only the first 1024 bytes are searched, as the HTML spec places the declaration there."""
+        body = b'<html><head>' + b' ' * 1024 + '<meta charset="latin-1"></head><body><p>café</p></body></html>'.encode()
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == 'café'
 
     async def test_fetch_json_nested_too_deeply_returns_raw_text(self, monkeypatch: pytest.MonkeyPatch):
         """A JSON document nested deeper than the recursion limit is returned as-is, like one that doesn't parse.
@@ -1922,3 +2032,32 @@ class TestWebFetchToolFactory:
             max_content_length=10_000, timeout=60, allow_local_urls=True, max_download_bytes=1_000_000
         )
         assert tool.name == 'web_fetch'
+
+
+async def _fetch_page() -> str:
+    result = await WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)('https://example.com')
+    assert not isinstance(result, BinaryContent)
+    return result['content']
+
+
+async def test_web_fetch_capability_local_callable_honors_meta_charset():
+    response = _html_response(
+        '<html><head><meta charset="latin-1"></head><body><p>café</p></body></html>'.encode('latin-1'),
+        content_type='text/html',
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            assert [tool.name for tool in info.function_tools] == ['web_fetch']
+            return ModelResponse([ToolCallPart('web_fetch', {'url': 'https://example.com'})])
+        return ModelResponse([TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[WebFetch(native=False, local=True)])
+    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
+        mock_download.return_value = response
+        result = await agent.run('Fetch the page')
+
+    tool_returns = [
+        part.content for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+    ]
+    assert tool_returns == [{'url': 'https://example.com', 'title': '', 'content': 'café'}]
