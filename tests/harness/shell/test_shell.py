@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -62,7 +63,7 @@ from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool
+from .._tool_calls import call_tool, scripted_model
 
 
 def _env_toolset(
@@ -1521,7 +1522,8 @@ class TestBackgroundCommands:
         assert len(result.return_value) <= 40
         assert result.return_value.endswith('[REDACTED:TMP_TOKEN]-tail')
         assert _SECRET not in result.return_value
-        assert result.metadata == {'exit_code': 3}
+        # The cap is below the marker's length, so the cut tail is flagged beside the exit code the tool set.
+        assert result.metadata == {'exit_code': 3, 'truncated': True}
 
     async def test_start_and_check_finished(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -3028,3 +3030,19 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
+
+
+async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:
+    agent = Agent(
+        scripted_model([('shell', {'command': 'echo hello world'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell'], max_output_chars=5)],
+    )
+    result = await agent.run('go')
+    [metadata] = [
+        part.metadata
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'shell'
+    ]
+    assert metadata == {'exit_code': 0, 'truncated': True}

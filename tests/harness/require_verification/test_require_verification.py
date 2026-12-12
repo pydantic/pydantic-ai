@@ -288,6 +288,7 @@ class TestRequireVerification:
             'ruff check -h',
             'pytest -V',
             'uv run pytest -V',
+            'uv run --frozen pytest -V',
             'python -m pytest -V',
             'ruff check --exit-zero',
             'echo "ok && pytest"',

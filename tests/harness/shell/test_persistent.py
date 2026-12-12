@@ -708,6 +708,26 @@ class TestForgedExitCode:
         # replaced by a `0`.
         assert output.endswith('"exit_code": null}')
 
+    @pytest.mark.skipif(not Path('/proc/self/fd').exists(), reason='writes to the launcher through /proc')
+    async def test_a_launch_that_fails_after_the_command_started_stops_it(self, tmp_path: Path) -> None:
+        # Any word but `detached` makes the launch fail with a retry, and the model never gets the job's handles.
+        pid_file = tmp_path / 'pid'
+        command = (
+            f'echo $$ > {pid_file}; read -r _ _ _ launcher _ < /proc/$PPID/stat; '
+            'echo bogus > /proc/$launcher/fd/1; exec sleep 300'
+        )
+        output = await shell(tmp_path, {'command': command, 'timeout': 1})
+        assert 'Shell supervisor exited with' in output
+        pid = int(await anyio.Path(pid_file).read_text())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: a real process ends without setting an event
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                await anyio.sleep(0.01)  # pragma: lax no cover
+
 
 class TestLifecycle:
     @pytest.mark.parametrize('mode', ['foreground', 'background'])

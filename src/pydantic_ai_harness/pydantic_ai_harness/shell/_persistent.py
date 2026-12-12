@@ -302,7 +302,6 @@ async def _launch_streaming(
         )
         group.start_soon(_launch_task, start, launched, launch_failures, group.cancel_scope)
     if stream_failures:
-        await _stop_launched(ctx, directory, stream_failures[0])
         raise stream_failures[0]
     if launch_failures:
         raise launch_failures[0]
@@ -335,19 +334,11 @@ async def _launch(
         await output.start(tool_call_id=ctx.tool_call_id, command=command)
         return job, output
     except BaseException as error:
-        # A cancelled call cannot hand back its handles, and the launcher that would have named the job is gone.
-        if not isinstance(error, Exception) and not unit_abandoned(ctx):
+        # A cancelled or failed call cannot hand back its handles, and a launcher that fails names no job: stop the
+        # one its handle file records, if any.
+        if not unit_abandoned(ctx):
             await _stop_launched(ctx, directory, error)
         raise
-
-
-def _foreground_wait(ctx: RunContext[AgentDepsT], timeout: float) -> float:
-    """Seconds the launcher waits for the command: `timeout`, cut to end in time for a durable unit's own timeout."""
-    if (time_left := unit_time_left(ctx)) is None:
-        return timeout
-    # Left for the reads after the launch: the slowest polls a retry's clock wait budgets for.
-    reserve = _UNIT_RESERVE_MIN + _UNIT_RESERVE_POLLS * POLL_MAX
-    return max(POLL_MIN, min(timeout, time_left - reserve))
 
 
 async def _result_text(job: Job, status: str | None, secrets: Sequence[bytes], *, foreground: bool) -> str:
@@ -366,19 +357,6 @@ async def _result_text(job: Job, status: str | None, secrets: Sequence[bytes], *
     if status is not None:
         result += f'\n{status}'
     return result
-
-
-async def _exit_report(job: Job, *, foreground: bool) -> tuple[str | None, int | None]:
-    """The status line and exit code a call reports.
-
-    A foreground call reports the launcher's own status, which the command cannot write, in a line of its own
-    making; a job attached by a retry has none. A background job has only `status.json`, a workspace file the job
-    can write.
-    """
-    if not foreground:
-        return await job.read_status()
-    exit_code = job.process_exit_code
-    return f'{{"pid": {job.pid}, "exit_code": {"null" if exit_code is None else exit_code}}}', exit_code
 
 
 async def run_persistent_command(
@@ -417,7 +395,13 @@ async def run_persistent_command(
     # Before launching: a toolset used outside its capability fails here, and must not leave a job running.
     events = event_ctx(ctx, 'Shell')
     foreground = mode == 'foreground'
-    wait = _foreground_wait(ctx, timeout) if foreground else 0.0
+    wait = 0.0
+    if foreground:
+        wait = timeout
+        if (time_left := unit_time_left(ctx)) is not None:
+            # Cut to end in time for a durable unit's own timeout, leaving the slowest polls a retry's clock wait budgets for.
+            reserve = _UNIT_RESERVE_MIN + _UNIT_RESERVE_POLLS * POLL_MAX
+            wait = max(POLL_MIN, min(timeout, time_left - reserve))
     name = uuid.uuid4().hex
     directory = ctx.workspace.paths.join(base, job_id or name)
 
@@ -445,19 +429,27 @@ async def run_persistent_command(
 
     try:
         track_job(ctx, command_id, command)
+        retry_exited = False
         if foreground:
             if job.claimed:
-                await _wait_for_claimed(ctx, job, output, timeout)
+                retry_exited = await _wait_for_claimed(ctx, job, output, timeout)
             await output.drain()
         # The exit status, then the output tail: once the job has exited, reads after it are final,
-        # and the event, result text, and return metadata all report the same snapshot.
-        status, exit_code = await _exit_report(job, foreground=foreground)
+        # and the event, result text, and return metadata all report the same snapshot. A foreground call reports
+        # the launcher's own status, which the command cannot write, in a line of its own making; a job attached by
+        # a retry has none. A background job has only `status.json`, a workspace file the job can write.
+        if foreground:
+            exit_code = job.process_exit_code
+            status = f'{{"pid": {job.pid}, "exit_code": {"null" if exit_code is None else exit_code}}}'
+        else:
+            status, exit_code = await job.read_status()
         await output.finish(exit_code=exit_code)
 
         result = await _result_text(job, status, secrets, foreground=foreground)
         # Settled from the exit code above rather than from a poll of its own, so a call makes the same workspace
-        # calls whether or not it settles: a durable engine records each one.
-        if exit_code is not None:
+        # calls whether or not it settles: a durable engine records each one. A retry's wait read the status that
+        # ended it, though it reports no code.
+        if exit_code is not None or retry_exited:
             settle_job(ctx, command_id)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
@@ -471,12 +463,13 @@ async def run_persistent_command(
 
 async def _wait_for_claimed(
     ctx: RunContext[AgentDepsT], job: Job, output: _CommandOutput[AgentDepsT], timeout: float
-) -> None:
-    """Wait on a job a retry attached to, which no launcher of this call is waiting on."""
+) -> bool:
+    """Wait on a job a retry attached to, which no launcher of this call is waiting on; whether it has exited."""
     if (time_left := unit_time_left(ctx)) is None:
         await _wait_counted(job, output, timeout)
     else:
         await _wait_on_clock(job, output, timeout, time_left)
+    return not (await job.status())[0]
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:

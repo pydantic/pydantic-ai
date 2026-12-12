@@ -24,8 +24,7 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
-from pydantic_ai_harness._output import TRUNCATION_MARKER_START, truncate_tail
-from pydantic_ai_harness._shell_command import TRUNCATED_METADATA_KEY
+from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
@@ -305,10 +304,14 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if self._secret_values:
             text = self._redact_tail(text)
         capped = truncate_tail(text, self._max_output_chars)
+        # A cap too small for the marker leaves a bare tail, which reads as a command's own output.
+        bare_tail = capped != text and not capped.startswith(TRUNCATION_MARKER_START)
         if is_tool_return(result):
+            if bare_tail:
+                kept: dict[str, object] = {**(result.metadata or {}), TRUNCATED_METADATA_KEY: True}
+                return replace(result, return_value=capped, metadata=kept)
             return replace(result, return_value=capped)
-        if capped != text and not capped.startswith(TRUNCATION_MARKER_START):
-            # A cap too small for the marker leaves a bare tail, which reads as a command's own output.
+        if bare_tail:
             return ToolReturn(capped, metadata={TRUNCATED_METADATA_KEY: True})
         return capped
 

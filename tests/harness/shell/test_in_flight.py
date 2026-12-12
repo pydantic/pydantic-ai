@@ -214,13 +214,16 @@ class LiveAtFirstOutput(AbstractCapability[None]):
 async def test_a_foreground_job_is_listed_while_the_call_waits_for_it(tmp_path: Path) -> None:
     # The job is on the registry from the moment it starts, not after the launcher's wait ends.
     watch = LiveAtFirstOutput()
+    seen = Seen()
     agent = Agent(
         scripted_model([('shell', {'command': 'echo hi; sleep 0.3'})]),
         deps_type=type(None),
-        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), watch],
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), watch, seen],
     )
     await agent.run('go')
     assert [len(live) for live in watch.live][:1] == [1]
+    # Once the launcher reports the exit code, the call settles its job.
+    assert seen.events == [('started', 'shell_job', 'detach'), ('settled', 'shell_job', 'detach')]
 
 
 async def test_a_context_without_a_registry_tracks_nothing(tmp_path: Path) -> None:

@@ -78,6 +78,14 @@ class TestShellOnWindows:
         )
         assert output.endswith(f'"exit_code": {code}}}')
 
+    async def test_a_foreground_command_still_running_at_the_timeout_reports_no_exit_code(self, project: Path) -> None:
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)],
+            'shell',
+            {'command': 'Start-Sleep -Seconds 5', 'timeout': 0.5},
+        )
+        assert output.endswith('"exit_code": null}')
+
     async def test_a_foreground_command_cannot_replace_the_supervisor_script(self, project: Path) -> None:
         """The launcher holds the job's scripts open while it waits, so the command cannot swap the supervisor."""
         command = (

@@ -25,9 +25,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
-from pydantic_ai_harness._output import TRUNCATION_MARKER_START
+from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START
 from pydantic_ai_harness._shell_command import (
-    TRUNCATED_METADATA_KEY,
     shell_command,
     shell_command_arg,
     starts_background_command,
@@ -87,7 +86,7 @@ _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
 _PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
-_VERSION_ONLY = re.compile(r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run\s+|npx\s+|python3?\s+-m\s+)?\S+\s+-V')
+_VERSION_ONLY = re.compile(r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+|npx\s+|python3?\s+-m\s+)?\S+\s+-V')
 """A step that only asks for a version: `pytest -V`, not `mvn -V verify`, where `-V` shows the version and builds."""
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
 _FD_DUPLICATION = re.compile(r'(?<!\d)\d*[<>]&(?:\d+|-)')

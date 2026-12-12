@@ -305,7 +305,7 @@ file tools and stops the command with the `kill` command the result names.
   by the handles, even if the command is still running. Its exit code comes
   from the launcher's wait on the process, as `run_command`'s does, so a write
   to the status file does not change it. A command still running when the wait
-  ends reports `exit_code` null, even if it exits a moment later.
+  ends reports `exit_code` null, even if it exits a moment later, and so does a call a durable retry attached to a job an earlier attempt launched: no launcher of that call waited on the command.
 - **Background** returns the handles at once.
 
 The exit code of a background command, and the one `check_command` and
@@ -359,11 +359,15 @@ deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
 `ShellToolset.shell` returns a `ToolReturn[str]` whose `metadata` is `{'exit_code': ...}`: the command's exit code, as
-`CommandFinishedEvent` reports it, or `None` while it is still running. It is kept on the saved
+`CommandFinishedEvent` reports it, or `None` while it is still running or when the call attached to a job it did not launch. It is kept on the saved
 `ToolReturnPart.metadata` and not sent to the model, so a UI can show a reloaded command's outcome without parsing its
 text. Hooks (`after_tool_execute`, `wrap_tool_execute`) and result guards see the `ToolReturn[str]`; read the text from
 `.return_value`. For text result guards, wrap a text detector with
 [`for_tool_result_text`](../guardrails/#tool-calls) so `metadata` survives redaction.
+
+A result `max_output_chars` cut without leaving room for the `[... output truncated` marker is a bare tail that reads as
+the command\'s own output, so it comes back as a `ToolReturn` with `truncated: True` added to its `metadata` (alone, for the
+tools that return text). It is not the `truncated` of `CommandFinishedEvent`.
 
 ## Working directory
 

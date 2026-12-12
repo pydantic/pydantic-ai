@@ -3,6 +3,9 @@
 TRUNCATION_MARKER_START = '[... output truncated'
 """The start of the marker `truncate_tail` puts before a tail it kept."""
 
+TRUNCATED_METADATA_KEY = 'truncated'
+"""The `ToolReturn.metadata` key a shell tool sets when its output limit cut the result without a marker."""
+
 
 def validated_budget(name: str, value: object, *, limit: int | None = None) -> int:
     """Reject a budget that is not a positive integer, or that is above `limit`.
