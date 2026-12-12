@@ -4133,8 +4133,9 @@ and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
 ### Reacting and replying to an answer: `annotations`
 
-Drag over words of an answer in the transcript (alternate screen only). The drag still copies them. The
-`annotations` plugin also asks, on a pinned line under the transcript, what to do with the words:
+The `annotations` plugin starts off: run `/plugins enable annotations` once to turn it on. Then drag over words of
+an answer in the transcript (alternate screen only). The drag still copies them, and the plugin also asks, on a
+pinned line under the transcript, what to do with the words:
 
 - `+`, `-` or `?` reacts with a thumbs up, a thumbs down or a question.
 - A shortcode in colons, such as shipit, reacts with that name; the closing colon is optional.
