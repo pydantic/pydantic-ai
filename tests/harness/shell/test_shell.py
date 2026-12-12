@@ -60,6 +60,7 @@ from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, Shell
 from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
+from pydantic_ai_harness.shell._powershell import launch_script
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -2942,16 +2943,31 @@ async def test_start_command_still_starts_a_command_under_background_tools(tmp_p
     assert output.startswith("Started background command: 'true'")
 
 
+def test_the_windows_scripts_never_exit_zero_for_a_command_that_has_no_exit_code() -> None:
+    """A process that failed to start leaves `$null`, which `exit` turns into 0, a pass, so each script exits 1 instead.
+
+    PowerShell is not available to run them here; this pins the guards in the script the launcher is given.
+    """
+    launcher = launch_script(
+        'C:\\jobs\\1', 'C:\\project', 'exit 2', exclusive=False, combined=True, log_limit=None, interval=1, wait=5
+    )
+    assert launcher.count('$null -eq $code') == 2
+    assert 'if ($null -eq $process) { Publish 1; exit 1 }' in launcher
+
+
+@pytest.mark.parametrize('command, code', [('exit 3', 3), ("throw 'boom'", 1)])
 @pytest.mark.skipif(sys.platform != 'win32', reason='Runs the PowerShell launcher')
-async def test_a_failing_foreground_command_reports_its_exit_code_on_windows(tmp_path: Path) -> None:
+async def test_a_failing_foreground_command_reports_its_exit_code_on_windows(
+    tmp_path: Path, command: str, code: int
+) -> None:
     """The exit code comes from the launcher's own exit status, so a failing command is never reported as a pass."""
     output = await call_tool(
         [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell'])],
         'shell',
-        {'command': 'exit 3'},
+        {'command': command},
         workspace=WindowsWorkspaceBackend(tmp_path),
     )
-    assert output.endswith('"exit_code": 3}')
+    assert output.endswith(f'"exit_code": {code}}}')
 
 
 class _RefusedReads(_WindowsCommandsBackend):
