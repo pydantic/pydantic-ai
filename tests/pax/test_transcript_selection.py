@@ -218,7 +218,7 @@ async def test_a_drag_over_an_answer_reaches_the_plugin(tmp_path: Path, renderer
     await shell.loader.close('exit')
 
 
-def markdown_rows(*, source: str, width: int) -> str:
+def source_render(*, source: str, width: int) -> str:
     return f'{source}\n'
 
 
@@ -235,7 +235,7 @@ async def test_the_editor_reports_a_selection() -> None:
         live.selected = hear
         answer = TextPart('alpha beta')
         # Narrower than the panel, so painting renders the block again.
-        block = live.output.transcript.markdown(render=markdown_rows, width=40)
+        block = live.output.transcript.markdown(render=source_render, width=40)
         block.write('alpha beta\n')
         block.extend('alpha beta')
         block.part = answer
@@ -258,7 +258,7 @@ def test_selections_that_name_no_part_report_nothing() -> None:
     surface.full_screen = True
     assert surface.selected_spans() == [], 'nothing is painted yet'
     surface.write('plain output\n')
-    block = surface.markdown(render=markdown_rows, width=80)
+    block = surface.markdown(render=source_render, width=80)
     block.write('rendered words\n')
     block.extend('rendered words')
     block.part = TextPart('something else')
@@ -325,7 +325,7 @@ async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_pat
     await loading.load_all()
     await shown.load_all()
     [host] = Selections.hosts
-    block = surface.markdown(render=markdown_rows, width=80)
+    block = surface.markdown(render=source_render, width=80)
     block.extend('words')
     block.part = answer
 
@@ -511,7 +511,7 @@ async def test_a_part_the_running_turn_finished_receiving_is_reported(tmp_path: 
         [response] = [m for m in ctx.messages if isinstance(m, ModelResponse)]
         part = response.parts[0]
         assert isinstance(part, TextPart)
-        block = surface.markdown(render=markdown_rows, width=80)
+        block = surface.markdown(render=source_render, width=80)
         block.extend(part.content)
         block.part = part
         heard_listing.append(list(Selections.hosts[0].transcript_blocks()))
@@ -662,8 +662,8 @@ async def test_a_painted_drag_across_two_answers_reaches_the_plugin_for_each(tmp
     first, second = TextPart('Alpha beta gamma beta.'), TextPart('Delta beta epsilon.')
     shell.session.replace_messages([ModelResponse(parts=[first]), ModelResponse(parts=[second])])
     for part in (first, second):
-        block = surface.markdown(render=markdown_rows, width=80)
-        block.write(markdown_rows(source=part.content, width=80))
+        block = surface.markdown(render=source_render, width=80)
+        block.write(source_render(source=part.content, width=80))
         block.extend(part.content)
         block.part = part
     surface.paint(('> ',))
@@ -699,8 +699,8 @@ async def test_a_drag_in_a_real_terminal_reaches_the_plugin(tmp_path: Path) -> N
         surface.full_screen = True
         answer = TextPart('Run the migration behind a flag.')
         desk.home.session.replace_messages([ModelResponse(parts=[answer])])
-        block = surface.markdown(render=markdown_rows, width=100)
-        block.write(markdown_rows(source=answer.content, width=100))
+        block = surface.markdown(render=source_render, width=100)
+        block.write(source_render(source=answer.content, width=100))
         block.extend(answer.content)
         block.part = answer
         editor.paint()
