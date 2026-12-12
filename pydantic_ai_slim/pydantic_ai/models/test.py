@@ -499,6 +499,7 @@ def _seed_date(seed: int) -> str:
 
 
 _BoundT = TypeVar('_BoundT', int, float)
+_RECURSIVE_REF = object()
 
 
 class _JsonSchemaTestData:
@@ -544,6 +545,7 @@ class _JsonSchemaTestData:
         self.schema = schema
         self.defs = schema.get('$defs', {})
         self.seed = seed
+        self._active_refs: set[str] = set()
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
@@ -563,9 +565,9 @@ class _JsonSchemaTestData:
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
             return self._gen_any(self._merge_all_of(schema, all_of))
         elif ref := schema.get('$ref'):
-            return self._gen_any(self._resolve_ref(ref))
+            return self._ref_gen(ref)
         elif any_of := schema.get('anyOf'):
-            return self._gen_any(any_of[self.seed % len(any_of)])
+            return self._any_of_gen(any_of)
         elif schema.get('oneOf') and 'type' not in schema:
             # a `oneOf` beside a `type` narrows that type, so the `type` drives generation
             return self._one_of_gen(schema)
@@ -600,6 +602,25 @@ class _JsonSchemaTestData:
         if name not in self.defs and (target := resolve_json_pointer(self.schema, ref)) is not None:
             return target
         return self.defs[name]
+
+    def _ref_gen(self, ref: str) -> Any:
+        """Generate a referenced schema, stopping when it re-enters the active generation path."""
+        if ref in self._active_refs:
+            return _RECURSIVE_REF
+        self._active_refs.add(ref)
+        try:
+            return self._gen_any(self._resolve_ref(ref))
+        finally:
+            self._active_refs.remove(ref)
+
+    def _any_of_gen(self, any_of: list[dict[str, Any] | bool]) -> Any:
+        """Generate the seeded `anyOf` member, trying other members if it is recursive."""
+        selected = self.seed % len(any_of)
+        for offset in range(len(any_of)):
+            generated = self._gen_any(any_of[(selected + offset) % len(any_of)])
+            if generated is not _RECURSIVE_REF:
+                return generated
+        return _RECURSIVE_REF
 
     def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> dict[str, Any]:
         """`schema` without `allOf`, with each member's keywords added.
@@ -691,7 +712,9 @@ class _JsonSchemaTestData:
         properties: dict[str, Any] = schema.get('properties') or {}
         for key, value in properties.items():
             if key in required:
-                data[key] = self._gen_any(value)
+                generated = self._gen_any(value)
+                if generated is not _RECURSIVE_REF:
+                    data[key] = generated
 
         max_properties = self._finite_bound(schema, 'maxProperties')
         if (addition_props := schema.get('additionalProperties')) and (
@@ -700,7 +723,9 @@ class _JsonSchemaTestData:
             add_prop_key = 'additionalProperty'
             while add_prop_key in data:
                 add_prop_key += '_'
-            data[add_prop_key] = self._gen_any(addition_props)
+            generated = self._gen_any(addition_props)
+            if generated is not _RECURSIVE_REF:
+                data[add_prop_key] = generated
 
         self._add_min_properties(data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0)
         return data
@@ -724,12 +749,25 @@ class _JsonSchemaTestData:
         while len(data) < min_properties:
             if (key := next(optional, None)) is not None:
                 data[key] = self._gen_any(properties[key])
-            elif addition_props is False:
+            elif not self._add_additional_property(data, properties, addition_props, numbers):
                 return
-            else:
-                while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
-                    pass
-                data[key] = self._gen_any(addition_props or {})
+
+    def _add_additional_property(
+        self,
+        data: dict[str, Any],
+        properties: dict[str, Any],
+        addition_props: dict[str, Any] | bool | None,
+        numbers: Iterator[int],
+    ) -> bool:
+        if addition_props is False:
+            return False
+        while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
+            pass
+        generated = self._gen_any(addition_props or {})
+        if generated is _RECURSIVE_REF:
+            return False
+        data[key] = generated
+        return True
 
     def _str_gen(self, schema: dict[str, Any]) -> str:
         """Generate a string from a JSON Schema string."""
@@ -875,22 +913,29 @@ class _JsonSchemaTestData:
             # stop at `maxItems`, compared as for `items` below, unless `minItems` asks for more
             if isinstance(max_items, (int, float)) and not max_items > index and not min_items > index:
                 break
-            data.append(self._array_item(item, unique_items))
+            if not self._append_array_item(data, item, unique_items):
+                break
 
         if min_items > len(data):
             for _ in range(min_items - len(data)):
-                data.append(self._array_item(items_schema, unique_items))
-        elif items_schema:
+                self._append_array_item(data, items_schema, unique_items)
+        elif items_schema and (max_items is None or max_items > len(data)):
             # if there is an `items` schema, add an item unless it would break `maxItems` rule
-            if max_items is None or max_items > len(data):
-                data.append(self._array_item(items_schema, unique_items))
+            self._append_array_item(data, items_schema, unique_items)
 
         return data
+
+    def _append_array_item(self, data: list[Any], schema: dict[str, Any] | bool, unique_items: bool | None) -> bool:
+        generated = self._array_item(schema, unique_items)
+        if generated is _RECURSIVE_REF:
+            return False
+        data.append(generated)
+        return True
 
     def _array_item(self, schema: dict[str, Any] | bool, unique_items: bool | None) -> Any:
         """Generate an array item, moving the seed on when the items must be unique."""
         item = self._gen_any(schema)
-        if unique_items:
+        if unique_items and item is not _RECURSIVE_REF:
             self.seed += 1
         return item
 

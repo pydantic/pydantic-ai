@@ -48,7 +48,12 @@ from pydantic_ai._json_schema_keywords import Subschema, iter_subschemas
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models.test import (
+    _RECURSIVE_REF,  # pyright: ignore[reportPrivateUsage]
+    TestModel,
+    _chars,  # pyright: ignore[reportPrivateUsage]
+    _JsonSchemaTestData,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -1392,6 +1397,101 @@ def _keywords(schema: Subschema) -> Iterator[str]:
         yield from schema
         for subschema in iter_subschemas(schema):
             yield from _keywords(subschema)
+
+
+class _RecursiveSchemaNode(BaseModel):
+    name: str
+    children: list[_RecursiveSchemaNode]
+
+
+class _RecursiveSchemaOptionalNode(BaseModel):
+    name: str
+    parent: _RecursiveSchemaOptionalNode | None
+
+
+class _RecursiveSchemaMappingNode(BaseModel):
+    name: str
+    children: dict[str, _RecursiveSchemaMappingNode]
+
+
+class _RecursiveSchemaLeaf(BaseModel):
+    name: str
+
+
+class _RecursiveSchemaBranch(BaseModel):
+    name: str
+    child: _RecursiveSchemaBranch | _RecursiveSchemaLeaf
+
+
+def test_recursive_schema_tool_args():
+    generated_nodes: list[_RecursiveSchemaNode] = []
+
+    def plant(left: _RecursiveSchemaNode, right: _RecursiveSchemaNode) -> str:
+        generated_nodes.extend((left, right))
+        return f'{len(left.children)}:{len(right.children)}'
+
+    result = Agent(TestModel(), tools=[plant]).run_sync('hello')
+
+    assert result.output == snapshot('{"plant":"0:0"}')
+    assert generated_nodes == [
+        _RecursiveSchemaNode(name='a', children=[]),
+        _RecursiveSchemaNode(name='a', children=[]),
+    ]
+
+
+def test_recursive_schema_structured_output():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaOptionalNode).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaOptionalNode(name='a', parent=None)
+
+
+def test_recursive_schema_additional_properties():
+    generated_nodes: list[_RecursiveSchemaMappingNode] = []
+
+    def inspect(node: _RecursiveSchemaMappingNode) -> None:
+        generated_nodes.append(node)
+
+    Agent(TestModel(), tools=[inspect]).run_sync('hello')
+
+    assert generated_nodes == [_RecursiveSchemaMappingNode(name='a', children={})]
+
+
+def test_recursive_schema_union():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaBranch).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaBranch(name='a', child=_RecursiveSchemaLeaf(name='a'))
+
+
+def test_recursive_schema_generation_stops_at_unproductive_branches():
+    recursive_any_of: JsonSchema = {
+        '$defs': {'Node': {'anyOf': [{'$ref': '#/$defs/Node'}]}},
+        '$ref': '#/$defs/Node',
+    }
+    assert _JsonSchemaTestData(recursive_any_of).generate() is _RECURSIVE_REF
+
+    recursive_min_properties: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'minProperties': 1,
+                'additionalProperties': {'$ref': '#/$defs/Node'},
+            }
+        },
+        '$ref': '#/$defs/Node',
+    }
+    assert _JsonSchemaTestData(recursive_min_properties).generate() == {}
+
+    recursive_prefix_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}]}},
+        '$ref': '#/$defs/Node',
+    }
+    assert _JsonSchemaTestData(recursive_prefix_items).generate() == []
+
+    recursive_min_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'minItems': 1, 'items': {'$ref': '#/$defs/Node'}}},
+        '$ref': '#/$defs/Node',
+    }
+    assert _JsonSchemaTestData(recursive_min_items).generate() == []
 
 
 @pytest.mark.parametrize(
