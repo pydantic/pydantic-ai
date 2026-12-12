@@ -18,7 +18,16 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import Context, attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_serializer
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    model_serializer,
+)
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -4846,6 +4855,52 @@ async def test_a_manager_with_hooks_on_a_context_without_a_root_capability_still
     assert ran == [REPLACEMENT_URL]
     assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"[REDACTED]"}'
     assert SECRET_URL not in str(span.attributes)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('in_place', [False, True])
+def test_a_secret_a_hook_swapped_for_another_with_the_same_masked_form_shows_the_marker(in_place: bool) -> None:
+    """Both `SecretStr`s serialize to `'**********'`, so only the objects tell them apart."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    received: list[SecretStr] = []
+
+    class SwapSecret(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            if in_place:
+                args['token'] = SecretStr('hook')
+                return args
+            return {**args, 'token': SecretStr('hook')}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('use', {'token': 'MODEL_SECRET'}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            SwapSecret(),
+        ],
+    )
+
+    @agent.tool_plain
+    def use(token: SecretStr) -> str:
+        received.append(token)
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool use']
+    assert received[0].get_secret_value() == 'hook'
+    assert json.loads(str((span.attributes or {})['gen_ai.tool.call.arguments'])) == {'token': '[REDACTED]'}
+    assert 'MODEL_SECRET' not in str(span.attributes)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

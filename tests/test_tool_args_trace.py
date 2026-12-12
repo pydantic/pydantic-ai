@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+from pydantic import BaseModel, Field, SecretStr
+
 from pydantic_ai._tool_args_trace import REDACTED, ToolArgsTrace
 from pydantic_ai.messages import ToolCallPart
 
@@ -213,3 +216,59 @@ def test_a_lone_surrogate_in_the_arguments_does_not_fail_the_trace():
     trace = executed(model, {'url': 'x\udc80', 'n': 2})
 
     assert trace.masked_arguments(ToolCallPart('tool', model)) == '{"url":"x\\udc80","n":"[REDACTED]"}'
+
+
+class Config(BaseModel):
+    name: str
+    token: str = Field(default='t', exclude=True)
+
+
+class Handle:
+    """An opaque object: every instance has the same `str()`."""
+
+    def __str__(self) -> str:
+        return 'handle'
+
+
+_HANDLE = Handle()
+_TOKEN_A = Config(name='n', token='a')
+
+
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [
+        pytest.param(SecretStr('a'), SecretStr('b'), id='secret-str'),
+        pytest.param(_TOKEN_A, Config(name='n', token='b'), id='excluded-field'),
+        pytest.param(_HANDLE, Handle(), id='equal-str'),
+        pytest.param(1, 1.0, id='int-to-float'),
+        pytest.param(1.0, 1, id='float-to-int'),
+        pytest.param(0.0, -0.0, id='negative-zero'),
+        pytest.param(float('inf'), None, id='inf-to-none'),
+        pytest.param(float('inf'), float('-inf'), id='inf-to-negative-inf'),
+        pytest.param(1, True, id='int-to-bool'),
+    ],
+)
+def test_a_value_that_serializes_like_the_one_it_replaced_is_still_a_change(before: Any, after: Any):
+    trace = executed({'v': before, 'keep': 'k'}, {'v': after, 'keep': 'k'})
+
+    assert masked(trace, {'v': 'MODEL', 'keep': 'k'}) == {'v': REDACTED, 'keep': 'k'}
+
+
+@pytest.mark.parametrize(
+    'value',
+    [SecretStr('a'), _TOKEN_A, _HANDLE, 1.5, float('nan'), -0.0, (1, 2), {'a', 'b'}, {'x': [1, {'y': None}]}],
+)
+def test_the_same_value_handed_on_again_is_not_a_change(value: Any):
+    trace = executed({'v': value}, {'v': value})
+
+    assert masked(trace, {'v': 'MODEL'}) == {'v': 'MODEL'}
+
+
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [((1, 2), [1, 2]), ({'a', 'b'}, {'b', 'a'}), ({'a': 1, 'b': 2}, {'b': 2, 'a': 1})],
+)
+def test_plain_data_that_differs_only_in_container_type_or_order_is_not_a_change(before: Any, after: Any):
+    trace = executed({'v': before}, {'v': after})
+
+    assert masked(trace, {'v': 'MODEL'}) == {'v': 'MODEL'}

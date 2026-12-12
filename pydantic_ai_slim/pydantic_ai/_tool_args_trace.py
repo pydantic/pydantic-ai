@@ -28,26 +28,68 @@ _CHANGED: Final = _Changed()
 _Diff = _Changed | dict[str | int, '_Diff'] | None
 
 
-def _snapshot(args: Mapping[str, Any] | None) -> JsonValue:
-    """The arguments as JSON values, with one a JSON encoder cannot take as its text, without encoding and parsing."""
+class _Opaque:
+    """An argument value that is not plain JSON data, kept beside its JSON form.
+
+    The JSON form can be the same for two different values (`SecretStr('a')` and `SecretStr('b')` both serialize
+    to `'**********'`, a model's excluded field is left out), so two are the same only when they are one object
+    that still serializes the same.
+    """
+
+    def __init__(self, value: object, as_json: JsonValue) -> None:
+        self._value = value
+        self._json = as_json
+
+    def same_as(self, other: _Opaque) -> bool:
+        return self._value is other._value and self._json == other._json
+
+
+_Comparable = str | int | float | bool | None | _Opaque | list['_Comparable'] | dict[str, '_Comparable']
+
+
+def _comparable(value: Any) -> _Comparable:
+    """`value` as plain data where it is plain data, else as an `_Opaque`."""
+    cls = value.__class__
+    if cls in (str, int, float, bool, type(None)):
+        return value
+    if cls is dict:
+        return {str(key): _comparable(item) for key, item in value.items()}
+    if cls in (list, tuple):
+        return [_comparable(item) for item in value]
+    if cls in (set, frozenset):
+        return [_comparable(item) for item in sorted(value, key=repr)]
+    return _Opaque(value, serialize_any(value))
+
+
+def _snapshot(args: Mapping[str, Any] | None) -> _Comparable:
+    return {str(key): _comparable(value) for key, value in (args or {}).items()}
+
+
+def _json_snapshot(args: Mapping[str, Any] | None) -> JsonValue:
+    """The arguments as JSON values, with a string a JSON encoder cannot take left as it is."""
     return {str(key): serialize_any(value) for key, value in (args or {}).items()}
 
 
-def _raw_snapshot(args: str | dict[str, Any] | None) -> JsonValue | _Changed:
-    """The raw arguments as a JSON value, or `_CHANGED` when they are not JSON."""
+def _raw_snapshot(args: str | dict[str, Any] | None) -> _Comparable | _Changed:
+    """The raw arguments for comparing, or `_CHANGED` when they are not JSON."""
     if isinstance(args, str):
         try:
-            return from_json(args or '{}')
+            return _comparable(from_json(args or '{}'))
         except ValueError:
             return _CHANGED
     return _snapshot(args)
 
 
-def _same_json_value(before: JsonValue, after: JsonValue) -> bool:
-    return isinstance(before, bool) == isinstance(after, bool) and before == after
+def _same_leaf(before: _Comparable, after: _Comparable) -> bool:
+    """Equal in type and value, floats by `repr` so `1.0` and `1`, `0.0` and `-0.0`, `inf` and `None` differ."""
+    if isinstance(before, _Opaque) or isinstance(after, _Opaque):
+        return isinstance(before, _Opaque) and isinstance(after, _Opaque) and before.same_as(after)
+    if before.__class__ is not after.__class__:
+        return False
+    return repr(before) == repr(after) if isinstance(before, float) else before == after
 
 
-def _diff(before: JsonValue, after: JsonValue) -> _Diff:
+def _diff(before: _Comparable, after: _Comparable) -> _Diff:
     """What changed from `before` to `after`. A key only `after` has is not a change to anything in `before`."""
     if isinstance(before, dict) and isinstance(after, dict):
         keyed = {k: _CHANGED if k not in after else _diff(v, after[k]) for k, v in before.items()}
@@ -55,11 +97,11 @@ def _diff(before: JsonValue, after: JsonValue) -> _Diff:
     if isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
         indexed = {i: _diff(b, a) for i, (b, a) in enumerate(zip(before, after))}
         return {i: d for i, d in indexed.items() if d is not None} or None
-    return None if _same_json_value(before, after) else _CHANGED
+    return None if _same_leaf(before, after) else _CHANGED
 
 
 def _project_mapping(
-    model: dict[str, JsonValue], diff: dict[str | int, _Diff], baseline: dict[str, JsonValue]
+    model: dict[str, JsonValue], diff: dict[str | int, _Diff], baseline: dict[str, _Comparable]
 ) -> JsonValue:
     """Mark each changed key, and every model key the baseline lacks: it may be the one a changed key came from."""
     return {
@@ -68,7 +110,7 @@ def _project_mapping(
     }
 
 
-def _project(model: JsonValue, diff: _Diff, baseline: JsonValue) -> JsonValue:
+def _project(model: JsonValue, diff: _Diff, baseline: _Comparable) -> JsonValue:
     """The model's value with `'[REDACTED]'` wherever `diff`, a change to `baseline`, touches it.
 
     `baseline` is in the validated representation and `model` is what the model sent, so their keys can differ
@@ -86,7 +128,7 @@ def _project(model: JsonValue, diff: _Diff, baseline: JsonValue) -> JsonValue:
     return REDACTED
 
 
-def _unwrap_single_parameter(masked: JsonValue, baseline: JsonValue, diff: _Diff) -> tuple[JsonValue, _Diff]:
+def _unwrap_single_parameter(masked: JsonValue, baseline: _Comparable, diff: _Diff) -> tuple[_Comparable, _Diff]:
     """A tool with a single model parameter receives the model's arguments under its name: look inside it."""
     if isinstance(baseline, dict) and isinstance(masked, dict) and len(baseline) == 1:
         [(key, value)] = baseline.items()
@@ -100,9 +142,9 @@ class ToolArgsTrace:
 
     def __init__(self, *, validation_hooks: bool) -> None:
         self._validation_hooks = validation_hooks
-        self._raw: JsonValue | _Changed | None = None
-        self._baseline: JsonValue | None = None
-        self._left: JsonValue | None = None
+        self._raw: _Comparable | _Changed | None = None
+        self._baseline: _Comparable | None = None
+        self._left: _Comparable | None = None
         self._live: dict[str, Any] | None = None
         self._handed_over = False
 
@@ -128,7 +170,7 @@ class ToolArgsTrace:
             # Serialized now: the tool can mutate a list or dict it received.
             self._left, self._handed_over = _snapshot(args), True
 
-    def _raw_diff(self, model: JsonValue | _Changed) -> _Diff:
+    def _raw_diff(self, model: _Comparable | _Changed) -> _Diff:
         """What the `before_tool_validate` hooks changed in `call.args` as it is now, so a change a hook wrote back counts."""
         if not self._validation_hooks:
             return None
@@ -146,6 +188,7 @@ class ToolArgsTrace:
             return call.args_as_json_str()
         if isinstance(model, _Changed):
             return safe_to_json(REDACTED).decode()
-        masked = _project(model, raw_diff, model)
+        model_json = from_json(call.args or '{}') if isinstance(call.args, str) else _json_snapshot(call.args)
+        masked = _project(model_json, raw_diff, model)
         baseline, validated_diff = _unwrap_single_parameter(masked, self._baseline, validated_diff)
         return safe_to_json(_project(masked, validated_diff, baseline)).decode()
