@@ -423,8 +423,10 @@ async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
         await close(plugin)
     events = [event for span in recorder.spans() for event in span.events if event.name == 'exception']
     assert [event.attributes['exception.type'] for event in events if event.attributes] == ['httpx.LocalProtocolError']
-    statuses = [span.status.description or '' for span in recorder.spans() if span.status.description]
-    assert any('malformedVALUE9f3a2b' in description for description in statuses) is content
+    (failed,) = [span for span in recorder.spans() if span.kind is trace.SpanKind.CLIENT]
+    assert failed.status.status_code is trace.StatusCode.ERROR
+    assert ('malformedVALUE9f3a2b' in (failed.status.description or '')) is content
+    assert (failed.attributes or {})['logfire.level_num'] == 17
     assert ('malformedVALUE9f3a2b' in json.dumps([dict(event.attributes or {}) for event in events])) is content
 
 
