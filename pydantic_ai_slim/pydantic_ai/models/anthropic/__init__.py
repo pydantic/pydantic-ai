@@ -17,6 +17,7 @@ from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
+from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
 from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
@@ -71,6 +72,7 @@ from ...native_tools._tool_search import ToolSearchTool
 from ...output import StructuredOutputMode
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.anthropic import (
+    _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
     AnthropicCodeExecutionToolVersion,
@@ -330,6 +332,7 @@ try:
         response_provider_details,
     )
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
+    from ._strict_schema_warning import warn_lossy_strict_tool
     from ._thinking_binding import (
         ANTHROPIC_THINKING_BINDING_BETA,
         AnthropicStaleThinkingBlockWarning,
@@ -1507,6 +1510,43 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             )[0].values(),
         )
 
+    def _warn_lossy_strict_tools(
+        self,
+        model_settings: AnthropicModelSettings,
+        requested: ModelRequestParameters,
+        prepared: ModelRequestParameters,
+    ) -> None:
+        """Warn about each tool whose strict schema loses constraints in Anthropic's transformation.
+
+        A function or output tool the request sends, which `requested` marks with an explicit `strict=True`, warns when
+        `transform_schema()` removes or moves into the description a keyword the model could have been constrained by,
+        naming the tool and the keywords. Only the tools that remain after a `tool_choice` restriction warn. Native
+        output is always sent strict, and strictness the profile chose isn't the user's, so neither warns.
+        `suppress_warnings()` silences it for requests that are prepared and not sent.
+        """
+        transformer = self.profile.get('json_schema_transformer')
+        if (
+            PREPARE_WARNINGS_SUPPRESSED.get()
+            or not self.profile.get('supports_json_schema_output', False)
+            or transformer is None
+            or not issubclass(transformer, AnthropicJsonSchemaTransformer)
+        ):
+            return
+        sent = self._tool_choice_declarations(model_settings, prepared)[0]
+        for tool in requested.declared_tool_defs.values():
+            if tool.strict is not True or tool.name not in sent:
+                continue
+            # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
+            # that walk's other warnings.
+            schema_transformer = transformer(tool.parameters_json_schema, strict=True)
+            token = _COUNTING_STRICT_SCHEMAS.set(True)
+            try:
+                schema_transformer.walk()
+            finally:
+                _COUNTING_STRICT_SCHEMAS.reset(token)
+            if removed := schema_transformer._lost_keywords:  # pyright: ignore[reportPrivateUsage]
+                warn_lossy_strict_tool(tool.name, removed)
+
     def prepare_request(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
@@ -1545,6 +1585,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 model_request_parameters, output_object=replace(model_request_parameters.output_object, strict=True)
             )
 
+        requested = model_request_parameters
         prepared_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
         anthropic_settings = cast(AnthropicModelSettings, prepared_settings or {})
         model_request_parameters = self._drop_native_tools_beside_forced_computer(
@@ -1552,6 +1593,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         if exceeded := self._strict_schema_limit_exceeded(prepared_settings, model_request_parameters):
             raise limit_exceeded_error(exceeded, self.model_name)
+        self._warn_lossy_strict_tools(anthropic_settings, requested, model_request_parameters)
         if not extends_max_output(self._request_betas(anthropic_settings)):
             prepared_settings = cap_max_tokens(prepared_settings, profile.get('anthropic_max_output_tokens'))
         if prepared_settings:
