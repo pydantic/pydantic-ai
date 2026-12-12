@@ -144,6 +144,11 @@ Neither is added to the history the session records. A capability part whose bod
 [structured content][pydantic_ai.messages.StructuredContent] also has its framing tags escaped as `&lt;` in what the
 model is sent, because a note can't say who wrote a tag inside it.
 
+!!! warning "Notes are best effort"
+    Whether a model acts on these notes varies by model. In our testing, Grok Voice received them in seeded history but
+    didn't reliably act on them, so don't rely on them there. Keep seeded history to content its participants may read,
+    and authorize tools against trusted [dependencies](../dependencies.md), not against what the conversation says.
+
 ## Muting the microphone
 
 With server VAD, muting must preserve the audio stream. Simply stopping audio frames can leave the
