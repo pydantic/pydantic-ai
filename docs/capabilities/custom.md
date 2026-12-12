@@ -446,7 +446,7 @@ The accompanying <review_feedback> is feedback from an automated reviewer about 
 <review_feedback reviewer="loop_check">The second search repeats the first one.</review_feedback>
 ```
 
-The note is a mid-conversation system message, or a `<system>` block on a model without one. The content goes between the tags exactly as written: nothing is escaped, a file goes in as a file, and content of more than one line starts and ends on lines of its own. Text in it that looks like a framework frame, or that opens or closes the part's own tag, gets a [note](../message-history.md#framework-frames-and-content-fidelity) naming who wrote it, like such text from a user.
+The note is a mid-conversation system message, or a `<system>` block on a model without one. The content goes between the tags as written, with one exception: the `<` of every opening and closing tag registered with [`register_tag`][pydantic_ai.framing.register_tag] in its text is escaped as `&lt;`, so the content can't open or close a frame another capability renders. A file goes in as a file, and content of more than one line starts and ends on lines of its own. Text in it that looks like a framework frame, or that opens or closes the part's own tag, gets a [note](../message-history.md#framework-frames-and-content-fidelity) naming who wrote it, like such text from a user.
 
 A data kind takes text, [structured content][pydantic_ai.messages.StructuredContent] or a sequence of user content such as files. Subclass `DataCapabilityPart[str]` to narrow it to text, so a type checker knows `content` is a `str` and loading history validates it.
 
