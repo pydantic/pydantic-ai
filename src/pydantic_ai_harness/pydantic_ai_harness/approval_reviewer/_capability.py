@@ -74,6 +74,12 @@ class ApprovalDecision:
     reason: str | None = None
     """The person's reason, when they gave one, such as the message of a `ToolDenied`."""
 
+    prediction: Literal['approve', 'ask'] | None = None
+    """What the reviewer predicted for this call before the person decided (its review's `decision`), if it reviewed it.
+
+    Recorded predictions are how the reviewer earns approving on its own: see `ApprovalReviewer.trust_after`.
+    """
+
 
 @dataclass(frozen=True, kw_only=True)
 class ApprovalReview:
@@ -95,7 +101,10 @@ class ApprovalReview:
     """Confidence reported by the model, when present."""
 
     shadow: bool = False
-    """Whether the reviewer ran in shadow mode: `decision` is its prediction, and the call went to the person anyway."""
+    """Whether `decision` is only a prediction and the call went to the person anyway.
+
+    Set when the reviewer runs with `shadow=True`, or has not yet earned approving this tool's calls (`trust_after`).
+    """
 
 
 @dataclass
@@ -180,14 +189,15 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     `tool_call_id`.
     """
 
-    past_decisions: Sequence[ApprovalDecision] | Callable[[], Sequence[ApprovalDecision]] = field(
-        default=(), repr=False
-    )
+    past_decisions: (
+        Sequence[ApprovalDecision] | Callable[[str, Mapping[str, object]], Sequence[ApprovalDecision]]
+    ) = field(default=(), repr=False)
     """The person's own earlier approve and deny decisions, or a function that loads them for each review.
 
-    The most recent `examples` decisions on the same tool, last in the sequence, are shown to the
-    reviewer as examples of how this person decides. Record only decisions the person made: a call
-    the reviewer approved never reached them, so it is not one of theirs.
+    The function is called with the reviewed call's tool name and arguments, so it can return the
+    decisions most like that call instead of the latest ones. Of the decisions on the same tool,
+    the last `examples` are shown to the reviewer as examples of how this person decides. Record only
+    decisions the person made: a call the reviewer approved never reached them, so it is not one of theirs.
     """
 
     examples: int = 5
@@ -200,6 +210,16 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     before letting the reviewer approve calls on its own.
     """
 
+    trust_after: int = 3
+    """How many of the person's latest denials on a tool the reviewer must have predicted before acting on that tool.
+
+    Applies only with `past_decisions`. Until the last `trust_after` denials on a tool that carry a `prediction` were all predicted
+    (`'ask'`), reviews of that tool are shadow reviews: predictions only, every call goes to the
+    person. A tool the person has never denied, or whose denials the reviewer was not shown, is
+    never approved by the reviewer. A denial it predicted as `'approve'` restarts the count.
+    `0` lets it approve from the first review. Without `past_decisions` this has no effect.
+    """
+
     _reviewer: Agent[None, JudgeAnswer] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -210,6 +230,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             raise UserError('ApprovalReviewer.conversation_window must be at least 1 token.')
         if self.examples < 0:
             raise UserError('ApprovalReviewer.examples must not be negative.')
+        if self.trust_after < 0:
+            raise UserError('ApprovalReviewer.trust_after must not be negative.')
         self._reviewer = Agent[None, JudgeAnswer](
             self.model,
             name='approval_reviewer',
@@ -245,6 +267,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         conversation_window: int = 4_000,
         examples: int = 5,
         shadow: bool = False,
+        trust_after: int = 3,
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
@@ -258,6 +281,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             conversation_window=conversation_window,
             examples=examples,
             shadow=shadow,
+            trust_after=trust_after,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -314,8 +338,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        if examples := self._past_decisions_block(call.tool_name):
+        decisions = self._decisions_on(call.tool_name, args)
+        if examples := self._past_decisions_block(decisions):
             prompt = f'{examples}\n\n{prompt}'
+        shadow = self.shadow or not self._trusted(decisions)
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
             answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
             review = ApprovalReview(
@@ -324,7 +350,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                 decision='approve' if answer == 'no' else 'ask',
                 answer=answer,
                 confidence=confidence,
-                shadow=self.shadow,
+                shadow=shadow,
             )
             if span.is_recording():
                 span.set_attribute('approval_reviewer.decision', review.decision)
@@ -334,12 +360,22 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                     span.set_attribute('approval_reviewer.confidence', review.confidence)
             return review
 
-    def _past_decisions_block(self, tool_name: str) -> str | None:
-        """The person's most recent decisions on `tool_name`, as a `past_decisions` block, or `None` when there are none."""
-        if not self.examples:
-            return None
-        decisions = self.past_decisions() if callable(self.past_decisions) else self.past_decisions
-        same_tool = [decision for decision in decisions if decision.tool_name == tool_name][-self.examples :]
+    def _decisions_on(self, tool_name: str, args: Mapping[str, object]) -> list[ApprovalDecision]:
+        """The person's past decisions on `tool_name`, in the order given."""
+        decisions = self.past_decisions(tool_name, args) if callable(self.past_decisions) else self.past_decisions
+        return [decision for decision in decisions if decision.tool_name == tool_name]
+
+    def _trusted(self, decisions: Sequence[ApprovalDecision]) -> bool:
+        """Whether the reviewer predicted the person's last `trust_after` denials on this tool, so it may act on its own."""
+        if self.past_decisions == () or not self.trust_after:
+            return True
+        measured = [decision.prediction for decision in decisions if not decision.approved and decision.prediction]
+        latest = measured[-self.trust_after :]
+        return len(latest) == self.trust_after and all(prediction == 'ask' for prediction in latest)
+
+    def _past_decisions_block(self, decisions: Sequence[ApprovalDecision]) -> str | None:
+        """The last `examples` of `decisions`, as a `past_decisions` block, or `None` when there are none."""
+        same_tool = decisions[-self.examples :] if self.examples else []
         if not same_tool:
             return None
         body = '\n'.join(

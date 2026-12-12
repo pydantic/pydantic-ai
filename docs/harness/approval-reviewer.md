@@ -201,9 +201,9 @@ Either way, what the reviewer is shown leaves the process: a call's arguments go
 
 ## Learning from the person's decisions
 
-A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of [`ApprovalDecision`][pydantic_ai_harness.approval_reviewer.ApprovalDecision]s, or a function that loads them, called for each review. The most recent `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one, and the reviewer is told to answer as that person would. The arguments in that block came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's.
+A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of [`ApprovalDecision`][pydantic_ai_harness.approval_reviewer.ApprovalDecision]s, or a function called for each review with the call's tool name and arguments, which can return the decisions most like that call. The last `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one. The reviewer is told to answer as that person would, so ask about the person ("Would this person refuse...?") rather than about risk in general. The arguments in that block came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's.
 
-Start in shadow mode: with `shadow=True` the reviewer reviews every selected call but approves none of them, and each review's `decision` is its prediction. Record the prediction next to the person's answer, and compare them before you let the reviewer act:
+The reviewer starts out predicting only. On each tool, its reviews are shadow reviews (`ApprovalReview.shadow`: the `decision` is a prediction, and the call goes to the person) until it has predicted the person's last `trust_after` (default 3) denials on that tool. It is measured on what you record: store the prediction with the person's answer, as `ApprovalDecision.prediction`.
 
 ```python {names="defined"}
 from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
@@ -217,24 +217,30 @@ reviewer = ApprovalReviewer(
     tools=['run_shell'],
     question='Would this person refuse to run this command?',
     past_decisions=decisions,
-    shadow=True,
     on_review=lambda review: predictions.update({review.tool_call_id: review}),
 )
 
 
-def record(tool_name: str, call_id: str, args: dict[str, str], results: DeferredToolResults) -> bool | None:
-    """Store the person's answer as an example, and return whether the reviewer predicted it."""
+def record(tool_name: str, call_id: str, args: dict[str, str], results: DeferredToolResults) -> None:
+    """Store the person's answer to a call that reached them, with what the reviewer predicted for it."""
     result = results.approvals[call_id]
     approved = result is True or isinstance(result, ToolApproved)
     reason = result.message if isinstance(result, ToolDenied) else None
-    decisions.append(ApprovalDecision(tool_name=tool_name, args=args, approved=approved, reason=reason))
     prediction = predictions.pop(call_id, None)
-    return None if prediction is None else (prediction.decision == 'approve') == approved
+    decisions.append(
+        ApprovalDecision(
+            tool_name=tool_name,
+            args=args,
+            approved=approved,
+            reason=reason,
+            prediction=prediction.decision if prediction is not None else None,
+        )
+    )
 ```
 
-Most answers are approvals, so a reviewer that always predicts `approve` agrees often. Judge it by how many of the person's denials it predicted, and how often it predicted a denial the person did not give.
+It is measured on denials because most answers are approvals: a reviewer that always predicts `approve` agrees often. So a tool the person has never denied is never approved by the reviewer, and a denial it predicted as `approve` restarts the count. Leave tools whose calls can't be undone out of `tools` altogether. `shadow=True` keeps every review a prediction, to measure a reviewer without letting it act; `trust_after=0` lets it act from the first review.
 
-Record only decisions the person made. Outside shadow mode, a call the reviewer approved never reaches the person, so it is not one of their decisions, and feeding it back would teach the reviewer its own answers. Matching is by tool name only, and the decisions shown are the most recent ones, not the most similar. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
+Record only decisions the person made. A call the reviewer approved never reaches the person, so it is not one of their decisions, and feeding it back would teach the reviewer its own answers. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
 
 ## Risk tiers
 
@@ -346,8 +352,8 @@ Every review opens a `review tool approval` span on the run's tracer:
 | `approval_reviewer.tool` | tool name |
 | `approval_reviewer.tool_call_id` | call identifier |
 | `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
-| `approval_reviewer.decision` | `approve` or `ask`; in shadow mode, the prediction |
-| `approval_reviewer.shadow` | `true` when the reviewer ran in shadow mode and decided nothing |
+| `approval_reviewer.decision` | `approve` or `ask`; for a shadow review, the prediction |
+| `approval_reviewer.shadow` | `true` when the review was a prediction only (`shadow=True`, or before `trust_after` is met) and decided nothing |
 | `approval_reviewer.confidence` | answer confidence from provider metadata, when reported |
 | `approval_reviewer.error.type` | exception type when the review failed |
 | `approval_reviewer.arguments` | the call's arguments, only when `trace_include_content` is on |
@@ -376,7 +382,7 @@ An approval a model gives is a model's decision, on input the agent partly contr
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `examples`, `shadow`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `examples`, `shadow`, `trust_after`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.
 
 ## API reference
 

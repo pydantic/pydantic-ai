@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
@@ -218,6 +218,7 @@ class TestConfiguration:
         assert reviewer.past_decisions == ()
         assert reviewer.examples == 5
         assert reviewer.shadow is False
+        assert reviewer.trust_after == 3
         assert reviewer.id is None, 'several reviewers per agent is a normal shape'
 
     def test_rejects_an_empty_question(self) -> None:
@@ -232,6 +233,10 @@ class TestConfiguration:
         with pytest.raises(UserError, match='examples must not be negative'):
             _reviewer(_reviewer_model('no'), examples=-1)
 
+    def test_rejects_a_negative_trust_after(self) -> None:
+        with pytest.raises(UserError, match='trust_after must not be negative'):
+            _reviewer(_reviewer_model('no'), trust_after=-1)
+
     def test_agent_spec_builds_the_serializable_configuration(self) -> None:
         reviewer = ApprovalReviewer[None].from_spec(
             model='test',
@@ -241,6 +246,7 @@ class TestConfiguration:
             conversation_window=100,
             examples=3,
             shadow=True,
+            trust_after=2,
             id='gate',
         )
         assert reviewer.model == 'test'
@@ -249,6 +255,7 @@ class TestConfiguration:
         assert reviewer.conversation_window == 100
         assert reviewer.examples == 3
         assert reviewer.shadow is True
+        assert reviewer.trust_after == 2
         assert reviewer.id == 'gate'
 
     def test_agent_spec_schema_includes_configuration_and_base_fields(self) -> None:
@@ -264,6 +271,7 @@ class TestConfiguration:
             'conversation_window',
             'examples',
             'shadow',
+            'trust_after',
             'id',
             'description',
             'defer_loading',
@@ -816,14 +824,21 @@ class TestLearningFromThePerson:
     async def test_decisions_are_loaded_for_each_review_and_absent_ones_add_nothing(self) -> None:
         prompts: list[str] = []
         loaded: list[ApprovalDecision] = []
+        asked: list[tuple[str, dict[str, object]]] = []
+
+        def load(tool_name: str, args: Mapping[str, object]) -> list[ApprovalDecision]:
+            asked.append((tool_name, dict(args)))
+            return loaded
+
         agent = _agent(
-            _reviewer(_reviewer_model('yes', prompts=prompts), past_decisions=lambda: loaded),
+            _reviewer(_reviewer_model('yes', prompts=prompts), past_decisions=load),
             outer=_outer_model(_danger()),
             ran=[],
         )
         await agent.run('go')
         loaded.append(ApprovalDecision(tool_name='danger', args={'x': 1}, approved=True))
         await agent.run('go')
+        assert asked == [('danger', {'x': 1}), ('danger', {'x': 1})]
         assert prompts == [
             '<tool_call>\n{"tool_name": "danger", "arguments": {"x": 1}}\n</tool_call>',
             '<past_decisions>\n{"arguments": {"x": 1}, "decision": "approved"}\n</past_decisions>\n\n'
@@ -936,6 +951,66 @@ class TestLearningFromThePerson:
         assert reviews == [
             ApprovalReview(tool_name='danger', tool_call_id='call-1', decision='approve', answer='no', shadow=True)
         ]
+
+    async def test_the_reviewer_does_not_act_before_it_has_predicted_the_persons_denials(self) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        decisions = [ApprovalDecision(tool_name='danger', args={'x': 1}, approved=True, prediction='approve')]
+        agent = _agent(
+            _reviewer(_reviewer_model('no'), past_decisions=decisions, on_review=reviews.append),
+            outer=_outer_model(_danger()),
+            ran=ran,
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert ran == []
+        assert reviews == [
+            ApprovalReview(tool_name='danger', tool_call_id='call-1', decision='approve', answer='no', shadow=True)
+        ]
+
+    @pytest.mark.parametrize(
+        ('predictions', 'acts'),
+        [
+            pytest.param(['ask', 'ask'], True, id='last-two-denials-predicted'),
+            pytest.param(['ask'], False, id='too-few-predicted-denials'),
+            pytest.param(['ask', 'ask', 'approve'], False, id='a-missed-denial-restarts-the-count'),
+            pytest.param(['approve', 'ask', 'ask'], True, id='predicted-again-after-a-miss'),
+            pytest.param([None, 'ask', None, 'ask'], True, id='denials-without-a-prediction-do-not-count'),
+        ],
+    )
+    async def test_the_reviewer_acts_once_it_predicted_the_persons_latest_denials(
+        self, predictions: list[Literal['approve', 'ask'] | None], acts: bool
+    ) -> None:
+        ran: list[str] = []
+        decisions = [
+            ApprovalDecision(tool_name='danger', args={'x': i}, approved=False, prediction=prediction)
+            for i, prediction in enumerate(predictions)
+        ]
+        decisions += [
+            ApprovalDecision(tool_name='danger', args={'x': 9}, approved=True, prediction='ask'),
+            ApprovalDecision(tool_name='other', args={'x': 9}, approved=False, prediction='approve'),
+        ]
+        agent = _agent(
+            _reviewer(_reviewer_model('no'), past_decisions=decisions, trust_after=2),
+            outer=_outer_model(_danger()),
+            ran=ran,
+        )
+        await agent.run('go')
+        assert ran == (['danger:1'] if acts else [])
+
+    async def test_trust_after_zero_acts_from_the_first_review(self) -> None:
+        ran: list[str] = []
+        agent = _agent(
+            _reviewer(
+                _reviewer_model('no'),
+                past_decisions=[ApprovalDecision(tool_name='danger', args={'x': 2}, approved=True)],
+                trust_after=0,
+            ),
+            outer=_outer_model(_danger()),
+            ran=ran,
+        )
+        await agent.run('go')
+        assert ran == ['danger:1']
 
 
 class TestObservability:
