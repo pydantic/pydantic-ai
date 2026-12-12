@@ -424,7 +424,7 @@ async def _cancel_stopped_request(
             for _ in range(_CANCEL_DELIVERY_PASSES):
                 if handler_left_wait.is_set() or wrap_task.done():
                     break
-                await anyio.sleep(0)
+                await anyio.lowlevel.checkpoint()
     finally:
         stream_done.set()
     with anyio.CancelScope(shield=True):
