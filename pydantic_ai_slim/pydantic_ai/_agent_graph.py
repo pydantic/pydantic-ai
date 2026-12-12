@@ -381,23 +381,66 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
         var.set(value)
 
 
+_CANCEL_DELIVERY_PASSES = 8
+"""How many passes of the event loop a stopped stream's cancel gets to reach a handler that runs in another task.
+
+Each task the cancel is passed on through takes one pass, so this bounds how deeply `wrap_model_request` hooks that
+each run their handler in a task of their own can nest and still have the handler cancelled before it's released.
+"""
+
+
 def _wrapper_stopped_handler(stream_error: BaseException | None, stream_done: anyio.Event) -> bool:
     """Whether `wrap_model_request` stopped the handler while the consumer still pulled from the stream.
 
-    A consumer that stopped the stream leaves `stream_done` unset until the handler's request is cancelled, so an
-    unset `stream_done` then isn't `wrap_model_request` stopping the handler.
+    A consumer that stopped the stream leaves `stream_done` unset until the request is cancelled, so an unset
+    `stream_done` then isn't `wrap_model_request` stopping the handler.
     """
     return stream_error is None and not stream_done.is_set()
 
 
-def _signal_done_unless_stopped(stream_done: anyio.Event, stream_error: BaseException | None) -> None:
-    """Signal the handler that the consumer is done with the stream, unless it stopped the stream.
+def _signal_done_unless_cancelling_first(
+    stream_done: anyio.Event,
+    stream_error: BaseException | None,
+    handler_task: asyncio.Task[Any] | None,
+    wrap_task: asyncio.Task[Any],
+) -> bool:
+    """Signal the handler that the consumer is done with the stream, unless its request is to be cancelled first.
 
-    A stopped stream isn't done: its request is cancelled first, and `stream_done` is set after, to release a handler
-    that a `wrap_model_request` runs in a task it doesn't cancel.
+    A `wrap_model_request` that runs the handler in a task of its own passes the graph's cancel on to it. If the
+    handler had already resumed from `stream_done`, that cancel would land while it closes the model stream and cut
+    the close short. So when the consumer stopped the stream and the handler isn't in `wrap_task`, the request is
+    cancelled first and `stream_done` is set after. Returns whether it was left unset.
     """
-    if stream_error is None:
+    cancel_first = stream_error is not None and handler_task is not wrap_task and not wrap_task.done()
+    if not cancel_first:
         stream_done.set()
+    return cancel_first
+
+
+async def _cancel_stopped_request(
+    wrap_task: asyncio.Task[Any], cancel_first: bool, handler_left_wait: anyio.Event, stream_done: anyio.Event
+) -> None:
+    """Cancel the request of a stream its consumer stopped, and wait for it to end.
+
+    With `cancel_first`, the cancel gets up to `_CANCEL_DELIVERY_PASSES` passes of the event loop to reach the handler
+    where it waits on `stream_done`. The wait is bounded, so a handler whose wrapper doesn't pass the cancel on, such as
+    one that shields it, is released as it is when the stream is done, rather than never. The drain doesn't cancel
+    again, since a second cancel would cut the cleanup the first one started.
+    """
+    if not cancel_first:
+        await cancel_and_drain(wrap_task)
+        return
+    wrap_task.cancel()
+    try:
+        with anyio.CancelScope(shield=True):
+            for _ in range(_CANCEL_DELIVERY_PASSES):
+                if handler_left_wait.is_set() or wrap_task.done():
+                    break
+                await anyio.sleep(0)
+    finally:
+        stream_done.set()
+    with anyio.CancelScope(shield=True):
+        await asyncio.gather(wrap_task, return_exceptions=True)
 
 
 def _interrupted_stream_response(
@@ -3616,10 +3659,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # 3. This coroutine waits for stream_ready (or early task completion), yields the stream
         #    to the caller, and sets stream_done when the caller is finished consuming it.
         # 4. The handler resumes, the stream context manager closes, and the task completes.
-        # 5. A caller that stops the stream instead cancels the task first, while the handler is still parked on
-        #    stream_done, and sets stream_done only after. The cancel then reaches the handler through whichever task
-        #    a `wrap_model_request` runs it in, before it starts closing the stream. Setting it first would wake the
-        #    handler ahead of a cancel that is passed on a step later, which can cut the close short.
+        # 5. A caller that stops the stream instead cancels the request first, when a `wrap_model_request` runs the
+        #    handler in another task, and sets stream_done after the cancel has had a bounded number of event loop
+        #    passes to reach the handler where it waits. Setting it first would wake the handler ahead of a cancel
+        #    that is passed on a step later, which can cut the close of the model stream short.
         stream_ready = anyio.Event()
         stream_done = anyio.Event()
         # Each attempt's stream is offered to this coroutine to be primed, since its first segment has
@@ -3635,6 +3678,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         _stream_cut_short = False
         # Set when the consumer stops the stream by raising, before the graph task cancels the handler.
         stream_error: BaseException | None = None
+        # The task `_streaming_handler` waits for the consumer in, and when it has stopped waiting. A
+        # `wrap_model_request` can run the handler in a task of its own, which only that wrapper cancels.
+        handler_task: asyncio.Task[Any] | None = None
+        handler_left_wait = anyio.Event()
         _interrupted_response: _messages.ModelResponse | None = None
         # The attempts this step's loop moved on from, whose usage was committed when they failed. Attempts the model
         # itself carries on the stream are counted with it.
@@ -3651,6 +3698,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ) -> _messages.ModelResponse:
             nonlocal _handler_called, _handler_response, _handler_request_context, _handler_usage_recorded
             nonlocal _stream_cut_short, time_to_first_chunk, _interrupted_response, _pending, described_attempts
+            nonlocal handler_task
             if _handler_called:
                 raise exceptions.UserError('`wrap_model_request` may call its handler only once')
             _handler_called = True
@@ -3685,10 +3733,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         attempt=req_ctx.attempt,
                     )
                     agent_stream_holder.append(agent_stream)
+                    handler_task = asyncio.current_task()
                     stream_ready.set()
                     try:
                         await stream_done.wait()
                     finally:
+                        handler_left_wait.set()
                         if _wrapper_stopped_handler(stream_error, stream_done):
                             # `wrap_model_request` stopped the handler while the stream is still being consumed,
                             # e.g. a parallel `InputGuardrail` blocking the prompt. Stop the consumer's pull before
@@ -3875,20 +3925,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if isinstance(raw_stream, _ContinuationStreamedResponse):
                 # Close a primed segment the consumer never iterated here, in the task that opened it.
                 await raw_stream.release_primed_segment()
-            _signal_done_unless_stopped(stream_done, stream_error)
+            cancel_first = _signal_done_unless_cancelling_first(stream_done, stream_error, handler_task, wrap.task)
 
             try:
                 if stream_error is not None:
-                    # A stream its consumer stopped isn't done: its request is cancelled. The handler is still parked
-                    # on `stream_done`, so the cancel reaches it there, through whichever task a `wrap_model_request`
-                    # runs it in, before it starts closing the model stream. Graph teardown may already be under
-                    # cancellation. Drain the wrapper task so its model stream cleanup finishes before the event
-                    # iterator is closed below.
-                    try:
-                        await cancel_and_drain(wrap.task)
-                    finally:
-                        # Release a handler that a `wrap_model_request` runs in a task it doesn't cancel.
-                        stream_done.set()
+                    # Graph teardown may already be under cancellation. Drain the wrapper task so its model
+                    # stream cleanup finishes before the event iterator is closed below.
+                    await _cancel_stopped_request(wrap.task, cancel_first, handler_left_wait, stream_done)
                     # Capture the partial response so `capture_run_messages` and `all_messages()`
                     # include what was streamed before the interruption.
                     # We append directly rather than via `_append_response` to skip the usage-limit
