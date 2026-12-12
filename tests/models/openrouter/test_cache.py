@@ -215,7 +215,7 @@ async def test_openrouter_cache_point_image_e2e(
 async def test_openrouter_cache_point_unsupported_provider_e2e(
     allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
 ) -> None:
-    """`CachePoint` is silently dropped for downstream providers without cache support (OpenAI)."""
+    """`CachePoint` is silently dropped for downstream providers without cache support (OpenAI models before GPT-5.6)."""
     model = openrouter_model('openai/gpt-5-mini')
     agent = Agent(model)
 
@@ -1758,4 +1758,46 @@ async def test_openrouter_cache_point_openai_e2e(
         content = request_json(request)['messages'][0]['content']
         assert content[0]['cache_control'] == {'type': 'ephemeral'}
         assert 'cache_control' not in content[1]
+    assert result.usage.cache_read_tokens > 0
+
+
+async def test_openrouter_cache_point_openai_image_e2e(
+    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, image_content: BinaryImage, vcr: Cassette
+) -> None:
+    """A `CachePoint` after an image sends `cache_control` on the `image_url` part of an OpenAI GPT-5.6+ route."""
+    model = openrouter_model('openai/gpt-5.6-sol')
+    agent = Agent(model, model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}))
+
+    result = await agent.run([image_content, CachePoint(), 'What is in this image? Answer in one word.'])
+
+    assert isinstance(result.output, str)
+    content = single_request_body(vcr)['messages'][0]['content']
+    assert content[0]['type'] == 'image_url'
+    assert content[0]['cache_control'] == {'type': 'ephemeral'}
+
+
+async def test_openrouter_cache_instructions_and_messages_openai_e2e(
+    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
+) -> None:
+    """`openrouter_cache_instructions` and `openrouter_cache_messages` send `cache_control` on an OpenAI GPT-5.6+ route."""
+    model = openrouter_model('openai/gpt-5.6-sol')
+    agent = Agent(
+        model,
+        instructions='You are a database expert. ' * 400,
+        model_settings=OpenRouterModelSettings(
+            openrouter_cache_instructions=True,
+            openrouter_cache_messages=True,
+            openrouter_provider={'only': ['openai']},
+        ),
+    )
+
+    await agent.run('Name one database tradeoff in five words.')
+    result = await agent.run('Name another database tradeoff in five words.')
+
+    assert len(vcr.requests) == 2
+    for request in vcr.requests:
+        messages = request_json(request)['messages']
+        assert messages[0]['role'] in ('system', 'developer')
+        assert messages[0]['content'][-1]['cache_control'] == {'type': 'ephemeral'}
+        assert messages[-1]['content'][-1]['cache_control'] == {'type': 'ephemeral'}
     assert result.usage.cache_read_tokens > 0

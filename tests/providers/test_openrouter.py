@@ -250,7 +250,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_max_cache_points': None,
             },
         ),
-        # Unsupported downstream provider: no cache support at all.
+        # OpenAI before GPT-5.6: no cache support at all.
         (
             'openai/gpt-5-mini',
             {

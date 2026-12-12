@@ -1,0 +1,506 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "11113"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        model: openai/gpt-5.6-sol
+        stream: false
+        messages:
+        - role: system
+          content:
+          - type: text
+            text: >-
+              You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert.
+            cache_control:
+              type: ephemeral
+        - role: user
+          content:
+          - type: text
+            text: Name one database tradeoff in five words.
+            cache_control:
+              type: ephemeral
+        provider:
+          only:
+          - openai
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,X-Audio-Media-Type,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: gen-1797039477-b7Lp2ShjNnEym7KdtjRD
+        object: chat.completion
+        created: 1797039477
+        model: openai/gpt-5.6-sol
+        provider: OpenAI
+        system_fingerprint: null
+        service_tier: default
+        choices:
+        - index: 0
+          logprobs: null
+          finish_reason: stop
+          native_finish_reason: completed
+          message:
+            role: assistant
+            content: Consistency sacrifices availability during partitions.
+            refusal: null
+            reasoning: |-
+              **Identifying database trade-offs**
+
+              I need to focus on creating a five-word statement that captures one key database trade-off. The trade-off I want to highlight is that "consistency sacrifices availability during partitions." This means that when trying to maintain consistency in a database, especially during network partitions, the system may sacrifice its ability to remain available. I think this phrasing clearly represents the point I'm aiming to communicate while keeping it concise!
+            reasoning_details:
+            - type: reasoning.summary
+              summary: |-
+                **Identifying database trade-offs**
+
+                I need to focus on creating a five-word statement that captures one key database trade-off. The trade-off I want to highlight is that "consistency sacrifices availability during partitions." This means that when trying to maintain consistency in a database, especially during network partitions, the system may sacrifice its ability to remain available. I think this phrasing clearly represents the point I'm aiming to communicate while keeping it concise!
+              format: openai-responses-v1
+              index: 0
+            - type: reasoning.encrypted
+              data: >-
+                gAAAAABrHKV3U2JCTxAvM04_XDAga48t_SafvIgcqEguIMzuUAKOTSi4n2wIzziOOAT0fS6gn81DjFemJ3Y856Wj_oe5ltWdTZkASEBIoWXg-PKPKanxeVgdRGaD3EfKERC41tBM4QTBv74j4gJxHRz_wllpMar9oNusgqgbKF0a_FF4PEvh57mkBECtJYvjLAtnUbHhGdaRGImoJsfcOnHvmGzb0hzOJ04K6RWku4nLJvRV1iXWuljoc9Yn-8ZbQsgYznSOK_zyWcPsQUaBSSY745jEsDy2LAkJQVWHiOGFQgiBedJUH9R2lJAoqFmhJs_f8uKBIIpIidTKSsHuTDZqV92scBLWpLIrh3GHa6JgQ2jtF7FTjUNnGzpGvUQRMOdluIUsUhWkT_KETzraBQBj5qAY1lK3uv3NZnMZA8eUPRclbwE94306Sa_hRHKMJK-HWFTiNM633DdZcvUqSOm9kutb7Ecl-iq6n60EbsQyJR72gagh-KOCZvtKv0AqBGcX8gfT3CBTX3g7MUi4uYU87EmeuhsHz8NuHT8R1MtSweWVt3FcTdoc-o65NGjSaWCIhi8K5aKTLO53tZ9d9aqofqxMgiVNhXzh_hUBbHVTH4u2lnPY1H6nq9U_DSBQd4fdWbF9FaKZidy1w5K2MrqL-Zf_cfT8i4557BXm0aJ8iX_Y4cAcPMy7g2XMySX6jpyADkVZoZ7ruGkS62zy92CLo0TmEEstmOIZCsir21tcvti1ExbDDj-yY4g2dOrYZSSfgFme_TLoaWyo7sZYbAdMpN_R_UkEP30gj6ZaLFumnEgneRmF1kEsOj7OiixoVl9UWDRu4PXL1ur5dOBW8QLWNVg2SJt-sJ5qDnRMKCGc9-9pXepJDWMU4h2OCGVC7BbHVxO-FrWlKYBEDWQEluH9UOcOB2qFfSLx6x13mWrPD39m8hqRQdYb_6Se-SVTXRCS3SnMG5yMftfSB8gt-MNJwVt8n40GRrYHOHD8tFukWSsWqgYn2SzeGuCYmgIxNHP62F2coyg06GH74rnAlQfRulh4KwyzzlFddVNXS-CHy83o7GxE2o3_1txWvcnFdDwzJkYDN4EDlTb4DLrAuKBurHt1sXsh-82Z-h8s-iTO8zCTaVZo2gyxtgQmVmXgYkI4uZJJcVkOGrehJL-UxFpgPZo0iIflgSZv1AuQIgM5FNsZcMpm7l8IucOglVaN4xQgrvm8bIzc39VEPewVhupU7Rs0DzuT5neMCZgwAeK3InNJU27qrsrJViKQcq3vOW0IMsRWfe8ItT12ymaRIHTIbKTzev1go5xA9DaF9bdTdKhb3G8aEBIi0QboXu-u5UmrGTJHpwb4bsvrXkm_yQQYSAUhQt8c9hH7tj7NOQGVX8lRL21hP2y7nyClJbv41yckML87k4iH7bOM-noYt1XoJ07EKCivgYk7RNpp_Wjuod4JpTv1XX0Q_rBdZI93QTPM_xe7nfafDR9Sum2qSus1kNKb_n4zrPNfnLbNmu_JoEyBv8cO5gXUT1m3TaXFwryN6jHXDFkoegJf5fSmTI0abKpz1Zz6RNiISr7l1WRSr-pBw514FXr4jIoyR03scweFLFwcIaQSicSWwXlo90zshB2WAWoY_pwIqUKKs4z8-mLuKjcL12nDz1o3byfCZR7D3wqNLBUC6yFlkDAVz7R-FzCaXQb8lVxoej1vpqq_yHgWKL2YZtIQhzi5pwJwVjqZWN1CNq174-mmZ70LQ6efpjI0ONIp24RSA-ZPQ6M7NXyQ33oRq4WEZ1hArGk9WexNQax7OCRXjmpuw2SWxhz40DWaT91OxwP3MpOUPSKWP2Bw1fiCRydL4QHWhDt_YUbjetsxR24XJ90GwCik2Pz5oHXK2tHWQpEHPHqnftvJsJ_nThx377dWmL6qWw2Zg5cD32kTh3JZL00wWihFfU969YrZMVphckX1ZFi54038SgeJOnMD5ZeWNfutD2kE3R7J7-S3aDhZdFqa6tl5QlLINM1413t1ediSi4kgUlag9Idbg4-9mRMhbbxw74hG3tOBpU_yzosVu-3p1jhtazCqyn3SzxAcRbCXNVgD-HdFsR4BaDYv772EU0S5Jk031LAhAS2d2-Iq38I-57d9CABcqNMYZdYzWiSjoCHY0dLv0n894xUnAWDTCkQU562sgCeyKpkTWdKUeM8xry7F3CJSs6tlapMZFnNekMXWr9lUNz1KYIssyDekof3CRnpaYE4tWUbDDelnMqFzVM9GIQIn0bPAtraByyfAXjRkESXbisGFbZ5pBYdSCmsPC97wkh69wbHdUaNpjY8P0L1QhM4K_LRa2BUx7JjUFng16rV7v7YuCTK4MMNkEcw0fo1mqmLAXaQQQOyE2sXhujy-rfbJabjoQZjJ7Qn-b_xuONUEmQFvmCcHxK25Sc8Ssmzqpr9B9kyaaBr7DEd2HhDY0uv-BwpdCkusktg7KHmmmkRySCTEdMs-HM_onc8rW006SgyGBn0Ax8_MLSCGPvX1K8tw5sHdwY5lxGnYmhO-wW1G3thZCwhnDHkRF-Nq3HqYO4F5uSaB4um4ed6o0rsaQpz6ntKgjzYuq_vRwWfR3NeVeC6Axz8OaN8l0m0_jTLEAc7J91sfKYU6kvXI-ZNpVVAxVB-ww9sXDXagLC8W82zeLZybWRj_8YmjUkMIRwE_ubFN404kC4AOQEtYriEWJuLTNQH_XvlDMz3iedBqzl_owX32e1cqyVjsLcDa6oTrWnjBZddnZi6iF2VS6LUA1CFvsVEXlso4XcyqwjYv_FomPZIR33Qb176sslXdmlzhksv2KbEJrJ-plAQFzr0lROTa8Y_3sIVcZMMsGfQzhhFN4L0BCzDFcnYTY_hIkqAM1UTCQBHxCnW3ZvQbDeCaTFqJOVWN7FyTlQ-YKwM-YL9V2doKoOJCGVKhJfuSxzA65u4dEXvYOVLc5qu3O6SWZJdokebocC4upzaY9kBsR5fr6nnaDBI6j7VQIVg5RVM69wzRHfHDb3k8FFpY2cnnRGPShtZqkWPML0OPOSJLQCPrxD2U6ZlG356BhVZARSZHoEVX45FwKuDdRKlaTfV-zbvvg9ml-80jgbjnZMYP3L-h3ftczIyDUTKxC2GDorKWer4cT3RnqQxl0Yl3uec5j__JIcR0PMpUUQRmiqKUFTAh8y3JwEaeSv8=.eyJlbmRwb2ludF9zbHVnIjoib3BlbmFpL2dwdC01LjYtc29sLTIwMjYwNzA5fG9wZW5haSJ9
+              format: openai-responses-v1
+              id: rs_08206c40e7ef98f5016b1ca5761e4487d1b5bb71bbd75fb8ef
+              index: 1
+        usage:
+          prompt_tokens: 2419
+          completion_tokens: 51
+          total_tokens: 2470
+          cost: 0.016645
+          is_byok: false
+          prompt_tokens_details:
+            cached_tokens: 0
+            cache_write_tokens: 2416
+            audio_tokens: 0
+            video_tokens: 0
+          cost_details:
+            upstream_inference_cost: 0.016645
+            upstream_inference_prompt_cost: 0.015115
+            upstream_inference_completions_cost: 0.00153
+          completion_tokens_details:
+            reasoning_tokens: 39
+            image_tokens: 0
+            audio_tokens: 0
+  recorded_at: 2026-12-12T01:37:59.377581+00:00
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "11117"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        model: openai/gpt-5.6-sol
+        stream: false
+        messages:
+        - role: system
+          content:
+          - type: text
+            text: >-
+              You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert. You are a database expert. You are a database
+              expert. You are a database expert.
+            cache_control:
+              type: ephemeral
+        - role: user
+          content:
+          - type: text
+            text: Name another database tradeoff in five words.
+            cache_control:
+              type: ephemeral
+        provider:
+          only:
+          - openai
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,X-Audio-Media-Type,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: gen-1797039479-YRTiIKEW9MYfuv9vGRV3
+        object: chat.completion
+        created: 1797039479
+        model: openai/gpt-5.6-sol
+        provider: OpenAI
+        system_fingerprint: null
+        service_tier: default
+        choices:
+        - index: 0
+          logprobs: null
+          finish_reason: stop
+          native_finish_reason: completed
+          message:
+            role: assistant
+            content: Normalization improves integrity, complicates queries.
+            refusal: null
+            reasoning: |-
+              **Focusing on word count**
+
+              I need to come up with exactly five words. The phrase I have is "Normalization improves integrity, complicates queries." I think about breaking it down, highlighting that count could be: Normalization1, improves2, integrity3, complicates4, queries5. I'm wondering if I should include another phrase, but without any context, it's tough to decide.  It's a bit of a challenge, but I think I can make it work with what I have!
+            reasoning_details:
+            - type: reasoning.summary
+              summary: |-
+                **Focusing on word count**
+
+                I need to come up with exactly five words. The phrase I have is "Normalization improves integrity, complicates queries." I think about breaking it down, highlighting that count could be: Normalization1, improves2, integrity3, complicates4, queries5. I'm wondering if I should include another phrase, but without any context, it's tough to decide.  It's a bit of a challenge, but I think I can make it work with what I have!
+              format: openai-responses-v1
+              index: 0
+            - type: reasoning.encrypted
+              data: >-
+                gAAAAABrHKV5sYeL7OJNOUC5ADub86aKXE-vJJXbQug7mwGRMaPsP5SXucW9n9nl3crDQQQXMN5ja3Po0ytHclMwi-UNNKvLgtx4DNnFOhZhVM4VBGk3x0cTvH-dBzv-hofjZhZRdZSHkftyPSqSRBQL4b7a3jeybqEJ2JFIUbZ49qVxkka-ClmJtSMZJZ7EyGBvcWUvhNYKEREzFQfHvCjJBTTi9esoMxF2ZCAfTCYMIViJBEVGdCaOQSn1qTVJJi1fXQOXZKfUGioOBxvUCUXSX-G__nlGgNBkPW7RA6nbptrSL9kaHGOCfFxGVNKTtR9eGn2f-5z1RGvM6p5NNnpVMwpk90OcWsD-IpDqybBnQbcRvM2kXDT22sdlLk7B7D14fkiPSGjflLdSA5ywj-QJgeueI_ioLhsHDj5cK0OHU32Wea1ZlrNgozk6cuxFNSexVK4PRbjPeTtjuitAlg9BfpqY78OkCHt-L3fCFYYc4Dm7WIuYVBAmGGMMvEv8xzOBzqq9GnK9r14zKhCZkkhXiLZMVAJaU9aXb7AkIAYtRzfeK9FlkBpj8sgIOoyetJz8XOb-YiavuBY5jOXZB4Atrc2as6Qp9PyFzHdVXTf2n-J1iXLmsk9smCpL421iWWEbr6a8nyWa1cWlepGyHhwGdB8XYdX7K8Hdt8Ik810PZFCI_1HHPJuRXMzZ9k30oJbbU2MvUiRbf8_E5fo4qibrgYTzLP4p2SZ83X7bTdccE8jdd4iYJyw05MTMWmRbecZB_WHPtuvE-3570KiDwYPK_jeAQ0Coh6d0tmDjbT1PFNMBIZjSXeOmAzlYFdkAFGxgFnlpq8L9l5Zq3xf7BmM_gsnaMiHURWHWlthb47mXsgPj0nuCLvWoYdLjBUxYKQ5JLytY3WISfgSG--7dqbUZrj6N9NoNq1N-UOGczmXX-W4dtN1BLMykNORKnZYovy2FJBYAmh5HFFDJVlMvvGK-Ds9vIkzrkpuwIJcR3be0JJUDX7LHVSZKkX7UuLOiSD-DZXDJH93MYw_-6dEq-Q_5hT14C3GKr0-781q8dTxWeSizfDButnwG0v0gIdPGQ2cH_vY9KoPpUPDtZIaHOk8P5pkdpLSfT9ah2RmR22AdiZphtBYTtLv7KTJ6emvDN8Zofhk2SHeEikBPiwAE2nrkqjefTJw6U7tzGfYLYrc1VUS37aEj0M697ntlpqCntOVxFcuhuw9QcwTG5N5JQHwspFBMQWqWKcUviyMgTlXDyo7bdP_CHUUNV6pR7Pgeq5Ce995qdWV2-DfKSVVd4m5q7coKNi7M8l2J8sRb0MijEDS0ZupgcHEtV1MVnhBatylrlfdER2ayVcSrfv-XK_vg1vofcmZeWDwjLFdBNQoNdIN0-1fEGkTr_ckBNrhufWq8iLVQUgLjaBVz_XRZcpwATAY8rqGVLjWO2c8aI3dv5NmJURdcRh4VO4MsHeuv2Xe8aVOw5Ahswf9Yb3rdRS605mvM1Y1-sGT8LYXltKWsl4ynJZywZsR9Fbc4Hr8xCytCD9DvrSFTh7bjDGfhrCa84JC9FPrU6LUoOSop-lCw4skFHiE_OylFTaGSBbUHBxHNBTXGVqKmqYhe2-KggtMAu8mkr3yArh0p9e6i8FI2hDDqHmDZXKbcHo0O3CSPJmOqNXJAm2Kq3bJUI5_fwuupIgOEgCr11c3LOXmM9qfs-b1NnTEv4FmlFimOcdQN3AH8st613EMGoPksKTYOqcl-iVNLz2M3fb9p1Dofrq_HLQtRGZBUXwnvp1POkGcdazaaBWZi-cmycQde0KYi7heTLa6wYXOThzSZGDFzNVU0t2vMArkc16cR_FIJh1qEEt8_pdAt9JGh601PLOlR0uCd-N4W4gOKmttRMd5lpnbCL2IWoYczFuXftQ3MDsqEbyluDfq7rnsMeye8HDUCgB6m9AlGZOmcyruNTBvWdoY0RIwzjPWebOxgapeUmAn3GSVDBWBdDas4DZKG1m0PAopKVOdNofSk7zaXiyzhAFhfc_TBTcfTi8SVVkLsVBTIR7q9A2DRh8xcRci1LhrqFGoBuGjRykS4-cdoOD-hDXjd3Sl7f9Xuhu5aww8rPQT_s3Nf8IzK1bj8HWVZYUWmIgcnFs5xhpL2QRfPkHBW8DH6jRVEr3_mkkHOrqEm-61cqDCZrryA9zoDeXxPBA0UM9aamtO75DU9-09qrRWA9_FEz0hGZ-HHIZO4jYP2vnLvf5hL6s0aeVW-9vM5Pz6QrENGY9wP4zZ_LRJhW9YIT0HTciLVE3dymyNhArVlBwljJnpSl76eI6W5YoDSzVth4zGgohwD-NH52cP9WSqfDDzNoOyO65Y3zw0AcIBjzlMmxPrNrx1VuzW3JMj1WCX234Bf71kwVDFTyJ0zh8-wgjQkKz_5vwLpuVUTzjNjfDlVy_5hwxJhLHJH_euIWUy_C4Ht6wc2ACx3MM8FQ94kvrx4PUSMC8s2kuxE7-sM2SiARghOFYDZYgFIgKRGrA8Rjypbho6qoIuedK-oA5s5UGOiTUtDh0AEgfdFChDUe_nCYB4njpCqH7R4NyEmWL2m1565GKEX5bR7Zc7cZfGiNtJQlp37otRxkEjNfZpyhNGu9AC5zoXZItIo9fuvwK_YSg3wdWpesiZKNTkyOpXDqjBdHzBSVjjiXNUzVWm2lP3FZ0IvzUjUw8NijLuodR2HOWkwyPe_MKNWgbrbFCc52mOrRClZoBnsSg5eHXBclx6CTQOaXCHXUCRZ0I94-ByHS8Rwn9osVHCCP-MwEwuIzXT-7OIfMboRhy1jfqvW4aOii6lGBUAGsGKeerK8YjnQXMgDtuvNZomiFgnYZKhy6pMdIG-PruImnz1gK3sAsePq3CdWghMNfvd6IYEsIs-tBipdIcBHgXhVMue_Lmpn3bgZsuUZkfp_SfFS7go3ysvIlzYIpHSN9TVyyEdDXgkij4eibph4u0rGVos7KDnTMQHJPFaEEkg9WPKo_awfJz3TkUHCVBt7kYVkOFYoQBq-JhEgCVbyN78g6gMfOpMtV-5t4mYiYtQHwITAva0VkQPQUep5iYg6s_NkBp4eakWbL4ZYdGjgCCep1ZV0aXAXPN-Y0eE29IPjMYxzgEUOECmUMcz5iP4xiYD95RRdCeucy0DDBAQ_nyISvS_MnlZaNWrK4_r-92KjvnY=.eyJlbmRwb2ludF9zbHVnIjoib3BlbmFpL2dwdC01LjYtc29sLTIwMjYwNzA5fG9wZW5haSJ9
+              format: openai-responses-v1
+              id: rs_098aed2543e59788016b1ca5784c4c87d19c3a1ef82e9108df
+              index: 1
+        usage:
+          prompt_tokens: 2419
+          completion_tokens: 54
+          total_tokens: 2473
+          cost: 0.00291775
+          is_byok: false
+          prompt_tokens_details:
+            cached_tokens: 2403
+            cache_write_tokens: 13
+            audio_tokens: 0
+            video_tokens: 0
+          cost_details:
+            upstream_inference_cost: 0.00291775
+            upstream_inference_prompt_cost: 0.00129775
+            upstream_inference_completions_cost: 0.00162
+          completion_tokens_details:
+            reasoning_tokens: 40
+            image_tokens: 0
+            audio_tokens: 0
+  recorded_at: 2026-12-12T01:38:02.362022+00:00
