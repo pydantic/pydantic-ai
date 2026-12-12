@@ -228,23 +228,7 @@ def anchor_system_messages(anthropic_messages: list[BetaMessageParam]) -> None:
         if index > 0 and anthropic_messages[index - 1]['role'] in ('user', 'system'):
             continue
 
-        text_blocks: list[BetaTextBlockParam] = []
-        native_blocks: list[BetaContentBlockParam] = []
-        content = message['content']
-        if not message.get('clear_at') and isinstance(content, list):
-            for block in content:
-                # Preserve the union type before `is_str_dict` narrows `block` to `dict[str, Any]`.
-                block_param = block
-                if is_str_dict(block) and block.get('type') == 'text':
-                    text_blocks.append(
-                        cast(
-                            'BetaTextBlockParam',
-                            {**block, 'text': system_frame(block['text'], sealed=True)},
-                        )
-                    )
-                else:
-                    native_blocks.append(block_param)
-
+        text_blocks, native_blocks = _sealed_text_and_native_blocks(message)
         if text_blocks:
             user_turn: BetaMessageParam = {'role': 'user', 'content': text_blocks}
             if native_blocks:
@@ -257,6 +241,26 @@ def anchor_system_messages(anthropic_messages: list[BetaMessageParam]) -> None:
             anthropic_messages.insert(
                 index, {'role': 'user', 'content': [BetaTextBlockParam(text=_USER_ANCHOR_TEXT, type='text')]}
             )
+
+
+def _sealed_text_and_native_blocks(
+    message: BetaMessageParam,
+) -> tuple[list[BetaTextBlockParam], list[BetaContentBlockParam]]:
+    """Split a `system` entry into its text as sealed blocks, and the blocks that have to stay native.
+
+    A `clear_at` entry stays whole, since moving its text would change how long it lasts, so nothing is split off.
+    """
+    content = message['content']
+    if message.get('clear_at') or not isinstance(content, list):
+        return [], []
+    text_blocks: list[BetaTextBlockParam] = []
+    native_blocks: list[BetaContentBlockParam] = []
+    for block in content:
+        if block['type'] == 'text':
+            text_blocks.append({**block, 'text': system_frame(block['text'], sealed=True)})
+        else:
+            native_blocks.append(block)
+    return text_blocks, native_blocks
 
 
 def place_system_messages_before_generation(anthropic_messages: list[BetaMessageParam]) -> None:
