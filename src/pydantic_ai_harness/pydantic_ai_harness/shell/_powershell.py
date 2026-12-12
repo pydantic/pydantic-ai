@@ -148,7 +148,8 @@ foreach ($file in @(@('command.ps1', $script), @('supervisor.ps1', $supervisor))
   $stream = [IO.FileStream]::new((Join-Path $dir $file[0]), 'Open', 'Read', 'Read')
   $held += $stream
   $text = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($true), $true, 1024, $true).ReadToEnd()
-  if ($text -ne $file[1]) {
+  # Case-sensitive: `-ne` ignores case, and a case-only edit can change what a script does.
+  if ($text -cne $file[1]) {
     foreach ($open in $held) { $open.Dispose() }
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Ignore
     exit 125
