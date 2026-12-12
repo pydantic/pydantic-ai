@@ -301,7 +301,7 @@ Sandboxed tools render as `async def` functions, so code can start several calls
 - `'parallel'` (the default) and `'parallel_ordered_events'` run gathered calls concurrently. `'parallel_ordered_events'`, the `DBOSDurability` default, only orders result events of top-level tool calls, which nested calls don't emit.
 - `'sequential'` runs them one at a time, in the order the code started them.
 
-A `sequential=True` tool renders as a plain `def` and runs alone in every mode, after the calls started before it finish.
+A `sequential=True` tool renders as `async def` and is awaited like every other tool. It runs alone in every mode: when the code calls it, after the calls started before it finish and before any later call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so each sequential call uses two entries from `max_suspensions`.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a different order on recovery. Pass `parallel_execution_mode='sequential'` to the durability capability to prevent this.
 
@@ -642,7 +642,7 @@ Three things to know about what Azure keeps and allows here:
 
 - **Orchestration history.** A host module's return value is an input to the next `monty_turn` activity, so Azure stores it in the orchestration's history even when the snippet returns only an aggregate. This is separate from the agent's [message history](../message-history.md), which holds only what the snippet returns. Keep sensitive data out of host module results where you can, and restrict who can read orchestration history.
 - **Writable mounts.** A `'read-write'` mount has no Monty byte quota on this path, since `write_bytes_limit` isn't available. Prefer `'read-only'`, and for `'read-write'` use a dedicated, quota-limited scratch directory that can tolerate repeated writes: an activity can retry after a write succeeds but before its result is recorded. Put integrity-sensitive writes behind tools that deduplicate retries.
-- **Turn count.** Each pause for the host, such as a tool call or a `time.sleep(0)`, ends a turn, so a snippet that loops on one schedules a `monty_turn` activity per iteration, and each adds to the orchestration's history and replay work. `max_suspensions` caps that per REPL session, but `run_code(restart=True)` starts a new session with a fresh budget, and nothing caps turns across a whole agent run. A run's turns are at most its `run_code` calls times `max_suspensions`, so keep `max_suspensions` low enough for your history size and bound the `run_code` calls with [usage limits](../agent.md#usage-limits), such as `tool_calls_limit`.
+- **Turn count.** Each pause for the host, such as a tool call or a `time.sleep(0)`, ends a turn, so a snippet that loops on one schedules a `monty_turn` activity per iteration, and each adds to the orchestration's history and replay work. A `sequential=True` tool takes two turns per call: it settles at its call and again at the `await` that receives its result. `max_suspensions` caps that per REPL session, but `run_code(restart=True)` starts a new session with a fresh budget, and nothing caps turns across a whole agent run. A run's turns are at most its `run_code` calls times `max_suspensions`, so keep `max_suspensions` low enough for your history size and bound the `run_code` calls with [usage limits](../agent.md#usage-limits), such as `tool_calls_limit`.
 
 ## Observability
 
