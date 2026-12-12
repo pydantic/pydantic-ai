@@ -68,7 +68,7 @@ with try_import() as evals_imports_successful:
     from pydantic_evals.evaluators import StructuredJudge
 
 with try_import() as imports_successful:
-    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeAPIConnectionError
 
     from pydantic_ai.models import typesafe as typesafe_module
     from pydantic_ai.models.typesafe import TypeSafeModel, TypeSafeModelSettings, UnfillableRoute, UnsureRoute
@@ -2932,8 +2932,8 @@ async def test_connection_error_redacts_echoed_header_value(allow_model_requests
 
     with pytest.raises(ModelConnectionError) as exc_info:
         await Agent(mock_model(reject_header), output_type=bool, instructions='Is this fine?').run('anything')
-    assert 'SECRET' not in exc_info.value.message
-    assert "Illegal header value '[redacted]'" in exc_info.value.message
+    assert exc_info.value.message == "Connection error: Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, TypeSafeAPIConnectionError)
 
 
 async def test_transport_status_error(allow_model_requests: None):
