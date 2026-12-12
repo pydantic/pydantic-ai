@@ -10,9 +10,16 @@ from typing import Any, Literal, NamedTuple, cast
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
-from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    ModelMessage,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+)
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -117,7 +124,11 @@ class _Remembered(BaseModel):
 
 
 class _RememberedMetadata(BaseModel):
-    """What `Permissions` attaches to the return of a call remembered inside a durable run, read back from history."""
+    """What `Permissions` attaches to the return of a call remembered inside a durable run, read back from history.
+
+    It sits under the return's reserved `__pydantic_ai__` metadata key, which `sanitize_messages` drops from a
+    client-held history.
+    """
 
     permissions: _Remembered
 
@@ -242,7 +253,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     The caller owns it: pass one to share it, bound it, or drop it with the conversation it is for. It is
     in-process memory, so inside a durable workflow or flow it is not used: approvals are remembered in the
-    message history instead, in the metadata of the approved call's `ToolReturnPart`.
+    message history instead, in the reserved `__pydantic_ai__` metadata of the approved call's `ToolReturnPart`.
     """
 
     _patterns: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False)
@@ -367,7 +378,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         result: Any,
     ) -> Any:
-        """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
+        """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s reserved metadata."""
         if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
@@ -375,12 +386,17 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return result
         tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else ToolReturn[Any](result)
         existing: object = {} if tool_return.metadata is None else tool_return.metadata
-        if not isinstance(existing, dict) or 'permissions' in existing:
+        if not is_str_dict(existing):
+            return tool_return
+        namespace: object = existing.get(_PYDANTIC_AI_METADATA_KEY, {})
+        if not is_str_dict(namespace) or 'permissions' in namespace:
             return tool_return
         remembered = _RememberedMetadata(
             permissions=_Remembered(conversation_id=ctx.conversation_id, subject=asked.subject)
         )
-        return replace(tool_return, metadata={**existing, **remembered.model_dump()})
+        return replace(
+            tool_return, metadata={**existing, _PYDANTIC_AI_METADATA_KEY: {**namespace, **remembered.model_dump()}}
+        )
 
     async def _decide(
         self, ctx: RunContext[AgentDepsT], mode: PermissionMode, *, tool_def: ToolDefinition, args: dict[str, Any]
@@ -539,9 +555,10 @@ def _nests_tool_return(result: object) -> bool:
 def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, tool_name: str) -> bool:
     for message in messages:
         for part in message.parts:
-            if isinstance(part, ToolReturnPart) and part.tool_name == tool_name:
+            if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and is_str_dict(part.metadata):
                 try:
-                    if _RememberedMetadata.model_validate(part.metadata).permissions == remembered:
+                    namespace = part.metadata.get(_PYDANTIC_AI_METADATA_KEY)
+                    if _RememberedMetadata.model_validate(namespace).permissions == remembered:
                         return True
                 except ValidationError:
                     continue

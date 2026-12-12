@@ -82,7 +82,7 @@ agent = Agent(
 A `PermissionDecision` with `remember=True` lets later calls of the same tool on the same command or path run without asking for the rest of the conversation (keyed by `conversation_id`):
 
 - **In-process runs**: remembered approvals live in the `remembered` set. Pass your own set to share it, clear it, or drop it with the conversation.
-- **Durable execution workflows**: remembered approvals are stored in message history, in the metadata of the approved call's `ToolReturnPart`. They hold across workflow replays and in later runs given that history. Because a history marker skips asking, only pass trusted history; compaction that drops the part makes the call ask again.
+- **Durable execution workflows**: remembered approvals are stored in message history, under the reserved `__pydantic_ai__` key of the approved call's `ToolReturnPart` metadata. They hold across workflow replays and in later runs given that history. Because a history marker skips asking, only pass trusted history: `sanitize_messages` drops that key from a client-held history, so a call asks again there, and compaction that drops the part makes the call ask again too. A history written before this key was used holds its approvals under a plain `permissions` key, which isn't read, so each such call asks once more.
 
 In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) run, `approval_ask` takes a resume token so the engine can record its answer:
 

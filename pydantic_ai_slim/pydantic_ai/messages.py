@@ -7441,8 +7441,9 @@ def sanitize_messages(
       It says who answered a deferred tool call, so only the server records it: a client could otherwise name
       itself or anyone else as the approver of a call.
     - The framework-reserved `__pydantic_ai__` key from
-      [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
-      [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
+      [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata],
+      [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata] and
+      [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata], keeping your own keys
       (and resetting `metadata` to `None` if nothing else is left). Pydantic AI and its capabilities
       keep state there that they act on in later runs, so it is only honored on trusted server-side
       `message_history`. On client-held history that state is computed again where it's needed: a
@@ -7597,8 +7598,10 @@ class _SanitizeMessagesContext:
 
 
 def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) -> ModelRequest | None:
+    parts = [_without_reserved_return_metadata(part) for part in message.parts]
+    stripped_return_metadata = any(part is not original for part, original in zip(parts, message.parts))
     new_request_parts, request_stripped_system_prompt, request_dropped_capability_part = _sanitize_request_parts(
-        message.parts,
+        parts,
         strip_system_prompts=context.strip_system_prompts,
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
@@ -7617,8 +7620,26 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
     # Reset silently: every request an agent run records carries the agent's own instructions, so
     # a warning would fire on every turn of a normal round trip, and agent runs never send them.
     instructions = None if context.strip_instructions else message.instructions
+    reserved_count = len(context.reserved_metadata_messages)
     metadata = _sanitized_request_metadata(message, new_request_parts, context.reserved_metadata_messages)
+    if stripped_return_metadata and len(context.reserved_metadata_messages) == reserved_count:
+        context.reserved_metadata_messages.append(message)
     return replace(message, parts=new_request_parts, instructions=instructions, metadata=metadata)
+
+
+def _without_reserved_return_metadata(part: ModelRequestPart) -> ModelRequestPart:
+    """`part` without the reserved `__pydantic_ai__` key of a `ToolReturnPart`'s metadata, or `part` itself if it has none.
+
+    Capabilities keep state there that they act on in later runs, such as a remembered approval.
+    """
+    if not (
+        isinstance(part, ToolReturnPart)
+        and _utils.is_str_dict(part.metadata)
+        and _PYDANTIC_AI_METADATA_KEY in part.metadata
+    ):
+        return part
+    metadata = {key: value for key, value in part.metadata.items() if key != _PYDANTIC_AI_METADATA_KEY}
+    return replace(part, metadata=metadata or None)
 
 
 def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse) -> ModelResponse | None:
