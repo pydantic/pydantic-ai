@@ -3356,6 +3356,25 @@ async def test_model_transport_error(
     assert isinstance(exc_info.value.__cause__, cause)
 
 
+async def test_model_transport_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a rejected header value, such as a key with a trailing newline; it must not reach the message.
+
+    A cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def reject_header(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    async with _client(reject_header)() as client:
+        provider = MistralProvider(api_key='test-key', http_client=client, base_url='http://localhost')
+        agent = Agent(MistralModel('mistral-small-latest', provider=provider))
+        with pytest.raises(ModelConnectionError) as exc_info:
+            await agent.run('hello')
+
+    assert exc_info.value.message == "Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, httpx2.LocalProtocolError)
+
+
 @_LEGACY_CLIENT_DEPRECATED
 @pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
 async def test_legacy_client_gave_up_status_error(allow_model_requests: None, stream: bool) -> None:

@@ -2,10 +2,17 @@
 
 from __future__ import annotations as _annotations
 
+import re
+
+# The HTTP clients (`httpx`/`h11` say "Illegal", `http.client` says "Invalid") echo the whole rejected header value,
+# which is usually the `Authorization` header holding the API key.
+_ECHOED_HEADER_VALUE = re.compile(r"((?:Illegal|Invalid) header value) b?(['\"]).*\2", re.DOTALL)
+
 
 def transport_error_message(e: Exception) -> str:
     """Return the message for the `ModelAPIError` raised in place of a transport failure.
 
     Some transport errors, like a bare `httpx.ReadTimeout()`, stringify to `''`, so fall back to the class name.
+    The header value an HTTP client rejects is replaced with `[redacted]`: it's typically the API key.
     """
-    return str(e) or type(e).__name__
+    return _ECHOED_HEADER_VALUE.sub(r"\1 '[redacted]'", str(e)) or type(e).__name__

@@ -112,6 +112,7 @@ with try_import() as imports_successful:
         CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        HTTPClientError,
         MetadataRetrievalError,
         NoCredentialsError,
         ParamValidationError,
@@ -819,6 +820,18 @@ async def test_bedrock_count_tokens_transport_error(allow_model_requests: None):
         await model.count_tokens([ModelRequest.user_text_prompt('hi')], None, params)
 
     assert exc_info.value.message == snapshot('Read timeout on endpoint URL: "https://bedrock.stub"')
+
+
+async def test_bedrock_request_redacts_echoed_header_value(allow_model_requests: None):
+    """Not a VCR test: a cassette can't make botocore reject a header. `http.client` echoes the rejected value."""
+    error = HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'"))
+    model = _bedrock_model_with_error(error)
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value.message == "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"
+    assert exc_info.value.__cause__ is error
 
 
 @pytest.mark.parametrize(

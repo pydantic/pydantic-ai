@@ -231,7 +231,7 @@ def _map_api_errors(
     except (HTTPClientError, BotocoreConnectionError) as e:
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
-        raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+        raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
     except _model_errors.aws_credential_retrieval_errors() as e:
         raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
