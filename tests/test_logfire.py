@@ -62,6 +62,7 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRetry,
     SkipToolExecution,
+    SkipToolValidation,
     ToolFailed,
     UnexpectedModelBehavior,
 )
@@ -4845,6 +4846,83 @@ async def test_a_manager_with_hooks_on_a_context_without_a_root_capability_still
     assert ran == [REPLACEMENT_URL]
     assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"[REDACTED]"}'
     assert SECRET_URL not in str(span.attributes)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_hook_that_skips_validation_leaves_no_value_on_the_span() -> None:
+    """`SkipToolValidation` supplies the validated arguments itself, so there is nothing to compare them with."""
+
+    class SkipValidation(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+        ) -> RawToolArgs:
+            raise SkipToolValidation({'url': REPLACEMENT_URL})
+
+    probe = probe_tool_span([SkipValidation(), ChangeUrlBefore(url=REPLACEMENT_URL)])
+
+    assert probe.ran[0]['url'] == REPLACEMENT_URL
+    assert SECRET_URL not in probe.exported()
+    assert REPLACEMENT_URL not in probe.exported()
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_call_the_arguments_validator_defers_is_traced_beside_a_hook_that_changes_arguments() -> None:
+    def approve(ctx: RunContext[object], url: str) -> None:
+        raise ApprovalRequired
+
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: ModelResponse(parts=[ToolCallPart('fetch', {'url': SECRET_URL}, tool_call_id='c1')])
+        ),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5)), ChangeUrlBefore()],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool(args_validator=approve)
+    def fetch(ctx: RunContext[object], url: str) -> str:
+        return 'ok'
+
+    result = agent.run_sync('Hello')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in result.output.approvals] == ['c1']
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_a_validation_hook_with_no_trace_leaves_no_arguments_on_the_span() -> None:
+    """A context that does not record content builds no trace, so nothing says what the hook changed."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ran: list[str] = []
+
+    def fetch(url: str) -> str:
+        ran.append(url)
+        return 'ok'
+
+    root = CombinedCapability(
+        [
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            ChangeUrlAfterValidate(),
+        ]
+    )
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        prompt=None,
+        messages=[],
+        tracer=provider.get_tracer('test'),
+    )
+    manager = await ToolManager[None](toolset=FunctionToolset[None]([fetch]), root_capability=root).for_run_step(ctx)
+
+    await manager.handle_call(ToolCallPart('fetch', {'url': SECRET_URL}, tool_call_id='c1'))
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
+    assert ran == [REPLACEMENT_URL]
+    assert 'gen_ai.tool.call.arguments' not in (span.attributes or {})
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
