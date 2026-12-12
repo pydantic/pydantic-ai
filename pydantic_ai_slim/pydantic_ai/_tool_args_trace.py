@@ -29,7 +29,8 @@ _Diff = _Changed | dict[str | int, '_Diff'] | None
 
 
 def _snapshot(args: Mapping[str, Any] | None) -> JsonValue:
-    return from_json(safe_to_json({str(key): serialize_any(value) for key, value in (args or {}).items()}))
+    """The arguments as JSON values, with one a JSON encoder cannot take as its text, without encoding and parsing."""
+    return {str(key): serialize_any(value) for key, value in (args or {}).items()}
 
 
 def _raw_snapshot(args: str | dict[str, Any] | None) -> JsonValue | _Changed:

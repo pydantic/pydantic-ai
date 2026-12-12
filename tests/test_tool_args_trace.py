@@ -205,3 +205,11 @@ def test_a_decoy_key_beside_a_change_by_a_validation_hook_does_not_hide_the_chan
     trace.executing(changed, handed_over=True)
 
     assert masked(trace, model) == {'url': 'u', 'loc': {'apiUrl': REDACTED, 'api_url': REDACTED}}
+
+
+def test_a_lone_surrogate_in_the_arguments_does_not_fail_the_trace():
+    """A string a JSON encoder cannot take, such as text decoded with `surrogateescape`, is compared as it is."""
+    model = {'url': 'x\udc80', 'n': 1}
+    trace = executed(model, {'url': 'x\udc80', 'n': 2})
+
+    assert trace.masked_arguments(ToolCallPart('tool', model)) == '{"url":"x\\udc80","n":"[REDACTED]"}'
