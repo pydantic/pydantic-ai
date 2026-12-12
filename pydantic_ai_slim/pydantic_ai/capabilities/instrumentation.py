@@ -700,7 +700,13 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(ctx, call, arguments=call.args_as_json_str(), declare_arguments=True)
+        trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
+        arguments = (
+            trace.masked_rejected_arguments(call)
+            if trace is not None and self.settings.include_content
+            else call.args_as_json_str()
+        )
+        attributes = self._tool_span_attributes(ctx, call, arguments=arguments, declare_arguments=True)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'

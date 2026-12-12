@@ -5090,6 +5090,46 @@ def test_a_validation_hook_registered_through_hooks_marks_the_changed_argument()
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_call_whose_validation_fails_after_a_hook_changed_an_argument_shows_the_marker() -> None:
+    """The span of a call rejected by validation shows what the model sent only where no hook changed it."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    class BreakUrl(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+        ) -> RawToolArgs:
+            assert isinstance(args, dict)
+            return {**args, 'url': {'not': 'a string'}}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fetch', {'url': SECRET_URL, 'note': 'n'}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            BreakUrl(),
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str, note: str = '') -> str:
+        raise AssertionError('the arguments do not validate')  # pragma: no cover
+
+    agent.run_sync('Hello')
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
+    assert json.loads(str((span.attributes or {})['gen_ai.tool.call.arguments'])) == {'url': REDACTED, 'note': 'n'}
+    assert SECRET_URL not in str(span.attributes)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_a_pending_span_has_the_models_arguments_only_when_no_hook_can_change_them() -> None:
     """The model's own JSON at start, as on main, for an agent with no hook that can change the arguments."""
     hooks = Hooks()

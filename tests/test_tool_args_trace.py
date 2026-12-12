@@ -450,3 +450,19 @@ def test_a_bytes_argument_is_never_encoded_while_tracing(monkeypatch: pytest.Mon
 
 def test_a_bytes_argument_replaced_by_other_bytes_shows_the_marker():
     assert masked(executed({'v': b'abc'}, {'v': b'abd'}), {'v': 'MODEL'}) == {'v': REDACTED}
+
+
+def test_a_rejected_call_no_validation_hook_changed_gives_the_models_own_json():
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated('{"url":  "u"}')
+
+    call = ToolCallPart('tool', '{"url":  "u"}')
+
+    assert trace.masked_rejected_arguments(call) == call.args_as_json_str()
+
+
+def test_a_rejected_call_whose_arguments_are_not_json_and_were_changed_marks_the_whole_attribute():
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'url': 'x'})
+
+    assert json.loads(trace.masked_rejected_arguments(ToolCallPart('tool', '{not json'))) == REDACTED

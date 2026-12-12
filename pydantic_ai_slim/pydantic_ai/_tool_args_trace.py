@@ -131,6 +131,11 @@ def _json_snapshot(args: Mapping[str, Any] | None) -> JsonValue:
     return {str(key): serialize_any(value) for key, value in (args or {}).items()}
 
 
+def _model_json(call: ToolCallPart) -> JsonValue:
+    """The model's arguments as JSON values: only for a call whose arguments parse."""
+    return from_json(call.args or '{}') if isinstance(call.args, str) else _json_snapshot(call.args)
+
+
 def _raw_snapshot(args: str | dict[str, Any] | None) -> _Comparable | _Changed:
     """The raw arguments for comparing, or `_CHANGED` when they are not JSON."""
     if isinstance(args, str):
@@ -245,6 +250,19 @@ class ToolArgsTrace:
             return None if self._raw == model else _CHANGED
         return _diff(model, self._raw)
 
+    def masked_rejected_arguments(self, call: ToolCallPart) -> str:
+        """The model's arguments as JSON for a call validation rejected, marking what a `before_tool_validate` hook changed.
+
+        Validation gave no arguments to compare, so only the raw comparison applies.
+        """
+        model = _raw_snapshot(call.args)
+        raw_diff = self._raw_diff(model)
+        if raw_diff is None:
+            return call.args_as_json_str()
+        if isinstance(model, _Changed):
+            return safe_to_json(REDACTED).decode()
+        return safe_to_json(_project(_model_json(call), raw_diff, model)).decode()
+
     def masked_arguments(self, call: ToolCallPart) -> str:
         """The model's arguments as JSON, with `'[REDACTED]'` for each value a hook changed or removed."""
         model = _raw_snapshot(call.args)
@@ -255,7 +273,6 @@ class ToolArgsTrace:
             return call.args_as_json_str()
         if isinstance(model, _Changed):
             return safe_to_json(REDACTED).decode()
-        model_json = from_json(call.args or '{}') if isinstance(call.args, str) else _json_snapshot(call.args)
-        masked = _project(model_json, raw_diff, model)
+        masked = _project(_model_json(call), raw_diff, model)
         baseline, validated_diff = _unwrap_single_parameter(masked, self._baseline, validated_diff)
         return safe_to_json(_project(masked, validated_diff, baseline)).decode()
