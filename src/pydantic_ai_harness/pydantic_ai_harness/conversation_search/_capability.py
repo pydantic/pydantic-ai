@@ -40,7 +40,9 @@ _PastRunSearch = Literal['when_needed', 'always']
 
 _WHEN_TO_SEARCH: dict[_PastRunSearch, str] = {
     'when_needed': (
-        ' Reach for it when the current context, or a compaction summary, lacks a detail you need.'
+        ' Reach for it when the current context, or a compaction summary, lacks a detail you need, or when the'
+        ' task may depend on something from earlier: a person, account or entity you have dealt with before, a'
+        " convention or correction you were taught, or anything the instructions don't settle."
         ' Even when the task looks fully specified, if it names someone or something you have history with,'
         ' check that history first.'
     ),

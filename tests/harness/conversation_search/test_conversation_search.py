@@ -890,7 +890,7 @@ class TestConversationSearch:
                 (
                     'conversation',
                     'when_needed',
-                ): 'A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs in the same conversation. Reach for it when the current context, or a compaction summary, lacks a detail you need. Even when the task looks fully specified, if it names someone or something you have history with, check that history first.',
+                ): "A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs in the same conversation. Reach for it when the current context, or a compaction summary, lacks a detail you need, or when the task may depend on something from earlier: a person, account or entity you have dealt with before, a convention or correction you were taught, or anything the instructions don't settle. Even when the task looks fully specified, if it names someone or something you have history with, check that history first.",
                 (
                     'conversation',
                     'always',
@@ -898,7 +898,7 @@ class TestConversationSearch:
                 (
                     'all',
                     'when_needed',
-                ): 'A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs persisted in the same store. Reach for it when the current context, or a compaction summary, lacks a detail you need. Even when the task looks fully specified, if it names someone or something you have history with, check that history first.',
+                ): "A `search_conversation_history` tool can retrieve exact details from persisted history: earlier turns that context compaction has since dropped from the live context, and past runs persisted in the same store. Reach for it when the current context, or a compaction summary, lacks a detail you need, or when the task may depend on something from earlier: a person, account or entity you have dealt with before, a convention or correction you were taught, or anything the instructions don't settle. Even when the task looks fully specified, if it names someone or something you have history with, check that history first.",
                 (
                     'all',
                     'always',

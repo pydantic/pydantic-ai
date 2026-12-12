@@ -201,7 +201,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 
 ## How readily the model searches
 
-By default the instruction tells the model to search when the current context, or a compaction summary, lacks a detail it needs, and to check its history first when a task names someone or something it has history with, even if the task looks fully specified. `search_past_runs='always'` tells it to search before every task instead:
+By default the instruction tells the model to search when the current context, or a compaction summary, lacks a detail it needs, or when the task may depend on something from earlier: a person, account or entity it has dealt with before, a convention or correction it was taught, or anything the instructions don't settle. It also tells it to check its history first when a task names someone or something it has history with, even if the task looks fully specified. `search_past_runs='always'` tells it to search before every task instead:
 
 ```python
 from pydantic_ai import Agent
