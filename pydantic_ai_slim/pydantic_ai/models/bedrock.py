@@ -133,7 +133,7 @@ from pydantic_ai.models._tool_choice import (
     support_tool_forcing,
     tool_forcing_unavailable_reason,
 )
-from pydantic_ai.models._transport_errors import transport_error_message
+from pydantic_ai.models._transport_errors import redact_echoed_header_value, transport_error_message
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool
 from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, StructuredOutputMode
 from pydantic_ai.profiles import ModelProfile, merge_profile
@@ -231,7 +231,7 @@ def _map_api_errors(
     except (HTTPClientError, BotocoreConnectionError) as e:
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
-        raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
+        raise _model_errors.connection_error(model_name, redact_echoed_header_value(str(e)), e, timeout=timeout) from e
     except _model_errors.aws_credential_retrieval_errors() as e:
         raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:

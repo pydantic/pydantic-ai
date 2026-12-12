@@ -21,7 +21,7 @@ from ..providers import Provider, infer_provider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
 from . import ModelRequestParameters
-from ._transport_errors import transport_error_message
+from ._transport_errors import redact_echoed_header_value
 from .decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -248,7 +248,7 @@ class TypeSafeModel(DecisionModel[AsyncTypeSafeClient]):
             ) from e
         except TypeSafeAPIConnectionError as e:
             raise _model_errors.connection_error(
-                self._model_name, transport_error_message(e), e, timeout=isinstance(e, TypeSafeAPITimeoutError)
+                self._model_name, redact_echoed_header_value(str(e)), e, timeout=isinstance(e, TypeSafeAPITimeoutError)
             ) from e
         except httpx2.HTTPStatusError as e:
             # A retrying transport raises this for a status it gave up on, and the TypeSafe SDK lets it through.
