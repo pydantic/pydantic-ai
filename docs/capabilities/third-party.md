@@ -1,5 +1,5 @@
 ---
-description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics and RAG."
+description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics, memory and RAG."
 ---
 
 # Third-Party Capabilities
@@ -19,6 +19,10 @@ Pydantic AI Harness's [`Skills`](../harness/skills.md) turns each `SKILL.md` pac
 Capabilities for querying and analyzing structured data help agents answer questions over files and databases:
 
 * [`pydantic-ai-chdb`](https://github.com/chdb-io/pydantic-ai-chdb) - `ChDBCapability` gives agents analytical SQL over local files (Parquet/CSV/JSON), object storage, and remote databases with [chDB](https://clickhouse.com/docs/en/chdb), the in-process ClickHouse engine — the engine itself needs no server or connection string to run (remote sources are reached via ClickHouse table functions, which take their own credentials). Registers `run_select_query` (read-only ClickHouse SQL with parameter binding), `list_databases`, `list_tables`, `describe_table`, `get_sample_data`, `list_functions`, and `attach_file` (opt-in writable sessions) tools plus schema-first instructions. Sessions default to the engine-level `readonly=2` setting with capped results, and typed engine errors are mapped to [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] so the model can correct its queries. Works with [agent specs](../agent-spec.md) out of the box, so it can be loaded via [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] / [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec]. Also available as a lower-level [toolset](../toolsets.md) via [`ChDBCapability(...).get_toolset()`][pydantic_ai.capabilities.AbstractCapability.get_toolset].
+
+## Memory {#memory}
+
+* [`recall-pydantic-ai`](https://github.com/Polign/polign/tree/main/python/recall-pydantic-ai) by [Polign](https://polign.com) - `RecallMemory` gives agents long-term memory that can be corrected. Each run starts with what the agent knows about the user in its instructions, and the model saves new facts through a `remember` tool. A correction replaces the old fact instead of adding a second one, and the history of the change is kept. Runs locally with nothing else to install, or on your own S3 bucket. No second model runs on the read path.
 
 ## Retrieval & RAG {#retrieval-rag}
 
