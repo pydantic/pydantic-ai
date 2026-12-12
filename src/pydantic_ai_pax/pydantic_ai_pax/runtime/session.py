@@ -60,6 +60,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -414,11 +415,45 @@ def shell_line_workspace(
     a leaf loaded only on request (`defer_loading`) does not count, and plain wrappers are looked through,
     so a `!` line runs in the sandbox a
     `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
-    not asked, and its `!` lines run on this machine.
+    not asked; `unreachable_workspace` says whether its `!` lines are refused.
     """
     for supplier in _conversation_workspaces(plugins):
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
+    return None
+
+
+def unreachable_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> AbstractCapability[DepsT] | None:
+    """The capability supplying a run's workspace over `messages` that a `!command` line cannot run in, if any.
+
+    That's the first supplier, in order: a group subclass that supplies the workspace itself, or a leaf loaded up
+    front, unless it's on this machine (a `LocalWorkspace`, or the `WorkingDirWorkspace` that `working_dir=` on a
+    harness capability adds) or a `ConversationWorkspace`, which says where its lines
+    run (`shell_line_workspace`): an agent's `SSHWorkspace` or sandbox, say. A capability function's workspace is
+    known only once the run starts, so it is passed over: a supplier after it still refuses the line.
+    """
+    kept = {
+        id(leaf) for leaf in registered_capabilities(plugins)
+    }  # A later capability with the same `id` replaces one.
+    for plugin in plugins:
+        if not isinstance(plugin, AbstractCapability):
+            continue
+        capability = cast('AbstractCapability[DepsT]', plugin)
+        if _group_supplies(capability):  # Counted loaded or not, as `supplies_workspace` counts it.
+            return capability
+        for leaf in registered_capabilities([capability]):
+            if (
+                id(leaf) not in kept
+                or leaf.defer_loading
+                or not _overrides_get_workspace(leaf, include_dynamic=False, messages=messages)
+            ):
+                continue
+            supplier = _workspace_leaf(leaf)
+            return (
+                None if isinstance(supplier, LocalWorkspace | WorkingDirWorkspace | ConversationWorkspace) else supplier
+            )
     return None
 
 

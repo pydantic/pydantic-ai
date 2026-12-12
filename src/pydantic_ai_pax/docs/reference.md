@@ -2159,6 +2159,12 @@ nothing. The command, output, and status are saved for the next prompt as on thi
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
 
+When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
+`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
+rather than run it here, where the agent's commands don't. A workspace that only a capability function
+returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+another workspace capability is registered after the function.
+
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
 
