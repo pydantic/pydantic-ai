@@ -22,6 +22,7 @@ from opentelemetry.trace import (
     TraceFlags,
     Tracer,
     TraceState,
+    get_current_span,
     set_span_in_context,
 )
 from opentelemetry.util.types import AttributeValue
@@ -563,8 +564,9 @@ class RunInstrumentation:
         """Record that a capability decided something that changed the run's course, such as a guard blocking it.
 
         It is recorded as a span named `name`, on the run's tracer, that ends as soon as it starts. `links` relate the
-        decision to spans it is about without making them its parent. In a Temporal workflow, from `wrap_run` on, a
-        decision made again during replay is not exported again.
+        decision to spans it is about without making them its parent. Where no span is current, as in a durable unit on
+        another worker, it goes under the run's span, so it stays in the run's trace. In a Temporal workflow, from
+        `wrap_run` on, a decision made again during replay is not exported again.
 
         Raises:
             UserError: If the context isn't a capability's, or a key of `attributes` or `content` is outside the
@@ -572,6 +574,14 @@ class RunInstrumentation:
         """
         capability_attributes = self._checked_capability_attributes(attributes, content)
         if (traced_run := _traced_run_of(self._ctx)) is not None:
+            # A decision is a step in the run's course: with no span current, it joins the run's trace through the run
+            # span the context carries. Only the stored one: a durable unit's context can't look the run up.
+            run_span = self._ctx._run_span  # pyright: ignore[reportPrivateUsage]
+            parent = (
+                set_span_in_context(NonRecordingSpan(run_span.span_context()))
+                if run_span is not None and not get_current_span().get_span_context().is_valid
+                else None
+            )
             with start_as_current_span(
                 traced_run.tracer,
                 name,
@@ -579,6 +589,7 @@ class RunInstrumentation:
                     traced_run.include_content, {**(attributes or {}), **capability_attributes}, content
                 ),
                 links=links,
+                context=parent,
             ):
                 pass
 
