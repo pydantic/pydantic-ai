@@ -1476,14 +1476,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     return self.run_step, call_ids.index(tool_call_id)
         return None
 
-    def _queue_pending(
-        self, pending: PendingMessage, *, stacklevel: int = 2, call_order: tuple[int, int] | None = None
-    ) -> None:
-        """Queue a built message as the caller of this context, held to its capability's authority.
+    def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
+        """The capability id what this context enqueues is stamped with, and the authority it's held to.
 
-        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued. In a
-        durable run both pass the `call_order` of the tool call the content is for (see
-        `PendingMessageQueue.append_in_call_order`).
+        The id is `None` for the application's own content, which is held to `'operator'`. A capability that decides
+        what to say by the authority it will be heard with reads it here, so it agrees with what `enqueue` applies:
+        a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
         """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
@@ -1493,15 +1491,26 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
         # is the application's, as `emit` treats their events.
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
-            capability_id = None
-        elif owner is not None and capability_id is None:
-            # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still
-            # held to its authority, and named by its class.
-            capability_id = type(owner).__name__
+            return None, 'operator'
+        if owner is None:
+            return capability_id, 'operator'
+        # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still held
+        # to its authority, and named by its class.
+        return capability_id or type(owner).__name__, owner._effective_authority  # pyright: ignore[reportPrivateUsage]
+
+    def _queue_pending(
+        self, pending: PendingMessage, *, stacklevel: int = 2, call_order: tuple[int, int] | None = None
+    ) -> None:
+        """Queue a built message as the caller of this context, held to its capability's authority.
+
+        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued. In a
+        durable run both pass the `call_order` of the tool call the content is for (see
+        `PendingMessageQueue.append_in_call_order`).
+        """
+        capability_id, ceiling = self._enqueue_attribution()
         # Read before stamping, which converts what a capability below operator authority built by hand.
         hand_built = None if capability_id is None else hand_built_capability_speech(pending.messages)
         if capability_id is not None:
-            ceiling: _messages.Authority = 'operator' if owner is None else owner._effective_authority  # pyright: ignore[reportPrivateUsage]
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)

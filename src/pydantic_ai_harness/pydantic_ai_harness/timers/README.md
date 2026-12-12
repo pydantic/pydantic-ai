@@ -56,7 +56,7 @@ When an external `TimerRegistry` is passed, its timers are listed as the run's i
 
 ## Wake-up framing
 
-Fired timers are delivered as `TimerFiredPart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) on the user channel wrapped in `<scheduled_wakeup timer_id="..." fire_count="..." schedule="...">...</scheduled_wakeup>` with `ModelSource('timers')`. Because the model authored the prompt text, it carries no user or application authority and cannot grant tool approval.
+Fired timers are delivered as `TimerFiredPart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) on the user channel wrapped in `<pyai:data kind="timers.fired" timer_id="..." fire_count="..." schedule="...">...</pyai:data>` with `ModelSource('timers')`. Because the model authored the prompt text, it carries no user or application authority and cannot grant tool approval.
 
 ## Limits and scope
 

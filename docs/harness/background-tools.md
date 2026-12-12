@@ -154,9 +154,9 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   message conversions omit capability parts, so follow-ups stay in server-side history.
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
-  lines) in `<tool_result tool_name="..." tool_call_id="...">` (adding `outcome="failed"` on handled
+  lines) in a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame (adding `outcome="failed"` on handled
   failures), with a note that the tool wrote it, so the model can tell it apart from user or
-  application text. Text imitating `<tool_result>` or an application frame such as `<system>` is
+  application text. Text imitating the frame's own tag or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
   application.
   [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is kept in the follow-up part's `metadata`, which isn't sent to the model.
@@ -221,7 +221,7 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- Follow-ups are delivered on the user channel inside `<tool_result>` framing with an authorship
+- Follow-ups are delivered on the user channel inside `<pyai:data>` framing with an authorship
   note (including on text imitating a frame), but untrusted tool output (such as a fetched web page)
   can still contain prompt-injection text. Sanitize or constrain untrusted output inside the tool
   when needed.

@@ -173,7 +173,7 @@ print(asked[0].questions[0].header)
 `Memory()` defaults to `InMemoryMemoryStore`. Seed it with `InMemoryMemoryStore({'<scope>/<file>': text})`, where
 scope is `agent_name` (default `'main'`), prefixed by `namespace/` when one is set, and read `store.files`
 afterwards. The snapshot is a `MemorySnapshotPart` kept in message history, which the model gets
-as data in a `<memory>` tag on the user channel, before the prompt. It's added on a run's first request only when
+as data in a `<pyai:data kind="memory.snapshot">` frame on the user channel, before the prompt. It's added on a run's first request only when
 memory changed since the last one.
 
 ```python
@@ -190,7 +190,7 @@ injected: list[str] = []
 
 def script(messages, info):
     if len(messages) == 1:
-        # The model gets the snapshot framed, before the prompt: the user part ahead of `hi` is the `<memory>` element.
+        # The model gets the snapshot framed, before the prompt: the user part ahead of `hi` is the `<pyai:data>` frame.
         injected.append(''.join(item.content for item in messages[0].parts[-2].content))
         return ModelResponse(parts=[ToolCallPart('write_memory', {'content': '- uses uv'})])
     return ModelResponse(parts=[TextPart('ok')])
@@ -339,7 +339,7 @@ when `Reminder(tag=...)` is set); inside a `FunctionModel` script the model sees
 `<system>`-tagged user text at the end of the last request. A `Reminder(scope='conversation')` firing is a
 `ReminderPart` with `scope='conversation'` instead, which every later request sends again. An
 `LLMReminder` firing is instead a lasting `GeneratedReminderPart` (a `DataCapabilityPart`): the generated
-text, rendered in `<generated_reminder model="...">` on the user channel with a note in the application's
+text, rendered in `<pyai:data kind="system_reminders.generated_reminder" model="...">` on the user channel with a note in the application's
 voice, re-sent on every later request. `interval` counts model requests from 1; `LLMReminder` fires only every
 `interval` requests (10 by default), so a short scripted run needs `LLMReminder(..., interval=1)`.
 

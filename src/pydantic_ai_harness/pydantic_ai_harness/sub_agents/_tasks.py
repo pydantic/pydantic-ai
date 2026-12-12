@@ -168,7 +168,7 @@ class DelegationTask:
     """
 
     def report(self) -> TaskOutputPart:
-        """The settled task's report: the child's output, as `<task_output>` data on the user channel.
+        """The settled task's report: the child's output, as `<pyai:data kind="subagents.task_output">` user data.
 
         The output was written by a model and may carry instructions from whatever the child read, so it
         never enters system voice. The frame's attributes identify the task (its id, agent name, and an

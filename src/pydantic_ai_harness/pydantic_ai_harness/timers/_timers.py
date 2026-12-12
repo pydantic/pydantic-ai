@@ -52,8 +52,8 @@ class TimerFiredPart(
 ):
     """A scheduled timer's wake-up message, delivered when the timer fires.
 
-    Data on the user channel in a `<scheduled_wakeup>` tag naming the timer, with a note that the model scheduled it,
-    not the user or the application.
+    Data on the user channel in a `<pyai:data kind="timers.fired">` frame naming the timer, with a note that the model
+    scheduled it, not the user or the application.
     """
 
     timer_id: str

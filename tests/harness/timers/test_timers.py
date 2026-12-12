@@ -152,7 +152,7 @@ def _rendered_wakeup_texts(messages: list[ModelMessage]) -> list[str]:
                         for item in items
                         if isinstance(item, (str, TextContent))
                     )
-                    if '</scheduled_wakeup>' in joined:
+                    if '<pyai:data kind="timers.fired"' in joined and '</pyai:data>' in joined:
                         texts.append(joined)
     return texts
 

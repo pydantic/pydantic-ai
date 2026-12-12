@@ -3265,8 +3265,8 @@ Use foreground delegation when the answer is needed immediately, and background
 delegation for independent work. Give each child a self-contained task with
 paths, constraints, and expected evidence. A background acceptance receipt is
 not a result. Pax delivers a settled child's report through core's native
-queued-message API, as the child's output framed as `<task_output>` task
-data, never in system voice. Reports are not user
+queued-message API, as the child's output in a
+`<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
 history don't show them as prompts you typed. In the interactive stock CLI, a report
 that arrives while idle automatically continues the parent. No extra user prompt

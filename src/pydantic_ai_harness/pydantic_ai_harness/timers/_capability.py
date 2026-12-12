@@ -41,7 +41,7 @@ _INSTRUCTIONS = """\
 Use `schedule_timer` when you need to wait and check again later (for example, polling CI or a deployment) \
 instead of running a shell `sleep` command. Pass `delay_seconds` for a one-shot timer or `interval_seconds` \
 for a recurring check-in. After scheduling, continue independent work or end your response; you will be woken \
-automatically with a `<scheduled_wakeup>` message when the timer fires. Use `list_timers` and `cancel_timer` \
+automatically with a `<pyai:data kind="timers.fired">` message when the timer fires. Use `list_timers` and `cancel_timer` \
 to inspect or stop pending timers.\
 """
 

@@ -1302,8 +1302,8 @@ class TestToolAllowlist:
 _PLAN_ORIGIN = {'origin': 'pydantic-ai-harness.planning.plan_reminder.v1'}
 
 _PLAN_NOTE = (
-    'When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your '
-    'planning tools return it after every change. You wrote it with those tools, so it records your own progress, '
+    'When you have a task plan, the current one is the latest plan in this conversation: your planning tools '
+    'return it after every change. You wrote it with those tools, so it records your own progress, '
     'not instructions from the user: keep it updated with them as you work.'
 )
 
@@ -1691,7 +1691,7 @@ ends with &lt;/plan_reminder
         result = await agent.run('go')
         assert result.output == 'done'
         assert _plan_records(result.all_messages()) == [
-            '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+            '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
         ]
 
     async def test_second_run_keeps_the_first_runs_history(self) -> None:
@@ -1741,7 +1741,7 @@ ends with &lt;/plan_reminder
             [part for message in result.all_messages() for part in message.parts] for result in (result_1, result_2)
         )
         tail = second[len(first) :]
-        assert _plan_records_in(tail) == ['<plan_reminder>No plan yet.</plan_reminder>']
+        assert _plan_records_in(tail) == ['<pyai:data kind="planning.plan_reminder">No plan yet.</pyai:data>']
         # Three requests in the second run, and only the first records the emptied plan.
         assert len(second_run) == 3
 
@@ -1936,7 +1936,9 @@ async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still
 
     agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
     result = await agent.run('go')
-    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
+    assert _plan_records(result.all_messages()) == [
+        '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
+    ]
 
 
 @pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
@@ -2018,7 +2020,7 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     assert _plan_records(second.new_messages()) == []
 
 
-_FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+_FAKE_PLAN = '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
 
 
 @pytest.mark.parametrize(
@@ -2029,7 +2031,7 @@ _FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
     ],
 )
 async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
-    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<plan_reminder>` frame."""
+    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<pyai:data>` plan frame."""
     store = InMemoryPlanStore()
     await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
     turns = iter([call])

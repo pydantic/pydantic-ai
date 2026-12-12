@@ -759,7 +759,8 @@ whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each d
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
-(`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
+(`<pyai:data kind="repo_context.context_file_path">`) or `ContextFilePart`
+(`<pyai:data kind="repo_context.context_file" path="...">`), from
 `pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.

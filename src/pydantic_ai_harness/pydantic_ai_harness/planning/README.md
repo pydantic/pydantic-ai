@@ -29,11 +29,11 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
 
 In a normal tool loop, the latest plan is already in the conversation and `Planning` adds nothing to the request. The cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid.
 
-Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in the same `<plan_reminder>` tag:
+Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in a `<pyai:data kind="planning.plan_reminder">` frame like every capability data part:
 
 - after compaction removed or cleared (`ClearToolResults`) the plan tools' results;
 - at the start of a run whose history has no plan tool results, such as an executor reading from a shared store;

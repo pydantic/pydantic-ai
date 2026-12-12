@@ -1061,14 +1061,14 @@ async def test_a_text_file_in_a_capability_parts_body_is_inlined_like_one_in_a_u
     [body] = [part for part in prepared(item) if isinstance(part, UserPromptPart) and part.content != 'Go.']
     assert await mapped_texts(model, body) == snapshot(
         [
-            '<attached_files>',
+            '<pyai:data kind="test_system_voice_fallback.attached_files">',
             'See:',
             """\
 -----BEGIN FILE id="notes &quot;v2&quot;&#10;draft" type="text/plain; charset=&quot;utf-8&quot;"-----
 Buy milk.
 -----END FILE id="notes &quot;v2&quot;&#10;draft"-----\
 """,
-            '</attached_files>',
+            '</pyai:data>',
         ]
     )
 

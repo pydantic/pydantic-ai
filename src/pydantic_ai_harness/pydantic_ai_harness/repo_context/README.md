@@ -262,7 +262,7 @@ Nested files are different: the model chooses which directories to read, and
 those can include vendored code or a checkout someone else wrote. Their contents
 and paths are data read from the workspace, so they reach the model as a user
 message, not as instructions. A `'pointer'` note is a `ContextFilePathPart`
-that sends the file's path in a `<context_file_path>` tag, with a note in the
+that sends the file's path in a `<pyai:data kind="repo_context.context_file_path">` frame, with a note in the
 application's voice asking the model to read the file if it's relevant (a system
 message where the model supports one mid-conversation, and `<system>`-tagged
 user text otherwise). Both kinds of note carry a `WorkspaceSource`: for a
@@ -276,8 +276,8 @@ file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`,
 escaped, so a file stays inside its own block.
 
 A `'contents'` note is a `ContextFilePart` that sends the file in a
-`<context_file path="...">` tag, with the path HTML-escaped. The file goes out
-as written: an opening or closing `<context_file>` tag in it, or text that looks
+`<pyai:data kind="repo_context.context_file" path="...">` frame, with the path HTML-escaped. The file goes out
+as written: an opening or closing `<pyai:data>` tag in it, or text that looks
 like one of Pydantic AI's frames, such as a `<system>` tag, gets a note saying
 the file's author wrote it, so a file stays inside its own block. Find either
 kind of note in history by its type.
