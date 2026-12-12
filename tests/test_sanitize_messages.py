@@ -1908,3 +1908,15 @@ def _is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
 
 
 _NO_DEFAULT = object()
+
+
+def test_strip_provider_part_state_resets_a_non_string_thinking_id():
+    """A client can send any JSON as a part's id, so a dict id is reset rather than looked up, which would raise."""
+    messages: list[ModelMessage] = [
+        ModelResponse(parts=[ThinkingPart('Hmm.', id={'a': 1}, provider_name='openai')]),  # pyright: ignore[reportArgumentType]
+        ModelRequest(parts=[UserPromptPart('Go on.')]),
+    ]
+    sanitized = sanitize_messages(messages, strip_provider_part_state=True)
+    assert sanitized[0] == ModelResponse(
+        parts=[ThinkingPart('Hmm.', provider_name='openai')], timestamp=sanitized[0].timestamp
+    )

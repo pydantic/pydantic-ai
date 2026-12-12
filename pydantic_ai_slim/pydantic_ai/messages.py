@@ -8314,7 +8314,8 @@ _PartWithProviderStateT = TypeVar(
 
 def _part_without_provider_state(part: _PartWithProviderStateT) -> _PartWithProviderStateT:
     """An untrusted response part without its provider `id` and the `provider_details` keys we drop."""
-    keeps_id = isinstance(part, ThinkingPart) and part.id in _KIND_THINKING_PART_IDS
+    # A client can send any JSON as the id, so check it's a string before the set lookup, which hashes it.
+    keeps_id = isinstance(part, ThinkingPart) and isinstance(part.id, str) and part.id in _KIND_THINKING_PART_IDS
     details = part.provider_details or {}
     provider_details = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
     if _is_thought_signature_extra_content(details.get('extra_content')):
