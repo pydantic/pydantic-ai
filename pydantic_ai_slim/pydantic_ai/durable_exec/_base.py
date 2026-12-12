@@ -47,6 +47,7 @@ from pydantic_ai.capabilities.abstract import (
     CapabilityOrdering,
     WrapModelRequestHandler,
     WrapRunHandler,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
     select_workspace,
 )
@@ -108,6 +109,7 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
+    history_processed_scope,
     operation_capability,
     recover_capability,
 )
@@ -1120,7 +1122,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with recording_unit_side_effects() as effects:
+                            with recording_unit_side_effects() as effects, history_processed_scope(params):
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1259,7 +1261,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             result = cast(
                 CapabilityOperationResult[Any],
                 await self._bound_capability_operations[key](
-                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
+                    CapabilityOperationParams(
+                        run_context=ctx,
+                        arguments=arguments,
+                        model_id=model_id,
+                        # Only a hook that runs its children's `before_model_request` reads the flag.
+                        history_processed=declaration.returns_model_request_context and _history_processed.get(),
+                    )
                 ),
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import inspect
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
@@ -19,7 +20,11 @@ from pydantic_ai._function_schema import (
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
+)
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
@@ -74,6 +79,46 @@ class CapabilityOperationParams:
     _: KW_ONLY
     arguments: dict[str, Any]
     model_id: str | None = None
+    history_processed: bool = False
+    """Whether the operation is a `before_model_request` dispatched after a container already processed the history.
+
+    The unit sets the flag its body would see in-process, so a container under it dispatches only its children's
+    `before_model_request` rather than processing the history a second time.
+    """
+
+
+_HISTORY_PROCESSED_KEY = '_history_processed'
+
+
+def serialized_with_history_processed(
+    serialized_run_context: dict[str, Any], params: CapabilityOperationParams
+) -> dict[str, Any]:
+    """The serialized run context of an engine that serializes it, carrying `params.history_processed`.
+
+    Carried only when set, so the payload of any other operation is unchanged.
+    """
+    if not params.history_processed:
+        return serialized_run_context
+    return {**serialized_run_context, _HISTORY_PROCESSED_KEY: True}
+
+
+def history_processed_scope(params: CapabilityOperationParams) -> AbstractContextManager[None]:
+    """Set the flag in the unit as the body would see it in-process, which a unit run apart from the run's context doesn't.
+
+    A payload without the flag leaves the unit's own as it is.
+    """
+    return _history_processing(done=True) if params.history_processed else nullcontext()
+
+
+def split_history_processed(serialized_run_context: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """The serialized run context without the carried `history_processed` flag, and the flag.
+
+    A payload dispatched before the flag was carried doesn't have it, and its unit runs as it did then.
+    """
+    if _HISTORY_PROCESSED_KEY not in serialized_run_context:
+        return serialized_run_context, False
+    serialized = dict(serialized_run_context)
+    return serialized, serialized.pop(_HISTORY_PROCESSED_KEY) is True
 
 
 @dataclass(frozen=True)
