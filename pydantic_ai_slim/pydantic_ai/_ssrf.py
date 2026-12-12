@@ -462,13 +462,18 @@ def _decode_zone_id(host: str) -> str:
     `http://[fe80::1%251]/`. `socket` and `ipaddress` read the digits after a literal `%` as the zone, so passing
     the URL's spelling on would connect out of interface 251 instead.
 
-    The decoded zone has to be a bare interface name, so a zone that decodes to anything else is refused.
+    Only a host whose part before `%25` is an IPv6 address is decoded. The decoded zone has to be a bare interface
+    name, so a zone that decodes to anything else is refused.
 
     Raises:
         ValueError: If the decoded zone is not a plain token.
     """
     address, separator, zone = host.partition('%25')
     if not separator:
+        return host
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
         return host
     decoded = unquote(zone)
     if not _ZONE_ID.fullmatch(decoded):
@@ -537,8 +542,7 @@ async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
     hostname, path, port, is_https = extract_host_and_port(url)
 
     # Check if hostname is already an IP address
-    # Handle IPv6 addresses in brackets
-    ip_str = _decode_zone_id(hostname.strip('[]'))
+    ip_str = _decode_zone_id(hostname)
     try:
         ipaddress.ip_address(ip_str)
         ips = [ip_str]
@@ -849,6 +853,8 @@ def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
     try:
         return httpx2.Request('GET', _build_url(resolved, resolved.hostname))
     except httpx2.InvalidURL as e:
+        # On Python 3.11.1, httpx2 raises `InvalidURL` for some `%25` zone spellings that pass validation,
+        # and `safe_download` promises `ValueError`.
         if '%' not in resolved.hostname:
             raise
         raise ValueError(

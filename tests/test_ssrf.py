@@ -2513,3 +2513,11 @@ class TestIpv6ZoneIdIsABareInterfaceName:
         with pytest.raises(ValueError, match='cannot be used as a request host'):
             await safe_download('http://[fe80::1%25eth0]/', allow_local=True)
         mock_ssrf_client.return_value.get.assert_not_called()
+
+    async def test_a_dns_name_containing_a_percent_encoded_percent_is_not_read_as_a_zone(
+        self, mock_dns: AsyncMock
+    ) -> None:
+        mock_dns.side_effect = ValueError('could not resolve')
+        with pytest.raises(ValueError, match='could not resolve'):
+            await validate_and_resolve_url('http://a%25b!c/', allow_local=True)
+        mock_dns.assert_awaited_once()
