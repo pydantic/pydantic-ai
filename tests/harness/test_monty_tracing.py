@@ -93,9 +93,9 @@ async def test_code_mode_call_contexts(
     )
     code = {
         'parallel': 'import asyncio\nawait asyncio.gather(first(), second())',
-        'inline': '[first(), second()]',
+        'inline': '[await first(), await second()]',
         'global': 'import asyncio\nawait asyncio.gather(first(), second())',
-        'barrier': 'pending = first()\nsecond()\nawait pending',
+        'barrier': 'pending = first()\nawait second()\nawait pending',
     }[mode]
     async with CodeModeToolset(wrapped=wrapped, max_tool_calls=1 if outcome == 'budget' else 10) as toolset:
         ctx.tool_manager = await ToolManager(
@@ -167,8 +167,7 @@ async def test_cancelled_call_restores_context(
             ):
                 before = context.get_current()
                 with scope:
-                    code = 'wait()' if mode == 'inline' else 'await wait()'
-                    await toolset.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
+                    await toolset.call_tool('run_code', {'code': 'await wait()'}, ctx, tools['run_code'])
                 assert scope.cancelled_caught
                 assert context.get_current() is before
                 assert cleaned_up.is_set()
