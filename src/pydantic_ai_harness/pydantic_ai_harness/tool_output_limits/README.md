@@ -340,7 +340,7 @@ such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
 With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`,
-`.pydantic-ai-harness/` is made owner-only (`0700`) and each spill file the store creates is `0600`.
+`.pydantic-ai-harness/` is made owner-only (`0700`) and each spill file the store creates is `0600`, except a file already at the key, which keeps its mode, and the target of a link planted there, which gets the umask mode.
 An existing directory is made owner-only. One that another user owns is refused, and the result is
 handled by the spill's fallback.
 

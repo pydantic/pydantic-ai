@@ -291,9 +291,11 @@ class WorkspaceWorkLogStore:
 
     Entries are files under `.pydantic-ai-harness/work-log/<log>/` in the working directory, which
     holds a `.gitignore` so they stay out of version control. The agent's own file and shell tools
-    can read them there too. With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each entry file is created `0600`, and one
-    owned by another user raises `PermissionError`. The `Workspace` protocol has no append, so each entry is its own file,
-    named after its `seq` and its key's digest: idempotency is checked from file names alone.
+    can read them there too. With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and
+    each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
+    `PermissionError` or, when `work-log` cannot be created in it, `WorkspaceError`. The `Workspace` protocol has no
+    append, so each entry is its own file, named after its `seq` and its key's digest: idempotency is checked from
+    file names alone.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
     per workspace: `read` loads the files it returns, so a search reads every entry file, one round

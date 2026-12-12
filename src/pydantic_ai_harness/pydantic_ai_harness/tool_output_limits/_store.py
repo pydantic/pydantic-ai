@@ -96,8 +96,9 @@ class WorkspaceOverflowStore:
     `read_tool_result`, or, as they are inside the working directory, with `FileSystem`'s
     `read_file`, which replaces `read_tool_result` when it is on the agent.
 
-    With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600` (a file already at the key keeps its mode);
-    a directory owned by another user raises `PermissionError`.
+    With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600`
+    (a file already at the key keeps its mode); a directory owned by another user is refused, with `PermissionError`
+    or, when `tool-output` cannot be created in it, `WorkspaceError`.
 
     Files are not pruned: they go away with the sandbox, or when the directory is deleted for a
     local workspace. Set `workspace` to keep them in a workspace other than the run's.
