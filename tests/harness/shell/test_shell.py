@@ -2932,6 +2932,17 @@ stop command the result names. Commands run in PowerShell, not `sh`. No notifica
 """)
 
 
+async def test_start_command_still_starts_a_command_under_background_tools(tmp_path: Path) -> None:
+    """`BackgroundTools` runs a tool marked `background` as a background task; `start_command` is not one."""
+    output = await call_tool(
+        [Shell[None](denied_commands=[], tools=['start_command']), BackgroundTools()],
+        'start_command',
+        {'command': 'true'},
+        workspace=LocalWorkspaceBackend(tmp_path),
+    )
+    assert output.startswith("Started background command: 'true'")
+
+
 def test_the_windows_scripts_never_exit_zero_for_a_command_that_has_no_exit_code() -> None:
     """A process that failed to start leaves `$null`, which `exit` turns into 0, a pass, so each script exits 1 instead.
 

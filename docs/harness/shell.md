@@ -364,7 +364,7 @@ run a check whose outcome must be trusted with `run_command` or a foreground
 
 A job that can ptrace the harness's own processes, or on Windows end them with
 an exit code of its choosing, is outside this protection. On POSIX a signal can
-only make the call fail or report no exit code.
+only make the call fail, report no exit code, or report a non-zero one.
 
 The handles come last so that `max_output_chars`, which keeps the tail of an
 over-long result, can't drop them. The 270-second cap keeps a tool call shorter

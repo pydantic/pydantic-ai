@@ -216,7 +216,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                     command_metadata.copy() if name in ('run_command', 'start_command', PERSISTENT_TOOL_NAME) else {}
                 )
                 if name == 'start_command':
-                    metadata['background'] = True
+                    metadata['starts_background_command'] = True
                 if name in ('run_command', PERSISTENT_TOOL_NAME):
                     metadata['temporal'] = {'start_to_close_timeout': timedelta(seconds=MAX_FOREGROUND_WAIT + 30)}
                 self.add_function(registrations[name], name=name, metadata=metadata or None)

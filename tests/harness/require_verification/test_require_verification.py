@@ -387,6 +387,28 @@ class TestRequireVerification:
         assert result.output == 'Done.'
         assert _redirects(result.new_messages()) == []
 
+    async def test_starting_a_passed_check_in_the_background_clears_its_pass(self, tmp_path: Path) -> None:
+        # As on main: a start of the same command replaces the earlier result, and a start is no check.
+        def run_command(command: str) -> str:
+            return '(no output)'
+
+        def start_command(command: str) -> str:
+            return f'Started background command: {command!r}\nID: 1'
+
+        agent = Agent[None, str](
+            _scripted(_write(), _run('pytest -q'), ToolCallPart('start_command', {'command': 'pytest -q'}), 'Done.'),
+            deps_type=type(None),
+            tools=[
+                Tool(run_command, metadata=_SHELL),
+                Tool(start_command, metadata={**_SHELL, 'starts_background_command': True}),
+            ],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), RequireVerification()],
+        )
+
+        result = await agent.run('Fix the bug')
+
+        assert _attempts(result.new_messages()) == [1]
+
     async def test_a_result_cut_with_no_marker_is_not_a_pass(self, tmp_path: Path) -> None:
         # A cap too small for the truncation marker leaves a bare tail, which reads as a command's own output.
         agent = Agent[None, str](

@@ -28,9 +28,9 @@ from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness._output import TRUNCATION_MARKER_START
 from pydantic_ai_harness._shell_command import (
     TRUNCATED_METADATA_KEY,
-    runs_in_background,
     shell_command,
     shell_command_arg,
+    starts_background_command,
 )
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
@@ -206,7 +206,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         # A command started in the background is not a check, even if it finished before the tool returned.
         if (
             (command := shell_command(tool_def, args)) is not None
-            and not runs_in_background(tool_def, args)
+            and args.get('mode') != 'background'
             and self._verifies(command)
         ):
             self._started[call.tool_call_id] = self._edits
@@ -228,7 +228,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
             if not self._exempt(args.get('path')):
                 self._mark_edit()
         elif (command := shell_command(tool_def, args)) is not None:
-            self._record_command(command, edits_before, result)
+            self._record_command(command, edits_before, result, background=starts_background_command(tool_def))
         return result
 
     def _exempt(self, path: object) -> bool:
@@ -271,14 +271,15 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         unquoted = _QUOTED.sub('', command)
         return any(pattern.search(unquoted) for pattern in self._edit)
 
-    def _record_command(self, command: str, edits_before: int | None, result: object) -> None:
+    def _record_command(self, command: str, edits_before: int | None, result: object, *, background: bool) -> None:
         if self._is_edit_command(command):
             self._mark_edit()
             return
         # A verification that an edit in a parallel call may have raced, or no verification at all, records nothing.
         if edits_before != self._edits:
             return
-        if (passed := _passed(result)) is None:
+        # A tool that only starts its command has no result to read, whatever its text says.
+        if (passed := None if background else _passed(result)) is None:
             self._results.pop(command, None)
         else:
             self._results[command] = passed

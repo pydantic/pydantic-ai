@@ -27,9 +27,10 @@ def shell_command(tool_def: ToolDefinition, args: Mapping[str, object]) -> str |
     return command if isinstance(command, str) else None
 
 
-def runs_in_background(tool_def: ToolDefinition, args: Mapping[str, object]) -> bool:
-    """Whether a shell call only starts its command: a tool whose metadata sets `background`, or `mode='background'`.
+def starts_background_command(tool_def: ToolDefinition) -> bool:
+    """Whether a shell tool only starts its command, which its metadata says with `starts_background_command`.
 
-    Decided from the call, not from the result text, which a result limit can cut.
+    Decided from the tool, not from the result text, which a result limit can cut. A different key from `background`,
+    which `BackgroundTools` reads to run the tool itself as a background task.
     """
-    return (tool_def.metadata or {}).get('background') is True or args.get('mode') == 'background'
+    return (tool_def.metadata or {}).get('starts_background_command') is True
