@@ -544,6 +544,36 @@ async def test_post_chat_endpoint():
         assert response.status_code == 200
 
 
+async def test_post_chat_reports_token_usage():
+    """The chat endpoint reports each run's token usage in the message metadata, for the chat UI to show.
+
+    Not a VCR test: this asserts the server→client SSE stream, which has no provider API to record. `TestModel`
+    reports a deterministic estimate of its usage.
+    """
+    agent = Agent(TestModel(custom_output_text='Hello from test!'))
+    app = create_web_app(agent)
+
+    with TestClient(app, base_url=LOCAL_BASE_URL) as client:
+        response = client.post(
+            '/api/chat',
+            json={
+                'trigger': 'submit-message',
+                'id': 'test-id',
+                'messages': [{'id': 'msg-1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'Hello'}]}],
+                'builtinTools': [],
+            },
+        )
+        assert response.status_code == 200
+
+    chunks = [
+        json.loads(line.removeprefix('data: ')) for line in response.text.splitlines() if line.startswith('data: {')
+    ]
+    [metadata] = [chunk['messageMetadata'] for chunk in chunks if chunk['type'] == 'message-metadata']
+    assert list(metadata['pydantic_ai']['run_usage'].values()) == snapshot(
+        [{'input_tokens': 51, 'output_tokens': 3, 'total_tokens': 54, 'requests': 1}]
+    )
+
+
 def _parse_sse_chunk_types(body: str) -> list[str]:
     """Extract the ordered `type` of each `data:` chunk from a Vercel AI SSE stream body."""
     types: list[str] = []

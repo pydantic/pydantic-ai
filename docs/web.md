@@ -150,6 +150,10 @@ Tools that [require approval](deferred-tools.md#human-in-the-loop-tool-approval)
 
     Binding to localhost is not on its own a security boundary here: a web page open in the same browser can also reach `http://127.0.0.1:7932`. The chat endpoint therefore only accepts `Content-Type: application/json`, which a browser cannot send cross-origin without a preflight that the server refuses, and the app only answers to [local `Host` headers](#reaching-the-ui-under-a-hostname). Treat approval prompts as a convenience for the developer driving the UI rather than an authorization control, and don't expose `to_web()` to untrusted clients without putting authentication in front of it.
 
+## Token Usage
+
+The chat endpoint reports the token usage of each reply in its message metadata, as [`VercelAIAdapter`](ui/vercel-ai.md#token-usage) does with [`include_usage=True`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]. The counts include the instructions and tool definitions the agent is given, so anyone who can reach the UI can tell roughly how large they are.
+
 ## Reaching the UI under a hostname
 
 The app answers only to requests whose `Host` header is an IP address (`127.0.0.1`, `[::1]`, or a LAN address like `192.168.1.5`) or `localhost` — including names under it, like `my-app.localhost`. Any other `Host` gets a `421 Misdirected Request`. Hostnames are compared in ASCII form, so an internationalized name goes in the list as punycode (`xn--bcher-kva.example`), which is what the browser sends.
