@@ -32,8 +32,8 @@ HISTORY_COMPACTION: tuple[type[object], ...] = (
 )
 """Harness strategies that rewrite history the way the `compaction` plugin's chain does.
 
-`ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and works
-before the chain, so `coder` and `compaction` run together.
+`ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and answers
+after the chain, so `coder` and `compaction` run together.
 """
 
 COMPACTION_FACTORY = 'pydantic_ai_pax.builtin_plugins.compaction'

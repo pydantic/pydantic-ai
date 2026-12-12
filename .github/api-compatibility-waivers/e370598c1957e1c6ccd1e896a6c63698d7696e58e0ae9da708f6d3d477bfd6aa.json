@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`DEFAULT_PLUGINS` lists `compaction` before `coder`, because the first compaction handler to answer a request wins and `coder`'s `ClearToolResults` answered first, so the summarizer chain never ran (#16582). The order of the built-in plugin tuple is the whole change; no plugin is added, removed or renamed.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17532"
+}

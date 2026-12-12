@@ -157,7 +157,7 @@ async def test_only_the_coding_loop_is_eager(tmp_path: Path) -> None:
 
 
 async def test_plugin_settings_are_validated(tmp_path: Path) -> None:
-    with pytest.raises(UserError, match="configures only 'coder', 'repo_context', 'compaction', not 'mcp'"):
+    with pytest.raises(UserError, match="configures only 'compaction', 'coder', 'repo_context', not 'mcp'"):
         async with open_stock_agent(workspace=tmp_path, plugin_settings={'mcp': {}}):
             pass  # pragma: no cover
     with pytest.raises(PluginSettingsError, match="Plugin 'coder'"):

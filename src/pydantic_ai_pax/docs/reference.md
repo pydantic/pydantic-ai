@@ -3003,7 +3003,8 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-still empties tool results older than its last three tool calls. `ModelAPIError`,
+empties tool results older than its last three tool calls; past the `compaction` threshold the summary chain, listed
+before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.
