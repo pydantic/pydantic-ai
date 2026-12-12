@@ -6,6 +6,7 @@ HTTP requests and the `markdownify` library for HTML-to-markdown conversion.
 
 from __future__ import annotations
 
+import codecs
 import io
 import json
 import re
@@ -183,12 +184,7 @@ class WebFetchLocalTool:
 
         # The server picks the charset, and decoding costs time proportional to the body, or
         # worse for some codecs, so run it in a worker thread rather than on the event loop.
-        try:
-            text = await run_in_executor(_decode_text, response)
-        except (UnicodeError, LookupError) as e:
-            # Not every registered codec can decode a document (`idna`, say), and some aren't
-            # text encodings at all (`rot_13`), so don't let a bad label take the run down.
-            raise ModelRetry(f'Failed to decode {url}: {e}') from e
+        text = await run_in_executor(_decode_text, response)
 
         match media_type:
             case 'text/markdown' | 'text/x-markdown':
@@ -224,14 +220,26 @@ class WebFetchLocalTool:
         return WebFetchResult(url=url, title=title, content=content)
 
 
-def _decode_text(response: httpx2.Response) -> str:
-    """Decode the body with the charset the server declared, or UTF-8 if it declared none.
+# Python codec names (as `codecs.lookup(label).name` reports them) for the text encodings in the
+# WHATWG Encoding Standard. Other registered codecs (`punycode`, `rot_13`, `idna`, ...) aren't web
+# text encodings, and some take quadratic time to decode.
+_WEB_TEXT_CODECS = frozenset(
+    {
+        'utf-8', 'utf-16', 'utf-16-le', 'utf-16-be', 'ascii', 'big5', 'big5hkscs', 'euc_jp', 'euc_kr',
+        'gb2312', 'gbk', 'gb18030', 'iso2022_jp', 'shift_jis', 'koi8-r', 'koi8-u', 'mac-roman',
+        'mac-cyrillic', 'tis-620', 'cp866', 'cp874', *(f'cp{n}' for n in range(1250, 1259)),
+        *(f'iso8859-{n}' for n in (1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16)),
+    }
+)  # fmt: skip
 
-    This goes through `bytes.decode` rather than `response.text` so that a label naming a
-    registered codec that isn't a text encoding (`rot_13`, `base64_codec`) raises `LookupError`
-    instead of failing inside the codec with whatever it happens to raise.
-    """
-    return response.content.decode(response.encoding or 'utf-8', errors='replace')
+
+def _decode_text(response: httpx2.Response) -> str:
+    """Decode the body with the charset the server declared, or UTF-8 if it declared none or a non-web one."""
+    # `response.encoding` only reports a charset label Python knows, so the lookup can't fail.
+    encoding = response.encoding or 'utf-8'
+    if codecs.lookup(encoding).name not in _WEB_TEXT_CODECS:
+        encoding = 'utf-8'
+    return response.content.decode(encoding, errors='replace')
 
 
 def _format_json(text: str, max_length: int | None) -> str:
