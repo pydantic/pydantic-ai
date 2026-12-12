@@ -23,7 +23,11 @@ _PAX_DOCS: dict[str, tuple[str, str]] = {
     'plugins': (
         'PLUGINS.md',
         'The plugin contract: MCP servers, credentials, the built-in plugins and integrations, and '
-        'writing, installing, and testing plugins.',
+        'installing and managing plugins.',
+    ),
+    'writing-plugins': (
+        'docs/writing-plugins.md',
+        'Writing plugins: everything a `Plugin` declares, what its `PluginHost` reaches, and testing it.',
     ),
     'customization': (
         'pydantic_ai_pax/customization.md',
@@ -58,11 +62,13 @@ _HARNESS_DOCS = (
     'google_workspace',
     'grain',
     'guardrails',
+    'ipython_code_mode',
     'keenable',
     'kubernetes_sandbox',
     'label_cross_model_history',
     'linear',
     'logfire_mcp',
+    'macroscope',
     'modal_sandbox',
     'notion',
     'opensandbox_sandbox',
@@ -92,6 +98,7 @@ _HARNESS_DOCS = (
     'tool_call_judge',
     'tool_output_limits',
     'warn_on_cache_busts',
+    'work_log',
     'wrap_up_at_limits',
 )
 """The harness capabilities Pax uses, `Coder`'s included, whose READMEs ship in the `pydantic-ai-harness` package."""

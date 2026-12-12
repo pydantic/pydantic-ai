@@ -773,7 +773,7 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         '/help',
         '/help extra',
         '/forks',
-        '/workspace',
+        '/cd',
         '/trust',
         '/project',
         '/project list',
@@ -791,7 +791,7 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
     )
     queued_shell = (
         '/forks extra',
-        '/workspace /tmp',
+        '/cd /tmp',
         '/trust yes',
         '/trust no',
         '/project approve all',
@@ -817,10 +817,16 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
     assert all(web.commands.runs_during_turn(text) for text in ('/web', '/web start', '/web stop', '/web status'))
 
     sandbox = load_plugin(SandboxPlugin, _host('sandbox'))
-    assert sandbox.commands.runs_during_turn('/sandbox')
+    assert all(sandbox.commands.runs_during_turn(text) for text in ('/workspace', '/sandbox'))
     assert not any(
         sandbox.commands.runs_during_turn(text)
-        for text in ('/sandbox local', '/sandbox bubblewrap', '/sandbox delete', '/computer-use', '/computer-use on')
+        for text in (
+            '/workspace local',
+            '/workspace bubblewrap',
+            '/workspace delete',
+            '/computer-use',
+            '/computer-use on',
+        )
     )
 
     workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
@@ -1088,9 +1094,9 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
                 '/config get display.thinking',
                 '/config set display.thinking false',
                 '/forks',
-                '/workspace',
+                '/cd',
                 '/trust',
-                '/sandbox',
+                '/workspace',
                 '/spinner dots',
                 '/timers cancel all',
             ):

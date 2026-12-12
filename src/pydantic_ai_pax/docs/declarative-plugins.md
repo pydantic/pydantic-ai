@@ -1,7 +1,7 @@
 # Declarative plugins
 
 Design note for the `Plugin` base class in `pydantic_ai_pax.plugins`. `PLUGINS.md`
-is the user contract; this note records why the API has its shape.
+and `docs/writing-plugins.md` are the user contract; this note records why the API has its shape.
 
 ## Before: registration inside `activate(host)`
 
@@ -165,7 +165,7 @@ A declaration's `factory` resolves to a plugin class:
 - `module:Class`: that `Plugin` subclass, or a capability class wrapped as above.
 
 A factory that still resolves to an `activate(host)` function fails to load with
-an error pointing at "What a plugin declares" in `PLUGINS.md`, rather than being run
+an error pointing at "What a plugin declares" in `docs/writing-plugins.md`, rather than being run
 through a compatibility shim. `pydantic-ai-pax` is 0.x, whose minor releases may
 change APIs; it has shipped one release with `activate(host)`, every known plugin
 is in this repository and was ported, and a shim would have to keep the whole

@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -26,6 +27,8 @@ anything this doesn't recognise is ignored rather than treated as a malformed re
 """
 
 _CHECK_INTERVAL = 24 * 60 * 60
+ANNOUNCEMENT = 'checks for updates daily from the next run — or PYDANTIC_AI_NO_VERSION_CHECK=1'
+"""The line the first banner shows instead of making the check: the library's banner and Pax's launch banner."""
 _VERSION_PATTERN = re.compile(r'^\d+(?:\.\d+){0,3}$')
 _RELEASE_PATTERN = re.compile(r'^\d+(?:\.\d+)*')
 _PRE_RELEASE_PATTERN = re.compile(r'^\d+(?:\.\d+)*[.-]?(?:a|b|c|rc|alpha|beta|pre|preview|dev)', re.IGNORECASE)
@@ -72,17 +75,54 @@ def cached_updates(cache: VersionCache | None) -> list[tuple[str, str]]:
 
 
 def start_version_check(cache: VersionCache | None) -> threading.Thread | None:
-    """Start a due version check in a daemon thread, returning it for deterministic tests."""
+    """Start a due version check in a daemon thread, returning it for deterministic tests.
+
+    With no `cache`, the banner calling this has just announced the check: that is recorded, and nothing is started.
+    """
     if not version_check_enabled():
         return None
 
+    if cache is None:
+        # The first banner announces the check instead of making it, so that someone who would
+        # rather it never ran can turn it off before the next banner does. The announcement is
+        # recorded here rather than in a thread: a script whose run finishes at once exits before a
+        # daemon thread gets to write it, and would announce the check on every run without ever
+        # making it. Without a cache file to remember the announcement in, the check is never made.
+        _record_announcement()
+        return None
+
     now = time.time()
-    if cache is not None and not _is_due(cache, now):
+    if not _is_due(cache, now):
         return None
 
     thread = threading.Thread(target=_check_for_updates, args=(now, cache), daemon=True)
     thread.start()
     return thread
+
+
+_announced_here = threading.Event()
+"""Whether this process showed the announcement, so that it never makes the check it announced for the next run."""
+
+
+def announce() -> bool:
+    """Record the announcement for a client that shows its own banner, such as Pax, and return whether to show `ANNOUNCEMENT`.
+
+    `True` only while no banner has announced the check and it isn't turned off. The check is then made from the
+    next run on, never by this process.
+    """
+    if _announced_here.is_set() or not announcing(read_cache()):
+        # Once per process: an unwritable cache would otherwise announce again on every banner, e.g. Pax's `/clear`.
+        return False
+    _announced_here.set()
+    _record_announcement()
+    return True
+
+
+def _record_announcement() -> None:
+    """Remember that a banner announced the check, so the next one makes it; a cache that can't be written never does."""
+    # `RuntimeError` is a home directory `Path.home()` can't determine.
+    with suppress(OSError, RuntimeError):
+        _write_cache({'checked_at': None, 'latest': {}})
 
 
 def claim_due_check() -> float | None:
@@ -93,7 +133,7 @@ def claim_due_check() -> float | None:
     the banner and every such client make one request per 24 hours between them. Pass the response to
     `record_response` so the banner can show what it found.
     """
-    if (cache := read_cache()) is None or not _is_due(cache, now := time.time()):
+    if _announced_here.is_set() or (cache := read_cache()) is None or not _is_due(cache, now := time.time()):
         return None
     try:
         _write_cache({'checked_at': now, 'latest': cache['latest']})
@@ -115,15 +155,8 @@ def _is_due(cache: VersionCache, now: float) -> bool:
     return (checked_at := cache['checked_at']) is None or not 0 <= now - checked_at < _CHECK_INTERVAL
 
 
-def _check_for_updates(now: float, cache: VersionCache | None) -> None:
+def _check_for_updates(now: float, cache: VersionCache) -> None:
     try:
-        if cache is None:
-            # The first banner announces the check instead of making it, so that someone who would
-            # rather it never ran can turn it off before the next banner does. Without a cache file to
-            # remember the announcement in, the check is never made.
-            _write_cache({'checked_at': None, 'latest': {}})
-            return
-
         # Record the attempt first so an unavailable endpoint or an interrupted process does not
         # turn every subsequent banner into another request. When it can't be recorded, this raises
         # and the request isn't made, for the same reason.
@@ -227,28 +260,53 @@ def _distribution_version(module: str, distribution: str) -> str | None:
     return None
 
 
-def user_agent(*products: str) -> str:
-    """The version check's pip-style `User-Agent`, with `products` (`name/version`) before the coding agent's.
-
-    Pax sends its own version check with this header, adding its own version.
-    """
+def user_agent() -> str:
+    """The version check's pip-style `User-Agent`, which Pax also sends when it makes the check itself."""
     # Imported at call time so this module remains safe to reach from the banner during package
     # initialization, like the banner's own version lookup.
     from . import _display, models
 
-    header = (
-        f'{models.get_user_agent()} (Python {platform.python_version()}; {platform.system()}; {platform.machine()})'
-    )
-    if (harness := harness_version()) is not None:
-        header += f' pydantic-ai-harness/{harness}'
-    if (prices_version := _distribution_version('genai_prices', 'genai-prices')) is not None:
-        header += f' genai-prices/{prices_version}'
-    for product in products:
-        header += f' {product}'
-
+    python = f'{platform.python_implementation()} {platform.python_version()}'
+    header = f'{models.get_user_agent()} ({python}; {platform.system()}; {platform.machine()})'
+    products = {
+        'pydantic-ai-harness': harness_version(),
+        'genai-prices': _distribution_version('genai_prices', 'genai-prices'),
+        'pydantic-ai-pax': _distribution_version('pydantic_ai_pax', 'pydantic-ai-pax'),
+    }
+    for distribution, version in products.items():
+        if version is not None:
+            header += f' {distribution}/{version}'
+    if (installer := _installer()) is not None:
+        header += f' installer/{installer}'
     if agent := _display.known_coding_agent():
         header += f' agent/{agent}'
     return header
+
+
+_KNOWN_INSTALLERS = frozenset({'pip', 'uv'})
+"""Installers the `User-Agent` names. Anything else in a package's `INSTALLER` file is left out rather than sent."""
+
+
+def _installer() -> str | None:
+    """How Pydantic AI was installed: `uv-tool`, `uvx`, or the installer its metadata names, as far as that's known.
+
+    Read from what the install leaves behind rather than from how this process was started: the
+    `INSTALLER` file a package's metadata carries, the receipt `uv tool install` writes into its
+    environment, and the cache directory `uvx` runs its throwaway environments from.
+    """
+    try:
+        installer = (metadata.distribution('pydantic-ai-slim').read_text('INSTALLER') or '').strip().lower()
+        if installer == 'uv':
+            prefix = Path(sys.prefix)
+            if (prefix / 'uv-receipt.toml').is_file():
+                return 'uv-tool'
+            if 'archive-v0' in prefix.parts:
+                return 'uvx'
+        return installer if installer in _KNOWN_INSTALLERS else None
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        # Best-effort enrichment, like the package versions: left out when it can't be read. A metadata
+        # file that isn't valid UTF-8 raises `UnicodeDecodeError`, a `ValueError`.
+        return None
 
 
 def _is_newer(latest: str, installed: str) -> bool:

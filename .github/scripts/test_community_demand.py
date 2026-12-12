@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sys
 import urllib.parse
 from pathlib import Path
@@ -12,6 +11,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
 import community_demand
+import run_triage_chain
 
 REPO = 'pydantic/pydantic-ai'
 
@@ -213,11 +213,14 @@ def test_apply_skips_an_issue_that_changed_after_classification(tmp_path: Path):
 
 
 def test_workflow_verdict_capacity_covers_the_candidate_limit():
-    # A safe-output `max` below the snapshot limit silently drops verdicts and
-    # fails the exactly-once check on every busy run (the attention workflow
-    # shipped that bug once).
-    source = Path(__file__).parent.parent / 'workflows' / 'pydantic-ai-community-demand.md'
-    frontmatter = yaml.safe_load(re.split(r'^---$', source.read_text(encoding='utf-8'), flags=re.M)[1])
+    """The workflow and chain runner enforce the candidate limit and keep write permissions off the model job."""
+    workflow_path = Path(__file__).parent.parent / 'workflows' / 'community-demand.yml'
+    workflow = yaml.safe_load(workflow_path.read_text(encoding='utf-8'))
 
-    job = frontmatter['safe-outputs']['jobs']['record-community-verdict']
-    assert job['max'] >= community_demand._CANDIDATE_LIMIT  # pyright: ignore[reportPrivateUsage]
+    assert run_triage_chain.TASKS['community-demand'].candidate_limit == community_demand.CANDIDATE_LIMIT
+    assert workflow['jobs']['classify']['permissions'] == {'contents': 'read', 'issues': 'read'}
+    assert workflow['jobs']['apply']['permissions'] == {'contents': 'read', 'issues': 'write'}
+    apply_text = workflow_path.read_text(encoding='utf-8')
+    assert 'community_demand.py snapshot' in apply_text
+    assert 'run_triage_chain.py community-demand' in apply_text
+    assert 'community_demand.py apply' in apply_text
