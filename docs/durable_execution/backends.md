@@ -530,6 +530,7 @@ class TestMyEngine(DurableEngineSuite):
       It may still record the operation's inputs and the failure; see
       [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
     - `'broken'`: your engine runs it and gets it wrong; `match` names the symptom, and `issue` the bug tracking it.
+      Every check the run fails must match the symptom, so a second bug in the same cell still fails it.
 - If your engine runs tool calls one at a time, it runs a `BackgroundTools` call in the foreground: the result
   comes back inline, with no follow-up request, which fails the `BackgroundTools` case. There's no public way yet to
   declare that limit as `'limited'` ([#17432](https://github.com/pydantic/pydantic-ai/issues/17432)), so declare the

@@ -216,8 +216,9 @@ class DurableEngineSuite:
       leaves that one unit failed, with no result recorded for it. The units recorded before it are unaffected, so
       recovering the record records the same units, fails the same unit and refuses again, without a counted
       request.
-    - `broken`: some check above fails with a message, or the run raises an error, that matches `match`. Once the
-      bug is fixed it no longer does, and the cell fails, saying to update it.
+    - `broken`: some check above fails with a message, or the run raises an error, that matches `match`, and every
+      other way the run breaks the checks matches it too, so the known bug doesn't hide a new one. Once the bug is
+      fixed it no longer does, and the cell fails, saying to update it.
 
     A `restart` [`Recovery`][pydantic_ai.durable_exec.conformance.Recovery] makes the cells that check recovery
     equality limited: a recovery makes each counted request exactly once more, returns the same output, and observes
@@ -475,9 +476,16 @@ class DurableEngineSuite:
             assert breaks[1:] == [], f'{where} is refused, but not before it records anything: ' + '; '.join(breaks[1:])
         else:
             assert cell.match is not None
-            assert any(re.search(cell.match, line) for line in breaks), (
-                f'{where} no longer shows {cell.match!r}: update its cell ({"; ".join(breaks) or "it now passes"})'
-            )
+            _assert_broken(where, cell.match, breaks)
+
+
+def _assert_broken(where: str, symptom: str, breaks: list[str]) -> None:
+    """That the run of a `broken` cell shows its `symptom`, and breaks in no way the symptom doesn't explain."""
+    assert any(re.search(symptom, line) for line in breaks), (
+        f'{where} no longer shows {symptom!r}: update its cell ({"; ".join(breaks) or "it now passes"})'
+    )
+    unexplained = [line for line in breaks if re.search(symptom, line) is None]
+    assert not unexplained, f'{where} also breaks in a way {symptom!r} does not explain: ' + '; '.join(unexplained)
 
 
 _REQUIRE_EXTRAS_VARIABLE = 'PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS'

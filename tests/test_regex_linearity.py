@@ -64,7 +64,10 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     ),
     'durable_exec/conformance.py::DurableEngineSuite._assert_cell': (
         "a refused cell's `Support.match`, from the engine's support table, searched in what its run raised",
-        "a broken cell's `Support.match`, from the engine's support table, searched in each break the cell shows",
+    ),
+    'durable_exec/conformance.py::_assert_broken': (
+        "a broken cell's `Support.match`, from the engine's support table, searched for in the breaks its run shows",
+        "the same `Support.match`, matched against each break to find any it doesn't explain",
     ),
     '_griffe.py::_infer_docstring_style': ('a `_docstring_style_patterns` entry, with each of its replacements',),
     '_special_tokens.py::_JOINER_IN_TEXT': ("an alternation built from the module's token table",),

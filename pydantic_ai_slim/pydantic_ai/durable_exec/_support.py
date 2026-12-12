@@ -63,7 +63,8 @@ class Support:
     """Why the cell isn't `supported`: the caveat the docs show. Required unless `supported`."""
     match: str | None = None
     """A regex of what the engine raises (`refused`) or of the symptom (`broken`), searched for in each way the run
-    breaks the suite's checks. Required for those levels, and only for them."""
+    breaks the suite's checks. A `broken` cell's must match every one of them. Required for those levels, and only for
+    them."""
     check: Callable[[EngineRun], None] | None = None
     """Asserts the limit on the first run. Required for `limited`, and only for it."""
     issue: int | None = None
