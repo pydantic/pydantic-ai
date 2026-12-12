@@ -161,7 +161,7 @@ class _BoundToolCall(NamedTuple):
     reference: SpanReference | None
     """Taken while the span records, so a task the call starts can still link to it after the span has ended."""
     record_executed_args: Callable[[dict[str, Any]], None]
-    """Replaces the arguments the span recorded with the ones a `before_tool_execute` hook left for the tool."""
+    """Takes the arguments the tool call runs with, which the span records when the call ends."""
 
 
 _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bound_tool_call', default=None)
@@ -224,7 +224,7 @@ def _open_span(
 
 
 def record_executed_tool_args(ctx: RunContext[Any], args: dict[str, Any]) -> None:
-    """Record `args`, the arguments a tool call runs with, on its open `execute_tool` span."""
+    """Hand `args`, the arguments a tool call runs with, to its open `execute_tool` span, which records them when the call ends."""
     bound = _bound_tool_call.get()
     if bound is not None and bound.span.is_recording() and bound.run_id == ctx.run_id:
         bound.record_executed_args(args)
