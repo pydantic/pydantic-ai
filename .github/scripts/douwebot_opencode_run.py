@@ -60,6 +60,8 @@ class Provider:
     """Whether a `provider.rate-limit` after the run finished a step hands the run to the next provider anew."""
     restart_on_failure: bool = False
     """Whether an error in the caller's `restart_errors` hands the run to the next provider anew, after steps or not."""
+    restart_on_bad_request: bool = False
+    """Whether a 400 `provider.invalid-request` hands the run to the next provider anew, after steps or not."""
     declares_model: bool = False
     """Whether the run's config declares `model`, so OpenCode 2.2.5 runs a model its bundled catalog lacks."""
     cli: Literal['opencode', 'vibe'] = 'opencode'
@@ -133,6 +135,7 @@ REFUSELESS = Provider(
     frozenset({'provider.auth', 'provider.internal', 'provider.quota', 'provider.rate-limit', 'provider.transport'}),
     restart_on_rate_limit=True,
     restart_on_failure=True,
+    restart_on_bad_request=True,
     declares_model=True,
 )
 # What a run's config declares about a provider, beside the model and the link's `key_variable` as `env`. OpenCode 2.2.5
@@ -695,6 +698,10 @@ def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
     # which OpenCode 2.2.5 types `provider.invalid-request`. Retrying it never succeeds, and the next link may serve.
     if not attempt.finished and attempt.error_type == 'provider.invalid-request' and attempt.status == 410:
         return f'{provider.model} is no longer served (status 410); retrying'
+    # Refuseless answered 400 partway through a review, after steps it served, to a request OpenCode built from the
+    # conversation so far. Its docs name one 400, `bad_request`, and the job log does not hold the response body.
+    if provider.restart_on_bad_request and attempt.error_type == 'provider.invalid-request' and attempt.status == 400:
+        return f'{provider.model} refused the run with a 400; restarting the run'
     if attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
         return f'{provider.model} rate-limited the run after it took steps; restarting the run'
     if provider.restart_on_failure and attempt.error_type in restart_errors:
