@@ -89,10 +89,14 @@ from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
+    CURRENT_RUN_CONTEXT_VAR,
+    ContextValues,
     RealtimeEventBuffer,
     check_realtime_durability,
     dispatch_event_stream,
+    entered_in_run_step,
     find_durability,
+    run_step_scope,
     set_current_run_context,
 )
 from .._run_conversation import failed_run_conversation
@@ -264,6 +268,8 @@ class _ResolvedAgentRetries:
 @dataclasses.dataclass(frozen=True)
 class _RunLifecycle:
     short_circuited: bool
+    context_values: ContextValues = ()
+    """The context variable values the run's `wrap_run` and `before_run` set, to apply again for each of its steps."""
 
 
 # Raised when the caller closes the generator that owns a run or the process is interrupted: the run
@@ -295,11 +301,16 @@ def _install_run_dispatch(run_capability: AbstractCapability[Any], run_ctx: RunC
 def _changed_context_vars(
     outer_context: contextvars.Context, current_context: contextvars.Context
 ) -> list[tuple[ContextVar[Any], Any]]:
-    """The context vars `current_context` sets to a value other than `outer_context`'s, with that value."""
+    """The context vars `current_context` sets to a value other than `outer_context`'s, with that value.
+
+    Except the current run context: each of the run's steps makes the run's own current (see `run_step_scope`), so
+    it isn't carried into the caller's task, where the caller's own code runs between those steps.
+    """
     return [
         (var, current_context[var])
         for var in current_context
-        if var not in outer_context or outer_context[var] is not current_context[var]
+        if var is not CURRENT_RUN_CONTEXT_VAR
+        and (var not in outer_context or outer_context[var] is not current_context[var])
     ]
 
 
@@ -383,7 +394,10 @@ class _WrapRunHandoff:
         # into this wrapper task before running the post-body lifecycle, so error/after hooks and
         # the post-handler half of `wrap_run` observe state produced while the run was active.
         if self.body_context is not None:
-            _restore_body_context(self.body_context)
+            _restore_body_context(self.body_context, self.wrap_context)
+        # The post-body lifecycle (`on_run_error`, `after_run` and the rest of `wrap_run`) is a step of this run, which
+        # this task runs to its end: this run's context is current for it.
+        CURRENT_RUN_CONTEXT_VAR.set(self.run_ctx)
         if self.run_error is not None:
             error = self.extract(self.run_error)
             # The `finally` in `_run_lifecycle_hooks` cancels this task before it resumes on these, so this only
@@ -450,14 +464,17 @@ class _WrapRunHandoff:
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
 
 
-def _restore_body_context(body_context: contextvars.Context) -> None:
+def _restore_body_context(body_context: contextvars.Context, wrap_context: ContextValues) -> None:
     """Set the run body's latest context variable values in the post-body lifecycle task.
 
     Except the `user_id` binding: that task was started with this run's, and a run a post-body hook starts is for this
-    run's user, not whichever the caller's task had bound.
+    run's user, not whichever the caller's task had bound. Nor the current run context, which `do_run` sets to the
+    run's own, or the variables `wrap_run` and `before_run` set: this task has the run's own values already, which each
+    step applies again and restores as it ends, while the caller's task can hold another run's.
     """
+    skipped = {_run_user.USER_ID_VAR, CURRENT_RUN_CONTEXT_VAR, *(var for var, _ in wrap_context)}
     for var in body_context:
-        if var is not _run_user.USER_ID_VAR:
+        if var not in skipped:
             var.set(body_context[var])
 
 
@@ -528,7 +545,7 @@ async def _run_lifecycle_hooks(
 
     try:
         try:
-            yield _RunLifecycle(short_circuited=short_circuited)
+            yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.wrap_context)
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)
             # Don't attempt recovery for GeneratorExit/KeyboardInterrupt: the `finally` below cancels
@@ -4851,6 +4868,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # each other. Afterwards the session binds it around each event it handles instead.
             setup_user = session_stack.enter_context(ExitStack())
             setup_user.enter_context(_run_user.bind_user_id(user_id))
+            # What the session's `wrap_run` and `before_run` set, applied again around each of its steps.
+            context_values: ContextValues = ()
             if lifecycle_state is not None:
                 # As for a classic run: nothing the session records is credited to an enclosing run's span.
                 session_stack.enter_context(_usage_attribution.accumulate(None))
@@ -4877,6 +4896,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         finalize=run_edge.finalize,
                     )
                 )
+                context_values = lifecycle.context_values
                 if lifecycle.short_circuited:
                     # Nothing below this is resolved: the toolset is never entered and the caller
                     # yields a closed session in place of connecting. The empty `ToolManager` is the
@@ -4905,7 +4925,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     finally:
                         yielded = True
                     return
-            await session_stack.enter_async_context(toolset)
+            # As for a classic run, the session's context is current while it's set up, and while its toolset is
+            # entered and exited, but not across the yield: the session makes it current around each event it handles.
+            setup_run = session_stack.enter_context(ExitStack())
+            setup_run.enter_context(run_step_scope(run_context, context_values))
+            await session_stack.enter_async_context(entered_in_run_step(toolset, run_context, context_values))
             # Seeded history is taken to carry its own system prompts, with the dynamic ones re-evaluated.
             # Seeded from the run's own history, as `iter` is, so what `for_run` and `before_run` hooks change in
             # `ctx.messages` is what the session is seeded with.
@@ -5031,8 +5055,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     for ref, runner in self._system_prompt_dynamic_functions.items()
                     if runner.context_id is not None
                 },
+                context_values=context_values,
             )
             setup_user.close()
+            setup_run.close()
             try:
                 yield resolution
             finally:
@@ -5219,7 +5245,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     model_request_parameters=resolved.model_request_parameters,
                 )
             )
-            async with connection_manager as connection:
+            # The session's context is current while the connection opens and closes, as around a classic run's model
+            # request: a model can consult the agent it belongs to.
+            async with entered_in_run_step(
+                connection_manager, resolved.run_context, resolved.context_values
+            ) as connection:
                 session = RealtimeSession(
                     connection,
                     model=resolved.model,
@@ -5259,10 +5289,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
+                    _step_context_values=resolved.context_values,
                 )
                 lifecycle.session = session
                 resolved.run_context.realtime_session = session
-                async with session:
+                async with entered_in_run_step(session, resolved.run_context, resolved.context_values):
                     try:
                         yield session
                     finally:
@@ -5734,12 +5765,20 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 result_ready=lambda: agent_run.result is not None,
                 # Restore on `stack` in LIFO order (after toolset exit, before graph run exit).
                 restore_context_on=stack,
-            ):
+            ) as lifecycle:
+                # Each of the run's steps applies these again, so it sees this run's values even when the caller's
+                # task holds those of another run it opened later.
+                graph_deps.step_context_values = lifecycle.context_values
                 # Enter toolset AFTER context vars are propagated so that toolset
-                # __aenter__/__aexit__ run inside the run span context.
-                await stack.enter_async_context(self.toolset)
+                # __aenter__/__aexit__ run inside the run span context. The run's context is current while they're
+                # entered and exited, as for each of the run's steps, but not across the yield to the caller.
+                run_resources = await stack.enter_async_context(
+                    entered_in_run_step(AsyncExitStack(), run_ctx, lifecycle.context_values)
+                )
+                with run_step_scope(run_ctx, lifecycle.context_values):
+                    await run_resources.enter_async_context(self.toolset)
                 # Exits before the toolset, which in-flight work may still be calling.
-                stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
+                run_resources.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 setup_user.close()
                 try:
                     yield agent_run

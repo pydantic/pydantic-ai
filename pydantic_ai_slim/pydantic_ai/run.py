@@ -38,6 +38,7 @@ from ._instrumentation import current_otel_traceparent
 from ._run_context import (
     CustomEventT,
     no_workspace,
+    run_step_scope,
 )
 from ._run_conversation import conversation_from_state, full_history, keep_full_history
 from .capabilities._pending_messages import drain_pending_messages_at_end
@@ -541,9 +542,15 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as `_run_node_with_hooks` does."""
+        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as a step of the run.
+
+        As `_run_node_with_hooks` does.
+        """
         try:
-            with _run_user.bind_user_id(self.ctx.state.user_id):
+            with (
+                _run_user.bind_user_id(self.ctx.state.user_id),
+                run_step_scope(run_context, self.ctx.deps.step_context_values),
+            ):
                 return await self._wrap_and_advance_streaming_unbound(run_context, node, step_fn, events_handler)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
@@ -617,17 +624,24 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         """Run the node's lifecycle with this run's `user_id` as what a run started from it inherits.
 
         Bound for the node alone rather than for the run's lifetime, so interleaved runs, or one driven from
-        another task, each start nested runs as their own user.
+        another task, each start nested runs as their own user. The node is a step of the run (see `run_step_scope`):
+        its run context, and what the run's `wrap_run` and `before_run` set, are current for the node alone too, so
+        each step of each run sees that run's own, and the caller's code between steps sees its own.
         """
+        run_context = _agent_graph.build_run_context(self.ctx)
         try:
-            with _run_user.bind_user_id(self.ctx.state.user_id):
-                return await self._run_node_with_hooks_unbound(node, step_fn, events_handler)
+            with (
+                _run_user.bind_user_id(self.ctx.state.user_id),
+                run_step_scope(run_context, self.ctx.deps.step_context_values),
+            ):
+                return await self._run_node_with_hooks_unbound(run_context, node, step_fn, events_handler)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
-            del self, node, step_fn, events_handler
+            del self, run_context, node, step_fn, events_handler
 
     async def _run_node_with_hooks_unbound(
         self,
+        run_context: RunContext[AgentDepsT],
         node: _agent_graph.AgentNode[AgentDepsT, Any],
         step_fn: Callable[
             [_agent_graph.AgentNode[AgentDepsT, Any]],
@@ -647,7 +661,6 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # (idempotently) for the `run_stream()` path, which fires `before_node_run` separately.
         try:
             self.ctx.deps.cancellation.bind()
-            run_context = _agent_graph.build_run_context(self.ctx)
             cap = self.ctx.deps.root_capability
 
             async def lifecycle(
@@ -834,13 +847,16 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         capability = self.ctx.deps.root_capability
         if events_handler is None and not (capability.has_wrap_run_event_stream or capability.has_on_event):
             return
-        stream = _agent_graph.leftover_event_stream(self.ctx)
-        try:
-            events = [event async for event in stream]
-        finally:
-            await _utils.aclose_if_supported(stream)
-        if events_handler is not None:
-            await events_handler(_agent_graph.build_run_context(self.ctx), _agent_graph.buffered_events(events))
+        run_context = _agent_graph.build_run_context(self.ctx)
+        # Delivered from a node's lifecycle, or as an error ends the run: a step of the run either way.
+        with run_step_scope(run_context, self.ctx.deps.step_context_values):
+            stream = _agent_graph.leftover_event_stream(self.ctx)
+            try:
+                events = [event async for event in stream]
+            finally:
+                await _utils.aclose_if_supported(stream)
+            if events_handler is not None:
+                await events_handler(run_context, _agent_graph.buffered_events(events))
 
     async def _stream_and_advance(
         self,

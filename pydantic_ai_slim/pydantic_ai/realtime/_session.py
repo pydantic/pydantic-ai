@@ -14,11 +14,12 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Generator,
     Iterable,
     Mapping,
     Sequence,
 )
-from contextlib import AbstractContextManager, AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -52,8 +53,10 @@ from .._instrumentation import annotate_tool_call_otel_metadata
 from .._parts_manager import tool_def_ui_visibility
 from .._run_context import (
     _CURRENT_RUN_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+    ContextValues,
     RealtimeEventBuffer,
     context_window_fraction,
+    run_step_scope,
 )
 from .._tool_execution import (
     _reject_unloaded_capability_reveals,  # pyright: ignore[reportPrivateUsage]
@@ -813,6 +816,7 @@ class RealtimeSession:
         _resolve_instructions: Callable[[RunContext[Any], AbstractToolset[Any]], Awaitable[list[InstructionPart]]]
         | None = None,
         _appending_system_prompts: Mapping[str, _system_prompt.SystemPromptRunner[Any]] | None = None,
+        _step_context_values: ContextValues = (),
     ) -> None:
         self._connection = connection
         self._tool_manager = tool_manager
@@ -876,6 +880,8 @@ class RealtimeSession:
         # the instruction parts the connection was opened with, which the changes are folded onto.
         self._resolve_instructions = _resolve_instructions
         self._appending_system_prompts = dict(_appending_system_prompts or {})
+        # What the session's `wrap_run` and `before_run` set, applied again around each event it handles.
+        self._step_context_values: ContextValues = _step_context_values
         self._instruction_prefix: list[InstructionPart] = list(
             model_request_parameters.instruction_parts or [] if model_request_parameters is not None else []
         )
@@ -1175,8 +1181,11 @@ class RealtimeSession:
                 run_context = replace(ctx, run_step=max(ctx.run_step, self._tool_run_step))
             try:
                 # The refresh can start from whatever context processed the response, so a run an instruction or
-                # system prompt function starts is bound to the session's user here.
-                with _run_user.bind_user_id(run_context.user_id):
+                # system prompt function starts is bound to the session's user here, with the session's context current.
+                with (
+                    _run_user.bind_user_id(run_context.user_id),
+                    run_step_scope(run_context, self._step_context_values),
+                ):
                     current = await resolve_instructions(run_context, tool_manager.toolset)
                     statements = await _system_prompt.reevaluate_dynamic_system_prompts(
                         list(history), self._appending_system_prompts, run_context
@@ -1436,6 +1445,7 @@ class RealtimeSession:
         # The instruction resolver closes over that run context too, and the last refresh over the session.
         self._resolve_instructions = None
         self._appending_system_prompts = {}
+        self._step_context_values = ()
         self._instruction_refresh = None
 
     async def _record_final_usage(self) -> None:
@@ -3349,14 +3359,23 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
-        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user.
-        with self._bind_session_user():
+        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user, and the
+        # hooks and tools it runs see the session's context.
+        with self._bind_session_step():
             return await self._handle_pump_event_bound(event)
 
-    def _bind_session_user(self) -> AbstractContextManager[None]:
-        """Make the session's user what a run started in the block inherits."""
+    @contextmanager
+    def _bind_session_step(self) -> Generator[None]:
+        """Make the session's user what a run started in the block inherits, and its context and `wrap_run` values current.
+
+        A session without a context of its own leaves whatever context is current as it is.
+        """
         ctx = self._tool_manager.ctx
-        return _run_user.bind_user_id(ctx.user_id if ctx is not None else None)
+        with (
+            _run_user.bind_user_id(ctx.user_id if ctx is not None else None),
+            run_step_scope(ctx, self._step_context_values),
+        ):
+            yield
 
     async def _handle_pump_event_bound(
         self,
@@ -3762,8 +3781,9 @@ class RealtimeSession:
         source = self._queue_events()
         stream: AsyncIterable[RealtimeEvent] = source
         # The consumer drives this iterator, so the event listeners and stream wrappers it runs are bound to the
-        # session's user while they advance or close, and never across a `yield` to the consumer.
-        with self._bind_session_user():
+        # session's user, with the session's context current, while they advance or close, and never across a
+        # `yield` to the consumer.
+        with self._bind_session_step():
             if self._wrap_event_stream is not None:
                 # The wrapper vocabulary is the `AgentStreamEvent` superset, but a wrapper applied to a
                 # realtime stream must yield the `RealtimeEvent` subset exposed by the session.
@@ -3771,7 +3791,7 @@ class RealtimeSession:
             stream_iterator = aiter(stream)
         try:
             while True:
-                with self._bind_session_user():
+                with self._bind_session_step():
                     try:
                         event = await anext(stream_iterator)
                     except StopAsyncIteration:
@@ -3782,7 +3802,7 @@ class RealtimeSession:
             # cleanup runs, however long that takes.
             self._iterator_active = False
             self._trim_queue()
-            with self._bind_session_user():
+            with self._bind_session_step():
                 await aclose_all((stream_iterator, stream, source))
 
     async def _queue_events(self) -> AsyncIterator[RealtimeEvent]:

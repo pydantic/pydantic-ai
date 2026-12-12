@@ -5,9 +5,18 @@ import dataclasses
 import sys
 import warnings
 from collections import Counter
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar, Token
 from copy import copy
 from dataclasses import field, replace
 from datetime import datetime
@@ -74,6 +83,7 @@ RunContextAgentDepsT = TypeVar('RunContextAgentDepsT', default=object, covariant
 
 CustomEventT = TypeVar('CustomEventT', bound=_messages.CustomEvent)
 CapabilityEventT = TypeVar('CapabilityEventT', bound=_messages.CapabilityEvent)
+_EnteredT = TypeVar('_EnteredT')
 
 
 class OutputSubmitter(Protocol):
@@ -1882,17 +1892,24 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 )
 """Context variable storing the current [`RunContext`][pydantic_ai.tools.RunContext]."""
 
+CURRENT_RUN_CONTEXT_VAR = _CURRENT_RUN_CONTEXT
+"""The variable `set_current_run_context` sets, for code that copies context variables between tasks and must leave it
+alone."""
+
 
 def get_current_run_context() -> RunContext[Any] | None:
     """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
 
-    It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
-    validators, history processors and event stream handlers see it, and so does any task they start, which
-    inherits it. `wrap_run` gets `ctx` as an argument, and before it calls its handler there is no current run
-    context, so a durable operation it calls there without a `RunContext` runs inline. Where a step has a context of its
-    own (a model request, a tool call), that step's context is current for its duration. A run started inside
-    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
-    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
+    It is current during each of the run's steps once `wrap_run` calls its handler: its hooks, tools, model requests,
+    output validation, history processors, event stream handlers and the events a streamed run yields see it, and so
+    does any task they start, which inherits it. Code the caller runs between steps, such as the body of an
+    `async for` over [`agent.iter()`][pydantic_ai.agent.AbstractAgent.iter] or over a stream's events, sees the caller's
+    own context instead: `None` at the top level, or the enclosing run's inside one of its steps. `wrap_run` gets `ctx`
+    as an argument, and before it calls its handler there is no current run context, so a durable operation it calls
+    there without a `RunContext` runs inline. Where a step has a context of its own (a model request, a tool call),
+    that step's context is current for its duration. A run started inside another, such as a sub-agent run from a
+    tool, sees its own context and restores the outer run's when it ends. Inside a durable execution unit (a Temporal
+    activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
         The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
@@ -1915,6 +1932,65 @@ def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[No
         yield
     finally:
         _CURRENT_RUN_CONTEXT.reset(token)
+
+
+ContextValues: TypeAlias = Sequence[tuple[ContextVar[Any], Any]]
+"""Context variable values to make current together, like those a run's `wrap_run` and `before_run` set."""
+
+
+@contextmanager
+def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextValues = ()) -> Generator[None]:
+    """Make `context_values`, then `run_context`, current for one of a run's steps, and restore what was before after.
+
+    `context_values` are the values the run's `wrap_run` and `before_run` set, as captured once its `wrap_run` handler
+    was called: they're applied again for each step, never by running those hooks again. A step that sets one of these
+    variables itself without restoring it has that change undone as the step ends. Without a `run_context`, whatever
+    is current stays current.
+
+    Restored by `reset` where possible. A step closed in a different `Context` than it was entered in, as a Temporal
+    workflow evicted mid-step is, sets the previous values back instead, where `reset` raises.
+    """
+    values = [*context_values, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else context_values
+    tokens = [(var, var.set(value)) for var, value in values]
+    try:
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            _restore_context_var(var, token)
+
+
+def _restore_context_var(var: ContextVar[Any], token: Token[Any]) -> None:
+    try:
+        var.reset(token)
+    except ValueError:
+        # Created in another `Context`: set the value it replaced back in this one, if there was one.
+        if token.old_value is not Token.MISSING:
+            var.set(token.old_value)
+
+
+@asynccontextmanager
+async def entered_in_run_step(
+    context_manager: AbstractAsyncContextManager[_EnteredT],
+    run_context: RunContext[Any] | None,
+    context_values: ContextValues = (),
+) -> AsyncGenerator[_EnteredT]:
+    """Enter and exit `context_manager` each as a step of the run, leaving the block in between as it was.
+
+    For something a run's setup enters and its teardown exits, like the run's toolset, when the block in between hands
+    control back to the caller. See `run_step_scope`.
+    """
+    with run_step_scope(run_context, context_values):
+        entered = await context_manager.__aenter__()
+    try:
+        yield entered
+    except BaseException as exc:
+        with run_step_scope(run_context, context_values):
+            suppress = await context_manager.__aexit__(type(exc), exc, exc.__traceback__)
+        if not suppress:
+            raise
+    else:
+        with run_step_scope(run_context, context_values):
+            await context_manager.__aexit__(None, None, None)
 
 
 def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:

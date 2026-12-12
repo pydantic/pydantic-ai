@@ -1,4 +1,4 @@
-"""`get_current_run_context()` is set for the whole agent run, so code without a `RunContext` can find its run.
+"""`get_current_run_context()` is current during each of a run's steps, so code without a `RunContext` can find its run.
 
 These use `TestModel` and `FunctionModel` rather than VCR because what they assert, which `RunContext` is current at
 each hook and that a task or sub-agent run restores the outer one, never appears in a recorded provider exchange.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,8 +21,14 @@ from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRun
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.run import AgentRunResult
+from pydantic_ai.run import AgentRun, AgentRunResult
 from pydantic_ai.tools import ToolDefinition
+from pydantic_graph import End
+
+from .conftest import Instrumented, try_import
+
+with try_import():
+    from opentelemetry.sdk.trace import ReadableSpan
 
 
 def _is_set(seen: dict[str, RunContext[Any] | None], location: str) -> bool:
@@ -184,14 +191,15 @@ async def test_set_at_every_location_in_run_stream():
     assert get_current_run_context() is None
 
 
-async def test_set_while_iterating():
+async def test_set_for_each_step_while_iterating():
+    """Each step of an iterated run sees the run's context; the caller's code between steps sees its own, here none."""
     recorder = Recorder()
     agent = build_agent(recorder)
     between_nodes: list[RunContext[Any] | None] = []
     async with agent.iter('hi') as agent_run:
         async for _ in agent_run:
             between_nodes.append(get_current_run_context())
-    assert between_nodes and all(ctx is not None for ctx in between_nodes)
+    assert between_nodes and all(ctx is None for ctx in between_nodes)
     assert all(recorder.seen[location] is not None for location in LOCATIONS if location != 'event_stream_handler')
     assert get_current_run_context() is None
 
@@ -241,3 +249,241 @@ async def test_none_outside_run_and_after_failed_run():
     with pytest.raises(RuntimeError, match='boom'):
         await Agent(FunctionModel(fail)).run('hi')
     assert get_current_run_context() is None
+
+
+STEP_VAR: ContextVar[str | None] = ContextVar('test_current_run_context.step_var', default=None)
+"""Set by `StepProbe.wrap_run` to the run's deps, so a step can tell whose `wrap_run` values it sees."""
+
+
+@dataclass
+class Seen:
+    location: str
+    run_id: str
+    current_run_id: str | None
+    step_var: str | None
+    deps: str
+
+    @property
+    def sees_its_own_run(self) -> bool:
+        return self.current_run_id == self.run_id and self.step_var == self.deps
+
+
+@dataclass
+class StepProbe(AbstractCapability[str]):
+    """Records, at each step, which run's context and `wrap_run` value are current."""
+
+    seen: list[Seen] = field(default_factory=list[Seen])
+
+    def record(self, location: str, ctx: RunContext[str]) -> None:
+        current = get_current_run_context()
+        self.seen.append(
+            Seen(location, ctx.run_id, current.run_id if current is not None else None, STEP_VAR.get(), ctx.deps)
+        )
+
+    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        token = STEP_VAR.set(ctx.deps)
+        try:
+            return await handler()
+        finally:
+            STEP_VAR.reset(token)
+
+    async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
+        self.record('before_node_run', ctx)
+        return node
+
+    async def after_node_run(
+        self, ctx: RunContext[str], *, node: AgentNode[str], result: NodeResult[str]
+    ) -> NodeResult[str]:
+        self.record('after_node_run', ctx)
+        return result
+
+    async def wrap_run_event_stream(
+        self, ctx: RunContext[str], *, stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterable[AgentStreamEvent]:
+        async for event in stream:
+            self.record('wrap_run_event_stream', ctx)
+            yield event
+
+
+def build_step_agent(probe: StepProbe) -> Agent[str, str]:
+    agent = Agent(TestModel(call_tools=['tool']), deps_type=str, capabilities=[probe])
+
+    @agent.tool
+    async def tool(ctx: RunContext[str]) -> str:
+        probe.record('tool', ctx)
+        return 'ok'
+
+    @agent.output_validator
+    def validate(ctx: RunContext[str], output: str) -> str:
+        probe.record('output_validator', ctx)
+        return output
+
+    return agent
+
+
+async def _stream_step(agent_run: AgentRun[str, str], node: Any, between: list[RunContext[Any] | None]) -> Any:
+    """Stream the node's events, if it has any, then run it, noting what the caller sees between events."""
+    if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
+        async with node.stream(agent_run.ctx) as events:
+            async for _ in events:
+                between.append(get_current_run_context())
+    return await agent_run.next(node)
+
+
+async def test_each_step_sees_its_own_run_context_with_two_runs_advanced_from_one_task():
+    """Two runs opened with `iter()` in one task and advanced in turn: each step of each run sees that run's context
+    and the values its `wrap_run` set, while the caller's code between steps sees neither."""
+    probe = StepProbe()
+    agent = build_step_agent(probe)
+    between: list[RunContext[Any] | None] = []
+    step_var_between: list[str | None] = []
+    async with agent.iter('a', deps='A') as run_a, agent.iter('b', deps='B') as run_b:
+        runs: list[AgentRun[str, str]] = [run_a, run_b]
+        nodes: list[Any] = [run_a.next_node, run_b.next_node]
+        while not all(isinstance(node, End) for node in nodes):
+            for index, agent_run in enumerate(runs):
+                if not isinstance(nodes[index], End):
+                    nodes[index] = await _stream_step(agent_run, nodes[index], between)
+                    between.append(get_current_run_context())
+                    step_var_between.append(STEP_VAR.get())
+    assert run_a.result is not None and run_b.result is not None
+
+    assert {seen.location for seen in probe.seen} == {
+        'before_node_run',
+        'after_node_run',
+        'wrap_run_event_stream',
+        'tool',
+        'output_validator',
+    }
+    assert {seen.deps for seen in probe.seen} == {'A', 'B'}
+    assert [seen for seen in probe.seen if not seen.sees_its_own_run] == []
+    assert between and all(ctx is None for ctx in between)
+    # The caller's code between steps is in the body of both runs' `iter()`, so it keeps what the latest one set.
+    assert set(step_var_between) == {'B'}
+    assert get_current_run_context() is None
+    assert STEP_VAR.get() is None
+
+
+async def test_each_step_sees_its_own_run_context_with_two_run_streams_consumed_from_one_task():
+    """Two `run_stream()` runs opened in one task and consumed in turn: the hooks, tools, event stream handler and
+    output validator each see their own run's context and `wrap_run` values."""
+    probe = StepProbe()
+    agent = build_step_agent(probe)
+
+    async def handler(ctx: RunContext[str], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            probe.record('event_stream_handler', ctx)
+
+    between: list[RunContext[Any] | None] = []
+    async with (
+        agent.run_stream('a', deps='A', event_stream_handler=handler) as stream_a,
+        agent.run_stream('b', deps='B', event_stream_handler=handler) as stream_b,
+    ):
+        async for _ in stream_a.stream_text(debounce_by=None):
+            between.append(get_current_run_context())
+        async for _ in stream_b.stream_text(debounce_by=None):
+            between.append(get_current_run_context())
+        assert await stream_a.get_output() == await stream_b.get_output()
+
+    assert {'before_node_run', 'event_stream_handler', 'tool', 'output_validator'} <= {
+        seen.location for seen in probe.seen
+    }
+    assert {seen.deps for seen in probe.seen} == {'A', 'B'}
+    assert [seen for seen in probe.seen if not seen.sees_its_own_run] == []
+    assert between and all(ctx is None for ctx in between)
+    assert get_current_run_context() is None
+
+
+async def test_code_between_steps_sees_the_callers_own_run_context():
+    """A run iterated from a tool of another run: its steps see its own context, the tool's code between them the
+    tool call's."""
+    inner_probe = StepProbe()
+    inner = build_step_agent(inner_probe)
+    outer: Agent[object, str] = Agent(TestModel(call_tools=['delegate']))
+    between: list[tuple[str | None, str | None]] = []
+    tool_ids: list[tuple[str, str | None]] = []
+
+    @outer.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        tool_ids.append((ctx.run_id, ctx.tool_call_id))
+        async with inner.iter('go', deps='inner') as inner_run:
+            async for _ in inner_run:
+                current = get_current_run_context()
+                assert current is not None
+                between.append((current.run_id, current.tool_call_id))
+        return 'done'
+
+    await outer.run('go')
+    assert between and set(between) == set(tool_ids)
+    assert inner_probe.seen and [seen for seen in inner_probe.seen if not seen.sees_its_own_run] == []
+
+
+async def test_a_value_a_step_sets_without_restoring_is_undone_as_the_step_ends():
+    """The values `wrap_run` set are applied again for each step: a hook that changes one without restoring it
+    changes it for the rest of its own step only."""
+    seen: list[tuple[str, str | None]] = []
+
+    @dataclass
+    class Changes(StepProbe):
+        async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
+            seen.append(('before_node_run', STEP_VAR.get()))
+            STEP_VAR.set('changed')
+            return node
+
+        async def after_node_run(
+            self, ctx: RunContext[str], *, node: AgentNode[str], result: NodeResult[str]
+        ) -> NodeResult[str]:
+            seen.append(('after_node_run', STEP_VAR.get()))
+            return result
+
+    agent = Agent(TestModel(), deps_type=str, capabilities=[Changes()])
+    await agent.run('go', deps='A')
+    assert seen and all(value == ('A' if location == 'before_node_run' else 'changed') for location, value in seen)
+
+
+async def test_each_steps_spans_are_under_its_own_runs_span_with_two_runs_advanced_from_one_task(
+    instrumented: Instrumented,
+):
+    """With two runs advanced in turn from one task, each run's model request and tool spans are children of that
+    run's own `invoke_agent` span, which `Instrumentation.wrap_run` made current."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['tool']), deps_type=str, capabilities=[instrumentation])
+
+    @agent.tool
+    def tool(ctx: RunContext[str]) -> str:
+        return ctx.deps
+
+    async with agent.iter('prompt-a', deps='prompt-a') as run_a, agent.iter('prompt-b', deps='prompt-b') as run_b:
+        runs: list[AgentRun[str, str]] = [run_a, run_b]
+        nodes: list[Any] = [run_a.next_node, run_b.next_node]
+        while not all(isinstance(node, End) for node in nodes):
+            for index, agent_run in enumerate(runs):
+                if not isinstance(nodes[index], End):
+                    nodes[index] = await agent_run.next(nodes[index])
+
+    def run_of(span: ReadableSpan) -> str:
+        """Which run a span is for, from the content it records: the prompt, or the deps the tool returns."""
+        attributes = span.attributes or {}
+        recorded = str(
+            attributes.get('pydantic_ai.all_messages')
+            or attributes.get('gen_ai.input.messages')
+            or attributes.get('gen_ai.tool.call.result')
+        )
+        [run] = [run for run in ('prompt-a', 'prompt-b') if run in recorded]
+        return run
+
+    spans = exporter.get_finished_spans()
+    by_id = {span.context.span_id: span for span in spans if span.context is not None}
+    steps = [span for span in spans if span.name in ('chat test', 'execute_tool tool')]
+    parents = {
+        (span.name, run_of(span)): (by_id[span.parent.span_id].name, run_of(by_id[span.parent.span_id]))
+        for span in steps
+        if span.parent is not None
+    }
+    assert len(steps) == 6
+    assert parents == {
+        ('chat test', 'prompt-a'): ('invoke_agent agent', 'prompt-a'),
+        ('execute_tool tool', 'prompt-a'): ('invoke_agent agent', 'prompt-a'),
+        ('chat test', 'prompt-b'): ('invoke_agent agent', 'prompt-b'),
+        ('execute_tool tool', 'prompt-b'): ('invoke_agent agent', 'prompt-b'),
+    }

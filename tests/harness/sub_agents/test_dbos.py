@@ -10,9 +10,12 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
@@ -22,9 +25,13 @@ from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
 from tests.harness.sub_agents._delegation import delegate_each, worker
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
+from tests.harness.sub_agents._lockstep import TaskEvents, delegating_parent, run_in_lockstep
 
 with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
 
@@ -256,3 +263,55 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
     assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker, from the child'
     assert calls == [], 'recovery ran the delegated agents again'
+
+
+def _run_of(span: ReadableSpan) -> str:
+    """Which of `run_in_lockstep`'s runs a span is for, from the messages it records."""
+    attributes = span.attributes or {}
+    recorded = str(attributes.get('pydantic_ai.all_messages') or attributes.get('gen_ai.input.messages'))
+    [run] = [run for run in ('prompt-a', 'prompt-b') if run in recorded]
+    return run
+
+
+async def test_each_run_gets_its_own_tasks_and_spans_when_two_runs_are_advanced_from_one_workflow(dbos: DBOS) -> None:
+    """Two runs opened with `iter()` in one workflow and advanced in turn: a task's events reach the run that delegated
+    it, and each run's model request spans are under that run's own `invoke_agent` span."""
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    child = Agent(TestModel(call_tools=[], custom_output_text='findings for a'), name='researcher', description='R')
+    events = TaskEvents()
+    parent = Agent(
+        delegating_parent(background=False),
+        name='subagents_lockstep',
+        deps_type=str,
+        capabilities=[
+            SubAgents[str](agents=[SubAgent(child, name='researcher')]),
+            events,
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider, include_content=True)),
+            DBOSDurability[str](),
+        ],
+    )
+
+    @DBOS.workflow(name='subagents_lockstep')
+    async def workflow() -> tuple[str, str]:
+        result_a, result_b = await run_in_lockstep(parent)
+        return result_a.output, result_b.output
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await workflow() == ('reported=True', 'reported=False')
+
+    assert {deps for deps, _ in events.seen} == {'A'}
+    assert {kind for _, kind in events.seen} == {'sub_agents.delegation_start', 'sub_agents.delegation_end'}
+    spans = exporter.get_finished_spans()
+    by_id = {span.context.span_id: span for span in spans if span.context is not None}
+    chats = [span for span in spans if span.name.startswith('chat ') and span.parent is not None]
+    parents = {
+        (_run_of(span), by_id[span.parent.span_id].name, _run_of(by_id[span.parent.span_id]))
+        for span in chats
+        if span.parent is not None
+    }
+    assert parents == {
+        ('prompt-a', 'invoke_agent subagents_lockstep', 'prompt-a'),
+        ('prompt-b', 'invoke_agent subagents_lockstep', 'prompt-b'),
+    }

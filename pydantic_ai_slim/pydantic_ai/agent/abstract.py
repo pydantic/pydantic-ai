@@ -45,7 +45,7 @@ from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import check_realtime_durability, set_current_run_context
+from .._run_context import ContextValues, check_realtime_durability, run_step_scope, set_current_run_context
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
@@ -803,7 +803,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             # events a capability's `wrap_run_event_stream` yields.
                             async with n.stream(agent_run.ctx) as stream:
                                 await self._hand_events_to(
-                                    _handler, _agent_graph.build_run_context(agent_run.ctx), stream
+                                    _handler,
+                                    _agent_graph.build_run_context(agent_run.ctx),
+                                    stream,
+                                    agent_run.ctx.deps.step_context_values,
                                 )
                         return await agent_run._advance_graph(n)  # pyright: ignore[reportPrivateUsage]
 
@@ -1362,8 +1365,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 # happens before any model call, avoiding double execution.
                 run_ctx = _agent_graph.build_run_context(graph_ctx)
                 cap = graph_ctx.deps.root_capability
-                # Hooks run while the consumer drives the stream, so bind the run's user around each one.
-                with _run_user.bind_user_id(run_ctx.user_id):
+                # Hooks run while the consumer drives the stream, so bind the run's user, and make the run's context
+                # current, around each one.
+                with (
+                    _run_user.bind_user_id(run_ctx.user_id),
+                    run_step_scope(run_ctx, graph_ctx.deps.step_context_values),
+                ):
                     node = await cap.before_node_run(run_ctx, node=node)
 
                 if self.is_model_request_node(node):
@@ -1374,7 +1381,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         cut = _FinalResultCut(cap, run_ctx)
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
-                        await self._hand_events_to(event_stream_handler, run_ctx, truncated)
+                        await self._hand_events_to(
+                            event_stream_handler, run_ctx, truncated, graph_ctx.deps.step_context_values
+                        )
 
                         if cut.final_result_event is not None:
                             final_result = FinalResult(
@@ -1412,7 +1421,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     async with node.stream(agent_run.ctx) as stream:
                         # Drains after the handler, same as the `ModelRequestNode` branch above, so the
                         # capability chain `node.stream()` wrapped around the node's events finalizes here.
-                        await self._hand_events_to(event_stream_handler, run_ctx, stream)
+                        await self._hand_events_to(
+                            event_stream_handler, run_ctx, stream, graph_ctx.deps.step_context_values
+                        )
 
                 # Advance through the documented streaming exception: `before_node_run` already
                 # fired above, so `wrap_node_run` encloses graph advancement only, followed by the
@@ -2324,13 +2335,15 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         handler: EventStreamHandler[Any] | None,
         run_ctx: RunContext[Any],
         events: AsyncIterable[_messages.AgentStreamEvent],
+        context_values: ContextValues,
     ) -> None:
         """Hand a node's events to `handler`, if any, then drain whatever it left unconsumed.
 
         The drain lets the node finish through any stream wrappers. Cancellation paths interrupt the handler and do not
-        reach it. Both run with the run's `user_id` bound, released before control returns to the consumer.
+        reach it. Both run with the run's `user_id` bound and `run_ctx` and `context_values` current, as a step of the
+        run (see `run_step_scope`), released before control returns to the consumer.
         """
-        with _run_user.bind_user_id(run_ctx.user_id):
+        with _run_user.bind_user_id(run_ctx.user_id), run_step_scope(run_ctx, context_values):
             if handler is not None:
                 await handler(run_ctx, events)
             async for _ in events:
@@ -2364,8 +2377,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # A response the provider is still working on ended the run as `PendingModelResponse`,
         # so its tool calls aren't complete and don't run.
         pending = isinstance(final_result.output, PendingModelResponse)
-        # The consumer drives this, so the tool calls it processes, validation included, are bound to the run's user.
-        with _run_user.bind_user_id(graph_ctx.state.user_id):
+        # The consumer drives this, so the tool calls it processes, validation included, are bound to the run's user,
+        # with the run's context current.
+        with (
+            _run_user.bind_user_id(graph_ctx.state.user_id),
+            run_step_scope(_agent_graph.build_run_context(graph_ctx), graph_ctx.deps.step_context_values),
+        ):
             async for _event in _agent_graph.process_tool_calls(
                 tool_manager=graph_ctx.deps.tool_manager,
                 tool_calls=[] if pending else stream.response.tool_calls,
@@ -2731,6 +2748,8 @@ class _RealtimeSessionResolution(Generic[AgentDepsT]):
         default_factory=dict[str, '_system_prompt.SystemPromptRunner[AgentDepsT]']
     )
     """The dynamic system prompts registered with `on_change='append'`, by `dynamic_ref`, re-evaluated mid-session."""
+    context_values: ContextValues = ()
+    """What the session's `wrap_run` and `before_run` set, applied again around each of its steps."""
 
 
 def _accepts_message_history(answer_webrtc_offer: Callable[..., Any]) -> bool:

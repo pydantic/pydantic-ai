@@ -32,7 +32,14 @@ from ._output import (
     run_output_with_hooks,
     truncated_output_message,
 )
-from ._run_context import AgentDepsT, RunContext, dispatch_event_stream, recorded_workspace_ref
+from ._run_context import (
+    AgentDepsT,
+    ContextValues,
+    RunContext,
+    dispatch_event_stream,
+    recorded_workspace_ref,
+    run_step_scope,
+)
 from ._sync_stream import SyncStreamBridge
 from .messages import AgentStreamEvent, ModelResponseStreamEvent
 from .output import (
@@ -82,6 +89,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     """The `max_tokens` the request was made with, for the error raised when the token limit cut off the output."""
     _attempt: int = field(default=1, repr=False)
     """The attempt at the request step that the stream came from, which its events' `origin` records."""
+    _step_context_values: ContextValues = field(default=(), repr=False)
+    """What the run's `wrap_run` and `before_run` set, current while the consumer drives the stream."""
     _origin: _messages.ModelResponseOrigin | None = field(default=None, init=False, repr=False)
     """The origin the events of the current attempt are stamped with, built on its first event."""
 
@@ -207,7 +216,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 yield text
         else:
             async for text in self._stream_response_text(delta=False, debounce_by=debounce_by):
-                with output_pipeline_scope():
+                # Validation is a step of the run the consumer drives, as in `validate_response_output`.
+                with output_pipeline_scope(), run_step_scope(self._run_ctx, self._step_context_values):
                     for validator in self._output_validators:
                         text = await validator.validate(text, replace(self._run_ctx, partial_output=True))
                 yield text
@@ -339,8 +349,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         self, message: _messages.ModelResponse, *, allow_partial: bool = False
     ) -> OutputDataT:
         """Validate a structured result message."""
-        # The consumer drives validation, so bind the run's user for the output validators and functions it runs.
-        with _run_user.bind_user_id(self._run_ctx.user_id):
+        # The consumer drives validation, so bind the run's user, and make the run's context current, for the output
+        # validators and functions it runs.
+        with _run_user.bind_user_id(self._run_ctx.user_id), run_step_scope(self._run_ctx, self._step_context_values):
             return await self._validate_response_output(message, allow_partial=allow_partial)
 
     async def _validate_response_output(self, message: _messages.ModelResponse, *, allow_partial: bool) -> OutputDataT:
@@ -567,7 +578,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if events_iterator is not None:
             for scope in self._pull_scopes:
                 scope.cancel()
-            with anyio.CancelScope(shield=True):
+            with anyio.CancelScope(shield=True), run_step_scope(self._run_ctx, self._step_context_values):
                 async with self._anext_lock:
                     await _utils.aclose_if_supported(events_iterator)
 
@@ -656,7 +667,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         while True:
             async with self._anext_lock:
                 event: AgentStreamEvent | None = None
-                with anyio.CancelScope() as scope:
+                # The consumer drives the stream, so each pull is a step of the run (see `run_step_scope`) for the
+                # capability chain it advances, and nothing stays bound across the yield to the consumer.
+                with anyio.CancelScope() as scope, run_step_scope(self._run_ctx, self._step_context_values):
                     self._pull_scopes.add(scope)
                     try:
                         try:
