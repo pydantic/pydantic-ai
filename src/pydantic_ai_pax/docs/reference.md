@@ -3796,7 +3796,9 @@ treat it as your requests, `/rewind` doesn't count it as a turn, and session
 search doesn't index it. What you typed stays your prompt, including messages
 you typed while the model worked and text that starts with one of the harness's
 tags. A prompt Codex's compaction kept reaches the model as yours too, but as a
-copy of one already in the history, so `/rewind` doesn't count it as a turn. Pax's own note opens the history
+copy of one already in the history, so `/rewind` doesn't count it as a turn. A session
+an older Pax imported and continued, which saved that context as prompts, gets the
+same treatment when you resume it. Pax's own note opens the history
 saying it ran in the other agent, and another closes it saying it continues in
 Pax, whose tools and instructions now apply. These notes name the session or
 sub-agent only when its ID is a plain identifier. A Claude Code session keeps

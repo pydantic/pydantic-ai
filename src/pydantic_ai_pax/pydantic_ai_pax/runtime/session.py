@@ -91,6 +91,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
+from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.processes import git_executable
@@ -1748,6 +1749,8 @@ class Session(Generic[DepsT, OutputT]):
                 snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
                 if snapshot is not None:
                     messages = snapshot.messages
+            # Converted as it loads, not in the store: what an older Pax saved of an import's harness context.
+            messages = with_imported_parts(messages)
             warning = ''
             if interrupted:
                 warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'

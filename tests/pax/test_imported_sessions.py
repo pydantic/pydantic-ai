@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -2559,6 +2560,110 @@ def test_imported_context_saved_as_metadata_is_still_recognized() -> None:
     # Pax's own context, such as a recorded `/sandbox`, is still saved this way.
     own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=datetime.now(UTC))
     assert imported_kind(own) == 'sandbox' and not is_typed_prompt(own)
+
+
+async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_as_data(tmp_path: Path) -> None:
+    """An import continued in Pax before `imported_parts` saved its harness context as `imported_context`."""
+    at = datetime.now(UTC)
+    image = ImageUrl('https://example.com/a.png')
+
+    def claude(content: str, kind: str, files: Sequence[ImageUrl] = ()) -> UserPromptPart:
+        return imported_context(content, source='claude-code', kind=kind, files=files, at=at)
+
+    def codex(content: str, kind: str, files: Sequence[ImageUrl] = ()) -> UserPromptPart:
+        return imported_context(content, source='codex', kind=kind, files=files, at=at)
+
+    typed_before_compaction = codex('Typed before compaction', 'compaction_retained:user')
+    old_summary = codex('Summary so far', 'compaction_summary')
+    own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=at)
+    tagged = UserPromptPart([TextContent('Fix it', metadata={'origin': 'my-plugin'})])
+    legacy: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                claude('Imported from Claude Code', 'import_start'),
+                claude('<system-reminder>Plan mode</system-reminder>', 'plan_mode'),
+                claude('Contents', 'file'),
+                claude('Base directory for this skill: /s', 'meta', [image]),
+                claude('<task-notification>done</task-notification>', 'queued_command:task-notification'),
+                tagged,
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Fixed')]),
+        ModelRequest(
+            parts=[
+                codex('<environment_context>/w</environment_context>', 'environment_context'),
+                codex('Ask first', 'developer'),
+                codex('Kept developer', 'compaction_retained:developer'),
+                codex('# AGENTS.md', 'agents_md.instructions'),
+                codex('Kept', 'compaction_retained:context', [image]),
+                codex('Codex compacted the conversation', 'compaction'),
+                typed_before_compaction,
+                old_summary,
+                own,
+                codex('Imported from Codex', 'import_end'),
+            ]
+        ),
+    ]
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    saved = await store.save(summary=ConversationSummary(workspace=str(tmp_path)), messages=legacy)
+    received: list[ModelMessage] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        received[:] = messages
+        yield 'ok'
+
+    session = Session(Agent(FunctionModel(stream_function=respond)), deps=None, conversations=store, workspace=tmp_path)
+    await session.resume(saved.id, allow_other_workspace=True)
+    # Converted as it is loaded: the saved session is left as it was.
+    assert (await store.get(conversation_id=saved.id)).messages == legacy
+    first, _, second = session.messages
+    assert isinstance(first, ModelRequest) and isinstance(second, ModelRequest)
+    assert [(type(part).__name__, imported_kind(part)) for part in [*first.parts, *second.parts]] == [
+        ('ClaudeCodeNoticePart', 'import_start'),
+        ('ClaudeCodeReminderPart', 'plan_mode'),
+        ('ClaudeCodeFilePart', 'file'),
+        ('ClaudeCodeSkillPart', 'meta'),
+        ('ClaudeCodeTaskNotificationPart', 'queued_command:task-notification'),
+        ('UserPromptPart', None),
+        ('CodexEnvironmentPart', 'environment_context'),
+        ('CodexDeveloperPart', 'developer'),
+        ('CodexDeveloperPart', 'compaction_retained:developer'),
+        ('CodexInstructionsPart', 'agents_md.instructions'),
+        ('CodexContextPart', 'compaction_retained:context'),
+        ('CodexContextPart', 'compaction'),
+        ('UserPromptPart', 'compaction_retained:user'),
+        ('UserPromptPart', 'compaction_summary'),
+        ('UserPromptPart', 'sandbox'),
+        ('CodexContextPart', 'import_end'),
+    ]
+    converted = [part for part in [*first.parts, *second.parts] if isinstance(part, ImportedPart)]
+    assert {part.source for part in converted} == {ImportedSource('Claude Code'), ImportedSource('Codex')}
+    assert all(part.timestamp == at for part in converted)
+    # Their files come along.
+    skill, kept = (part for part in converted if part.type in ('meta', 'compaction_retained:context'))
+    assert skill.model_content() == ['Base directory for this skill: /s', image]
+    assert kept.model_content() == ['Kept', image]
+    # What the user typed, an old summary, and Pax's own context stay as they were saved.
+    assert first.parts[-1] == tagged and second.parts[6:9] == [typed_before_compaction, old_summary, own]
+    # The model receives the harness's context framed as data, and the rest as it was.
+    await session.prompt('Continue')
+    sent = [part for message in received if isinstance(message, ModelRequest) for part in message.parts]
+    framed_text = '\n'.join(
+        item.content
+        for part in sent
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+        if isinstance(item, TextContent)
+    )
+    for tag in (
+        '<claude_code_notice type="import_start">',
+        '<claude_code_reminder type="plan_mode">',
+        '<claude_code_task_notification type="queued_command:task-notification">',
+        '<codex_developer type="developer">',
+        '<codex_context type="import_end">',
+    ):
+        assert tag in framed_text
+    assert all(kept in sent for kept in (typed_before_compaction, old_summary, own))
 
 
 def test_imported_history_round_trips_as_its_classes(tmp_path: Path) -> None:
