@@ -201,6 +201,20 @@ AREAS: tuple[Area, ...] = (
             r'\.github/.*|scripts/.*|THREAT_MODEL\.md|AGENTS\.md|CLAUDE\.md|Makefile|\.pre-commit-config\.yaml'
         ),
     ),
+    Area(
+        id='security-boundary',
+        scope=(
+            'Security boundaries, across every package: a change that widens what a run, capability, tool, sandbox, '
+            'workspace or model may reach or do (files, the host, the network, credentials, processes, another '
+            "tenant's state, or a higher authority for content), or that sets a new default that does, such as a "
+            'capability that now touches the host unless told otherwise. Claim it only for a change that widens or '
+            'sets such a default: a change that only narrows access, adds a check or fixes a bypass is not in this '
+            'area, even when unsure.'
+        ),
+        doc='THREAT_MODEL.md',
+        # No path floor: whether a change widens a boundary depends on what it does, not which file it touches.
+        floor=_floor(r'(?!)'),
+    ),
 )
 
 AREA_IDS = frozenset(area.id for area in AREAS)

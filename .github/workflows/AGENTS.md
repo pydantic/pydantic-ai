@@ -451,7 +451,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   The artifact service can list a finalized upload seconds late, so when every review job
   succeeded and a result is still missing, `publish` waits 30 s and downloads the results once more.
 - The `area-labeler` check runs on every head with a changed file, content-only changes included, and
-  claims the review areas the pull request touches. `review_areas.py` is the one table of the 14 areas, with
+  claims the review areas the pull request touches. `review_areas.py` is the one table of the 15 areas, with
   their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
   `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
   report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
