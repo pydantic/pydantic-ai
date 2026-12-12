@@ -123,6 +123,7 @@ from ._utils import (
     DEFAULT_MAX_RECONNECTS,
     InstructionChangeContext,
     NoteContext,
+    SeededNote,
     SystemPromptText,
     inject_trace_context,
     reconnect_with_backoff,
@@ -500,7 +501,7 @@ def tool_def_to_live(tool: ToolDefinition) -> dict[str, Any]:
     return result
 
 
-_SeedRole = Literal['user', 'assistant']
+_SeedRole = Literal['user', 'assistant', 'developer']
 
 
 def _seed_item(role: _SeedRole, text: str) -> dict[str, Any] | None:
@@ -525,6 +526,10 @@ def _seed_request_part(part: ModelRequestPart, *, provider_name: str) -> tuple[_
     # exactly like the retried return the framework emits for the same failure.
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
+    if isinstance(part, SeededNote):
+        return (
+            ('developer', part.note) if part.system_role else ('user', _prompt_text(part, provider_name=provider_name))
+        )
     if isinstance(part, UserPromptPart):
         return 'user', _prompt_text(part, provider_name=provider_name)
     if isinstance(part, SpeechPart):
@@ -569,7 +574,7 @@ def seed_input_items(messages: Sequence[ModelMessage], *, provider_name: str) ->
     before we get here.
     """
     items: list[dict[str, Any]] = []
-    for message in wrap_seeded_system_prompts(messages):
+    for message in wrap_seeded_system_prompts(messages, system_role=True):
         for seeded in _seed_message_parts(message, provider_name=provider_name):
             if seeded is not None and (item := _seed_item(*seeded)) is not None:
                 items.append(item)

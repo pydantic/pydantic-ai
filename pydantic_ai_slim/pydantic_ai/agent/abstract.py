@@ -2718,6 +2718,8 @@ class _RealtimeSessionResolution(Generic[AgentDepsT]):
     """What the provider session is configured with: the standing system prompt, then `instructions`."""
     message_history: list[_messages.ModelMessage] = field(default_factory=list[_messages.ModelMessage])
     """The seeded history, with its dynamic system prompts re-evaluated."""
+    announced_in_seed: bool = False
+    """Whether `request_messages` open with the announcement of what lookalike notes mean, which `message_history` leaves out."""
     system_prompt: list[_messages.SystemPromptPart] = field(default_factory=list[_messages.SystemPromptPart])
     """The agent's resolved system prompt, which a fresh session records first; empty when history was seeded."""
     short_circuited: bool = False

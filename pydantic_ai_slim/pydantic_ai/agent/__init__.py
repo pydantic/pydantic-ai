@@ -211,6 +211,7 @@ if TYPE_CHECKING:
         AudioRetention,
         KnownRealtimeModelName,
         RealtimeModel,
+        RealtimeModelProfile,
         RealtimeModelSettings,
         RealtimeProviderSession,
         RealtimeSession,
@@ -5002,6 +5003,15 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 _messages.ModelRequest(parts=[*system_prompt_parts], instructions=resolved_instructions or None),
             ]
 
+            connect_instructions = session_instructions(request_messages, model_request_parameters) or None
+            request_messages, announced_in_seed = _announce_realtime_seed(
+                request_messages,
+                model=model,
+                model_profile=model_profile,
+                model_settings=effective_model_settings,
+                instructions=connect_instructions,
+            )
+
             resolution = _RealtimeSessionResolution(
                 model=model,
                 run_context=run_context,
@@ -5009,8 +5019,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 model_request_parameters=model_request_parameters,
                 model_settings=effective_model_settings,
                 instructions=resolved_instructions or None,
-                session_instructions=session_instructions(request_messages, model_request_parameters) or None,
+                session_instructions=connect_instructions,
                 request_messages=request_messages,
+                announced_in_seed=announced_in_seed,
                 message_history=seeded_history,
                 system_prompt=system_prompt_parts,
                 model_profile=model_profile,
@@ -5254,6 +5265,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     model_request_parameters=resolved.model_request_parameters,
                     model_settings=session_settings,
                     _announced_at_connect=announce_at_connect,
+                    _announced=announce_at_connect or resolved.announced_in_seed,
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
@@ -5764,6 +5776,37 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
         end_captured_run(build)
 
 
+def _announce_realtime_seed(
+    messages: list[_messages.ModelMessage],
+    *,
+    model: RealtimeModel,
+    model_profile: RealtimeModelProfile,
+    model_settings: RealtimeModelSettings | None,
+    instructions: str | None,
+) -> tuple[list[_messages.ModelMessage], bool]:
+    """What a realtime session is seeded with, and whether it carries the announcement of what lookalike notes mean.
+
+    It does when the history gets any notes, unless the instructions carry it (`_realtime_connect_parameters`). The
+    session records the history without it. A WebRTC offer and the session attached to it decide the same way, as
+    GPT-Live compares the history they're given.
+    """
+    from ..realtime._utils import announce_seeded_notes
+
+    framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+    in_instructions = (
+        framing_announcement == 'always'
+        and instructions is not None
+        and not model._webrtc_attach_ignores_connect_instructions  # pyright: ignore[reportPrivateUsage]
+    )
+    if in_instructions:
+        return messages, False
+    return announce_seeded_notes(
+        messages,
+        framing_announcement=framing_announcement,
+        system_role=model_profile.get('supports_system_messages', False),
+    )
+
+
 def _realtime_connect_parameters(
     resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None, *, attached: bool
 ) -> tuple[models.ModelRequestParameters, bool]:
@@ -5779,6 +5822,7 @@ def _realtime_connect_parameters(
     framing_announcement = (session_settings or {}).get('framing_announcement')
     if (
         framing_announcement != 'always'
+        or resolved.announced_in_seed
         or resolved.session_instructions is None
         or (attached and resolved.model._webrtc_attach_ignores_connect_instructions)  # pyright: ignore[reportPrivateUsage]
     ):

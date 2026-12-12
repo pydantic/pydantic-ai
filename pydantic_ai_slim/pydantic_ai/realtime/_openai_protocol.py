@@ -97,6 +97,7 @@ from ..models._tool_choice import ResolvedToolChoice
 from ..profiles import DEFAULT_THINKING_TAGS
 from ..tools import ToolDefinition
 from ._utils import (
+    SeededNote,
     read_rejected_upgrade,
     reject_forced_tool_choice,
     seed_pcm_audio,
@@ -553,7 +554,7 @@ async def seed_items(
     supports_images = profile.get('supports_seeding_images', False)
     supports_audio = profile.get('supports_seeding_audio', False)
 
-    for message in wrap_seeded_system_prompts(messages):
+    for message in wrap_seeded_system_prompts(messages, system_role=profile.get('supports_system_messages', False)):
         if isinstance(message, ModelRequest):
             items.extend(
                 await _seed_request_items(
@@ -610,6 +611,8 @@ async def _seed_request_items(
                 # Instruction deltas likewise belong to the standard run; the session resolves current instructions.
                 # An effort change from a standard run has no channel here, so the session keeps the effort it opened with.
                 continue
+            case SeededNote(system_role=True):
+                items.append(_message_item('system', [_text_content('input_text', part.note)]))
             case UserPromptPart():
                 items.extend(
                     await _seed_user_prompt_items(part, provider_name=provider_name, supports_images=supports_images)
@@ -786,7 +789,7 @@ def _text_content(content_type: Literal['input_text', 'output_text'], text: str)
     return {'type': content_type, 'text': text}
 
 
-def _message_item(role: Literal['user', 'assistant'], content: list[dict[str, Any]]) -> dict[str, Any]:
+def _message_item(role: Literal['user', 'assistant', 'system'], content: list[dict[str, Any]]) -> dict[str, Any]:
     return {'type': 'message', 'role': role, 'content': content}
 
 
