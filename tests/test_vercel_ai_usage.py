@@ -1,4 +1,4 @@
-"""`VercelAIAdapter(include_usage=True)`: an assistant message's metadata reports the token usage of the runs that wrote it."""
+"""Token usage in Vercel AI message metadata, with `VercelAIAdapter(include_usage=True)`."""
 
 from __future__ import annotations
 
