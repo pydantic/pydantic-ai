@@ -1275,7 +1275,7 @@ class PluginHost(Generic[DepsT]):
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
-        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` backs the method of the same name.
+        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` and `transcript_blocks` back the methods of the same names.
 
         The shell passes its own `conversation` and `status`; a host built elsewhere gets a
         `Transcript` and a detached status row, so a plugin needs no special case for either.
