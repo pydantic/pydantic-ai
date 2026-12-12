@@ -888,9 +888,10 @@ class Instrumentation(AbstractCapability[Any]):
         include_content = self.settings.include_content
         # An execute hook's change is known only when the call ends, so the span carries no arguments until then:
         # a span exported while the call runs never holds a value that hook removes. Without a trace nothing was
-        # compared, so the model's arguments are recorded only when no hook can change them.
-        can_change_executed = root_capability is None or root_capability._can_change_executed_args
-        can_change = can_change_executed or root_capability is None or root_capability._can_change_validated_args
+        # compared, so the model's arguments are recorded only when no hook can change them. A context with no root
+        # capability runs no hooks of its own, as when a tool is called outside a run.
+        can_change_executed = root_capability is not None and root_capability._can_change_executed_args
+        can_change = can_change_executed or (root_capability is not None and root_capability._can_change_validated_args)
         arguments_at_start: str | None = None
         if include_content and not can_change_executed:
             if trace is not None:
