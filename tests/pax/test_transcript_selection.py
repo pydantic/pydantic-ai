@@ -6,6 +6,7 @@ shell in process.
 """
 
 import asyncio
+import copy
 import io
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -36,8 +37,9 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.prompt.prompt_selection import flow_rows
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
+from pydantic_ai_pax.ui.prompt.source_span import source_span
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -135,7 +137,7 @@ def test_a_block_is_hashable_and_equal_for_the_same_part_of_the_same_response() 
     assert block != TranscriptBlock(response=other, part_index=0), 'an equal response is another answer'
     assert block != TranscriptBlock(response=response, part_index=1)
     assert block != 'not a block'
-    marks = {block: 'liked'}
+    marks: dict[TranscriptBlock, str] = {block: 'liked'}
     assert marks[TranscriptBlock(response=response, part_index=0)] == 'liked'
     selection = TranscriptSelection(block=block, start=0, end=4)
     assert {selection: 1}[TranscriptSelection(block=block, start=0, end=4)] == 1
@@ -153,6 +155,16 @@ def test_locate_part_prefers_the_part_itself() -> None:
     assert session.locate_part(first) == (messages[1], 0)
     assert session.locate_part(TextPart('same')) == (messages[2], 0), 'an equal part names the latest response'
     assert session.locate_part(TextPart('other')) is None
+
+
+def test_locate_part_finds_a_replayed_part_in_resumed_messages() -> None:
+    saved: list[ModelMessage] = [ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('answer')])]
+    resumed = copy.deepcopy(saved)
+    session = Session(Agent(TestModel()), deps=None)
+    session.replace_messages(resumed)
+    replayed = saved[1].parts[0]
+    assert isinstance(replayed, TextPart)
+    assert session.locate_part(replayed) == (resumed[1], 0), 'a replayed part is a copy, so equality finds it'
 
 
 @pytest.mark.parametrize('renderer_type', [StreamRenderer, CompactStreamRenderer])
@@ -303,7 +315,7 @@ async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_pat
         )
 
     loading = session(io.StringIO(), Transcript())
-    history = [ModelResponse(parts=[answer])]
+    history: list[ModelResponse] = [ModelResponse(parts=[answer])]
 
     def blocks() -> list[TranscriptBlock]:
         return [TranscriptBlock(response=history[0], part_index=0) for _ in surface.transcript.parts()]
@@ -430,6 +442,50 @@ async def test_closing_the_session_refuses_new_selections_and_stops_queued_ones(
         await shell.close('exit')
     shell.select(lambda: [(second, 0, 3)])
     assert Once.heard == ['one'], 'the queued second event never ran, and the one after close was refused'
+
+
+class Stubborn(Plugin):
+    cancelled: ClassVar[asyncio.Event]
+    release: ClassVar[asyncio.Event]
+    ended: ClassVar[list[str]] = []
+
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            await self.release.wait()  # swallows the cancel, so the drain waits here
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self.ended.append(event.reason)
+
+
+async def test_a_cancelled_close_still_ends_the_plugins(tmp_path: Path) -> None:
+    Stubborn.cancelled, Stubborn.release, Stubborn.ended = asyncio.Event(), asyncio.Event(), []
+    answer = TextPart('words')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[plugin(Stubborn)],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    shell.select(lambda: [(answer, 0, 3)])
+    closing = asyncio.create_task(shell.close('exit'))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Stubborn.cancelled.wait()
+        closing.cancel()
+        Stubborn.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+    assert Stubborn.ended == ['exit']
 
 
 async def test_a_part_the_running_turn_finished_receiving_is_reported(tmp_path: Path) -> None:

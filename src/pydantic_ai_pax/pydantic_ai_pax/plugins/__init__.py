@@ -1390,7 +1390,7 @@ class PluginHost(Generic[DepsT]):
         """The assistant text parts of this conversation that the live transcript shows, oldest first.
 
         Empty without a live transcript, as in a headless run, and while the terminal shows another session.
-        A part is listed once its response has been received, so text of the response still streaming is not.
+        A part is listed once it has ended, so a part still streaming is not, but text the response finished before a tool call is.
         """
         return () if self._transcript_blocks is None else self._transcript_blocks()
 

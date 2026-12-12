@@ -127,7 +127,7 @@ class Selection:
             start -= 1  # The right half of a double-width character holds no text; its left half does.
         span = range(start, end + 1)
         if self.clicks > 1:
-            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else _any_cell)
+            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else lambda _: True)
         return span
 
     def highlight(
@@ -273,8 +273,15 @@ def in_word(char: str) -> bool:
     return not char.isspace() and char not in WORD_BOUNDARIES
 
 
-def _any_cell(char: str) -> bool:
-    return True
+def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
+    """The rendering's rows as text: a row that wraps on mid-word joins the row above without a break."""
+    text = ''
+    for row, wraps in zip(rows, continued):
+        if text and wraps and not text[-1:].isspace() and not row[:1].isspace():
+            text += row
+        else:
+            text += ('\n' if text else '') + row
+    return text
 
 
 def _reach(

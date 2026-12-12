@@ -1198,7 +1198,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
-        await cancel_and_drain(*self._selections)
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
             *((entry.text, '') for entry in self._queued_prompts()),
@@ -1221,6 +1220,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             try:
                 try:
                     try:
+                        await cancel_and_drain(*self._selections)
                         await self.session.save_unsaved_turn()
                     finally:
                         await self.session.close_models()

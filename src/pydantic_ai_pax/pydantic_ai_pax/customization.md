@@ -353,6 +353,7 @@ The Pax moments are async methods returning None:
 | on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
+| on_transcript_selection | TranscriptSelection(block, start, end) | Act on a span of an answer the user selects with the mouse |
 
 Import these event classes from pydantic_ai_pax.plugins. Event payloads are typed,
 keyword-only dataclasses. A raising on_turn_start cancels the turn. Do not

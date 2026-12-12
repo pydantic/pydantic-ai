@@ -1,27 +1,15 @@
 """Find the Markdown source behind words selected in its rendering."""
 
 import re
-from collections.abc import Sequence
 
 from pydantic_ai.messages import TextPart
-from pydantic_ai_pax.markdown_code import mask_code_spans
+from pydantic_ai_pax._markdown_code import mask_code_spans
 
 SelectedSpan = tuple[TextPart, int, int]
 """An assistant text part and the range of its Markdown source that the user selected."""
 _WORD = re.compile(r'\w+')
 _ESCAPED_BRACKET = re.compile(r'\\[\[\]]')
 _BRACKET = re.compile(r'[\[\]]')
-
-
-def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
-    """The rendering's rows as text: a row that wraps on mid-word joins the row above without a break."""
-    text = ''
-    for row, wraps in zip(rows, continued):
-        if text and wraps and not text[-1:].isspace() and not row[:1].isspace():
-            text += row
-        else:
-            text += ('\n' if text else '') + row
-    return text
 
 
 def _hidden_ranges(source: str) -> list[range]:
@@ -33,7 +21,7 @@ def _hidden_ranges(source: str) -> list[range]:
     scan = _ESCAPED_BRACKET.sub('  ', mask_code_spans(source))
     hidden: list[range] = []
     open_brackets = skip_to = 0
-    closers = {'(': ')', '[': ']'}
+    closers: dict[str, str] = {'(': ')', '[': ']'}
     for bracket in _BRACKET.finditer(scan):
         at = bracket.start()
         if at < skip_to:
@@ -60,7 +48,7 @@ def source_span(source: str, *, selected: str, preceding: str) -> tuple[int, int
     if not words:
         return None
     above = _WORD.findall(preceding)
-    rendered = [*above, *words]
+    rendered: list[str] = [*above, *words]
     occurrence = sum(
         rendered[start : start + len(words)] == words for start in range(len(above)) if above[start] == words[0]
     )

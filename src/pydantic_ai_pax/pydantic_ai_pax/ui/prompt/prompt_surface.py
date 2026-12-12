@@ -23,6 +23,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
     PaintedLink,
     Selection,
     cells_text,
+    flow_rows,
     in_word,
     link_at,
     mouse_report,
@@ -31,7 +32,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
     widen,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer, TranscriptDecoder
-from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, flow_rows, source_span
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, source_span
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
