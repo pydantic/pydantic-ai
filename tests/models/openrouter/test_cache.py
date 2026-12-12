@@ -1880,3 +1880,34 @@ async def test_openrouter_cache_messages_openai_tool_result_e2e(
     last_message = cast(list[Any], bodies[1]['messages'])[-1]
     assert last_message['role'] == 'tool'
     assert last_message['content'][-1]['cache_control'] == {'type': 'ephemeral'}
+
+
+async def test_openrouter_cache_point_openai_keeps_instruction_breakpoint_within_four_e2e(
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
+) -> None:
+    """On an OpenAI GPT-5.6+ route the request carries at most four breakpoints, and the instruction one stays.
+
+    OpenAI keeps a request's last four breakpoints, which would drop the instruction breakpoint first, so the
+    oldest `CachePoint`s go instead.
+    """
+    agent = Agent(
+        _openai_capture_model(openrouter_api_key, request_capture),
+        instructions='You are a database expert. ' * 400,
+        model_settings=OpenRouterModelSettings(
+            openrouter_cache_instructions=True, openrouter_provider={'only': ['openai']}
+        ),
+    )
+    prompt: list[str | CachePoint] = []
+    for topic in ('storage', 'indexing', 'replication', 'transactions', 'sharding'):
+        prompt += [f'Notes on {topic}.', CachePoint()]
+
+    await agent.run([*prompt, 'Name one tradeoff in five words.'])
+
+    messages = cast(list[Any], request_capture.body('/chat/completions')['messages'])
+    assert 'cache_control' in messages[0]['content'][-1]
+    user_parts = messages[-1]['content']
+    assert [part['text'] for part in user_parts if 'cache_control' in part] == [
+        'Notes on replication.',
+        'Notes on transactions.',
+        'Notes on sharding.',
+    ]

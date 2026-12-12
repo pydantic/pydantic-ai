@@ -269,7 +269,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_supports_cache_ttl': False,
                 'openrouter_supports_tool_cache': False,
                 'openrouter_supports_dynamic_instruction_cache': False,
-                'openrouter_max_cache_points': None,
+                'openrouter_max_cache_points': 4,
             },
         ),
         # `~provider` latest-alias models resolve to the same downstream cache capabilities.

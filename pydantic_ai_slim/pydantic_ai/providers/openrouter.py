@@ -397,7 +397,9 @@ class OpenRouterProvider(_OpenAISDKProvider):
         supports_anthropic_cache = provider == 'anthropic'
         # OpenRouter turns a text block's `cache_control` into an OpenAI `prompt_cache_breakpoint` on GPT-5.6 and
         # newer, the models whose profile sets `openai_supports_prompt_cache_breakpoints`. Only the `cache_control`
-        # flag is set for them: OpenRouter doesn't translate TTLs, and the unified `cache` setting stays off.
+        # flag and the breakpoint cap are set for them: OpenRouter doesn't translate TTLs, and the unified `cache`
+        # setting stays off. OpenAI keeps only a request's last four breakpoints, which would drop the instruction
+        # breakpoint first, so the cap trims the oldest message breakpoints instead.
         # https://openrouter.ai/docs/guides/best-practices/prompt-caching
         supports_openai_breakpoint_cache_control = (
             provider == 'openai'
@@ -458,7 +460,9 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 openrouter_supports_cache_ttl=supports_anthropic_cache,
                 openrouter_supports_tool_cache=supports_anthropic_cache,
                 openrouter_supports_dynamic_instruction_cache=supports_anthropic_cache,
-                openrouter_max_cache_points=4 if supports_anthropic_cache else None,
+                openrouter_max_cache_points=4
+                if supports_anthropic_cache or supports_openai_breakpoint_cache_control
+                else None,
                 # Anthropic errors on a forced `tool_choice` with thinking enabled; OpenRouter instead
                 # drops `reasoning` from the request and returns a response with no reasoning at all.
                 # https://platform.claude.com/docs/en/agents-and-tools/tool-use/implement-tool-use#forcing-tool-use
