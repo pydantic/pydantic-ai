@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 try:
     import absurd_sdk  # noqa: F401  # pyright: ignore[reportUnusedImport]
 except ImportError as _import_error:
@@ -14,6 +16,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 from weakref import WeakKeyDictionary
 
@@ -42,6 +45,65 @@ excluded because it emits tool events in completion order, which can differ on r
 
 _default_run_counts: WeakKeyDictionary[AsyncTaskContext, Counter[str]] = WeakKeyDictionary()
 """Agent runs that drew a default `run_id`, per agent name, in each attempt of a task."""
+
+
+class _RecordingFailed:
+    """Stands in for a replay patch answer whose recording failed in this attempt."""
+
+
+_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Task[bool] | bool | _RecordingFailed]] = (
+    WeakKeyDictionary()
+)
+"""Each replay patch's answer, per patch ID, in each attempt of a task, shared by the agent runs in it.
+
+While it's being recorded, the recording task stands in for it, so a run that asks meanwhile waits for it rather than
+recording a second marker. The task keeps the context it runs in, and with it the attempt's task context, alive, so
+once done it's replaced by its answer, or by a `_RecordingFailed`.
+"""
+
+
+def _has_unreached_checkpoints(task: AsyncTaskContext) -> bool:
+    """Whether the task recorded a checkpoint that this attempt hasn't reached yet.
+
+    Absurd loads every checkpoint the task recorded when an attempt starts, and names the `n`th step of a name
+    `name#n` (the first just `name`), counting the steps this attempt has started per name. A step whose own name
+    ends in `#<n>`, with `n` from 2, can't be told apart from the `n`th step of the rest, so it counts as reached
+    when either is.
+    """
+    reached = task._step_name_counter  # pyright: ignore[reportPrivateUsage]
+    for checkpoint_name in task._checkpoint_cache:  # pyright: ignore[reportPrivateUsage]
+        if checkpoint_name in reached:
+            continue
+        name, separator, occurrence = checkpoint_name.rpartition('#')
+        if not (separator and occurrence.isdigit() and 2 <= int(occurrence) <= reached.get(name, 0)):
+            return True
+    return False
+
+
+async def _record_patch_answer(task: AsyncTaskContext, patch_id: str) -> bool:
+    """Answer whether this task takes the patch, and record the answer, or read the one an earlier attempt recorded.
+
+    Steps are found by name and occurrence, so a step the patch adds can take a recorded step's place. A task recorded
+    past this point without the patch has checkpoints ahead of this attempt, and keeps its old path; a task with none
+    ahead takes the new one. The answer is recorded under a name only this patch uses, which shifts no other step.
+    """
+
+    async def decide() -> bool:
+        return not _has_unreached_checkpoints(task)
+
+    return await task.step(f'pydantic_ai:patch:{patch_id}', decide)
+
+
+def _settle_patch_answer(
+    answers: dict[str, asyncio.Task[bool] | bool | _RecordingFailed], patch_id: str, recording: asyncio.Task[bool]
+) -> None:
+    # A failed recording may have taken the marker's occurrence already, so recording again in this attempt would
+    # record it as `#2`, which a later attempt finds ahead of its own marker. The attempt fails instead, and the task's
+    # next attempt records it in the marker's place.
+    if recording.cancelled() or recording.exception() is not None:
+        answers[patch_id] = _RecordingFailed()
+    else:
+        answers[patch_id] = recording.result()
 
 
 @dataclass(init=False)
@@ -135,6 +197,24 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         index = counts[self.name]
         counts[self.name] += 1
         return f'{task.task_id}:{self.name}:{index}'
+
+    async def _patched(self, patch_id: str) -> bool:
+        task = current_async_task_context()
+        # Only asked in the durable context, which guarantees a task.
+        assert task is not None
+        answers = _patch_answers.setdefault(task, {})
+        answer = answers.get(patch_id)
+        if isinstance(answer, bool):
+            return answer
+        if isinstance(answer, _RecordingFailed):
+            raise RuntimeError(
+                f'Recording the answer for replay patch {patch_id!r} failed earlier in this attempt of the task, '
+                'so it can only be asked again when the task is retried.'
+            )
+        if answer is None:
+            answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(task, patch_id))
+            answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))
+        return await asyncio.shield(answer)
 
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None

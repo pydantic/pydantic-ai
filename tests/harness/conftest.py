@@ -246,6 +246,23 @@ def agent_run_names(capfire: CaptureLogfire) -> list[str]:
     ]
 
 
+def enclosing_agent_runs(capfire: CaptureLogfire, agent_name: str) -> list[str]:
+    """The `agent_name`s of the agent runs whose spans enclose the `agent_name` run's span, innermost first.
+
+    Walks up all of the span's ancestors, so a run started inside a tool call or model request still counts
+    as inside the agent run around them, and a run emitted as its own root has none.
+    """
+    spans = capfire.exporter.exported_spans_as_dict()
+    by_id = {span['context']['span_id']: span for span in spans}
+    span = next(span for span in spans if span['attributes'].get('agent_name') == agent_name)
+    names: list[str] = []
+    while (parent_ref := span['parent']) is not None:
+        span = by_id[parent_ref['span_id']]
+        if 'agent_name' in span['attributes']:
+            names.append(str(span['attributes']['agent_name']))
+    return names
+
+
 @pytest.fixture(scope='session')
 def session_event_loop() -> Iterator[asyncio.AbstractEventLoop]:
     """One loop for every sync test that calls `run_sync`, closed when the session ends."""

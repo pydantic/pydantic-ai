@@ -246,7 +246,7 @@ async def test_a_command_that_cannot_start_is_reported(tmp_path: Path) -> None:
     assert written == ['a'] and 'after_tool hook failed: ./missing-hook: ' in output.getvalue()
 
 
-@pytest.mark.parametrize('program', ['tool', 'tool.exe'])
+@pytest.mark.parametrize('program', ['tool', 'tool.exe', 'C:tool.exe'])
 async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
 ) -> None:

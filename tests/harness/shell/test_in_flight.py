@@ -49,7 +49,8 @@ async def _exited(toolset: ShellToolset[None], ctx: RunContext[None], command_id
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         # real-wait: a real subprocess exits without setting an event
         while '[status: finished]' not in await toolset.check_command(ctx, command_id):
-            await anyio.sleep(0.01)
+            # The job may already have finished on the first check.
+            await anyio.sleep(0.01)  # pragma: lax no cover
 
 
 class Seen(AbstractCapability[None]):
@@ -73,7 +74,8 @@ async def test_start_command_registers_detached_work(tmp_path: Path) -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # real-wait: a real subprocess writes the file without setting an event
             while not launches.exists():
-                await anyio.sleep(0.01)
+                # The file may already exist on the first check.
+                await anyio.sleep(0.01)  # pragma: lax no cover
         # A retried call attaches to the job it launched before, which is listed once.
         assert _command_id(await toolset.start_command(ctx, command)) == command_id
         assert _live(registry) == [(command_id, 'detach')]

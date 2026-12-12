@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RequestLimitApproachingWarning, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, HookTimeoutError, on_event
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -361,7 +361,10 @@ class TestOutcomes:
         parent = Agent(_delegate_once(), capabilities=[SubAgents(agents=[SubAgent(_worker())]), listener])
         # Seeded so the parent's request is the last one core's default limit (50)
         # allows, and the child's first request is the one over it.
-        with pytest.raises(UsageLimitExceeded, match='request_limit of 50'):
+        with (
+            pytest.warns(RequestLimitApproachingWarning),
+            pytest.raises(UsageLimitExceeded, match='request_limit of 50'),
+        ):
             await parent.run('go', usage=RunUsage(requests=49))
 
         assert [type(event) for event in listener.events] == [DelegationStartedEvent]

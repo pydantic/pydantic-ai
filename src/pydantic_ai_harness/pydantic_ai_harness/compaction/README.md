@@ -65,6 +65,17 @@ flowchart TB
 discarding earlier request-only edits even when it has nothing to shorten. List request-only
 injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's
+paraphrase. To keep the original turns findable, add [`StepPersistence`](../step_persistence/) and
+[`ConversationSearch`](../conversation_search/) on the same store alongside the compaction
+capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which
+still hold the original turns. Over a plain `HistorySource` it scores only the newest
+`max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a
+`SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay
+searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run
@@ -1002,6 +1013,19 @@ To tell the model on every request how much of the run's `UsageLimits` and spend
 from the first request rather than past a threshold, use [Report Remaining Budget](../report_remaining_budget/).
 
 ## Cost: why summarization is the last resort
+
+Compacting early isn't free on a model with prompt caching. A stable history prefix is read
+from the cache at a fraction of the input price, and every compaction rewrites that prefix,
+so the next request pays for it in full, on top of any summary call. Until the context window
+actually fills, keeping the full history is usually cheaper than compacting it. So compact
+near the limit, which is what `CompactionThreshold`'s default of 85% of the model's context
+window does. Run the zero-LLM tiers first, and give `SummarizingCompaction` a cheaper `model=`
+than the conversation's own.
+
+A summary keeps the gist of what it replaces, not the details: exact paths, values and quoted
+output are often gone after it, and the model can't get them back. Prefer the zero-LLM
+strategies, which keep recent messages verbatim, and keep `SummarizingCompaction` as the last
+tier of a `TieredCompaction`, for when they aren't enough.
 
 Summarization turns input tokens into output tokens, which cost more and are generated serially; the
 zero-LLM strategies touch only the cheaper input side. `TieredCompaction` runs its tiers in order,
