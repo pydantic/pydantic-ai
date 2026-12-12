@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx2
+import idna
 
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
 from ._utils import run_in_executor
@@ -429,6 +430,15 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
 
     if hostname:
         hostname = _normalized_host(hostname)
+        if not hostname.isascii():
+            # The name that is checked against the domain lists, resolved, sent as `Host` and used for SNI is the
+            # one `_domain_key` compares, so a list entry and the host it names agree on every one of them.
+            try:
+                hostname = _normalized_host(_idna_ascii(hostname))
+            except UnicodeError as e:
+                raise ValueError(
+                    f'Invalid URL: the host "{hostname}" is not a valid internationalized domain name.'
+                ) from e
 
     if not hostname:
         raise ValueError(f'Invalid URL: no hostname found in "{url}"')
@@ -595,10 +605,25 @@ def resolve_redirect_url(current_url: str, location: str) -> str:
 _IDNA_LABEL_SEPARATORS = ('\u3002', '\uff0e', '\uff61', '\u2024', '\ufe52')
 
 
+def _idna_ascii(host: str) -> str:
+    """Encode a hostname to ASCII under UTS 46 non-transitional rules, which is how browsers read it.
+
+    The stdlib `idna` codec implements IDNA 2003 and maps `\u00df` to `ss` and a final `\u03c2` to `\u03c3`, so it keys
+    `fa\u00df.de` as `fass.de`, a different domain from the `xn--fa-hia.de` a browser opens for it.
+
+    Raises:
+        UnicodeError: If a label is empty, too long or not allowed in a domain name.
+    """
+    # UTS 46 leaves the dot leader and the small full stop unmapped, which the stdlib codec read as `.`.
+    for separator in _IDNA_LABEL_SEPARATORS:
+        host = host.replace(separator, '.')
+    return idna.encode(host.rstrip('.'), uts46=True, transitional=False).decode('ascii')
+
+
 def _domain_key(host: str) -> str:
     """The form a hostname and a domain-list entry are compared in.
 
-    `getaddrinfo` IDNA-encodes a non-ASCII hostname before resolving it, and that encoding
+    `extract_host_and_port` encodes a non-ASCII hostname before it is resolved, and that encoding
     folds spellings that a comparison on the raw string reads as different domains:
     `\uff45\uff56\uff49\uff4c.\uff43\uff4f\uff4d` written in fullwidth characters, or
     `evil\u3002com` with an ideographic full stop, both resolve to `evil.com`. Comparing the
@@ -626,7 +651,7 @@ def _domain_key(host: str) -> str:
     # otherwise authorize the other.
     host = address.lower() + separator + zone
     try:
-        key = host.encode('idna').decode('ascii')
+        key = _idna_ascii(host)
     except UnicodeError:
         return host
     # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
@@ -750,9 +775,11 @@ async def safe_download(
                 when fetching untrusted URLs; for authenticated downloads, validate
                 the full HTTPS origin first and pass `max_redirects=0`.
         allowed_domains: If set, only these hostnames are permitted (exact match, ignoring case,
-                a trailing dot, and IDNA spelling). Checked on every hop including redirects.
+                a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
+                `fass.de`). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
-                a trailing dot, and IDNA spelling). Checked on every hop including redirects.
+                a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
+                `fass.de`). Checked on every hop including redirects.
 
     Returns:
         The `httpx2.Response`, with its body already read.
