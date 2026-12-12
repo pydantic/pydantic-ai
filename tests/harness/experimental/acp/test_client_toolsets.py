@@ -190,6 +190,7 @@ def _write_once(path: str) -> FunctionModel:
 
 
 async def test_write_file_has_the_write_file_tool_kind() -> None:
+    """Not a VCR test: it inspects the registered tool definitions, with no provider request."""
     ts = ACPFileSystemToolset[None](client=RecordingClient(), session_id='sid')
     tools = await ts.get_tools(_ctx())
     assert tools['write_file'].tool_def.tool_kind == WRITE_FILE_KIND.id
