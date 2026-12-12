@@ -677,6 +677,8 @@ def test_docs_examples(
     env.set('HF_TOKEN', 'hf_testing')
     env.set('AWS_ACCESS_KEY_ID', 'testing')
     env.set('AWS_SECRET_ACCESS_KEY', 'testing')
+    env.set('HISTORY_SIGNING_KEY', '11' * 32)
+    env.set('OLD_HISTORY_SIGNING_KEY', '22' * 32)
     env.set('AWS_DEFAULT_REGION', 'us-east-1')
     env.set('VERCEL_AI_GATEWAY_API_KEY', 'testing')
     env.set('CEREBRAS_API_KEY', 'testing')

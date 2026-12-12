@@ -196,10 +196,17 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # Emit tool approval requests for deferred approvals (only when sdk_version >= 6)
         output = event.result.output
         if self.sdk_version >= 6 and isinstance(output, DeferredToolRequests):
+            tickets, result = self._approval_tickets, event.result
             for tool_call in output.approvals:
+                ticket = (
+                    tickets.mint(tool_call, run_id=result.run_id, conversation_id=self._approval_conversation_id())
+                    if tickets is not None
+                    else None
+                )
                 yield ToolApprovalRequestChunk(
                     approval_id=tool_call.tool_call_id,
                     tool_call_id=tool_call.tool_call_id,
+                    signature=ticket.token if ticket is not None else None,
                 )
             return
         return

@@ -6,6 +6,7 @@ import json
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, InitVar, dataclass, field
+from datetime import timedelta
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, assert_never, cast
 
@@ -16,6 +17,7 @@ from pydantic_ai._utils import is_str_dict as _is_str_dict
 from ... import _instructions
 from ...conversation_store import ConversationEntry, ConversationStore
 from ...exceptions import UserError
+from ...history_signing import HistorySigner
 from ...messages import (
     _FILE_URL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ERROR_OUTCOMES,
@@ -266,6 +268,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
+        history_signer: HistorySigner | None = None,
+        ticket_ttl: timedelta | None = timedelta(hours=24),
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
@@ -289,6 +293,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
+            history_signer=history_signer,
+            ticket_ttl=ticket_ttl,
             allowed_file_url_schemes=allowed_file_url_schemes,
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
@@ -328,6 +334,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
+        history_signer: HistorySigner | None = None,
+        ticket_ttl: timedelta | None = timedelta(hours=24),
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
@@ -369,6 +377,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
+            history_signer=history_signer,
+            ticket_ttl=ticket_ttl,
             allowed_file_url_schemes=allowed_file_url_schemes,
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
@@ -399,6 +409,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         approvals, since no single answer can be taken from them. It is resolved inside the run stream
         (see [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so it reaches the
         client as an `error` chunk rather than escaping the streaming response.
+
+        With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], also raises `UserError` for an approval or
+        denial without a valid ticket.
         """
         if self.sdk_version < 6:
             return None
@@ -416,7 +429,14 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     f'Tool call {tool_call_id!r} has more than one `approval-responded` part with different '
                     'answers; each tool call takes one answer.'
                 )
-        return DeferredToolResults(approvals=approvals) if approvals else None
+        return self._check_approval_tickets(DeferredToolResults(approvals=approvals)) if approvals else None
+
+    def _approval_tokens(self) -> dict[str, str]:
+        return {
+            tool_call_id: approval.signature
+            for tool_call_id, approval in iter_tool_approval_responses(self.run_input.messages)
+            if approval.signature is not None
+        }
 
     @cached_property
     def messages(self) -> list[ModelMessage]:

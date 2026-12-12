@@ -5,6 +5,7 @@ import inspect
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from functools import cached_property
 from typing import Any, Literal
 
@@ -2669,6 +2670,15 @@ def test_manage_message_history_visible_in_base_adapter_signatures():
         assert parameters['manage_message_history'].default == 'client'
         assert parameters['conversation_store'].default is None
         assert parameters['conversation_scope'].default is None
+
+
+def test_history_signer_visible_in_base_adapter_signatures():
+    from_request_parameters = inspect.signature(DummyUIAdapter.from_request).parameters
+    dispatch_request_parameters = inspect.signature(DummyUIAdapter.dispatch_request).parameters
+
+    for parameters in (from_request_parameters, dispatch_request_parameters):
+        assert parameters['history_signer'].default is None
+        assert parameters['ticket_ttl'].default == timedelta(hours=24)
 
 
 def _with_ui_id(message: ModelMessage, ui_message_id: str) -> ModelMessage:

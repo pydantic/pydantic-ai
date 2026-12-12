@@ -102,12 +102,12 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             'and its ACP server'
         ),
         paths=re.compile(
-            r'pydantic_ai_slim/pydantic_ai/ui/.*'
+            r'pydantic_ai_slim/pydantic_ai/(ui/.*|history_signing\.py|_approval_tickets\.py)'
             r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
             r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
             r'|docs/(ui/.*|input\.md|web\.md|harness/pax\.md)'
-            r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
+            r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web|test_ui_history_signing)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
         ),
         # The core message types cross the adapter boundary, but most changes to them are not about it.
         joint_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/messages\.py'),

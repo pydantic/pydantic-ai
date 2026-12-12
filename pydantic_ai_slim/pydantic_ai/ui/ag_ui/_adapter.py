@@ -8,6 +8,7 @@ import warnings
 from base64 import b64decode
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from datetime import timedelta
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -24,6 +25,7 @@ from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict
 from ...conversation_store import ConversationEntry, ConversationStore
 from ...exceptions import UserError
+from ...history_signing import HistorySigner
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -140,6 +142,7 @@ try:
         ENCRYPTED_VALUE_VERSION,
         ENQUEUED_MESSAGES_ACTIVITY_TYPE,
         FILE_ACTIVITY_TYPE,
+        INTERRUPT_ID_PREFIX,
         MODEL_SETTINGS_DELTA_ACTIVITY_TYPE,
         MULTIMODAL_VERSION,
         REASONING_VERSION,
@@ -478,6 +481,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
+        history_signer: HistorySigner | None = None,
+        ticket_ttl: timedelta | None = timedelta(hours=24),
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
@@ -497,6 +502,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
+            history_signer=history_signer,
+            ticket_ttl=ticket_ttl,
             allowed_file_url_schemes=allowed_file_url_schemes,
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
@@ -597,6 +604,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so they reach the client
         as a `RunErrorEvent` rather than escaping the streaming response.
 
+        With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], also raises `UserError` for an approval or
+        denial without a valid ticket.
+
         Returns `None` when `resume` is missing or empty, or when the installed
         ag-ui-protocol predates the interrupt lifecycle.
         """
@@ -605,16 +615,26 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         resume: list[ResumeEntry] | None = getattr(self.run_input, 'resume', None)
         if not resume:
             return None
+        tickets = self._approval_tickets
         approvals: dict[str, DeferredToolApprovalResult | bool] = {}
         for entry in resume:
-            tool_call_id = interrupt_id_to_tool_call_id(entry.interrupt_id)
+            tool_call_id = interrupt_id_to_tool_call_id(entry.interrupt_id, tickets)
             approval = resume_entry_to_approval(entry)
             if approvals.setdefault(tool_call_id, approval) != approval:
                 raise UserError(
                     f'ResumeEntry.interrupt_id {entry.interrupt_id!r} appears more than once in `resume` with '
                     'different answers; each interrupt takes one answer.'
                 )
-        return DeferredToolResults(approvals=approvals)
+        return self._check_approval_tickets(DeferredToolResults(approvals=approvals))
+
+    def _approval_tokens(self) -> dict[str, str]:
+        # The ticket is the interrupt ID after its prefix: `deferred_tool_results` already rejected any other.
+        resume: list[ResumeEntry] = getattr(self.run_input, 'resume', None) or []
+        tickets = self._approval_tickets
+        return {
+            interrupt_id_to_tool_call_id(entry.interrupt_id, tickets): entry.interrupt_id[len(INTERRUPT_ID_PREFIX) :]
+            for entry in resume
+        }
 
     @classmethod
     def load_messages(cls, messages: Sequence[Message], *, preserve_file_data: bool = False) -> list[ModelMessage]:

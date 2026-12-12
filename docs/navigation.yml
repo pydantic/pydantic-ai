@@ -1395,6 +1395,11 @@ navigation:
           - page: "function_signature"
             path: "api/function_signature.md"
             slug: "api/pydantic-ai/function_signature"
+          - page: "history_signing"
+            path: "api/history_signing.md"
+            slug: "api/pydantic-ai/history-signing"
+            aliases:
+              - "api/history_signing"
           - page: "images"
             path: "api/images.md"
             slug: "api/pydantic-ai/images"

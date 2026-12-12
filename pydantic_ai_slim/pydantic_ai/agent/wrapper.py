@@ -75,6 +75,14 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
     def name(self, value: str | None) -> None:
         self.wrapped.name = value
 
+    def _name_owner(self) -> AbstractAgent[Any, Any]:
+        # A subclass with a `name` of its own, like `TemporalAgent`, keeps it whatever the wrapped agent is called.
+        return self.wrapped._name_owner() if type(self).name is WrapperAgent.name else self
+
+    def _developer_set_name(self) -> str | None:
+        owner = self._name_owner()
+        return super()._developer_set_name() if owner is self else owner._developer_set_name()
+
     @property
     def description(self) -> str | None:
         return self.wrapped.description

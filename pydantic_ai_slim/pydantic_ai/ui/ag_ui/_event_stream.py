@@ -319,11 +319,23 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
             # `outcome=None` only reaches an old client as a bare `RUN_FINISHED` because the SDK's
             # `EventEncoder` serializes with `exclude_none=True`; the field is valid on this SDK.
             return None
-        output = self._result.output if self._result else None
+        result = self._result
+        output = result.output if result else None
         if isinstance(output, DeferredToolRequests):
+            assert result is not None
             if output.approvals:
+                tickets = self._approval_tickets
                 return RunFinishedInterruptOutcome(
-                    interrupts=[approval_to_interrupt(call, output) for call in output.approvals],
+                    interrupts=[
+                        approval_to_interrupt(
+                            call,
+                            output,
+                            tickets.mint(call, run_id=result.run_id, conversation_id=self._approval_conversation_id())
+                            if tickets is not None
+                            else None,
+                        )
+                        for call in output.approvals
+                    ],
                 )
             if output.calls and self._emit_1_0_outcomes:
                 # Every call the run left for the client to execute has no `TOOL_CALL_RESULT` yet.
