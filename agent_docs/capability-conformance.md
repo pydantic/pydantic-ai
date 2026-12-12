@@ -41,7 +41,7 @@ The contracts are numbered C0, C1, … as this checklist assigns them, not in th
 
 **Requirements**
 
-- Every model-visible text a capability produces carries its source: a tool's output is `ToolResultSource`, another model's text `ModelSource`, a workspace file `WorkspaceSource`.
+- Every model-visible text a capability produces carries its source: a tool's output is `ToolResultSource`, another model's text `ModelSource`, a workspace file `WorkspaceSource`. A text gets the authority of whoever wrote it, lowered by anything it was built from: fixed code text and the application's configuration `'operator'`, the user's words `'user'`, a workspace file the workspace's `authority` (`'operator'` unless lowered), model-written text and other external text (tool output, server content) `'none'`. Never give model-written text a higher source, even when the application configured the model, and never offer a way to raise it: `with_authority()` and a capability's `authority` only ever lower.
 - Below `'operator'`, it never renders as a system or developer message, and never authors a `ModelResponse`.
 - Text a capability reads from a source below `'operator'` (a workspace file, a skill, an MCP server's instructions or tool descriptions, a model-written sub-agent definition) never reaches the instructions, a system or user part, or a tool definition: only tool output, or a framed data part naming its source.
 - Authority only goes down: a part reaches the model with the lower of its source's and its kind's authority, never raised.
