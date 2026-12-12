@@ -319,6 +319,17 @@ async def test_a_note_sent_mid_turn_survives_an_exit_before_the_turn_is_saved(
     assert shown_quotes(again[0]) == ['<quote id="q1" reaction="thumbs_up">']
 
 
+async def test_runs_that_are_not_turns_leave_pending_notes_alone(tmp_path: Path) -> None:
+    """A Monty cell or a task prompt runs under the conversation's id with an empty history: it neither sends nor cuts."""
+    plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
+    await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))
+    for marker in ('clai2_monty_cell', 'clai2_task_prompt'):
+        seen: list[list[ModelMessage]] = []
+        await agent_with(plugin, recording(seen)).run('cell', conversation_id='c1', metadata={marker: True})
+        assert shown_quotes(seen[0]) == []
+        assert [a.id for a in await store.pending('c1')] == ['q1']
+
+
 async def test_a_fork_does_not_copy_pending_notes(tmp_path: Path) -> None:
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
     await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))

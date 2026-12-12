@@ -28,6 +28,8 @@ from pydantic_ai_pax.plugins import (
     TranscriptSelection,
     TurnEnd,
 )
+from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
+from pydantic_ai_pax.runtime.task_prompts import is_task_prompt
 from pydantic_ai_pax.ui.prompt.line_input import read_line
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -134,6 +136,9 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
     async def _pending(self, ctx: RunContext[DepsT]) -> list[Annotation]:
         """What the model has not seen: the saved notes whose quote is still in the history and not yet in it."""
         assert self._store is not None
+        if is_monty_cell(ctx) or is_task_prompt(ctx):
+            # These runs start from an empty history under the conversation's id: a note neither belongs in them nor is cut.
+            return []
         conversation_id = ctx.conversation_id or self.host.conversation.conversation_id
         try:
             return await self._settle(conversation_id, ctx.messages)

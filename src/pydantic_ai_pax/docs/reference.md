@@ -4138,7 +4138,7 @@ an answer in the transcript (alternate screen only). The drag still copies them,
 pinned line under the transcript, what to do with the words:
 
 - `+`, `-` or `?` reacts with a thumbs up, a thumbs down or a question.
-- A shortcode in colons, such as shipit, reacts with that name; the closing colon is optional.
+- A shortcode, a colon and a name such as `:shipit`, reacts with that name; a closing colon is optional.
 - Any other text is a reply. Esc or an empty line saves nothing.
 
 The note joins the model's next request: while a turn runs, the turn's next model request, else the next turn's
@@ -4148,7 +4148,7 @@ status row shows `N pending notes` until they are delivered.
 
 Pending notes are saved in `sessions.db` per conversation, so they survive quitting and `/resume`. A fork does not
 copy them. Rewinding keeps a note whose quoted text is still in the conversation and drops one whose text was cut,
-with a notice. Delivered notes are part of the history, so a rewind past them removes them.
+with a notice; compaction that removes the quoted text drops the note the same way. Delivered notes are part of the history, so a rewind past them removes them.
 
 ### Sandboxes: `/workspace`
 
