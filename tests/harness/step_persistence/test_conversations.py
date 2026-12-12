@@ -425,24 +425,25 @@ async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypa
     def large(count: int) -> list[ModelMessage]:
         return [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(count)]
 
-    updates: list[str] = []
+    statements: list[str] = []
     connect = sqlite3.connect
 
     def traced_connect(database: Path, timeout: float = 5.0) -> sqlite3.Connection:
         conn = connect(database, timeout=timeout)
-        conn.set_trace_callback(lambda statement: updates.append(statement) if statement.startswith('UPDATE') else None)
+        conn.set_trace_callback(statements.append)
         return conn
 
-    monkeypatch.setattr(conversations_module.sqlite3, 'connect', traced_connect)
+    monkeypatch.setattr(sqlite3, 'connect', traced_connect)
 
     async def grow(summary: ConversationSummary, history: list[ModelMessage]) -> tuple[ConversationSummary, bool]:
         history.append(ModelRequest(parts=[UserPromptPart('next')]))
-        updates.clear()
+        statements.clear()
         summary = await store.save(summary=summary, messages=history)
         loaded = await other.get(conversation_id=summary.id)
         assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
-        # The UPDATE carries the text it writes: a rewrite carries the 200 KB history, a kept prefix about one message.
-        return summary, max(map(len, updates)) < 100_000
+        # The largest statement a save sends carries the text it writes: a rewrite the 200 KB history, a kept prefix
+        # about one message.
+        return summary, max(map(len, statements)) < 100_000
 
     first = large(20)
     a = await store.save(summary=ConversationSummary(workspace='/w'), messages=first)
