@@ -284,14 +284,17 @@ agent = Agent(
 
 Parameters: `defense` (positional; a configured `stackone_defender.PromptDefense`), then keyword-only
 `block_high_risk=None` (library default: report only), `semantic_detection=False` (needs the `-ml`
-extra; catches text under unrecognised fields), `tool_filter='all'` (names, `'all'`, or a
+extra; catches reworded injections and text under unrecognised fields), `tool_filter='all'` (names, `'all'`, or a
 `ToolSelector`), `on_detection` (sync/async; raising fails the run), `blocked_message` (supports
 `{tool_name}` and `{risk_level}` only), `id` (none by default; required on durable agents).
 
 Gotchas: `defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
 `semantic_detection=True` without ONNX Runtime. Importing the module without the extra raises
 `ImportError`. Not scanned: provider-native tools, externally supplied deferred results,
-`ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. A withheld result carries
+`ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. Pattern detection (the default) checks
+only StackOne's listed text fields, and a tool named `email_*`, `gmail_*`, `documents_*`, `crm_*`, `hris_*`, `ats_*`
+or `github_*` gets only that connector's fields (README, "What pattern detection checks"); `hris_*` and `ats_*` tools
+skip bare-string and `ToolReturn.content` results. A withheld result carries
 diagnostics in `ToolReturn.metadata['prompt_injection']` (not sent to the model). Every flagged verdict
 emits a zero-duration `prompt_injection flagged` span (`prompt_injection.action`, `.risk_level`,
 `.detections`; sanitized field names only with content tracing). With a custom ML
