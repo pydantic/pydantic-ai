@@ -113,7 +113,9 @@ an enqueued [capability part](../capabilities/custom.md#capability-parts), where
 that wrote it. The note goes out ahead of the turn it covers, without asking for a response, on the channel a
 [system prompt](#system-prompts) uses: a `system` message where the profile's
 [`supports_system_messages`][pydantic_ai.realtime.RealtimeModelProfile.supports_system_messages] is `True`, else
-`<system>`-tagged text. History records the text as it was sent, with no note, so a standard run that continues the
+`<system>`-tagged text. A tool's result gets its note, naming the tool and call, ahead of the result in the same send,
+where a standard run puts it after: the result asks for the next response, so nothing sent after it would be heard first.
+History records the text as it was sent, with no note, so a standard run that continues the
 conversation adds its own.
 
 The model is told what the notes mean by an announcement, which
