@@ -433,6 +433,8 @@ class OpenRouterModelSettings(ModelSettings, total=False):
     point is placed before them, matching Anthropic's static-prefix caching behavior.
     For Gemini models, this setting is ignored when dynamic instructions are present because
     OpenRouter normalizes system/developer messages into a single immutable `systemInstruction`.
+    For OpenAI GPT-5.6 and later it is ignored in the same case, since only Anthropic routes split the
+    static prefix from the dynamic tail.
     Ignored for other downstream providers.
     If `True`, uses TTL='5m'. You can also specify '5m' or '1h' directly.
     TTL is only included for Anthropic models; Gemini and OpenAI do not support explicit TTL.
