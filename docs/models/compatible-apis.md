@@ -568,6 +568,30 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Vuto {#vuto}
+
+[Vuto](https://vuto.ai/developers) serves `vuto-2` (524,288-token context, 16,384 max output, vision, function tools, and structured outputs) over an OpenAI-compatible API at `https://vuto.ai/v2` supporting both Chat Completions (`/v2/chat/completions`) and the stateless OpenAI Responses API (`/v2/responses`). Get an API key from [vuto.ai/developers](https://vuto.ai/developers) and pass it via `OpenAICompatibleProvider`:
+
+```python {title="vuto_model.py" test="skip"}
+import os
+
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+model = OpenAIChatModel(
+    'vuto-2',
+    provider=OpenAICompatibleProvider(
+        'vuto',
+        base_url='https://vuto.ai/v2',
+        api_key=os.environ['VUTO_API_KEY'],
+    ),
+)
+agent = Agent(model)
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+```
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
