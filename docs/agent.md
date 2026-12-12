@@ -2083,7 +2083,7 @@ How you opt in depends on where the instructions come from:
 | [`@toolset.instructions`][pydantic_ai.toolsets.FunctionToolset.instructions] | `@toolset.instructions(name='state', on_change='append')`, on a toolset with an `id` |
 | Any other instruction function: passed to `Agent(instructions=...)`, `Capability(instructions=...)` or `FunctionToolset(instructions=...)`, or returned from a capability's `get_instructions()` | Return `InstructionPart(..., name='state', on_change='append')` from the function, as shown below |
 | A named [`InstructionPart`][pydantic_ai.messages.InstructionPart] passed to a run method's `instructions` argument | `instructions=InstructionPart('...', name='page', on_change='append')`, keyed `'run:<name>'`, as shown below. Unnamed runtime instructions always rewrite |
-| Literal text in `Agent(instructions=...)`, `Capability(instructions=...)` or `FunctionToolset(instructions=...)` | Pass `InstructionPart('...', name='config', on_change='append')`. The text is fixed for the agent, so this only matters when it differs between runs of one conversation, for example an agent built per request |
+| Literal text in `Agent(instructions=...)`, `Capability(instructions=...)` or `FunctionToolset(instructions=...)` | Pass `InstructionPart('...', name='config', on_change='append')` (a capability or toolset also needs an `id`), as shown below. The text is fixed for the agent, so this only matters when it differs between runs of one conversation, for example an agent built per request or a plugin reloaded from disk |
 | [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions] on a [custom capability](capabilities/custom.md#providing-instructions) with an `id` | Return an `InstructionPart` with `on_change='append'`. It's read when the agent is built, and again for each run in which [`for_run`](capabilities/custom.md#per-run-state-isolation) returns a replacement, so a replacement can change its text between runs |
 | [`get_instructions()`][pydantic_ai.toolsets.AbstractToolset.get_instructions] on a [custom toolset](toolsets.md#building-a-custom-toolset) with an `id` | Return an `InstructionPart` with `on_change='append'`. It's called before each request, so its text can change during a run |
 
@@ -2162,6 +2162,34 @@ print(changes)
 ```
 
 1. The page comes from the application's own routing, as one of a fixed set of names, never the raw URL or anything else the user controls: instructions carry operator authority.
+
+A literal part changes between runs when a capability is rebuilt with new text, such as a plugin reloaded from disk. With `on_change='append'` on the [`InstructionPart`][pydantic_ai.messages.InstructionPart], the change then extends the cached prompt rather than rewriting it. An unnamed part that shares its key with another one still has to be given a `name`:
+
+```python {title="capability_literal_instruction_changes.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import InstructionDeltaPart, InstructionPart, ModelMessage, ModelRequest
+from pydantic_ai.models.test import TestModel
+
+
+def history_after(text: str, history: list[ModelMessage] | None = None) -> list[ModelMessage]:
+    style = InstructionPart(text, name='style', on_change='append')
+    agent = Agent(TestModel(), capabilities=[Capability(id='plugin', instructions=style)])
+    return agent.run_sync('Hi!', message_history=history).all_messages()
+
+
+first = history_after('Use tabs.')
+second = history_after('Use spaces.', first)
+changes = [
+    part.content
+    for message in second
+    if isinstance(message, ModelRequest)
+    for part in message.parts
+    if isinstance(part, InstructionDeltaPart)
+]
+print(changes)
+#> ['Use spaces.']
+```
 
 A [template string](agent-spec.md#template-strings) can't opt in yet, because it can only render text: use a function that returns an `InstructionPart` instead. [MCP server instructions](mcp/client.md#server-instructions) append automatically where they can be keyed.
 

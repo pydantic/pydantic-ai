@@ -293,6 +293,33 @@ async def test_new_version_between_runs_is_appended() -> None:
     ]
 
 
+async def test_new_rendered_version_between_runs_is_appended() -> None:
+    @dataclass
+    class Deps:
+        name: str
+
+    capability: ManagedPrompt[Deps] = ManagedPrompt(
+        'appended_rendered', default='Hello {{name}}!', render_template=True
+    )
+    agent = Agent(TestModel(), deps_type=Deps, capabilities=[capability])
+    first = await agent.run('hello', deps=Deps(name='Alice'))
+
+    second = await agent.run('hello again', deps=Deps(name='Bob'), message_history=first.all_messages())
+
+    # The conversation keeps the instructions it started with, and the newly rendered text follows as a change.
+    assert instructions_seen(second.new_messages()) == ['Hello Alice!']
+    changes = [
+        part
+        for message in second.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    assert [(str(part.id), part.content) for part in changes] == [
+        ('capability:managed-prompt-appended_rendered', 'Hello Bob!')
+    ]
+
+
 async def test_resolves_default_into_instructions() -> None:
     agent = Agent(TestModel(), capabilities=[ManagedPrompt('default_slug', default=DEFAULT)])
 

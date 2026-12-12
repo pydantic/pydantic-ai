@@ -14,8 +14,8 @@ from logfire.variables import Variable
 from pydantic_handlebars import HandlebarsError
 
 from pydantic_ai import TemplateStr
-from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation
+from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 if TYPE_CHECKING:
@@ -247,25 +247,24 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         """Run outermost so the prompt's baggage envelops the whole run, including the run span."""
         return CapabilityOrdering(position='outermost', wraps=[Instrumentation])
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
-        """Provide the resolved prompt to the agent's system prompt."""
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart | None]:
+        """Provide the resolved prompt to the agent's system prompt.
 
-        def instructions(ctx: RunContext[AgentDepsT]) -> str | None:
+        The prompt is resolved once per run, so a new version published between runs of a conversation is
+        appended as a change (a diff, when that's shorter) rather than rewriting the cached prompt. The text
+        is the operator's own prompt, from Logfire or the code default (rendered against `deps` when
+        `render_template=True`).
+        """
+
+        def instructions(ctx: RunContext[AgentDepsT]) -> InstructionPart | None:
             active = self._active.get()
             if active is None:
                 return None
             if active.template is not None:
-                return active.template.render(ctx.deps)
-            return active.resolved.value
+                return InstructionPart(active.template.render(ctx.deps), on_change='append')
+            return InstructionPart(active.resolved.value, on_change='append')
 
         return instructions
-
-    def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
-        # The prompt is resolved once per run, so a new version published between runs of a conversation is
-        # appended as a change (a diff, when that's shorter) rather than rewriting the cached prompt. The text
-        # is the operator's own prompt, from Logfire or the code default (rendered against `deps` when
-        # `render_template=True`).
-        return append_on_change_by_default(super()._collect_instructions(), key=_ID_PREFIX)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Resolve the prompt once and keep its baggage active for the duration of the run."""

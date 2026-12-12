@@ -1740,6 +1740,33 @@ async def test_instruction_updates_named_run_instructions_append_across_runs(str
     ]
 
 
+async def test_instruction_updates_literal_capability_part_appends_across_runs():
+    """A reloaded capability with new literal text extends the history on a continued conversation."""
+    history: list[ModelMessage] = []
+    sent: list[list[str | None]] = []
+    for text in ['Use tabs.', 'Use tabs.', 'Use spaces.']:
+        agent = Agent(
+            TestModel(custom_output_text='ok'),
+            capabilities=[
+                Capability[object](id='plugin', instructions=InstructionPart(text, name='style', on_change='append'))
+            ],
+        )
+        result = await agent.run('Go.', message_history=history)
+        sent.append([m.instructions for m in result.new_messages() if isinstance(m, ModelRequest)])
+        history = result.all_messages()
+
+    deltas = [
+        (str(part.id), part.content)
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    assert deltas == [('capability:plugin:style', 'Use spaces.')]
+    # The system prompt the first request sent is what every later request still starts with.
+    assert sent[0] == sent[1] == sent[2] and sent[0][0] is not None and 'Use tabs.' in sent[0][0]
+
+
 async def test_instruction_updates_unnamed_run_instructions_rewrite():
     with pytest.warns(UserWarning, match='An instruction block without a `name`.*Pass `name=`'):
         result = await Agent(TestModel(custom_output_text='ok')).run(
