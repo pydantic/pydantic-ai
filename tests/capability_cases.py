@@ -22,17 +22,23 @@ lane that doesn't install it, and the core suites import this module on every la
 
 from __future__ import annotations
 
+import copy
 import importlib
 import pkgutil
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import ModuleType
-from typing import Any, Literal, TypeGuard, get_args
+from typing import Any, Literal, TypeGuard, cast, get_args
 from unittest.mock import patch
 
+import httpx2
+
+from pydantic_ai import CapabilityEvent, RunContext
+from pydantic_ai._ssrf import ResolvedUrl, extract_host_and_port
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -70,10 +76,22 @@ from pydantic_ai.capabilities import (
     conformance,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.capabilities.conformance import CALLS
+from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
 from pydantic_ai.durable_exec.conformance import Recovery, Support
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import Model, ModelSelectionContext
+from pydantic_ai.messages import (
+    BinaryContent,
+    FileUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UploadedFile,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestContext, ModelSelectionContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
@@ -1025,8 +1043,9 @@ Scenario = Literal[
     'RunContext.emit_in_unit',
     'RunContext.enqueue_in_unit',
     'RunContext.emit_enqueue_from_hook',
+    'FunctionToolset.returns_file_shaped_data',
 ]
-"""A scenario a capability, or `RunContext`, must handle under every engine, named `<owner>.<scenario>`.
+"""A scenario a capability, `RunContext` or a function tool must handle under every engine, named `<owner>.<scenario>`.
 
 A case is D1's bar on a capability's `calls`, run one per response; a scenario is a run of its own, such as a
 background call kept running across a mid-run approval, which its capability's tests script. An engine's support
@@ -1041,9 +1060,152 @@ table has a cell for each that it doesn't support. What each scenario checks:
   `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
   messages, must be the same after recovery or replay, each once. The public `SCENARIO_RUNS`
   (`pydantic_ai.capabilities.conformance`) scripts them, and every `DurableEngineSuite` subclass runs them.
+- `FunctionToolset.returns_file_shaped_data`: a function tool returns plain dicts shaped like serialized file parts
+  (`FILE_SHAPED_DATA`). The result comes back from the engine's durable unit as the same data it is in process: the
+  request after the call holds it unchanged, with no file part anywhere in it, and no file is downloaded.
+  `TEST_SCENARIO_RUNS` scripts it for the built-in engines' suites, and `tests/harness/test_durable_file_shaped_data.py`
+  runs it under the engines still pending.
 """
 
 SCENARIOS: tuple[Scenario, ...] = get_args(Scenario)
+
+
+FILE_SHAPED_DATA: list[dict[str, Any]] = [
+    {'kind': 'image-url', 'url': 'https://files.example.test/chart.png', 'media_type': 'image/png'},
+    {
+        'kind': 'document-url',
+        'url': 'https://files.example.test/report.pdf',
+        'media_type': 'application/pdf',
+        'identifier': 'report',
+    },
+    {'kind': 'uploaded-file', 'file_id': 'file-report', 'provider_name': 'openai', 'media_type': 'application/pdf'},
+    {'rows': [{'kind': 'image-url', 'url': 'https://files.example.test/nested.png', 'media_type': 'image/png'}]},
+]
+"""What the `FunctionToolset.returns_file_shaped_data` tool returns: plain data shaped like serialized `ImageUrl`,
+`DocumentUrl` and `UploadedFile` parts, one of them nested. Its URLs are on a reserved test domain."""
+
+FILE_SHAPED_DATA_KEPT = 'file-shaped data came back as data'
+"""What `file_shaped_data_verdict` says when the tool's data came back unchanged."""
+
+
+def file_shaped_data_tool() -> FunctionToolset[None]:
+    """A toolset with one `work` tool, which returns `FILE_SHAPED_DATA`."""
+    toolset = FunctionToolset[None](id='scenario')
+
+    @toolset.tool_plain
+    def work() -> list[dict[str, Any]]:
+        return copy.deepcopy(FILE_SHAPED_DATA)
+
+    return toolset
+
+
+def _file_parts(value: object) -> Iterator[object]:
+    """The file parts anywhere in `value`, a message part's content."""
+    if isinstance(value, FileUrl | BinaryContent | UploadedFile):
+        yield value
+    elif isinstance(value, dict):
+        for item in cast(dict[str, object], value).values():
+            yield from _file_parts(item)
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            yield from _file_parts(item)
+
+
+def file_shaped_data_verdict(messages: Sequence[ModelMessage]) -> str:
+    """`FILE_SHAPED_DATA_KEPT` when the request `messages` hold what `work` returned unchanged and no file part.
+
+    Otherwise what they hold instead, which a scenario's check shows as the difference.
+    """
+    contents = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart | ToolReturnPart)
+    ]
+    returned = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'work'
+    ]
+    files = [part for content in contents for part in _file_parts(content)]
+    if returned == [FILE_SHAPED_DATA] and not files:
+        return FILE_SHAPED_DATA_KEPT
+    return f'`work` returned {returned!r}, and the request holds the file parts {files!r}'
+
+
+def file_shaped_data_model() -> FunctionModel:
+    """A model that calls `work`, then answers with `file_shaped_data_verdict` of the request it is sent after it.
+
+    For an engine without the suite, whose harness reports the run's output.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='work-call')])
+        return ModelResponse(parts=[TextPart(file_shaped_data_verdict(messages))])
+
+    return FunctionModel(respond)
+
+
+@dataclass(kw_only=True)
+class _FileShapedDataNote(CapabilityEvent, namespace='file_shaped_data'):
+    """What `_ReportsToolData` emits: `file_shaped_data_verdict` of the request after `work`."""
+
+    text: str
+
+
+@dataclass
+class _ReportsToolData(AbstractCapability[None]):
+    """Emits `file_shaped_data_verdict` of the request after `work`, from a hook, in workflow code."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        last = ctx.messages[-1] if ctx.messages else None
+        if isinstance(last, ModelRequest) and any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'work' for part in last.parts
+        ):
+            await ctx.emit(_FileShapedDataNote(text=file_shaped_data_verdict(request_context.messages)))
+        return request_context
+
+
+@contextmanager
+def refusing_file_downloads() -> Generator[list[str]]:
+    """Route every file download to a transport that refuses it, and yield the URLs one was attempted for.
+
+    Host names resolve to themselves, so a download of a URL on a reserved test domain reaches the transport.
+    """
+    attempted: list[str] = []
+
+    def refuse(request: httpx2.Request) -> httpx2.Response:
+        attempted.append(str(request.url))
+        raise AssertionError(f'no file may be downloaded, but {request.url} was')
+
+    def create_http_client(*, timeout: float | httpx2.Timeout) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(refuse))
+
+    async def resolve(url: str, allow_local: bool) -> ResolvedUrl:
+        hostname, path, port, is_https = extract_host_and_port(url)
+        return ResolvedUrl(resolved_ip=hostname, hostname=hostname, port=port, is_https=is_https, path=path)
+
+    with (
+        patch('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client),
+        patch('pydantic_ai._ssrf.validate_and_resolve_url', resolve),
+    ):
+        yield attempted
+
+
+TEST_SCENARIO_RUNS: Mapping[Scenario, ScenarioRun] = {
+    'FunctionToolset.returns_file_shaped_data': ScenarioRun(
+        Calls((('work', {}),), build=lambda _: [file_shaped_data_tool(), _ReportsToolData()]),
+        observed=(f'event:{FILE_SHAPED_DATA_KEPT}',),
+    ),
+}
+"""The scenarios the built-in engines' suites run besides the public `SCENARIO_RUNS`: they check this repository's
+own tool-result handling, so a third-party engine's suite doesn't run them."""
 
 
 @dataclass(frozen=True)
