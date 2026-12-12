@@ -8,6 +8,7 @@ framework renders, and the call sites' own tests (`test_thinking_placement.py`, 
 from __future__ import annotations
 
 import ast
+import bisect
 import json
 import re
 import sys
@@ -15,7 +16,7 @@ import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import get_args
+from typing import Literal, get_args
 
 import pytest
 from _pytest.mark import ParameterSet
@@ -23,6 +24,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import _framing, framing
 from pydantic_ai._framing import (
+    _COMBINING_MARK_RANGES,  # pyright: ignore[reportPrivateUsage]
     _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
     ASSISTANT_THINKING_TAG,
     CONTEXT_DIFF_TAG,
@@ -630,3 +632,75 @@ def test_the_public_framing_functions_refuse_the_frameworks_own_tags(tag: str) -
         framing.wrap(reserved, 'body')
     # Core still writes them.
     assert frame(CONTEXT_TAG, 'body') == '<pyai:context>body</pyai:context>'
+
+
+def _recording_normalize(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Patch `unicodedata.normalize` to record the text it is handed, which is what a cassette can't show."""
+    normalize = unicodedata.normalize
+    normalized: list[str] = []
+
+    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+        normalized.append(text)
+        return normalize(form, text)
+
+    monkeypatch.setattr(unicodedata, 'normalize', recording)
+    return normalized
+
+
+def test_a_long_run_of_combining_marks_is_cut_before_it_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NFKC reorders a run of combining marks in time quadratic in its length, so a long run is cut to 32 marks first.
+
+    Without the cut, 160k alternating marks of two combining classes took seconds to normalize, on every request.
+    """
+    normalized = _recording_normalize(monkeypatch)
+
+    assert lookalike_tags('<a' + '\u0301\u0327' * 33) == []
+    assert lookalike_tags('<system>' + '\u0301\u0327' * 33) == ['system']
+
+    assert [len(text) for text in normalized] == [2 + 32, 8 + 32]
+
+
+def test_a_run_of_characters_that_decompose_into_combining_marks_is_cut_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U+0F73 has combining class 0, but NFKC decomposes it into two combining marks, so a run of it is cut as well."""
+    normalized = _recording_normalize(monkeypatch)
+
+    assert lookalike_tags('<system>' + '\u0f73' * 33) == ['system']
+
+    assert [len(text) for text in normalized] == [8 + 32]
+
+
+def test_a_run_of_combining_marks_up_to_the_cap_is_normalized_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run of 32 marks or fewer, as ordinary accented text has, reaches NFKC as it is."""
+    normalized = _recording_normalize(monkeypatch)
+    text = '<ｓｙｓｔｅｍ> café' + '\u0301' * 32
+
+    assert lookalike_tags(text) == ['system']
+    assert normalized == [text]
+
+
+def _only_combining_marks(char: str) -> bool:
+    """Whether NFKC's decomposition of `char` holds only marks with a nonzero combining class, the ones it reorders."""
+    if unicodedata.combining(char):
+        return True
+    parts = [part for part in unicodedata.decomposition(char).split() if not part.startswith('<')]
+    return bool(parts) and all(_only_combining_marks(chr(int(part, 16))) for part in parts)
+
+
+def test_the_combining_mark_ranges_match_unicodedata() -> None:
+    """The precomputed ranges hold every code point this Python's Unicode data decomposes into only combining marks.
+
+    The ranges are Unicode 17.0's: a Python with older data has fewer such code points (a character's combining class
+    and decomposition never change), so they are a subset of the constant, and one with newer data needs it regenerated.
+    """
+    starts = [start for start, _ in _COMBINING_MARK_RANGES]
+
+    def in_ranges(code_point: int) -> bool:
+        i = bisect.bisect_right(starts, code_point) - 1
+        return i >= 0 and code_point <= _COMBINING_MARK_RANGES[i][1]
+
+    found = {cp for cp in range(sys.maxunicode + 1) if _only_combining_marks(chr(cp))}
+
+    assert all(in_ranges(cp) for cp in found)
+    # The exact count only holds for the data the ranges were built from, which only some Pythons ship.
+    if unicodedata.unidata_version == '17.0.0':  # pragma: lax no cover
+        assert sum(end - start + 1 for start, end in _COMBINING_MARK_RANGES) == len(found)

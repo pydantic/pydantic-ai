@@ -21,7 +21,13 @@ import pytest
 from inline_snapshot import snapshot
 
 import pydantic_ai
-from pydantic_ai._framing import _BUILTIN_TAGS, _VOICE_TAG_OPENERS, _lookalike_frame, _tag_openers  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._framing import (
+    _BUILTIN_TAGS,  # pyright: ignore[reportPrivateUsage]
+    _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
+    _long_combining_runs,  # pyright: ignore[reportPrivateUsage]
+    _lookalike_frame,  # pyright: ignore[reportPrivateUsage]
+    _tag_openers,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai._griffe import _docstring_style_patterns  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._special_tokens import _JOINER_IN_TEXT, _SPECIAL_TOKEN_START, _TOKEN_TAIL_PREFIX  # pyright: ignore[reportPrivateUsage]
 
@@ -40,6 +46,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
             '_data_tag_openers': _tag_openers(*_BUILTIN_TAGS),
             '_VOICE_TAG_OPENERS': _VOICE_TAG_OPENERS,
             '_lookalike_frame': _lookalike_frame,
+            '_long_combining_runs': _long_combining_runs(),
         }.items()
     },
     '_special_tokens': {
@@ -58,6 +65,9 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_framing.py::_lookalike_pattern': (
         'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
+    ),
+    '_framing.py::_long_combining_runs': (
+        "a class of the code points with a nonzero combining class in this Python's Unicode data, repeated past the cap",
     ),
     '_framing.py::_tag_openers': (
         "an alternation of the escaped built-in tags, and of the user's `register_tag` tags",
