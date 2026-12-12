@@ -9,7 +9,7 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `refuseless/deepseek-v4.1-flash-fast` and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them, unless a maintainer dismissed that review and it left no inline findings; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
@@ -297,7 +297,10 @@ A clean douwebot approval is the latest non-dismissed completed verdict on the c
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
 `Optional:` prefix: it stops blocking once its review thread is resolved. Blocking findings, unresolved optional ones
 and review-body findings still block, resolved or not. A clean retry may
-supersede an empty incomplete review, but cannot erase earlier findings. PR Bots uses a read-only
+supersede an empty incomplete review, but cannot erase earlier findings. A maintainer can set aside a review's
+body findings by dismissing that review. Dismissal doesn't set aside its inline findings: they still block, and a
+dismissed approval's `Optional:` findings no longer stop blocking when resolved, because the review is no longer an
+approval. The head still needs a clean approval of its own. PR Bots uses a read-only
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.
@@ -504,9 +507,8 @@ the message sets. When the execution file is missing or unreadable, the error sa
 
 douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
 OpenCode run on `refuseless/deepseek-v4.1-flash-fast` with `REFUSELESS_API_KEY`.
-`PR Review Checks`, `Community Demand`, and `Feature Digest` start on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain. OpenCode
-threat detection holds no Refuseless key, so its default chain is `opencode-go/deepseek-v4.1-flash` alone.
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
 Every one of them requires `OPENCODE_API_KEY`, a Console key for the Go workspace.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
@@ -697,8 +699,7 @@ the `PR Review Checks` cases included:
   `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
   `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
   it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
-  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
-  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out, and its default chain is OpenCode Go alone. A Refuseless run sends Refuseless the same content a Go run
+  mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
   sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
@@ -916,7 +917,7 @@ The agent job runs every setup step before a step that checks out a PR:
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain, of which it has only the key for `opencode-go/deepseek-v4.1-flash`).
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
 The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.

@@ -417,6 +417,11 @@ def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher()
         )
     )
     assert json.loads(args[args.index('--json-schema') + 1]) == ReviewResult.model_json_schema()
+    # The reviewer may fetch only listed hosts: a bare `WebFetch` would let a page a PR links to steer the review.
+    tools = args[args.index('--allowedTools') + 1].split(',')
+    fetches = [tool for tool in tools if tool.startswith('WebFetch')]
+    assert fetches
+    assert [tool for tool in fetches if not re.fullmatch(r'WebFetch\(domain:[a-z0-9.-]+\)', tool)] == []
 
 
 def test_review_failure_reports_distinguish_cancellation_from_failure():
@@ -933,6 +938,36 @@ def test_findings_before_a_clean_retry_still_make_the_head_unclean(state: str, l
 
 
 @pytest.mark.parametrize(
+    'body',
+    [
+        pytest.param(
+            json.loads(
+                publication(
+                    ReviewResult(verdict='REQUEST_CHANGES', comments=[], discussion='Finding to address'),
+                    HEAD,
+                    20,
+                    engine=None,
+                )
+            )['body'],
+            id='findings',
+        ),
+        pytest.param(
+            f'No blocking findings.\n\nOptional: mention this in the release notes\n\n<!-- douwebot:review run=20 head={HEAD} -->',
+            id='approval-with-remark',
+        ),
+    ],
+)
+def test_a_dismissed_review_sets_its_body_findings_aside(body: str):
+    """A maintainer's dismissal clears a review's body findings; a later clean approval then passes the head."""
+    findings = review(9, state='APPROVED', body=body)
+    assert verdicts(ReviewGitHub(current_reviews=[findings, review()]))['douwebot'].failures
+    dismissed = findings.model_copy(update={'state': 'DISMISSED'})
+    assert not verdicts(ReviewGitHub(current_reviews=[dismissed, review()]))['douwebot'].failures
+    # A dismissed review is not an approval either, so the head still needs a clean one of its own.
+    assert verdicts(ReviewGitHub(current_reviews=[dismissed]))['douwebot'].failures
+
+
+@pytest.mark.parametrize(
     ('state', 'body', 'discussion', 'resolved', 'fails'),
     [
         pytest.param('APPROVED', 'Optional: consider this', '', True, False, id='resolved-optional'),
@@ -943,6 +978,8 @@ def test_findings_before_a_clean_retry_still_make_the_head_unclean(state: str, l
         pytest.param('APPROVED', 'Note: Optional: consider this', '', True, True, id='prefix-not-leading'),
         pytest.param('APPROVED', 'Optional: consider this', 'Discussion', True, True, id='body-discussion'),
         pytest.param('CHANGES_REQUESTED', 'Optional: consider this', '', True, True, id='changes-requested-parent'),
+        # A dismissed approval is no longer an approval, so its resolved optional finding blocks again.
+        pytest.param('DISMISSED', 'Optional: consider this', '', True, True, id='dismissed-approval'),
     ],
 )
 def test_only_resolved_optional_findings_on_an_approval_stay_clean(
