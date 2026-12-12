@@ -1051,7 +1051,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
     Set by a model that has no wire to send the summary in, or that judges the conversation: a test function receives the
     part, and a decision model reports it as a summary entry. Elsewhere `prepare_messages` makes it data from the
-    summarizing model, which the capability-part path renders behind a note.
+    summarizing model, which the capability-part path renders with a note after it.
     """
     _announces_lookalike_notes: ClassVar[bool] = True
     """Whether the model is told what the notes on text that resembles a framework frame mean.
@@ -5812,12 +5812,18 @@ def _rendered_capability_part(
         request_scoped=request_scoped,
     )
     rendered: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
+    rendered.append((body, rendering.lookalikes, body))
     if rendering.note is not None:
         note = _RenderedCapabilityNote(
             content=rendering.note.content, timestamp=rendering.note.timestamp, request_scoped=request_scoped
         )
-        rendered.append((note, [], note))
-    rendered.append((body, rendering.lookalikes, body))
+        # A compaction summary is the first part after compaction, so a note ahead of it would be the first system
+        # item and, on providers that read the leading system items as the system prompt, shift the agent's
+        # instructions down, missing the cache for the whole system prefix. Behind its body it can't.
+        if isinstance(part, _ConversationSummaryPart):
+            rendered.append((note, [], note))
+        else:
+            rendered.insert(0, (note, [], note))
     return rendered
 
 

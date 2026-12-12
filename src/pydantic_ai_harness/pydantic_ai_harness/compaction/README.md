@@ -1191,7 +1191,7 @@ the user's original request and standing constraints. With
 [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow
 the summary verbatim, then any receipt and the kept tail. Passing the removed
 `preserve_first_user_message` raises a `TypeError`. Provider models
-receive it as data from the summarization model, in a `<conversation_summary>` frame behind a note saying the
+receive it as data from the summarization model, in a `<conversation_summary>` frame followed by a note saying the
 earlier conversation was compacted and the summary stands in for it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
 wrote it from history that can include tool output. As a compaction part it is a compaction
 boundary, which would reset tool discoveries and on-demand capability loads before it, so Pydantic

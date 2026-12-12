@@ -22,6 +22,7 @@ import pytest
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.profiles import ModelProfileSpec
 
 from .conftest import try_import
 
@@ -140,31 +141,48 @@ class _Capture:
         return client
 
 
-def _model(provider: CapturedProvider, capture: _Capture) -> Model:
+def _model(provider: CapturedProvider, capture: _Capture, profile: ModelProfileSpec | None = None) -> Model:
     if provider == 'anthropic':
         return AnthropicModel(
-            'claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', http_client=capture.client())
+            'claude-sonnet-4-5',
+            provider=AnthropicProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
         )
     if provider == 'openai-chat':
-        return OpenAIChatModel('gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()))
+        return OpenAIChatModel(
+            'gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()), profile=profile
+        )
     if provider == 'openai-responses':
-        return OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()))
+        return OpenAIResponsesModel(
+            'gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()), profile=profile
+        )
     if provider == 'google':
-        return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test', http_client=capture.client()))
+        return GoogleModel(
+            'gemini-2.5-flash',
+            provider=GoogleProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
+        )
     if provider == 'mistral':
         return MistralModel(
-            'mistral-large-latest', provider=MistralProvider(api_key='test', http_client=capture.client())
+            'mistral-large-latest',
+            provider=MistralProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
         )
     if provider == 'bedrock':
         return BedrockConverseModel(
             'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
             provider=BedrockProvider(bedrock_client=capture.bedrock_client()),
+            profile=profile,
         )
     if provider == 'openrouter':
         return OpenRouterModel(
-            'anthropic/claude-sonnet-4.5', provider=OpenRouterProvider(api_key='test', http_client=capture.client())
+            'anthropic/claude-sonnet-4.5',
+            provider=OpenRouterProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
         )
-    return CohereModel('command-r', provider=CohereProvider(api_key='test', http_client=capture.legacy_client()))
+    return CohereModel(
+        'command-r', provider=CohereProvider(api_key='test', http_client=capture.legacy_client()), profile=profile
+    )
 
 
 @dataclass
@@ -231,17 +249,22 @@ class CapturedRequest:
 
 
 async def capture(
-    provider: CapturedProvider, messages: Sequence[ModelMessage], params: ModelRequestParameters | None = None
+    provider: CapturedProvider,
+    messages: Sequence[ModelMessage],
+    params: ModelRequestParameters | None = None,
+    *,
+    profile: ModelProfileSpec | None = None,
 ) -> CapturedRequest:
     """The request body `provider`'s model builds for `messages`, through its `prepare_messages` and `request`.
 
-    `params` are the request parameters a run sent, so the tools it offered are on the wire too.
+    `params` are the request parameters a run sent, so the tools it offered are on the wire too. `profile` is the
+    model's own `profile=`, to build the request for a model with other capabilities than the provider's default.
     """
     if not _INSTALLED[provider]():
         pytest.skip(f'the {provider} extra is not installed')
     recorder = _Capture()
     try:
-        model = _model(provider, recorder)
+        model = _model(provider, recorder, profile)
         params = model.customize_request_parameters(params or ModelRequestParameters())
         try:
             await model.request(model.prepare_messages(list(messages), params), None, params)
