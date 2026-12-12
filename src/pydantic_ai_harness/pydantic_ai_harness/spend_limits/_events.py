@@ -42,3 +42,6 @@ class SpendRecordedEvent(CapabilityEvent, namespace=SPEND_LIMITS_EVENTS, name='r
 
     Such a response was billed, so it is recorded with its own event; `model` and `usage` are the attempt's.
     """
+
+    provider_name: str | None = None
+    """The provider that served the response, when it reported one."""

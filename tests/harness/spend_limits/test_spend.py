@@ -4070,3 +4070,40 @@ def test_spend_composition_warning_is_a_deprecated_alias() -> None:
 
     with pytest.raises(AttributeError, match='has no attribute'):
         _ = spend.NotAnExport
+
+
+async def test_spend_recorded_event_carries_provider_name() -> None:
+    guard = SpendLimits[None]()
+    events: list[SpendRecordedEvent] = []
+    agent = _agent(guard, model_name='gpt-4o', provider_name='openai', spend_events=events)
+    await agent.run('hi')
+    assert [event.provider_name for event in events] == ['openai']
+
+
+async def test_spend_recorded_event_carries_provider_name_on_failed_fallback_attempt() -> None:
+    """A rejected attempt keeps its own provider, and the answer keeps the provider that served it."""
+    guard = SpendLimits[None]()
+    ctx = _guard_ctx(guard)
+    rejected = replace(_attempt(), provider_name='azure')
+    await _record(
+        guard,
+        ctx=ctx,
+        response=replace(_response(model_name='gpt-4o', provider_name='openai'), failed_attempts=[rejected]),
+    )
+
+    buffer = ctx._event_stream_buffer  # pyright: ignore[reportPrivateUsage]
+    assert buffer is not None
+    events = [event for event in buffer if isinstance(event, SpendRecordedEvent)]
+    assert [(event.failed_attempt, event.provider_name) for event in events] == [(True, 'azure'), (False, 'openai')]
+
+
+def test_spend_snapshot_without_provider_name_loads_with_none() -> None:
+    """An older payload without provider_name loads with provider_name=None."""
+    snapshot = SpendSnapshot(
+        model='gpt-4o',
+        usage=RequestUsage(input_tokens=100, output_tokens=10),
+        usd=Decimal('0.01'),
+        priced=True,
+        budgets=(),
+    )
+    assert snapshot.provider_name is None
