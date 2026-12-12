@@ -294,7 +294,12 @@ def test_openai_profile_gate():
                     'messages': [
                         {'role': 'user', 'content': 'Where is item 12?'},
                         {'role': 'assistant', 'content': 'Item 0012 is on shelf 12, in bin 1.'},
-                        {'role': 'user', 'content': 'And item 40?'},
+                        {
+                            'role': 'user',
+                            'content': [
+                                {'type': 'text', 'text': 'And item 40?', 'cache_control': {'type': 'ephemeral'}}
+                            ],
+                        },
                         {'role': 'system', 'content': '', 'configuration_update': {'reasoning': {'effort': 'high'}}},
                     ],
                 }
