@@ -6576,9 +6576,9 @@ class ModelResponse:
     def cost(self) -> genai_types.PriceCalculation:
         """Calculate the cost of this response's usage with [`genai-prices`](https://github.com/pydantic/genai-prices).
 
-        Requires `model_name` to be set. On [Pydantic AI Gateway](../gateway.md#request-cost), `response.usage.cost`
-        already holds the gateway-reported cost when available, whereas `cost()` always computes a local estimate
-        via `genai-prices`.
+        Requires `model_name` to be set. On the [Pydantic AI Gateway](../gateway.md#request-cost) and
+        [OpenRouter](../models/openrouter.md#request-cost), `response.usage.cost` already holds the cost they reported
+        when available, whereas `cost()` always computes a local estimate via `genai-prices`.
 
         If `cost()` raises `LookupError` because the provider wasn't matched, set
         [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] to the `genai-prices` provider whose
