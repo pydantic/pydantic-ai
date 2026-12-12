@@ -64,7 +64,7 @@ jobs:
 
   classify:
     name: classify changes
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       # `actions: read` is for finding the merge group's run on a `main` push.
       actions: read
@@ -311,7 +311,7 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
     # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
@@ -678,7 +678,7 @@ jobs:
     name: cognitive complexity
     needs: classify
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -708,7 +708,7 @@ jobs:
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -731,7 +731,7 @@ jobs:
     if: >-
       (needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true')
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -780,7 +780,7 @@ jobs:
       (needs.classify.outputs.content_only == 'true' || needs.classify.outputs.harness_only == 'true')
       && needs.classify.outputs.docs_changed == 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     env:
       CI: true
@@ -829,7 +829,7 @@ jobs:
     name: content checks
     needs: classify
     if: needs.classify.outputs.content_only == 'true' && needs.classify.outputs.docs_changed != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -846,7 +846,7 @@ jobs:
     name: test on ${{ matrix.python-version }} (${{ matrix.install.name }})
     needs: classify
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -1054,7 +1054,7 @@ jobs:
   # a few API calls; don't add `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1151,7 +1151,7 @@ jobs:
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -1436,7 +1436,7 @@ jobs:
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -1716,7 +1716,7 @@ jobs:
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -1868,7 +1868,7 @@ jobs:
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1899,7 +1899,7 @@ jobs:
       && needs.classify.outputs.harness_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -1944,7 +1944,7 @@ jobs:
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     # The Temporal replay suite starts a dev server, which may first download its binary.
     timeout-minutes: 15
     env:
@@ -2141,7 +2141,7 @@ jobs:
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -2339,7 +2339,7 @@ jobs:
       && needs.classify.outputs.clai2_only != 'true'
       && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch')
       && needs.classify.outputs.reuse != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       localstack: ${{ steps.detect.outputs.localstack }}
       mongodb: ${{ steps.detect.outputs.mongodb }}
@@ -2418,7 +2418,7 @@ jobs:
           && (github.event_name != 'pull_request'
               || (github.event.pull_request.head.repo.full_name == github.repository
                   && github.actor != 'dependabot[bot]')) }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       LOCALSTACK_REQUIRE_AUTH_TOKEN: "1"
@@ -2454,7 +2454,7 @@ jobs:
     if: >-
       ${{ always()
           && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.mongodb == 'true') }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       mongodb:
@@ -2493,7 +2493,7 @@ jobs:
     if: >-
       ${{ always()
           && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.postgres == 'true') }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       postgres:
@@ -2531,7 +2531,7 @@ jobs:
     if: >-
       ${{ always()
           && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.redis == 'true') }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       redis:
@@ -2583,7 +2583,7 @@ jobs:
     if: >-
       ${{ always()
           && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.azure_durable_task == 'true') }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       dts-emulator:
@@ -2693,7 +2693,7 @@ jobs:
     uses: ./.github/workflows/latest-versions-canary.yml
 
   coverage:
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     needs:
       [
         classify,
@@ -2768,7 +2768,7 @@ jobs:
   cancel-after-quality:
     needs: quality
     if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.quality.result == 'failure' || needs.quality.result == 'cancelled') }}
-    runs-on: &cancel-runner ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: &cancel-runner ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions: &cancel-permissions
       actions: write
     steps: &cancel-steps
@@ -2990,7 +2990,7 @@ jobs:
       - harness-kubernetes-integration
       - harness-bubblewrap-integration
       - coverage
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.CI_PRIORITY_RUNNER || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
 
     steps:
       - name: Decide whether the needed jobs succeeded or failed
