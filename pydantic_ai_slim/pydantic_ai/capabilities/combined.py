@@ -17,7 +17,6 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     validate_instruction_id_segment,
 )
-from pydantic_ai._telemetry import record_executed_tool_args
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
@@ -344,15 +343,6 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return _overrides_any(self, CombinedCapability, _EXECUTED_ARGS_HOOKS) or any(
             c._can_change_executed_args for c in self._dispatch
         )
-
-    def _can_change_executed_args_outside(self, capability: AbstractCapability[AgentDepsT]) -> bool:
-        for member in self._dispatch:
-            if member is capability:
-                return False
-            if member._can_change_executed_args:
-                return True
-        # Not a direct member: it may sit inside one that wraps it, so the answer is the conservative one.
-        return True
 
     @property
     def _can_change_validated_args(self) -> bool:
@@ -1067,7 +1057,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
                 # After each hook, not once at the end: a later hook that raises must not lose what the earlier
                 # ones left, and an enclosing group, which has only the arguments it was handed, must not overwrite it.
-                record_executed_tool_args(ctx, args)
+                if (trace := ctx._tool_args_trace) is not None:  # pyright: ignore[reportPrivateUsage]
+                    trace.executing(args)
         return args
 
     async def after_tool_execute(

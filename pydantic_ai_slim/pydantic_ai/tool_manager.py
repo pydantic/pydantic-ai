@@ -26,7 +26,7 @@ from ._output import (
 )
 from ._parts_manager import tool_def_ui_visibility
 from ._run_context import AgentDepsT, RunContext, set_current_run_context
-from ._telemetry import record_executed_tool_args
+from ._tool_args_trace import ToolArgsTrace
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -708,8 +708,15 @@ class ToolManager(Generic[AgentDepsT]):
     ) -> RunContext[AgentDepsT]:
         """Build the execution context for a tool call."""
         assert self.ctx is not None
+        cap = self.root_capability
+        trace: ToolArgsTrace | None = None
+        if cap is not None and self.ctx.trace_include_content and tool.tool_def.kind != 'output':
+            validation_hooks = cap._can_change_validated_args  # pyright: ignore[reportPrivateUsage]
+            if validation_hooks or cap._can_change_executed_args:  # pyright: ignore[reportPrivateUsage]
+                trace = ToolArgsTrace(validation_hooks=validation_hooks)
         return replace(
             self.ctx,
+            _tool_args_trace=trace,
             # The manager executing the call, not the one carried by `self.ctx`: a wrapper that
             # dispatches hidden tools through its own nested `ToolManager` (e.g. a sandbox's
             # `run_code`) inherits a `ctx` whose manager only knows the model-visible tools, and
@@ -822,6 +829,8 @@ class ToolManager(Generic[AgentDepsT]):
                 args_override=call.args if call.args is not None else {},
             )
 
+        if (trace := ctx._tool_args_trace) is not None:  # pyright: ignore[reportPrivateUsage]
+            trace.hooks_validated(validated_args)
         return validated_args
 
     async def _run_validation_lifecycle(
@@ -841,15 +850,22 @@ class ToolManager(Generic[AgentDepsT]):
         except (CallDeferred, ApprovalRequired) as e:
             raise _validate_hook_deferral_error('before_tool_validate', e) from e
 
+        trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
+        if trace is not None:
+            trace.raw_validated(raw_args)
         deferral: _ValidationDeferral | None = None
         try:
             validated_args = await self._validate_tool_args(
                 call, tool, ctx, allow_partial=allow_partial, args_override=raw_args
             )
+            if trace is not None:
+                trace.validated(validated_args)
         except _ValidationDeferral as e:
             # Hold validator deferrals until the policy gate has accepted the validated args.
             deferral = e
             validated_args = e.validated_args
+            if trace is not None:
+                trace.validated(validated_args)
         except (ValidationError, ModelRetry) as e:
             try:
                 validated_args = await cap.on_tool_validate_error(
@@ -884,6 +900,8 @@ class ToolManager(Generic[AgentDepsT]):
 
         # Execution works on its own copy of the validated arguments.
         args = _copy_args(validated.validated_args)
+        if (trace := ctx._tool_args_trace) is not None:  # pyright: ignore[reportPrivateUsage]
+            trace.executing(args)
 
         async def do_execute(args: dict[str, Any]) -> Any:
             # Execute with potentially modified args
@@ -934,8 +952,13 @@ class ToolManager(Generic[AgentDepsT]):
         execute: Callable[[dict[str, Any]], Awaitable[Any]],
     ) -> Any:
         """Run `before_tool_execute`, execution with `on_tool_execute_error`, then `after_tool_execute`."""
+        trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
+        if trace is not None:
+            # What a `wrap_tool_execute` passed on, kept in case a `before_tool_execute` hook raises.
+            trace.executing(args)
         args = await cap.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
-        record_executed_tool_args(ctx, args, handed_over=True)
+        if trace is not None:
+            trace.executing(args, handed_over=True)
 
         try:
             tool_result = await execute(args)
@@ -1149,6 +1172,8 @@ class ToolManager(Generic[AgentDepsT]):
         except SkipToolValidation as e:
             assert tool is not None
             # Hook asked us to skip validation entirely; accept the args it provided.
+            if (trace := ctx._tool_args_trace) is not None:  # pyright: ignore[reportPrivateUsage]
+                trace.hooks_validated(e.validated_args)
             return self._make_validation_success(call, tool, ctx, e.validated_args)
         except _ValidationDeferral as e:
             assert tool is not None

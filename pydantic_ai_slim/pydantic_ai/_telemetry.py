@@ -5,7 +5,7 @@ Public as `RunContext.instrumentation`, a `RunInstrumentation`, for capabilities
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -42,14 +42,7 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .capabilities.abstract import AbstractCapability
 
-__all__ = (
-    'RunInstrumentation',
-    'SpanReference',
-    'bind_run_span',
-    'bind_tool_call_span',
-    'current_run_span',
-    'record_executed_tool_args',
-)
+__all__ = ('RunInstrumentation', 'SpanReference', 'bind_run_span', 'bind_tool_call_span', 'current_run_span')
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
@@ -160,27 +153,19 @@ class _BoundToolCall(NamedTuple):
     tool_call_id: str | None
     reference: SpanReference | None
     """Taken while the span records, so a task the call starts can still link to it after the span has ended."""
-    record_executed_args: Callable[[dict[str, Any], bool], None]
-    """Takes the arguments the tool call runs with, and whether the tool is about to get them, for the span to record when the call ends."""
 
 
 _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bound_tool_call', default=None)
 
 
 @contextmanager
-def bind_tool_call_span(
-    span: Span,
-    *,
-    run_id: str | None,
-    tool_call_id: str | None,
-    record_executed_args: Callable[[dict[str, Any], bool], None],
-) -> Generator[None]:
+def bind_tool_call_span(span: Span, *, run_id: str | None, tool_call_id: str | None) -> Generator[None]:
     """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call.
 
     The binding lasts for the span's lifetime.
     """
     previous = _bound_tool_call.get()
-    _bound_tool_call.set(_BoundToolCall(span, run_id, tool_call_id, SpanReference.of(span), record_executed_args))
+    _bound_tool_call.set(_BoundToolCall(span, run_id, tool_call_id, SpanReference.of(span)))
     try:
         yield
     finally:
@@ -221,17 +206,6 @@ def _open_span(
             record_exception(span, error, include_content=traced_run.include_content, escaped=False)
             set_error_status(span, error, include_content=traced_run.include_content)
             raise
-
-
-def record_executed_tool_args(ctx: RunContext[Any], args: dict[str, Any], *, handed_over: bool = False) -> None:
-    """Hand `args`, the arguments a tool call runs with, to its open `execute_tool` span, which records them when the call ends.
-
-    `handed_over` is `True` once the `before_tool_execute` hooks are done and the tool is about to get `args`: what
-    the span records is then what the tool received, however the call ends.
-    """
-    bound = _bound_tool_call.get()
-    if bound is not None and bound.span.is_recording() and bound.run_id == ctx.run_id:
-        bound.record_executed_args(args, handed_over)
 
 
 def _tool_call_span_of(ctx: RunContext[Any]) -> Span:

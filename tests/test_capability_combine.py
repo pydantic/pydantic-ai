@@ -33,7 +33,6 @@ from pydantic_ai.capabilities import (
     Toolset,
     WebFetch,
     WebSearch,
-    WrapToolExecuteHandler,
     XSearch,
 )
 from pydantic_ai.capabilities._merge import merge_capability_fields
@@ -57,7 +56,6 @@ from pydantic_ai.native_tools import MCPServerTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.prepared import PreparedToolset
@@ -1479,35 +1477,6 @@ def test_a_subclass_that_overrides_an_argument_hook_can_change_the_arguments(hoo
     for capability in (combined([]), wrapper(plain)):
         assert getattr(capability, predicate)
         assert not getattr(capability, other)
-
-
-def test_executed_args_changes_ordered_outside_a_capability():
-    """A unit test: the check `Instrumentation` makes of what wraps it, with the members of one group in order."""
-
-    class Changes(AbstractCapability[Any]):
-        async def wrap_tool_execute(
-            self,
-            ctx: RunContext[Any],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: dict[str, Any],
-            handler: WrapToolExecuteHandler,
-        ) -> Any:
-            return await handler(args)  # pragma: no cover
-
-    class Observes(AbstractCapability[Any]):
-        pass
-
-    changes, inner, other = Changes(), Observes(), Observes()
-
-    assert CombinedCapability([inner, changes])._can_change_executed_args_outside(inner) is False  # pyright: ignore[reportPrivateUsage]
-    assert CombinedCapability([changes, inner])._can_change_executed_args_outside(inner) is True  # pyright: ignore[reportPrivateUsage]
-    # A capability that is not a member may sit inside one that wraps it, so the answer is the conservative one.
-    assert CombinedCapability([inner])._can_change_executed_args_outside(other) is True  # pyright: ignore[reportPrivateUsage]
-    assert changes._can_change_executed_args_outside(inner) is True  # pyright: ignore[reportPrivateUsage]
-    assert changes._can_change_executed_args_outside(changes) is False  # pyright: ignore[reportPrivateUsage]
-    assert inner._can_change_executed_args_outside(other) is False  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(

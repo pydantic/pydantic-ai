@@ -1249,6 +1249,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
         '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
+        '_tool_args_trace',  # read only by the workflow-side `Instrumentation` span, never inside an activity
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise

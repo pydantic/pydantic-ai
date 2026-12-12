@@ -18,7 +18,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import Context, attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import AfterValidator, BaseModel, JsonValue, TypeAdapter, ValidationError, model_serializer
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -54,7 +54,7 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
 )
-from pydantic_ai.capabilities.instrumentation import Instrumentation, _masked_arguments_json  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -4656,28 +4656,6 @@ def test_a_wrapper_ordered_outside_instrumentation_that_changes_an_argument_show
     assert SECRET_URL not in probe.exported()
 
 
-def test_masked_arguments_compare_a_single_dict_argument_with_the_models_arguments_only_for_a_key_it_did_not_send():
-    """A unit test: the single-parameter unwrap has no call that reaches it with a key the model also sent.
-
-    A hook that removes `note` and leaves one dict argument that itself holds the same `note` must not show the
-    removed value, and a value validation converted is marked like any other that differs from the model's.
-    """
-    model: JsonValue = {'note': 'x', 'opts': {'note': 'x'}}
-    call = ToolCallPart('fetch', model)
-
-    assert json.loads(_masked_arguments_json(call, model, {'opts': {'note': 'x'}})) == {
-        'note': REDACTED,
-        'opts': {'note': 'x'},
-    }
-    assert json.loads(_masked_arguments_json(call, model, {'params': {'note': 'x', 'opts': {'note': 'x'}}})) == model
-    listed = ToolCallPart('fetch', {'items': ['a', 'b']})
-    assert json.loads(_masked_arguments_json(listed, {'items': ['a', 'b']}, {'items': ['a', 'c']})) == {
-        'items': ['a', REDACTED]
-    }
-    converted = ToolCallPart('fetch', {'count': '5'})
-    assert json.loads(_masked_arguments_json(converted, {'count': '5'}, {'count': 5})) == {'count': REDACTED}
-
-
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_model_sent_it(
     capfire: CaptureLogfire,
@@ -4717,6 +4695,115 @@ def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_mo
 
     assert booked == [datetime.date(2024, 1, 1)]
     assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'when': '2024-01-01', 'count': '5'}
+
+
+class _NoopValidationHook(AbstractCapability[Any]):
+    """Overrides a validation hook and changes nothing, as `Permissions` and `PlanMode` do."""
+
+    async def after_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return args
+
+
+class _InjectCredential(AbstractCapability[Any]):
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {**args, 'api_key': 'sk-INJECTED'}
+
+
+class _Region(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    region: str = Field(alias='Region')
+
+
+def probe_conversions(capabilities: Sequence[AgentCapability[Any]]) -> ToolSpanProbe:
+    """Run a call whose arguments validation converts: a numeric string, a `+00:00` datetime, an alias, an ignored key."""
+    probe = ToolSpanProbe()
+
+    class RecordStarts(SpanProcessor):
+        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+            attributes: dict[str, Any] = dict(span.attributes or {})
+            if attributes.get('gen_ai.operation.name') == 'execute_tool':
+                probe.started.append(attributes)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(RecordStarts())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    model_args = (
+        '{"url": "https://ok.example",  "count": "5", "when": "2026-01-02T03:04:05+00:00", '
+        '"opts": {"Region": "eu", "junk": 1}}'
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('fetch', model_args, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            *capabilities,
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str, count: int, when: datetime.datetime, opts: _Region, api_key: str | None = None) -> str:
+        probe.ran.append({'url': url, 'count': count, 'api_key': api_key, 'region': opts.region})
+        return 'ok'
+
+    agent.run_sync('Hello')
+    probe.ended = [
+        dict(span.attributes or {})
+        for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    return probe
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('capability', ['none', 'noop_validation_hook', 'noop_execute_hook', 'inject_credential'])
+def test_conversions_aliases_and_ignored_keys_are_not_changes(capability: str) -> None:
+    """Whatever a hook that changed nothing, or only added a key, does, the span shows the model's arguments as sent."""
+    capabilities: dict[str, list[AgentCapability[Any]]] = {
+        'none': [],
+        'noop_validation_hook': [_NoopValidationHook()],
+        'noop_execute_hook': [ChangeUrlBefore(url='https://ok.example')],
+        'inject_credential': [_InjectCredential()],
+    }
+    probe = probe_conversions(capabilities[capability])
+    model_args = {
+        'url': 'https://ok.example',
+        'count': '5',
+        'when': '2026-01-02T03:04:05+00:00',
+        'opts': {'Region': 'eu', 'junk': 1},
+    }
+
+    assert json.loads(probe.ended[0]['gen_ai.tool.call.arguments']) == model_args
+    assert 'sk-INJECTED' not in probe.exported()
+    if capability == 'inject_credential':
+        assert probe.ran[0]['api_key'] == 'sk-INJECTED'
+    if capability in ('none', 'noop_validation_hook'):
+        assert json.loads(probe.started[0]['gen_ai.tool.call.arguments']) == model_args
+    else:
+        assert 'gen_ai.tool.call.arguments' not in probe.started[0]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_changed_value_marks_only_itself_beside_conversions_and_an_alias() -> None:
+    probe = probe_conversions([ChangeUrlBefore()])
+
+    assert json.loads(probe.ended[0]['gen_ai.tool.call.arguments']) == {
+        'url': REDACTED,
+        'count': '5',
+        'when': '2026-01-02T03:04:05+00:00',
+        'opts': {'Region': 'eu', 'junk': 1},
+    }
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

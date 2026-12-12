@@ -11,8 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
 from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
 from opentelemetry.trace import StatusCode, get_current_span
-from pydantic import JsonValue
-from pydantic_core import ValidationError, from_json, to_json
+from pydantic_core import ValidationError, to_json
 
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
@@ -886,39 +885,19 @@ class Instrumentation(AbstractCapability[Any]):
         handler: WrapToolExecuteHandler,
     ) -> Any:
         root_capability = ctx.root_capability
-        # What the arguments show of what the model sent depends on who can change them (`_mask_argument`): the
-        # model's own when nobody can; the masked arguments at start when only validation hooks can, since they
-        # are final once the span opens; and, when an execute hook can, nothing until the call ends, so a span
-        # exported while the call runs never holds a value that hook removes.
-        can_change_executed = root_capability is None or root_capability._can_change_executed_args
-        can_change_validated = root_capability is None or root_capability._can_change_validated_args
+        trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
         include_content = self.settings.include_content
-        # Arguments that serialize like the validated ones are the model's call, when nothing outside this capability
-        # changed them before it was handed them and no validation hook could have.
-        shortcut = (
-            root_capability is not None
-            and not can_change_validated
-            and not root_capability._can_change_executed_args_outside(self)
-        )
-
-        def serialize_args(tool_args: dict[str, Any]) -> str:
-            # Value by value: one that JSON cannot encode becomes its text, and is not the model's value.
-            return safe_to_json(
-                {key: serialize_any(redact_binary_content(value, self.settings)) for key, value in tool_args.items()}
-            ).decode()
-
-        model_args = (
-            _json_value(serialize_args(call.args_as_dict()))
-            if include_content and (can_change_validated or can_change_executed)
-            else None
-        )
+        # An execute hook's change is known only when the call ends, so the span carries no arguments until then:
+        # a span exported while the call runs never holds a value that hook removes. Without a trace nothing was
+        # compared, so the model's arguments are recorded only when no hook can change them.
+        can_change_executed = root_capability is None or root_capability._can_change_executed_args
+        can_change = can_change_executed or root_capability is None or root_capability._can_change_validated_args
         arguments_at_start: str | None = None
-        if not can_change_executed and include_content:
-            arguments_at_start = (
-                _masked_arguments_json(call, model_args, _json_value(serialize_args(args)))
-                if can_change_validated
-                else call.args_as_json_str()
-            )
+        if include_content and not can_change_executed:
+            if trace is not None:
+                arguments_at_start = trace.masked_arguments(call)
+            elif not can_change:
+                arguments_at_start = call.args_as_json_str()
         attributes = self._tool_span_attributes(ctx, call, arguments=arguments_at_start)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
@@ -936,24 +915,14 @@ class Instrumentation(AbstractCapability[Any]):
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
-            recorder = _ExecutedArgsRecorder(
-                serialize_args,
-                self._instrumentation_names.tool_arguments_attr,
-                call,
-                args,
-                model_args,
-                active=can_change_executed and include_content and span.is_recording(),
-                shortcut=shortcut,
-            )
             try:
                 # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
                 # `opentelemetry-api` versions leaves an enclosing run's span current.
-                with bind_tool_call_span(
-                    span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=recorder.record
-                ):
+                with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
                     return await handler(args)
             finally:
-                recorder.finish(span)
+                if trace is not None and can_change_executed and include_content and span.is_recording():
+                    span.set_attribute(self._instrumentation_names.tool_arguments_attr, trace.masked_arguments(call))
 
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
@@ -1036,87 +1005,6 @@ class Instrumentation(AbstractCapability[Any]):
             ).decode(),
             run_context=ctx,
         )
-
-
-_REDACTED = '[REDACTED]'
-
-
-def _mask_argument(model: JsonValue, executed: JsonValue) -> JsonValue:
-    """What a recorded argument shows of the value the model sent, given the value the tool received.
-
-    A key the tool did not receive, a list of another length and a value that is not the same JSON value show
-    `'[REDACTED]'`. A key only the tool received is left out. Nothing the tool received is shown that the model
-    did not send.
-    """
-    if isinstance(model, dict) and isinstance(executed, dict):
-        return {
-            key: _mask_argument(value, executed[key]) if key in executed else _REDACTED for key, value in model.items()
-        }
-    if isinstance(model, list) and isinstance(executed, list) and len(model) == len(executed):
-        return [_mask_argument(m, e) for m, e in zip(model, executed)]
-    # The leaf rule: the one place that decides between showing the model's value and `'[REDACTED]'`.
-    return model if isinstance(model, bool) == isinstance(executed, bool) and model == executed else _REDACTED
-
-
-def _json_value(serialized: str) -> JsonValue:
-    return from_json(serialized)
-
-
-def _masked_arguments_json(call: ToolCallPart, model_args: JsonValue, executed: JsonValue) -> str:
-    """The `execute_tool` span's arguments: the model's own JSON string unless `executed` differs from it."""
-    if isinstance(executed, dict) and isinstance(model_args, dict) and len(executed) == 1:
-        # A tool with a single model parameter receives the model's arguments under its name.
-        [(key, value)] = executed.items()
-        if isinstance(value, dict) and key not in model_args:
-            executed = value
-    masked = _mask_argument(model_args, executed)
-    return call.args_as_json_str() if masked == model_args else safe_to_json(masked).decode()
-
-
-class _ExecutedArgsRecorder:
-    """Records the arguments a tool call ran with on its `execute_tool` span, once the call ends.
-
-    Inactive when the arguments already went on the span at start, or when the span records no content.
-    """
-
-    def __init__(
-        self,
-        serialize: Callable[[dict[str, Any]], str],
-        attribute: str,
-        call: ToolCallPart,
-        args: dict[str, Any],
-        model_args: JsonValue,
-        *,
-        active: bool,
-        shortcut: bool,
-    ) -> None:
-        self._serialize = serialize
-        self._attribute = attribute
-        self._call = call
-        self._model_args = model_args
-        self._active = active
-        self._args = args
-        # With no validation hook, arguments that serialize like the validated ones are the model's call.
-        self._validated_json = serialize(args) if active and shortcut else None
-        self._handed_over_json: str | None = None
-
-    def record(self, final_args: dict[str, Any], handed_over: bool) -> None:
-        self._args = final_args
-        if handed_over and self._active:
-            # Serialized now: the tool can mutate a list or dict it received.
-            self._handed_over_json = self._serialize(final_args)
-
-    def finish(self, span: Span) -> None:
-        if not self._active:
-            return
-        # Without a hand-over a hook raised, and the tool never ran: the last object a hook was handed holds
-        # what the hooks left, including an edit made in place before the raise.
-        executed_json = self._handed_over_json if self._handed_over_json is not None else self._serialize(self._args)
-        if executed_json == self._validated_json:
-            arguments = self._call.args_as_json_str()
-        else:
-            arguments = _masked_arguments_json(self._call, self._model_args, _json_value(executed_json))
-        span.set_attribute(self._attribute, arguments)
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:

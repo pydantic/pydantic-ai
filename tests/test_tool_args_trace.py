@@ -1,0 +1,172 @@
+"""Unit tests for `ToolArgsTrace`: which of a call's arguments a hook changed, as the `execute_tool` span shows them.
+
+Unit tests because each case drives the trace through a sequence of hand-offs a run only reaches with a hook that
+makes exactly that change; `tests/test_logfire.py` covers the same rules through runs.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from pydantic_ai._tool_args_trace import REDACTED, ToolArgsTrace
+from pydantic_ai.messages import ToolCallPart
+
+
+def masked(trace: ToolArgsTrace, args: str | dict[str, Any]) -> Any:
+    return json.loads(trace.masked_arguments(ToolCallPart('tool', args)))
+
+
+def executed(args: dict[str, Any], final: dict[str, Any], *, validated: bool = False) -> ToolArgsTrace:
+    """A call with no validation hook that the execute hooks changed from `args` to `final`."""
+    trace = ToolArgsTrace(validation_hooks=validated)
+    trace.executing(args)
+    trace.executing(final, handed_over=True)
+    return trace
+
+
+def test_nothing_changed_gives_the_models_own_json():
+    trace = executed({'url': 'u'}, {'url': 'u'})
+
+    assert (
+        trace.masked_arguments(ToolCallPart('tool', '{"url":  "u"}'))
+        == ToolCallPart('tool', '{"url":  "u"}').args_as_json_str()
+    )
+    assert masked(trace, {'url': 'u'}) == {'url': 'u'}
+
+
+def test_a_changed_key_a_removed_key_and_a_changed_list_show_the_marker():
+    model = {'url': 'u', 'note': 'n', 'items': ['a', 'b'], 'more': ['a', 'b'], 'flag': True}
+    final = {'url': 'x', 'items': ['a'], 'more': ['a', 'c'], 'flag': 1, 'added': 'secret'}
+    trace = executed(model, final)
+
+    assert masked(trace, model) == {
+        'url': REDACTED,
+        'note': REDACTED,
+        'items': REDACTED,
+        'more': ['a', REDACTED],
+        'flag': REDACTED,
+    }
+
+
+def test_a_nested_change_marks_only_the_leaf():
+    model = {'opts': {'token': 'P', 'n': 1}, 'items': ['a']}
+    trace = executed(model, {'opts': {'token': 'X', 'n': 1, 'x': 1}, 'items': ['a', 'b']})
+
+    assert masked(trace, model) == {'opts': {'token': REDACTED, 'n': 1}, 'items': REDACTED}
+
+
+def test_a_value_validation_converted_is_not_a_change():
+    """Plain validation turned `"5"` into `5`; only what the hooks did to the validated value counts."""
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'count': '5', 'url': 'u'})
+    trace.validated({'count': 5, 'url': 'u'})
+    trace.hooks_validated({'count': 5, 'url': 'u'})
+    trace.executing({'count': 5, 'url': 'u'})
+    trace.executing({'count': 5, 'url': 'x'}, handed_over=True)
+
+    assert masked(trace, {'count': '5', 'url': 'u'}) == {'count': '5', 'url': REDACTED}
+
+
+def test_a_hook_that_wrote_its_change_back_to_the_call_marks_the_value():
+    """A `before_tool_validate` hook that changes the raw arguments: the model's call as it is now differs."""
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'url': 'x'})
+    trace.validated({'url': 'x'})
+    trace.hooks_validated({'url': 'x'})
+    trace.executing({'url': 'x'})
+    trace.executing({'url': 'x'}, handed_over=True)
+
+    assert masked(trace, {'url': 'u'}) == {'url': REDACTED}
+
+
+def test_a_validation_hook_that_changed_the_validated_arguments_marks_the_value():
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'url': 'u'})
+    trace.validated({'url': 'u'})
+    trace.hooks_validated({'url': 'x'})
+    trace.executing({'url': 'x'}, handed_over=True)
+
+    assert masked(trace, {'url': 'u'}) == {'url': REDACTED}
+
+
+def test_an_alias_keeps_the_models_key_and_a_changed_alias_marks_it():
+    """The model sent `Region`; validation knows the field as `region`."""
+    model = {'Region': 'eu', 'url': 'u'}
+
+    changed_url = ToolArgsTrace(validation_hooks=False)
+    changed_url.executing({'region': 'eu', 'url': 'u'})
+    changed_url.executing({'region': 'eu', 'url': 'x'}, handed_over=True)
+    assert masked(changed_url, model) == {'Region': 'eu', 'url': REDACTED}
+
+    changed_region = ToolArgsTrace(validation_hooks=False)
+    changed_region.executing({'region': 'eu', 'url': 'u'})
+    changed_region.executing({'region': 'us', 'url': 'u'}, handed_over=True)
+    assert masked(changed_region, model) == {'Region': REDACTED, 'url': 'u'}
+
+
+def test_a_key_a_hook_added_marks_nothing_the_model_sent():
+    model = {'Region': 'eu'}
+    trace = executed({'region': 'eu'}, {'region': 'eu', 'api_key': 'sk'})
+
+    assert trace.masked_arguments(ToolCallPart('tool', model)) == '{"Region":"eu"}'
+
+
+def test_a_tool_with_one_model_parameter_receives_the_models_arguments_under_its_name():
+    model = {'url': 'u', 'note': 'n'}
+    trace = executed({'params': {'url': 'u', 'note': 'n'}}, {'params': {'url': 'x', 'note': 'n'}})
+
+    assert masked(trace, model) == {'url': REDACTED, 'note': 'n'}
+    assert masked(executed({'params': {'url': 'u'}}, {'params': {'url': 'x'}}), {'params': {'url': 'u'}}) == {
+        'params': {'url': REDACTED}
+    }
+
+
+def test_a_hook_that_replaced_the_wrapper_value_marks_the_whole_attribute():
+    trace = executed({'params': {'url': 'u'}}, {'params': 'gone'})
+
+    assert masked(trace, {'url': 'u'}) == REDACTED
+
+
+def test_a_call_that_is_not_json_shows_a_marker_only_when_something_changed():
+    unchanged = executed({}, {})
+    assert masked(unchanged, 'not json') == {'INVALID_JSON': 'not json'}
+
+    changed = executed({'url': 'u'}, {'url': 'x'})
+    assert masked(changed, 'not json') == REDACTED
+
+    with_hooks = ToolArgsTrace(validation_hooks=True)
+    with_hooks.raw_validated('not json')
+    with_hooks.validated({})
+    with_hooks.hooks_validated({})
+    with_hooks.executing({}, handed_over=True)
+    assert masked(with_hooks, 'not json') == {'INVALID_JSON': 'not json'}
+    with_hooks.raw_validated({'url': 'u'})
+    assert masked(with_hooks, 'not json') == REDACTED
+
+
+def test_arguments_a_hook_raised_before_handing_over_use_the_last_object_a_hook_was_given():
+    """No hand-over means a hook raised: an edit it made in place before raising is what the tool would have got."""
+    args = {'url': 'u'}
+    trace = ToolArgsTrace(validation_hooks=False)
+    trace.executing(args)
+    args['url'] = 'x'
+    trace.executing(args)
+
+    assert masked(trace, {'url': 'u'}) == {'url': REDACTED}
+
+
+def test_a_validation_that_gave_no_baseline_marks_the_whole_attribute():
+    """Validation hooks that supplied the arguments themselves leave nothing to compare with."""
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'url': 'u'})
+    trace.hooks_validated({'url': 'u'})
+
+    assert masked(trace, {'url': 'u'}) == REDACTED
+
+
+def test_a_changed_list_or_a_non_json_value_a_hook_left_is_marked():
+    model = {'items': [1, 2], 'opaque': 'x'}
+    trace = executed(model, {'items': [1, 3], 'opaque': object()})
+
+    assert masked(trace, model) == {'items': [1, REDACTED], 'opaque': REDACTED}

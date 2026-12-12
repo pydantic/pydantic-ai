@@ -91,6 +91,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_tool_name',
     '_dispatched_capability',
     '_answered_by',
+    '_tool_args_trace',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,

@@ -580,14 +580,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return _overrides_any(self, AbstractCapability, _EXECUTED_ARGS_HOOKS)
 
-    def _can_change_executed_args_outside(self, capability: AbstractCapability[Any]) -> bool:
-        """Whether something that can change the arguments a tool runs with is ordered before `capability`, so it wraps it.
-
-        `Instrumentation` is handed what such a capability changed, and cannot compare it with what validation
-        produced. A capability that is not a `CombinedCapability` answers whether it can change them at all.
-        """
-        return self is not capability and self._can_change_executed_args
-
     @property
     def _can_change_validated_args(self) -> bool:
         """Whether this capability overrides `before_tool_validate`, `wrap_tool_validate`, `after_tool_validate` or `on_tool_validate_error`, which can change the arguments validation produces.
