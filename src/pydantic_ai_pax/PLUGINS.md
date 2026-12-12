@@ -97,18 +97,18 @@ separately.
   `Authorization` header. After saving, `/mcp auth NAME` signs in: FastMCP runs
   discovery, dynamic client registration, PKCE, and a browser sign-in through a
   loopback callback, behind a waiting screen that Esc cancels. On Windows, the
-  sign-in stops when the first browser is a program named without a folder, as
-  `BROWSER` can name one, and its file is in the folder Pax runs in: move it
-  out, or start Pax from another folder. Connecting never opens the browser. A
-  server that is not signed in shows as `error` with `Not signed in to NAME. Run
-  /mcp auth NAME to sign in.`, and the prompt goes on without it. The access and
-  refresh tokens and the registered client are saved encrypted in
-  `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring (service
-  `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when no
-  keyring exists, so restarting Pax reuses
-  or refreshes them instead of signing in again. Tokens belong to the URL they
-  were issued for: after changing the URL, sign in again. OAuth needs `https`,
-  except for loopback servers.
+  sign-in stops when any browser Python's `webbrowser` could try is a program
+  named without a folder, such as `firefox` or `C:firefox`, as `BROWSER` can
+  name one, and its file is in the folder Pax runs in: move it out, or start Pax
+  from another folder. Connecting
+  never opens the browser. A server that is not signed in shows as `error` with
+  `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on
+  without it. The access and refresh tokens and the registered client are saved
+  encrypted in `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring
+  (service `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when
+  no keyring exists, so restarting Pax reuses or refreshes them instead of
+  signing in again. Tokens belong to the URL they were issued for: after changing
+  the URL, sign in again. OAuth needs `https`, except for loopback servers.
 - **On demand** is on by default, with a **Description** row for the line the
   agent reads about the server. Switching it off sets `"defer_loading": false`
   and puts the server's tools in every prompt; see
@@ -694,7 +694,7 @@ Each entry takes:
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
   it, so a value starting with `-` is not read as an option. On Windows, a
-  list's program without a folder, such as `ruff`, is looked for only in
+  list's program named without a folder, such as `ruff` or `C:ruff`, is looked for only in
   absolute `PATH` directories other than Pax's working directory, as
   `ruff.exe` unless it names an extension. A string command runs through
   `cmd.exe` there, which looks for its program in the session's folder before
