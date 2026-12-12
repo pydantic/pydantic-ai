@@ -8,6 +8,7 @@ and blocks requests to private/internal networks and cloud metadata endpoints.
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 import zlib
 from collections.abc import AsyncIterator
@@ -450,15 +451,29 @@ def _path_with_params(parsed: ParseResult) -> str:
     return path
 
 
+_ZONE_ID = re.compile(r'[A-Za-z0-9._~-]+')
+"""The characters a zone identifier may hold once decoded: RFC 3986 `unreserved`, which RFC 6874 lets a `ZoneID` spell without percent-encoding."""
+
+
 def _decode_zone_id(host: str) -> str:
     """Decode an IPv6 zone identifier from its URL form to the form the socket layer takes.
 
     RFC 6874 spells the `%` separating a zone identifier from an address as `%25`, so a URL names zone 1 as
     `http://[fe80::1%251]/`. `socket` and `ipaddress` read the digits after a literal `%` as the zone, so passing
     the URL's spelling on would connect out of interface 251 instead.
+
+    The decoded zone has to be a bare interface name, so a zone that decodes to anything else is refused.
+
+    Raises:
+        ValueError: If the decoded zone is not a plain token.
     """
     address, separator, zone = host.partition('%25')
-    return f'{address}%{unquote(zone)}' if separator else host
+    if not separator:
+        return host
+    decoded = unquote(zone)
+    if not _ZONE_ID.fullmatch(decoded):
+        raise ValueError(f'Invalid URL: the IPv6 zone identifier in "{host}" is not a plain token.')
+    return f'{address}%{decoded}'
 
 
 def _build_url(resolved: ResolvedUrl, host: str) -> str:
@@ -486,8 +501,22 @@ def build_url_with_ip(resolved: ResolvedUrl) -> str:
     """Build a URL using a resolved IP address instead of the hostname.
 
     For IPv6 addresses, wraps them in brackets as required by URL syntax.
+
+    Raises:
+        ValueError: If the URL names a different address than a zone-scoped `resolved_ip`.
     """
-    return _build_url(resolved, resolved.resolved_ip)
+    url = _build_url(resolved, resolved.resolved_ip)
+    if '%' in resolved.resolved_ip:
+        # The connect URL must name the validated address.
+        try:
+            names_validated_address = ipaddress.ip_address(httpx2.URL(url).host) == ipaddress.ip_address(
+                resolved.resolved_ip
+            )
+        except (ValueError, httpx2.InvalidURL):
+            names_validated_address = False
+        if not names_validated_address:
+            raise ValueError(f'Invalid URL: "{resolved.hostname}" does not name the address it resolved to.')
+    return url
 
 
 async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
@@ -508,9 +537,9 @@ async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
     hostname, path, port, is_https = extract_host_and_port(url)
 
     # Check if hostname is already an IP address
+    # Handle IPv6 addresses in brackets
+    ip_str = _decode_zone_id(hostname.strip('[]'))
     try:
-        # Handle IPv6 addresses in brackets
-        ip_str = _decode_zone_id(hostname.strip('[]'))
         ipaddress.ip_address(ip_str)
         ips = [ip_str]
     except ValueError:

@@ -2471,3 +2471,31 @@ class TestTlsServerNameForIpLiterals:
         with pytest.raises(ssl.SSLWantReadError):
             connection.do_handshake()
         assert (sni_hostname.encode() in outgoing.read()) is sends_server_name
+
+
+class TestIpv6ZoneIdIsABareInterfaceName:
+    """A zone written in a URL has to decode to a bare interface name."""
+
+    @pytest.mark.parametrize('zone', ['x!y', 'x;y', 'x:y', 'x*y'])
+    async def test_a_zone_must_be_a_bare_interface_name(self, mock_dns: AsyncMock, zone: str) -> None:
+        with pytest.raises(ValueError, match='not a plain token'):
+            await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
+        mock_dns.assert_not_called()
+
+    @pytest.mark.parametrize('zone', ['x%5Dy', 'x%40y', 'x%3Ay', 'x%23y', 'x%2Fy', 'x%20y', '%5D', '%', ''])
+    def test_a_decoded_zone_must_be_a_bare_interface_name(self, zone: str) -> None:
+        """Calls the helper directly: the standard library rejects most of these before `safe_download` sees them."""
+        with pytest.raises(ValueError, match='not a plain token'):
+            _ssrf._decode_zone_id(f'fe80::1%25{zone}')  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.parametrize('zone', ['eth0', 'en0.1', 'wlan_0', 'a-b~c', '1'])
+    async def test_a_bare_interface_name_is_accepted(self, zone: str) -> None:
+        resolved = await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
+        assert resolved.resolved_ip == f'fe80::1%{zone}'
+        assert build_url_with_ip(resolved) == f'http://[fe80::1%{zone}]/'
+
+    @pytest.mark.parametrize('zone', ['x@y', 'x#y', 'x/y'])
+    def test_the_connect_url_must_name_the_validated_address(self, zone: str) -> None:
+        resolved = ResolvedUrl(resolved_ip=f'fe80::1%{zone}', hostname='host', port=80, is_https=False, path='/')
+        with pytest.raises(ValueError, match='does not name the address it resolved to'):
+            build_url_with_ip(resolved)
