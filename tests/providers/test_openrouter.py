@@ -250,7 +250,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_max_cache_points': None,
             },
         ),
-        # Unsupported downstream provider: no cache support at all.
+        # OpenAI before GPT-5.6: no cache support at all.
         (
             'openai/gpt-5-mini',
             {
@@ -259,6 +259,17 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_supports_tool_cache': False,
                 'openrouter_supports_dynamic_instruction_cache': False,
                 'openrouter_max_cache_points': None,
+            },
+        ),
+        # OpenAI GPT-5.6 and newer: `cache_control` only, which OpenRouter turns into a `prompt_cache_breakpoint`.
+        (
+            'openai/gpt-5.6-sol',
+            {
+                'openrouter_supports_cache_control': True,
+                'openrouter_supports_cache_ttl': False,
+                'openrouter_supports_tool_cache': False,
+                'openrouter_supports_dynamic_instruction_cache': False,
+                'openrouter_max_cache_points': 4,
             },
         ),
         # `~provider` latest-alias models resolve to the same downstream cache capabilities.
