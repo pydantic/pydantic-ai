@@ -37,7 +37,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..._inline_snapshot import snapshot
-from ...cassette_utils import request_json, single_request_body
+from ...cassette_utils import single_request_body
 from ...conftest import IsDatetime, IsStr, RequestCapture, try_import, with_native_system_role
 from ..mock_openai import MockOpenAI, get_mock_chat_completion_kwargs
 
@@ -1742,47 +1742,64 @@ async def test_openrouter_limit_cache_points_counts_mid_conversation_system_mess
     )
 
 
+def _openai_capture_model(
+    openrouter_api_key: str, request_capture: RequestCapture, model_name: str = 'openai/gpt-5.6-sol'
+) -> OpenRouterModel:
+    return OpenRouterModel(
+        model_name, provider=OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
+    )
+
+
 async def test_openrouter_cache_point_openai_e2e(
-    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
 ) -> None:
-    """A mid-message `CachePoint` becomes `cache_control` on an OpenAI GPT-5.6+ route, and the second request reads the cache."""
-    model = openrouter_model('openai/gpt-5.6-sol')
-    agent = Agent(model, model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}))
+    """A mid-message `CachePoint` becomes `cache_control` on an OpenAI GPT-5.6+ route and writes, then reads, the cache.
+
+    Without a breakpoint OpenAI caches automatically and reports no cache writes, so the first request's
+    `cache_write_tokens` shows the breakpoint reached OpenAI.
+    """
+    agent = Agent(
+        _openai_capture_model(openrouter_api_key, request_capture),
+        model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}),
+    )
     reference = 'Distributed databases trade consistency against availability and latency under partitions. ' * 200
 
-    await agent.run([reference, CachePoint(), 'Name one tradeoff in five words.'])
-    result = await agent.run([reference, CachePoint(), 'Name another tradeoff in five words.'])
+    first = await agent.run([reference, CachePoint(), 'Name one tradeoff in five words.'])
+    second = await agent.run([reference, CachePoint(), 'Name another tradeoff in five words.'])
 
-    assert len(vcr.requests) == 2
-    for request in vcr.requests:
-        content = request_json(request)['messages'][0]['content']
+    bodies = request_capture.bodies('/chat/completions')
+    assert len(bodies) == 2
+    for body in bodies:
+        content = cast(list[Any], body['messages'])[0]['content']
         assert content[0]['cache_control'] == {'type': 'ephemeral'}
         assert 'cache_control' not in content[1]
-    assert result.usage.cache_read_tokens > 0
+    assert first.usage.cache_write_tokens > 0
+    assert second.usage.cache_read_tokens > 0
 
 
 async def test_openrouter_cache_point_openai_image_e2e(
-    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, image_content: BinaryImage, vcr: Cassette
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture, image_content: BinaryImage
 ) -> None:
     """A `CachePoint` after an image sends `cache_control` on the `image_url` part of an OpenAI GPT-5.6+ route."""
-    model = openrouter_model('openai/gpt-5.6-sol')
-    agent = Agent(model, model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}))
+    agent = Agent(
+        _openai_capture_model(openrouter_api_key, request_capture),
+        model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}),
+    )
 
     result = await agent.run([image_content, CachePoint(), 'What is in this image? Answer in one word.'])
 
     assert isinstance(result.output, str)
-    content = single_request_body(vcr)['messages'][0]['content']
+    content = cast(list[Any], request_capture.body('/chat/completions')['messages'])[0]['content']
     assert content[0]['type'] == 'image_url'
     assert content[0]['cache_control'] == {'type': 'ephemeral'}
 
 
 async def test_openrouter_cache_instructions_and_messages_openai_e2e(
-    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
 ) -> None:
     """`openrouter_cache_instructions` and `openrouter_cache_messages` send `cache_control` on an OpenAI GPT-5.6+ route."""
-    model = openrouter_model('openai/gpt-5.6-sol')
     agent = Agent(
-        model,
+        _openai_capture_model(openrouter_api_key, request_capture),
         instructions='You are a database expert. ' * 400,
         model_settings=OpenRouterModelSettings(
             openrouter_cache_instructions=True,
@@ -1794,13 +1811,39 @@ async def test_openrouter_cache_instructions_and_messages_openai_e2e(
     await agent.run('Name one database tradeoff in five words.')
     result = await agent.run('Name another database tradeoff in five words.')
 
-    assert len(vcr.requests) == 2
-    for request in vcr.requests:
-        messages = request_json(request)['messages']
+    bodies = request_capture.bodies('/chat/completions')
+    assert len(bodies) == 2
+    for body in bodies:
+        messages = cast(list[Any], body['messages'])
         assert messages[0]['role'] in ('system', 'developer')
         assert messages[0]['content'][-1]['cache_control'] == {'type': 'ephemeral'}
         assert messages[-1]['content'][-1]['cache_control'] == {'type': 'ephemeral'}
     assert result.usage.cache_read_tokens > 0
+
+
+async def test_openrouter_cache_instructions_openai_skips_dynamic(allow_model_requests: None) -> None:
+    """On an OpenAI GPT-5.6+ route, instruction caching is skipped when dynamic instructions are present.
+
+    Only the Anthropic profile sets `openrouter_supports_dynamic_instruction_cache`, so the other routes skip the
+    breakpoint, as the docs say. A mocked client: the claim is the absence of a field, which a recording can't pin.
+    """
+    mock_client = _done_mock_client()
+    model = OpenRouterModel('openai/gpt-5.6-sol', provider=OpenRouterProvider(openai_client=mock_client))
+    agent = Agent(
+        model,
+        instructions='You are a helpful assistant that specializes in caching. ' * 20,
+        model_settings=OpenRouterModelSettings(openrouter_cache_instructions=True),
+    )
+
+    @agent.instructions
+    def dynamic_instructions() -> str:
+        return 'The current focus is distributed systems.'
+
+    await agent.run('What do you specialize in?')
+
+    for message in get_mock_chat_completion_kwargs(mock_client)[0]['messages']:
+        content = message['content']
+        assert isinstance(content, str) or all('cache_control' not in part for part in content)
 
 
 async def test_openrouter_cache_point_with_nothing_before_it_raises_on_openai(allow_model_requests: None) -> None:
@@ -1815,12 +1858,11 @@ async def test_openrouter_cache_point_with_nothing_before_it_raises_on_openai(al
 
 
 async def test_openrouter_cache_messages_openai_tool_result_e2e(
-    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
 ) -> None:
     """`openrouter_cache_messages` on an OpenAI GPT-5.6+ route is accepted when the last message is a tool result."""
-    model = openrouter_model('openai/gpt-5.6-sol')
     agent = Agent(
-        model,
+        _openai_capture_model(openrouter_api_key, request_capture),
         model_settings=OpenRouterModelSettings(
             openrouter_cache_messages=True, openrouter_provider={'only': ['openai']}
         ),
@@ -1833,7 +1875,8 @@ async def test_openrouter_cache_messages_openai_tool_result_e2e(
     result = await agent.run('What is the capital of France? Use the tool and answer in one word.')
 
     assert isinstance(result.output, str)
-    assert len(vcr.requests) == 2
-    last_message = request_json(vcr.requests[1])['messages'][-1]
+    bodies = request_capture.bodies('/chat/completions')
+    assert len(bodies) == 2
+    last_message = cast(list[Any], bodies[1]['messages'])[-1]
     assert last_message['role'] == 'tool'
     assert last_message['content'][-1]['cache_control'] == {'type': 'ephemeral'}
