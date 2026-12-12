@@ -162,7 +162,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when the first browser is a program named without a folder and its file is in the folder Pax runs in |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -327,8 +327,9 @@ servers), from the folder up to the repository root. Only names are checked, nev
 - **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
-  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  their text as the repository's data, not as yours. `SubAgents` doesn't load the folder's agent
+  definitions at all, and Pax prints a one-line notice.
+  Use it to look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
   <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
   answer, so Pax asks again next time.
 
@@ -2157,6 +2158,12 @@ nothing. The command, output, and status are saved for the next prompt as on thi
 
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
+
+When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
+`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
+rather than run it here, where the agent's commands don't. A workspace that only a capability function
+returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+another workspace capability is registered after the function.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
@@ -4664,8 +4671,8 @@ when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-pl
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
-On Windows, a stdio server's command and the editor's program come from absolute
-`PATH` directories other than Pax's working directory, as for
+On Windows, a stdio server's command and the editor's program, when named without a
+folder, such as `npx` or `C:npx`, come from absolute `PATH` directories other than Pax's working directory, as for
 [hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
 is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
 servers working. A `.cmd` server runs through `cmd.exe`, which looks for the

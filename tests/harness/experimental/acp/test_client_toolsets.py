@@ -9,8 +9,8 @@ import anyio
 import pytest
 from acp import Client, schema
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Toolset
+from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, Toolset
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -28,6 +28,10 @@ from pydantic_ai_harness.experimental.acp import (
     acp_filesystem,
     acp_terminal,
 )
+from pydantic_ai_harness.file_system import WRITE_FILE_KIND, WriteFileCallPart
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.plan_mode import PlanMode
+from pydantic_ai_harness.require_verification import RequireVerification, VerificationRequiredPart
 from tests.harness._tool_calls import call_tool
 from tests.harness.experimental.acp._acp_clients import RecordingClient
 
@@ -176,6 +180,88 @@ async def test_acp_filesystem_read_only_client_reads_via_acp_and_writes_locally(
     refused = await call_tool([capability], 'write_file', {'path': 'other.txt', 'content': 'data'}, workspace=read_only)
     assert refused == READ_ONLY_FAILURE
     assert not (tmp_path / 'other.txt').exists()
+
+
+def _write_once(path: str) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': path, 'content': 'data'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond)
+
+
+async def test_write_file_has_the_write_file_tool_kind() -> None:
+    """Not a VCR test: it inspects the registered tool definitions, with no provider request."""
+    ts = ACPFileSystemToolset[None](client=RecordingClient(), session_id='sid')
+    tools = await ts.get_tools(_ctx())
+    assert tools['write_file'].tool_def.tool_kind == WRITE_FILE_KIND.id
+    assert tools['read_file'].tool_def.tool_kind is None  # reads need no guard
+
+
+@pytest.mark.parametrize('guard', ['auto', 'read-only', 'protected-path', 'plan-mode'])
+async def test_guards_see_the_editor_write_as_a_file_write(tmp_path: Path, guard: str) -> None:
+    """`Permissions` and `PlanMode` gate the editor-backed `write_file` like `FileSystem`'s own; `'auto'` lets it run."""
+    client = RecordingClient()
+    capabilities: list[AbstractCapability[None]] = [
+        LocalWorkspace(tmp_path),
+        Toolset(ACPFileSystemToolset[None](client=client, session_id='sid', cwd=str(tmp_path))),
+    ]
+    path = 'out.txt'
+    if guard == 'auto':
+        capabilities.append(Permissions('auto'))
+    elif guard == 'read-only':
+        capabilities.append(Permissions('read-only'))
+    elif guard == 'protected-path':
+        path = '.pax/settings.json'  # relative: the toolset resolves it against `cwd`
+        capabilities.append(Permissions('auto', protected_paths=[str(tmp_path / '.pax')]))
+    else:
+        capabilities.append(PlanMode())
+    agent = Agent(
+        _write_once(path),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=capabilities,
+    )
+
+    result = await agent.run('go')
+
+    if guard == 'auto':
+        assert result.output == 'done'
+        assert client.writes == [(str(tmp_path / path), 'data', 'sid')]  # the client decides the write's reach
+        calls = [
+            part for message in result.all_messages() for part in message.parts if isinstance(part, WriteFileCallPart)
+        ]
+        assert [call.typed_args for call in calls] == [{'path': path, 'content': 'data'}]  # promoted by its kind
+        return
+    assert client.writes == []  # the write never reached the editor
+    if guard == 'plan-mode':
+        assert result.output == 'done'
+    else:
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_name for call in result.output.approvals] == ['write_file']
+
+
+async def test_require_verification_counts_the_editor_write_as_an_edit(tmp_path: Path) -> None:
+    """A `RequireVerification` run that wrote code through the editor is sent back to verify it."""
+    agent = Agent(
+        _write_once('app.py'),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            Toolset(ACPFileSystemToolset[None](client=RecordingClient(), session_id='sid', cwd=str(tmp_path))),
+            RequireVerification(),
+        ],
+    )
+
+    result = await agent.run('go')
+
+    assert [
+        part.attempt
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, VerificationRequiredPart)
+    ] == [1]
 
 
 @pytest.mark.parametrize(
