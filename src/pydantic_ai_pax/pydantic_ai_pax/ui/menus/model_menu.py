@@ -4,6 +4,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from enum import Enum
 from functools import partial
 from typing import Literal, get_args, get_origin
 
@@ -37,12 +38,17 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem, model_label
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
 _HINT = 'type to filter - Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _CONNECTS = ('github-copilot', 'openrouter', 'vllm')
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
+
+
+class _AddModel(Enum):
+    CUSTOM = 'custom'
 
 
 @dataclass(frozen=True)
@@ -56,7 +62,14 @@ class ModelSettingsSource:
     """One model's overrides, from `ModelSettingsForm`, saved in the store."""
 
     def __init__(
-        self, store: SettingsStore, model: str, *, settings_as: str | None = None, offer_keys: bool = False
+        self,
+        store: SettingsStore,
+        model: str,
+        *,
+        settings_as: str | None = None,
+        offer_keys: bool = False,
+        rename_model: Callable[[str, str], str] | None = None,
+        validate_model: Callable[[str], object] = lambda model: None,
     ) -> None:
         """Edits are saved under `model`, offering and validating the controls of `settings_as` (default `model`).
 
@@ -66,15 +79,35 @@ class ModelSettingsSource:
         self.model = model
         self._settings_as = settings_as or model
         self._offer_keys = offer_keys
+        self._rename_model = rename_model
+        self._validate_model = validate_model
 
     @property
     def title(self) -> str:
         """Menu title naming the model."""
-        return f'Settings - {self.model}'
+        return f'Settings - {model_label(self._store, self.model)}'
 
     def rows(self) -> list[FieldRow]:
         """Every form field with its description and any fixed choices."""
         rows: list[FieldRow] = []
+        if chain_name(self.model) is None:
+            rows.append(
+                FieldRow(
+                    key='display_name',
+                    label='Display label',
+                    description='A label in model menus. Requests still use the provider model ID. Leave empty to use the ID.',
+                    default='',
+                )
+            )
+            if self._rename_model is not None:
+                rows.append(
+                    FieldRow(
+                        key='model_id',
+                        label='Provider model ID',
+                        description='The model ID sent to this provider, without the provider prefix. Saved settings follow the new ID. Unavailable during active turns, forks or tasks; labels and request settings remain editable.',
+                        default=parse_model(self.model).name,
+                    )
+                )
         options = self._options()
         saved = self._store.model_settings(self.model)
         for key, info in ModelSettingsForm.model_fields.items():
@@ -123,11 +156,19 @@ class ModelSettingsSource:
     def current(self, row: FieldRow) -> str:
         """The effective value, without persisting inherited defaults."""
         saved = self._store.model_settings(self.model)
+        if row.key == 'display_name':
+            return str(saved.get('display_name', ''))
+        if row.key == 'model_id':
+            return parse_model(self.model).name
         values = {**model_defaults(model=self._settings_as, saved=saved), **chosen_codex_speed(saved)}
         return shown(values.get(row.key))
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `text` is not valid for the row, or `None` if it is."""
+        if row.key == 'display_name':
+            return display_label_problem(text)
+        if row.key == 'model_id':
+            return self._model_id_problem(text)
         try:
             self._validated(row, text)
         except (ValidationError, ValueError) as exc:
@@ -136,6 +177,8 @@ class ModelSettingsSource:
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Validate the whole form with this change, then save it."""
+        if row.key in ('display_name', 'model_id'):
+            return self._apply_identity(row, raw)
         try:
             form = self._validated(row, raw)
         except (ValidationError, ValueError) as exc:
@@ -153,8 +196,36 @@ class ModelSettingsSource:
         self._store.save_model_settings(self.model, values)
         return f'Saved {row.key} for {self.model}. Applies when this model is selected.'
 
+    def _apply_identity(self, row: FieldRow, raw: str) -> str:
+        """Save the cosmetic label or move the provider ID with the model's settings."""
+        if problem := self.problem(row, raw):
+            return problem
+        if row.key == 'model_id':
+            old = self.model
+            new = self._model_id(raw)
+            if new == old:
+                return 'No changes.'
+            assert self._rename_model is not None
+            try:
+                warning = self._rename_model(old, new)
+            except ValueError as exc:
+                return str(exc)
+            if self._settings_as == old:
+                self._settings_as = new
+            self.model = new
+            return f'Saved provider model ID: {new}. Applies to the next prompt.' + (f' {warning}' if warning else '')
+        saved = self._store.model_settings(self.model)
+        if raw.strip():
+            saved['display_name'] = raw.strip()
+        else:
+            saved.pop('display_name', None)
+        self._store.save_model_settings(self.model, saved)
+        return f'Saved display label for {self.model}.'
+
     def reset(self, row: FieldRow) -> str:
         """Drop one override."""
+        if row.key == 'model_id':
+            return 'The provider model ID has no default. Edit it to change the model.'
         saved = self._store.model_settings(self.model)
         saved.pop(row.key, None)
         if row.key == 'anthropic_thinking_mode':
@@ -165,6 +236,15 @@ class ModelSettingsSource:
             saved = with_codex_speed(saved, None)
         self._store.save_model_settings(self.model, saved)
         return f'Reset {row.key} for {self.model}.'
+
+    def _model_id(self, text: str) -> str:
+        ref = parse_model(self.model)
+        return f'{ref.account}:{text.strip()}' if ref.provider else text.strip()
+
+    def _model_id_problem(self, text: str) -> str | None:
+        return model_id_problem(
+            self._store, self._model_id(text), text, previous=self.model, validate=self._validate_model
+        )
 
     def _validated(self, row: FieldRow, text: str) -> ModelSettingsForm:
         try:
@@ -224,12 +304,19 @@ class ModelMenu:
         self, context: CommandContext, *, provider: str | None = None, discovered: Iterable[CatalogModel] = ()
     ) -> None:
         """Keep the current model unless authenticated discovery excludes it."""
-        self._context = context
-        self._discovered = tuple(discovered)
+        self.context = context
+        self.provider = provider
+        self.discovered = tuple(discovered)
+        saved: list[str] = [name for name in context.store.models() if '@' not in name.partition(':')[0]]
         self.models = [
             model
             for model in catalog(
-                include=[context.settings.model or '', *context.plugin_models()], discovered=self._discovered
+                include=[
+                    name
+                    for name in (context.settings.model or '', *saved, *context.plugin_models())
+                    if chain_name(name) is None
+                ],
+                discovered=self.discovered,
             )
             if provider is None or model.provider == provider
         ]
@@ -237,35 +324,43 @@ class ModelMenu:
     @property
     def current(self) -> str | None:
         """The model `/set model` holds right now."""
-        return self._context.settings.model
+        return self.context.settings.model
 
     @property
     def store(self) -> SettingsStore:
         """Where models, their settings, and accounts are saved."""
-        return self._context.store
+        return self.context.store
 
     @property
     def settings(self) -> Settings:
         """The session's settings, such as the accounts `accounts.list` sets."""
-        return self._context.settings
+        return self.context.settings
 
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one."""
+        labels = {name: model_label(self.store, name) for name in self.store.models()}
         return [
-            MenuItem(
-                f'{model.name}{" (current)" if model.name == self.current else ""}',
-                value=model.name,
-            )
-            for model in self.models
+            MenuItem('Custom model...', value=_AddModel.CUSTOM),
+            *[
+                MenuItem(
+                    f'{labels.get(model.name, model.name)}{" (current)" if model.name == self.current else ""}',
+                    value=model.name,
+                )
+                for model in self.models
+            ],
         ]
 
     def details(self, item: MenuItem) -> str:
         """The right-hand panel: provider, context window, prices, saved overrides."""
+        if item.value is _AddModel.CUSTOM:
+            return 'Add a model not listed in the catalog.\nEnter its provider model ID and an optional display label, then configure its endpoint and settings.'
         model = self.model_for(item.value)
         if model is None:
             return ''
-        overrides = self._context.store.model_settings(model.name)
-        window = saved_context_window(self._context.store, model.name) or model.context_window
+        overrides: dict[str, JsonValue] = {
+            key: value for key, value in self.context.store.model_settings(model.name).items() if key != 'display_name'
+        }
+        window = saved_context_window(self.context.store, model.name) or model.context_window
         lines = [
             model.label,
             '',
@@ -276,14 +371,14 @@ class ModelMenu:
         ]
         return '\n'.join(lines)
 
-    def build(self, initial: int = 0) -> Menu:
-        """The model list, opened on the current model."""
+    def build(self, initial: int = 1) -> Menu:
+        """The model list, defaulting to the first catalog row."""
         return (
             MenuBuilder('Models')
             .style(markdown_style())
             .items(self.items())
             .searchable()
-            .initial_index(min(initial, max(len(self.models) - 1, 0)))
+            .initial_index(min(initial, len(self.models)))
             .preview(self.details)
             .on_key(Key.TAB, self.settings_marker)
             .on_key('ctrl-s', self.settings_marker)
@@ -292,21 +387,27 @@ class ModelMenu:
             .build()
         )
 
-    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult:
+    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult | None:
         """Tab: hand the model back to the loop tagged for its settings editor."""
-        return MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
+        return (
+            MenuResult(item=MenuItem(item.label, value=_EditSettings(item.value)))
+            if isinstance(item.value, str)
+            else None
+        )
 
     def choose(self, name: str) -> str:
         """Make `name` the model for the next prompt."""
-        return self._context.set_setting(['model', name])
+        return self.context.set_setting(['model', name])
 
     def model_for(self, name: object) -> CatalogModel | None:
         """Look a model up by its qualified name."""
         return next((model for model in self.models if model.name == name), None)
 
     def index_of(self, name: str | None) -> int:
-        """Where a model sits in the list, or 0."""
-        return next((index for index, model in enumerate(self.models) if model.name == name), 0)
+        """Where a model sits, falling back to the first catalog row or the sole custom row."""
+        return next(
+            (index for index, model in enumerate(self.models, start=1) if model.name == name), 1 if self.models else 0
+        )
 
     def providers(self) -> list[str]:
         """Unique provider prefixes from the merged catalog."""
@@ -319,9 +420,14 @@ class ModelMenu:
         return (
             MenuBuilder('Providers')
             .style(markdown_style())
-            .items([MenuItem(provider, value=provider) for provider in providers])
+            .items(
+                [
+                    MenuItem('Custom model...', value=_AddModel.CUSTOM),
+                    *[MenuItem(provider, value=provider) for provider in providers],
+                ]
+            )
             .searchable()
-            .initial_index(providers.index(current) if current in providers else 0)
+            .initial_index(providers.index(current) + 1 if current in providers else 1)
             .footer_hint('type to filter - Enter browse models - Esc close')
             .key_source(menu_key)
             .build()
@@ -329,11 +435,17 @@ class ModelMenu:
 
     def for_provider(self, provider: str) -> 'ModelMenu':
         """Browse one provider without changing the active model."""
-        return ModelMenu(self._context, provider=provider, discovered=self._discovered)
+        return ModelMenu(self.context, provider=provider, discovered=self.discovered)
 
     def settings_menu(self, name: str) -> SettingsMenu:
         """`name`'s settings, as `/model settings NAME` shows them."""
-        return model_settings_menu(self._context.store, name, settings_as=self._context.settings_model(name))
+        return model_settings_menu(
+            self.context.store,
+            name,
+            settings_as=self.context.settings_model(name),
+            rename_model=self.context.rename_model,
+            validate_model=partial(self.context.validate, 'model'),
+        )
 
 
 def _tokens(count: int | None) -> str:
@@ -349,7 +461,11 @@ def run_model_flow(menu: ModelMenu, runners: Runners = TERMINAL, *, connect_prov
     messages: list[str] = []
     while True:
         selection = runners.run_list(menu.build_providers())
-        if selection.cancelled or selection.item is None or not isinstance(selection.item.value, str):
+        if selection.cancelled or selection.item is None:
+            return messages
+        if selection.item.value is _AddModel.CUSTOM:
+            raise _CreateCustom(provider=None)
+        if not isinstance(selection.item.value, str):
             return messages
         if selection.item.value in _CONNECTS and connect_provider:
             raise _ConnectProvider(messages, provider=selection.item.value)
@@ -365,6 +481,8 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         if result.cancelled or result.item is None:
             return False
         value = result.item.value
+        if value is _AddModel.CUSTOM:
+            raise _CreateCustom(provider=menu.provider)
         if isinstance(value, _EditSettings):
             raise _OpenSettings(menu=menu, model=value.model)
         if isinstance(value, str):
@@ -396,20 +514,40 @@ async def open_add_model_menu(
     while True:
         try:
             messages = await run_worker(lambda: (run or flow)(ModelMenu(context)))
+        except _CreateCustom as request:
+            result = await _create_and_configure(context, request, runners, accumulated)
         except _OpenSettings as request:
-            accumulated += await run_settings_menu(request.menu.settings_menu(request.model), runners)
-            if await _browse(request.menu, runners, accumulated, focus=request.model):
-                return '\n'.join(accumulated)
-            continue
+            result = await _edit_and_browse(context, request, runners, accumulated)
         except _ConnectProvider as request:
             accumulated.extend(request.messages)
-            connected = await _connect(
-                context, request.provider, console=console, runners=runners, messages=accumulated
-            )
-            if connected is not None:
-                return connected
-            continue
-        return '\n'.join([*accumulated, *messages]) or 'No changes.'
+            result = await _connect(context, request.provider, console=console, runners=runners, messages=accumulated)
+        else:
+            return '\n'.join([*accumulated, *messages]) or 'No changes.'
+        if result is not None:
+            return result
+
+
+async def _create_and_configure(
+    context: CommandContext, request: '_CreateCustom', runners: Runners, messages: list[str]
+) -> str | None:
+    from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
+
+    name = await create_custom_model(context, TerminalDialogs(runners), provider=request.provider)
+    if name is None:
+        return None
+    name, edited = await edit_model_settings(context, name, runners)
+    messages += edited
+    messages.append(context.set_setting(['model', name]))
+    return '\n'.join(messages)
+
+
+async def _edit_and_browse(
+    context: CommandContext, request: '_OpenSettings', runners: Runners, messages: list[str]
+) -> str | None:
+    name, edited = await edit_model_settings(context, request.model, runners)
+    messages += edited
+    refreshed = ModelMenu(context, provider=request.menu.provider, discovered=request.menu.discovered)
+    return '\n'.join(messages) if await _browse(refreshed, runners, messages, focus=name) else None
 
 
 async def _connect(
@@ -440,9 +578,21 @@ async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
     while True:
         try:
             return await run_worker(partial(_run_provider, menu, runners, messages, focus=focus))
+        except _CreateCustom as request:
+            if await _create_and_configure(menu.context, request, runners, messages) is not None:
+                return True
         except _OpenSettings as request:
-            messages += await run_settings_menu(menu.settings_menu(request.model), runners)
-            focus = request.model
+            focus, edited = await edit_model_settings(menu.context, request.model, runners)
+            messages += edited
+            menu = ModelMenu(menu.context, provider=menu.provider, discovered=menu.discovered)
+
+
+class _CreateCustom(Exception):
+    """Release the catalog worker before asking for a custom model's identity."""
+
+    def __init__(self, *, provider: str | None) -> None:
+        self.provider = provider
+        super().__init__()
 
 
 class _ConnectProvider(Exception):
@@ -469,42 +619,64 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
     Providers that connect first (GitHub Copilot, OpenRouter, vLLM) sign in or ask for an address in the
     terminal, so they are left to `/model add` there.
     """
-    from pydantic_ai_pax.ui.menus.accounts_menu import account_options
-
     menu = await to_thread.run_sync(ModelMenu, context)
     providers = [provider for provider in menu.providers() if provider not in _CONNECTS]
     provider = provider_of(menu.current or '')
     while True:
         picked = await dialogs.choose(
             title='Add a model: provider',
-            options=[Option(value=name, label=name) for name in providers],
+            options=[
+                Option(
+                    value='custom',
+                    label='Custom model...',
+                    description='Enter a provider and model ID not listed in the catalog.',
+                ),
+                *[Option(value=name, label=name) for name in providers],
+            ],
             current=provider if provider in providers else None,
             description='Connect GitHub Copilot, OpenRouter, or vLLM with /model add in the terminal.',
         )
         if picked is None:
             return []
-        provider = picked
-        name = await dialogs.choose(
-            title=f'Add a model: {provider}',
-            options=[
-                Option(
-                    value=model.name,
-                    label=model.name,
-                    description=' · '.join(fact for fact in (model.label, _tokens(model.context_window)) if fact),
-                )
-                for model in menu.models
-                if model.provider == provider
-            ],
-            current=menu.current,
-        )
-        if name is None:
-            continue
-        accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
-        if accounts:
-            name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)
+        if picked == 'custom':
+            from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
+
+            name = await create_custom_model(context, dialogs)
             if name is None:
                 continue
-        return [await to_thread.run_sync(menu.choose, name)]
+            return [await to_thread.run_sync(menu.choose, name)]
+        provider = picked
+        name = await _pick_catalog_model(menu, dialogs, provider)
+        if name is not None:
+            return [await to_thread.run_sync(menu.choose, name)]
+
+
+async def _pick_catalog_model(menu: ModelMenu, dialogs: Dialogs, provider: str) -> str | None:
+    """Choose a catalog model and one of its accounts, or return to providers."""
+    context = menu.context
+    name = await dialogs.choose(
+        title=f'Add a model: {provider}',
+        options=[
+            Option(
+                value=model.name,
+                label=model.name,
+                description=' · '.join(fact for fact in (model.label, _tokens(model.context_window)) if fact),
+            )
+            for model in menu.models
+            if model.provider == provider
+        ],
+        current=menu.current,
+    )
+    if name is None:
+        return None
+    from pydantic_ai_pax.ui.menus.accounts_menu import account_options
+
+    accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
+    if accounts:
+        name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)
+        if name is None:
+            return None
+    return name
 
 
 async def model_settings_command(context: CommandContext, args: list[str], *, runners: Runners = TERMINAL) -> str:
@@ -528,25 +700,55 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
             return 'No changes.'
         await to_thread.run_sync(partial(context.store.add_model, name=name))
     messages = await run_settings_menu(
-        model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners
+        model_settings_menu(
+            context.store,
+            name,
+            settings_as=context.settings_model(name),
+            rename_model=context.rename_model,
+            validate_model=partial(context.validate, 'model'),
+        ),
+        runners,
     )
     return '\n'.join(messages) or 'No changes.'
 
 
-def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | None = None) -> SettingsMenu:
+def model_settings_menu(
+    store: SettingsStore,
+    model: str,
+    *,
+    settings_as: str | None = None,
+    rename_model: Callable[[str, str], str] | None = None,
+    validate_model: Callable[[str], object] = lambda model: None,
+) -> SettingsMenu:
     """One model's settings, as `/model settings NAME`, the `/model add` list's `Tab`, and the web UI show them.
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
-    source = ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True)
+    source = ModelSettingsSource(
+        store, model, settings_as=settings_as, offer_keys=True, rename_model=rename_model, validate_model=validate_model
+    )
     return SettingsMenu(
         source=source,
         actions={
             'api_key': key_action(partial(_select_api_key, source)),
-            'custom_params': partial(edit_custom_params, store=store, model=model),
+            'custom_params': lambda dialogs: edit_custom_params(dialogs, store=store, model=source.model),
         },
         searchable=False,
     )
+
+
+async def edit_model_settings(context: CommandContext, name: str, runners: Runners = TERMINAL) -> tuple[str, list[str]]:
+    """Configure a model and return its possibly changed provider ID, keeping the next picker on that entry."""
+    menu = model_settings_menu(
+        context.store,
+        name,
+        settings_as=context.settings_model(name),
+        rename_model=context.rename_model,
+        validate_model=partial(context.validate, 'model'),
+    )
+    messages = await run_settings_menu(menu, runners)
+    assert isinstance(menu.source, ModelSettingsSource)
+    return menu.source.model, messages
 
 
 async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
@@ -593,10 +795,10 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
     names = configurable_models(context)
 
     return (
-        MenuBuilder('Model Settings - Select a Model')
+        MenuBuilder('Model Settings - /model settings - Select a Model')
         .style(markdown_style())
         .items(
-            [MenuItem(name, value=name) for name in names]
+            [MenuItem(model_label(context.store, name), value=name) for name in names]
             or [MenuItem('No models added. Use /model add first.', disabled=True)]
         )
         .searchable()
@@ -618,8 +820,8 @@ def model_settings_summary(*, store: SettingsStore, model: str, settings_as: str
     saved = store.model_settings(model)
     values = {**model_defaults(model=settings_as or model, saved=saved), **chosen_codex_speed(saved)}
     # Never empty: every model has at least Pax's prompt caching default.
-    lines = [model, '', 'Configured settings:']
-    lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in values.items())
+    lines = [model_label(store, model), '', 'Configured settings:']
+    lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in values.items() if key != 'display_name')
     return '\n'.join(lines)
 
 
@@ -636,6 +838,5 @@ async def _pick_model_settings(context: CommandContext, runners: Runners) -> lis
         current = result.item.value
         if current not in configurable_models(context):
             return messages
-        messages += await run_settings_menu(
-            model_settings_menu(context.store, current, settings_as=context.settings_model(current)), runners
-        )
+        current, edited = await edit_model_settings(context, current, runners)
+        messages += edited

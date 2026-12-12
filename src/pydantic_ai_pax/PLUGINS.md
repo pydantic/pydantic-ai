@@ -3261,7 +3261,15 @@ checking that the provider serves it, so a wrong name fails on the next prompt.
 next prompt. `/model settings [NAME]` edits a model's settings. Tab suggests the
 `add` and `settings` subcommands and added models; model names normally start
 with a provider, so no real model is called `add` or `settings`. `/model add`
-and `/model settings` remain as deprecated spellings.
+and `/model settings` replace the deprecated `/add_model` and `/model_settings` spellings.
+Use a space in `/model settings`.
+Choose **Custom model...** to enter a provider, its model ID, and an optional
+display label without inline command syntax. The terminal opens the new model's
+settings for its endpoint, API key, and request parameters before selecting it.
+Cancelling before creation saves nothing. **Ctrl+E** in `/model` edits an ordinary
+model's settings; **Ctrl+R** edits its display label. Chain rows keep their chain
+editing and renaming actions.
+
 The list persists across sessions. The currently configured model is retained
 when upgrading; `/set model NAME` also saves the model in this list.
 Cloudflare suggestions include a representative verified set of native chat models and the Clef
@@ -3320,7 +3328,22 @@ If it is neither saved nor the configured decision model, Pax asks **Create mode
 or **Cancel**. Creating it saves it and opens its settings without changing the
 active model; **Cancel** or Esc leaves it unsaved. A missing provider SDK or unknown
 fallback chain is reported before the prompt opens.
-Tab completes added models.
+Tab completes added models. **Display label** changes menu text while requests keep using the
+provider-qualified ID. The terminal's **Provider model ID** moves the saved model and all overrides
+without overwriting an existing entry. Saved defaults, decision and naming models, fallback chains,
+and live sessions in the same process follow the new ID. Provider-ID edits wait for every live turn,
+fork and delegated task in this Pax to finish; labels and request settings remain editable. Project
+files and historical messages keep their IDs; Pax warns about project pins. Explicit plugin pins in
+`coder.delegate_models[*].model` or `compaction.summarization_model` refuse an ID change before
+saving anything. Update those plugin settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
+its saved declaration with `/plugins remove NAME`, then add the revised declaration
+with `/plugins add NAME MODULE JSON`. For project pins, edit the named fields under
+`plugins[].settings` in the named project file, then run `/reload`. The refusal lists
+all saved and loaded project plugin pins; Pax does not rewrite plugin declarations.
+Retired workspace model fields remain historical and are unchanged. Pax
+checks these reference fields under every plugin ID, including custom IDs. The web settings menu
+edits display labels and request settings; ID changes use the terminal.
+
 `Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with
 multiple declared choices in order and wraps to the first; an unset or unlisted

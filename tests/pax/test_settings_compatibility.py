@@ -2724,3 +2724,37 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     )
     assert store.plugins() == saved
     await second.close('exit')
+
+
+def test_legacy_model_identity_edits_preserve_saved_overrides(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('CREATE TABLE models (name TEXT PRIMARY KEY)')
+        connection.execute('CREATE TABLE model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)')
+        connection.execute('INSERT INTO models VALUES (?)', ('openai:deployment',))
+        connection.execute(
+            'INSERT INTO model_settings VALUES (?, ?)',
+            (
+                'openai:deployment',
+                '{"max_tokens":64,"api_key":"WORK","custom_params":{"extra_body.flag":true},"future_native":"keep"}',
+            ),
+        )
+        connection.execute('PRAGMA user_version = 1')
+    store = SettingsStore(path)
+    context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
+    source = ModelSettingsSource(store, 'openai:deployment', rename_model=context.rename_model)
+    rows = {row.key: row for row in source.rows()}
+    assert source.current(rows['display_name']) == ''
+    source.apply(rows['display_name'], 'Work')
+    source.apply(rows['model_id'], 'replacement')
+    source.apply(rows['max_tokens'], '128')
+    source.reset(rows['display_name'])
+    reopened = SettingsStore(path)
+    assert 'openai:replacement' in reopened.models() and 'openai:deployment' not in reopened.models()
+    assert reopened.model_settings('openai:replacement') == {
+        'max_tokens': 128,
+        'api_key': 'WORK',
+        'custom_params': {'extra_body.flag': True},
+        'future_native': 'keep',
+    }
+    assert SettingsStore(path).model_settings('openai:replacement') == reopened.model_settings('openai:replacement')

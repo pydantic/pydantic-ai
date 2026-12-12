@@ -13,7 +13,14 @@ from pydantic_ai.models import Model
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import hosted
-from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
+from pydantic_ai_pax.models.profiles import (
+    ALL,
+    DEFAULT,
+    ModelRef,
+    base_model,
+    connection_candidates,
+    parse_model,
+)
 from pydantic_ai_pax.plugins import (
     ModelProvider,
     PluginLogin,
@@ -205,22 +212,13 @@ class ModelResolver:
 
     async def _built(self, name: str) -> dict[str, str]:
         """The `base_url` and `api_key` saved for building `name`, when set."""
-        built = {'base_url': await self._base_url(name), 'api_key': await self._api_key(name)}
-        return {setting: value for setting, value in built.items() if value is not None}
-
-    async def _base_url(self, name: str) -> str | None:
-        """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""
-        plain = base_model(name)
-        for candidate in dict.fromkeys((name, with_profile(plain, ALL), plain)):
-            if (base_url := await self._saved(candidate, 'base_url')) is not None:
-                return base_url
-        return None
-
-    async def _api_key(self, name: str) -> str | None:
-        """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
-        if (api_key := await self._saved(name, 'api_key')) is not None or _parse(name).profile != DEFAULT:
-            return api_key
-        return await self._saved(base_model(name), 'api_key')
+        built: dict[str, str] = {}
+        for setting, candidates in connection_candidates(name).items():
+            for candidate in candidates:
+                if (value := await self._saved(candidate, setting)) is not None:
+                    built[setting] = value
+                    break
+        return built
 
     async def _saved(self, name: str, setting: str) -> str | None:
         """A setting `/model settings` saved for `name` itself."""

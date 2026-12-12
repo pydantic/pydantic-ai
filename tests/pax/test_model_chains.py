@@ -178,8 +178,7 @@ def test_picker_lists_chains_after_models_with_their_keys(
     rows = ['openai:gpt-5', 'Add a model...', 'Fallback chains', 'chain:best', 'New fallback chain...']
     assert [shown.index(row) for row in rows] == sorted(shown.index(row) for row in rows)
     for key, action in [('ctrl-e', EditChain), ('ctrl-r', RenameChain)]:
-        # The key does nothing on a model that is not a chain, then acts on the chain.
-        keys(monkeypatch, 'model_picker', [key, *'best', key])
+        keys(monkeypatch, 'model_picker', [*'best', key])
         result = build_model_picker(context).run()
         assert result.item is not None and result.item.value == action(name='best')
     shown = capsys.readouterr().out

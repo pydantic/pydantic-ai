@@ -373,6 +373,11 @@ async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[
     return await process.run_trust_command(session.trust, folder, args)
 
 
+async def _deprecated_model_settings(args: list[str], *, context: CommandContext, console: Console) -> str:
+    result = await model_command(context, ['settings', *args], console=console)
+    return f'Use `/model settings` (model, space, settings).\n{result}'
+
+
 def create_shell(
     agent: AbstractAgent[DepsT, OutputT],
     *,
@@ -620,11 +625,12 @@ def create_shell(
             during_turn=True,
         )
     )
+
     commands.register(
         Command(
             name='model_settings',
-            description='Deprecated: use /model settings',
-            handler=lambda args: model_command(context, ['settings', *args], console=console),
+            description='Deprecated: use /model settings (model, space, settings)',
+            handler=partial(_deprecated_model_settings, context=context, console=console),
             complete=lambda args: model_completions(context, ['settings', *args]),
             during_turn=True,
         )
@@ -831,6 +837,7 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
+    context.identity_busy = shell.identity_busy
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
@@ -1856,6 +1863,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         async with commands, create_task_group() as menus:
             async for text in commands:
                 menus.start_soon(self._run_mid_turn, text)
+
+    def identity_busy(self) -> bool:
+        """Whether foreground or background work can still use saved model identities."""
+        return self.turning or self.background_running()
 
     def background_running(self) -> bool:
         """Whether a background fork or a delegated task of this session runs, using the plugins loaded now."""

@@ -249,13 +249,17 @@ async def test_provider_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     discovered = await github_copilot_models()
     context.set_setting(['model', name])
     menu = ModelMenu(context, discovered=discovered).for_provider('github-copilot')
-    assert [item.value for item in menu.items()] == [name]
-    assert menu.items()[0].label.endswith('(current)')
-    assert 'provider  github-copilot' in menu.details(menu.items()[0])
+    custom, selected = menu.items()
+    assert custom.label == 'Custom model...'
+    assert selected.value == name
+    assert selected.label.endswith('(current)')
+    assert 'provider  github-copilot' in menu.details(selected)
+    edit = menu.settings_marker(object(), MenuItem(name, value=name))
+    assert edit is not None
     script = Script(
         lists=[
             pick('github-copilot'),
-            menu.settings_marker(object(), MenuItem(name, value=name)),
+            edit,
             pick('max_tokens'),
             MenuResult(cancelled=True),
             pick(name),

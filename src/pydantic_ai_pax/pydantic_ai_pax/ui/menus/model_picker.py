@@ -17,6 +17,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.model_identity import model_label
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -52,6 +53,14 @@ class RenameChain:
     """The chain's `NAME`, without `chain:`."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class EditModel:
+    """Open an ordinary model's settings, or just its display label."""
+
+    name: str
+    label_only: bool = False
+
+
 MODEL_SUBCOMMANDS = ('add', 'decision', 'settings', 'chains')
 """`/model` subcommands; model names normally start with `PROVIDER:`, so none is called like one."""
 
@@ -61,7 +70,7 @@ _USAGE = (
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
-_HINT = 'type to filter - Enter select - Ctrl+E edit chain - Ctrl+R rename chain - Ctrl+D/Del delete - Esc close'
+_HINT = 'type to filter - Enter select - Ctrl+E settings/edit chain - Ctrl+R label/rename chain - Ctrl+D/Del delete - Esc close'
 
 
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
@@ -101,7 +110,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     protected = _protected_models(context)
 
     def row(name: str) -> MenuItem:
-        return MenuItem(f'{name}{_status(context, name, protected)}', value=name)
+        return MenuItem(f'{model_label(context.store, name)}{_status(context, name, protected)}', value=name)
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
@@ -148,8 +157,11 @@ def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
 
 
 def _chain_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: MenuItem) -> MenuResult | None:
-    name = chain_name(item.value) if isinstance(item.value, str) else None
-    return None if name is None else MenuResult(item=MenuItem(item.label, value=action(name=name)))
+    if item.disabled or not isinstance(item.value, str):
+        return None
+    chain = chain_name(item.value)
+    value = action(name=chain) if chain is not None else EditModel(name=item.value, label_only=action is RenameChain)
+    return MenuResult(item=MenuItem(item.label, value=value))
 
 
 def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
@@ -163,12 +175,12 @@ def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: 
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
             lines += ['Ctrl+E changes its models,', 'Ctrl+R renames it.', '', fill(deletion, width=35)]
             return '\n'.join(lines)
-        return f'{item.value}\n\nEnter selects this model\nfor the next prompt.\n\n{fill(deletion, width=35)}'
+        return f'{item.label}\n\nEnter selects this model\nfor the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.\n\n{fill(deletion, width=35)}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain:\nmodels tried in order, each\ntaking over when the one\nbefore it fails.'
     if item.value is ModelPickerAction.DECISION:
         return 'Pick the decision model\nthat smart_search, relevance\ncompaction, and system_one\nuse, or turn it off.'
-    return 'Browse providers to add\nand select a model.'
+    return 'Browse providers or add a custom\nmodel by its provider model ID.'
 
 
 def _chain_action(context: CommandContext, value: object, runners: Runners) -> ChainChange | None:
@@ -265,23 +277,47 @@ async def model_command(
         raise ValueError(_USAGE)
     if args:
         return context.set_setting(['model', args[0]])
-    result, messages = await run_worker(lambda: _run_model_picker(context, runners=runners, focus=focus))
-    if result.cancelled or result.item is None:
+    messages: list[str] = []
+    while True:
+        result, changes = await run_worker(lambda: _run_model_picker(context, runners=runners, focus=focus))
+        messages += changes
+        value = None if result.cancelled or result.item is None else result.item.value
+        if isinstance(value, EditModel):
+            focus, edited = await _edit_model(context, value, runners)
+            messages += edited
+            continue
+        messages += await _selection(context, value, console=console, runners=runners)
         return '\n'.join(messages) or 'No changes.'
-    if result.item.value is ModelPickerAction.ADD:
+
+
+async def _edit_model(context: CommandContext, request: EditModel, runners: Runners) -> tuple[str, list[str]]:
+    from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+    from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, edit_model_settings
+
+    if not request.label_only:
+        return await edit_model_settings(context, request.name, runners)
+    source = ModelSettingsSource(context.store, request.name)
+    row = next(row for row in source.rows() if row.key == 'display_name')
+    label = await TerminalDialogs(runners).text(
+        title=f'Display label - {request.name}',
+        label='Display label',
+        initial=source.current(row),
+        check=lambda text: source.problem(row, text),
+        description='Changes the label in menus. Requests still use the provider model ID. Leave empty to use the ID.',
+    )
+    return request.name, [] if label is None else [await to_thread.run_sync(source.apply, row, label)]
+
+
+async def _selection(context: CommandContext, value: object, *, console: Console, runners: Runners) -> list[str]:
+    if value is ModelPickerAction.ADD:
         from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
 
-        messages.append(await open_add_model_menu(context, console=console, runners=runners))
-        return '\n'.join(messages)
-    if result.item.value is ModelPickerAction.DECISION:
+        return [await open_add_model_menu(context, console=console, runners=runners)]
+    if value is ModelPickerAction.DECISION:
         from pydantic_ai_pax.ui.menus.decision_menu import open_decision_menu
 
-        messages.append(await open_decision_menu(context, runners=runners))
-        return '\n'.join(messages)
-    if not isinstance(result.item.value, str):
-        return '\n'.join(messages) or 'No changes.'
-    messages.append(context.set_setting(['model', result.item.value]))
-    return '\n'.join(messages)
+        return [await open_decision_menu(context, runners=runners)]
+    return [context.set_setting(['model', value])] if isinstance(value, str) else []
 
 
 def _chains_focus(context: CommandContext, rest: list[str]) -> object:
@@ -321,7 +357,7 @@ class ModelsSource:
             chain = chain_name(name)
             return FieldRow(
                 key=name,
-                label=name,
+                label=model_label(self._context.store, name),
                 description='' if chain is None else ' '.join(chain_details(chains.get(chain))),
                 default='',
                 note=_status(self._context, name, protected).strip(' ()'),
@@ -337,7 +373,9 @@ class ModelsSource:
                 choices=tuple(names),
             ),
             *(saved(name) for name in listed if chain_name(name) is None),
-            FieldRow(key=_ADD, label='Add a model', description='Pick a provider and one of its models.', default=''),
+            FieldRow(
+                key=_ADD, label='Add a model', description='Browse providers or add a custom model by ID.', default=''
+            ),
             FieldRow(
                 key=_REMOVE, label='Remove a model', description='Forget a saved model and its settings.', default=''
             ),

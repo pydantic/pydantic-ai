@@ -139,13 +139,14 @@ def test_model_settings_source(tmp_path: Path) -> None:
     source = ModelSettingsSource(store, 'openai:gpt-5')
     menu = FieldMenu(source)
     keys = [row.key for row in menu.rows]
-    assert keys[:3] == ['max_tokens', 'thinking', 'service_tier']
+    assert keys[:4] == ['display_name', 'max_tokens', 'thinking', 'service_tier']
     assert not {'temperature', 'top_p', 'seed', 'timeout', 'top_k'} & set(keys)
     thinking = menu.row_for('thinking')
     assert thinking is not None and thinking.choices == ('true', 'false', 'minimal', 'low', 'medium', 'high', 'xhigh')
     tier = menu.row_for('service_tier')
     assert tier is not None and tier.choices == ('auto', 'default', 'flex', 'priority')
-    max_tokens = menu.rows[0]
+    max_tokens = menu.row_for('max_tokens')
+    assert max_tokens is not None
     assert max_tokens.choices == () and source.title == 'Settings - openai:gpt-5'
     assert source.problem(max_tokens, '10') is None
     assert source.problem(max_tokens, '0') == 'Input should be greater than 0'
@@ -160,7 +161,7 @@ def test_model_settings_source(tmp_path: Path) -> None:
     assert 'current  high' in menu.details(MenuItem('thinking', value='thinking'))
 
 
-def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
+def test_provider_catalog_and_back_navigation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
     assert menu.providers() == sorted(
@@ -187,6 +188,10 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, script.runners) == ['Saved model. Applied.']
     assert context.settings.model == 'openai-codex:gpt-5.6-luna'
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
+    keys = iter(['home', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    selected = menu.build_providers().run().item
+    assert selected is not None and selected.label == 'Custom model...'
 
 
 @pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
@@ -195,16 +200,31 @@ def test_settings_shortcut_does_not_consume_search(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', shortcut])
+    keys = iter([*'gpt-6-astra', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
     output = capsys.readouterr().out
     assert widget.highlighted is not None
-    assert 's' in str(widget.highlighted.value).lower()
+    assert 'gpt-6-astra' in str(widget.highlighted.value).lower()
     assert result == menu.settings_marker(widget, widget.highlighted)
     assert 'Tab settings' in output
     assert 'Ctrl+S' not in output
+    with pytest.raises(StopIteration):
+        next(keys)
+
+
+@pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
+def test_settings_shortcut_leaves_custom_model_row_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shortcut: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    keys = iter(['home', shortcut, Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    widget = menu.build()
+    assert widget.run().cancelled
+    assert widget.highlighted is not None and widget.highlighted.label == 'Custom model...'
     with pytest.raises(StopIteration):
         next(keys)
 
@@ -216,9 +236,10 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     items = menu.items()
     current = next(item for item in items if item.value == menu.current)
     assert current.label == f'{menu.current} (current)'
-    assert all(item.label == item.value for item in items if item.value != menu.current)
+    assert items[0].label == 'Custom model...'
+    assert all(item.label == item.value for item in items[1:] if item.value != menu.current)
     assert menu.index_of(menu.current) == items.index(current)
-    assert menu.index_of('nope') == 0
+    assert menu.index_of('nope') == 1
     details = menu.details(current)
     assert 'provider  openai-codex' in details and 'context   unknown' in details and 'settings  none' in details
     priced = next(item for item in items if str(item.value).startswith('anthropic:claude'))
@@ -226,6 +247,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
+    assert marker is not None
     # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
@@ -513,10 +535,10 @@ def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest
     assert result.item is not None and result.item.value == 'unused:model'
 
 
-@pytest.mark.parametrize('delete_key', ['ctrl-d', 'delete'])
-def test_cannot_delete_picker_status_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_key: str) -> None:
+@pytest.mark.parametrize('key', ['ctrl-d', 'delete', 'ctrl-e', 'ctrl-r'])
+def test_picker_management_keys_ignore_status_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     context, _ = make_context(tmp_path)
-    pressed = iter(['end', delete_key, 'escape'])
+    pressed = iter(['end', key, 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     assert build_model_picker(context, message='Deleted unused:model.').run().cancelled
 
@@ -756,7 +778,9 @@ def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPat
     no_chat_import.assert_not_called()
 
 
-async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
+async def test_shell_registers_model_subcommands_and_deprecated_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     shell = create_shell(
         Agent(TestModel()),
@@ -792,6 +816,10 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
         with pytest.raises(ValueError, match='opens a terminal menu or prompt'):
             await commands.execute_async('/model_settings unsaved:three')
     assert 'unsaved:three' not in store.models()
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.field_menu.menu_key', lambda: 'escape')
+    assert await commands.execute_async('/model_settings test') == (
+        'Use `/model settings` (model, space, settings).\nNo changes.'
+    )
 
 
 @pytest.mark.parametrize(
@@ -811,12 +839,12 @@ def test_context_window_row_stores_and_clears(tmp_path: Path, model: str) -> Non
     assert 'context_window' not in store.model_settings(model)
 
 
-def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
-    """Each model in a chain keeps its own window, so the chain's settings do not offer one."""
+def test_a_chain_has_no_context_window_or_display_label(tmp_path: Path) -> None:
+    """Each model in a chain keeps its own context window and display label."""
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
     source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
-    assert 'context_window' not in [row.key for row in source.rows()]
+    assert {'context_window', 'display_name'}.isdisjoint(row.key for row in source.rows())
 
 
 def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
