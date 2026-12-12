@@ -2182,7 +2182,7 @@ def _apply_tool_choice(
 
 
 def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict]:
-    """Split a request's parts into user contents wherever `function_response` parts give way to other parts.
+    """Split a request's parts into user contents at every boundary between `function_response` parts and other parts.
 
     This works around a Gemini bug where content objects containing functionResponse parts are treated as
     role=model even when role=user is explicitly specified.
@@ -2193,7 +2193,7 @@ def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict
     contents: list[ContentDict] = []
     content_parts: list[PartDict] = []
     for part in message_parts:
-        if content_parts and 'function_response' in content_parts[-1] and 'function_response' not in part:
+        if content_parts and ('function_response' in content_parts[-1]) != ('function_response' in part):
             contents.append({'role': 'user', 'parts': content_parts})
             content_parts = []
 

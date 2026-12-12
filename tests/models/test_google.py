@@ -6959,6 +6959,35 @@ async def test_google_failed_tool_return_uses_error_response(google_provider: Go
     )
 
 
+async def test_google_splits_contents_at_every_function_response_boundary(google_provider: GoogleProvider):
+    """Each run of function responses gets its own `Content`, and other parts sit in their own `Content` on either side."""
+    m = GoogleModel('gemini-2.5-flash', provider=google_provider)
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='hi')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='a', args={}, tool_call_id='c1'),
+                ToolCallPart(tool_name='b', args={}, tool_call_id='c2'),
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                UserPromptPart(content='before'),
+                ToolReturnPart(tool_name='a', content='ok', tool_call_id='c1'),
+                ToolReturnPart(tool_name='b', content='fine', tool_call_id='c2'),
+                UserPromptPart(content='after'),
+            ]
+        ),
+    ]
+
+    _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert [[list(part) for part in content['parts']] for content in contents if content['role'] == 'user'] == snapshot(
+        [[['text']], [['text']], [['function_response'], ['function_response']], [['text']]]
+    )
+
+
 async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google_provider: GoogleProvider):
     """A failed return carrying file content sends the file parts but never folds their references into `error`.
 
