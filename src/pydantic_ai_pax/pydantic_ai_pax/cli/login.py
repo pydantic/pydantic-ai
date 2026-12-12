@@ -11,6 +11,7 @@ from rich.console import Console
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import SignInCancelled
 
 
 async def sign_in(target: str, *, store: SettingsStore) -> int:
@@ -26,7 +27,6 @@ async def sign_in(target: str, *, store: SettingsStore) -> int:
     if not message:  # The picker was dismissed.
         print('Sign-in cancelled.', file=sys.stderr)
         return 1
-    # Each sign-in reports a cancelled prompt in a message ending `cancelled.` rather than raising.
-    cancelled = message.lower().endswith('cancelled.')
+    cancelled = isinstance(message, SignInCancelled)
     print(message, file=sys.stderr if cancelled else sys.stdout)
     return 1 if cancelled else 0

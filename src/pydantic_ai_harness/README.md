@@ -10,9 +10,9 @@
 
 ---
 
-**Pydantic AI Harness** is the official [capability](https://ai.pydantic.dev/capabilities/overview/) and harness library for [Pydantic AI](https://ai.pydantic.dev/). Every Pydantic AI agent already has a light harness: the typed agent loop, [any model](https://ai.pydantic.dev/models/), your own tools, structured output. For simple agents that's enough. But set an agent loose on complex, long-running work (fix a codebase, research a question, run for hours unattended) and what it needs around the model grows: a [workspace](pydantic_ai_harness/file_system/) to act in, a [plan](pydantic_ai_harness/planning/) it keeps current, [memory](pydantic_ai_harness/memory/) that carries across sessions, [sub-agents](pydantic_ai_harness/sub_agents/) to hand work to, [context management](pydantic_ai_harness/compaction/) for long runs, and [durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) that survives a restart. **Pydantic AI Harness** ships that harness.
+**Pydantic AI Harness** is the official [capability](https://ai.pydantic.dev/capabilities/overview/) SDK and harness for [Pydantic AI](https://ai.pydantic.dev/). Every Pydantic AI agent already has a light harness: the typed agent loop, [any model](https://ai.pydantic.dev/models/), your own tools, structured output. For simple agents that's enough. But set an agent loose on complex, long-running work (fix a codebase, research a question, run for hours unattended) and what it needs around the model grows: a [workspace](pydantic_ai_harness/file_system/) to act in, a [plan](pydantic_ai_harness/planning/) it keeps current, [memory](pydantic_ai_harness/memory/) that carries across sessions, [sub-agents](pydantic_ai_harness/sub_agents/) to hand work to, [context management](pydantic_ai_harness/compaction/) for long runs, and [durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) that survives a restart. **Pydantic AI Harness** ships that harness.
 
-Everything here is one primitive: a [capability](https://ai.pydantic.dev/capabilities/), a self-contained unit of agent behavior you add to `capabilities=[...]` on any agent. There are [100+ of them](#capabilities), and complete agents like [Coder](pydantic_ai_harness/coder/) and [Researcher](pydantic_ai_harness/researcher/) are themselves combinations of capabilities. Use a single capability, compose your own set, or start from the whole coding agent and swap parts out.
+Everything here is one primitive: a [capability](https://ai.pydantic.dev/capabilities/), a self-contained unit of agent behavior you add to `capabilities=[...]` on any agent. There are [100+ of them](#capabilities), and complete agents like [Coder](pydantic_ai_harness/coder/) and [Researcher](pydantic_ai_harness/researcher/) are themselves combinations of capabilities. Use a single capability, compose your own set, or start from the whole coding agent and swap parts out. [Build your own coding agent in Python](https://pydantic.dev/docs/ai/guides/build-your-own-coding-agent/) walks through all three.
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 
@@ -56,7 +56,7 @@ result = agent.run_sync('Find out why tests/test_parser.py fails and fix the bug
 print(result.output)
 ```
 
-`LocalWorkspace('.')` is where the agent works: its file tools and commands run on your machine, in this directory. It is not a sandbox, so commands can reach anything you can. To run the same agent in an isolated cloud machine, swap it for a sandbox capability (Modal, E2B, Render, Sprites, Daytona, or boxd); see [Workspaces](#workspaces).
+`LocalWorkspace('.')` is where the agent works: its file tools and commands run on your machine, in this directory. It is not a sandbox, so commands can reach anything you can. To run the same agent in an isolated cloud machine, swap it for a sandbox capability (Modal, E2B, Render, Sprites, Daytona, boxd, or AgentCore); see [Workspaces](#workspaces).
 
 With [Modal](pydantic_ai_harness/modal_sandbox/), for example:
 
@@ -116,7 +116,7 @@ Compose your own when `Coder`'s own settings cannot give you the agent you want.
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai_harness import FileSystem, RepoContext
 from pydantic_ai_harness.compaction import ClearToolResults
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -127,7 +127,8 @@ agent = Agent(
         LocalWorkspace('.'),
         FileSystem(tools=['read_file', 'list_files', 'grep']),  # no write or edit tool
         RepoContext(),  # your AGENTS.md and CLAUDE.md
-        ClearToolResults(max_fraction=0.8, keep_pairs=3),  # keeps long runs inside the window
+        CompactionThreshold(fraction=0.8),  # compacts long runs to stay inside the window
+        ClearToolResults(keep_pairs=3),
         ToolOutputLimits(),  # one large file cannot flood the context
     ],
     instructions='Answer from the code. Quote the file and line you got each claim from.',
@@ -203,6 +204,9 @@ Look up a capability by the problem it solves. The Capabilities section below li
 | The model repeats the same tool call without making progress | [`DetectLoops`](pydantic_ai_harness/detect_loops/) | The default `action='nudge'` adds a system prompt asking the model to change approach; `action='error'` stops the run with `LoopDetectedError`. |
 | A tool raises an exception and the whole run ends | [`ReportToolErrors`](pydantic_ai_harness/report_tool_errors/) | Sends the exception to the model as a failed tool result naming the tool and the exception type, so the model can try another way. `format_error=` replaces the text, for example to include the exception's message. `ModelRetry`, `ToolFailed` and approvals keep their meaning, and `UsageLimits.request_limit` stops a model that keeps calling a failing tool. |
 | The model sends malformed JSON in a tool call | [`RepairToolArguments`](pydantic_ai_harness/repair_tool_arguments/) | Runs `json-repair` on the arguments before validation, fixing trailing commas, single-quoted keys and truncated JSON; valid arguments pass through unchanged. Import it from `pydantic_ai_harness.repair_tool_arguments` and install the `repair-tool-arguments` extra. `Coder` includes `RepairToolArguments`, so its `coder` extra installs `json-repair` too. |
+| A delegated task should keep running in the background, be steered or cancelled, or report progress while it runs | [`TaskControl`](pydantic_ai_harness/sub_agents/#task-control) | `SubAgents(..., task_control=TaskControl())` turns delegations into tasks the model manages: they can run in the background, ask questions, be steered or cancelled, and be resumed. `auto_background_after=` moves a long task off the critical path, `max_running_tasks=` caps the tree, and `forward_events=True` surfaces each task's own events. |
+| A delegate must run in another process or on another machine | [`SubAgentWorker` and `RemoteSubAgent`](pydantic_ai_harness/sub_agents/#remote-sub-agents) | The serving side runs `SubAgentWorker`; the delegating side lists each remote agent as a `RemoteSubAgent` by name and reaches it through a `SubAgentTransport`. Runs that share a worker need distinct `run_id`s, because task IDs derive from the run and the tool call. |
+| A delegate's risky tool calls need approval, like the parent's | [delegate approvals](pydantic_ai_harness/sub_agents/#approving-a-delegates-tool-calls) | `SubAgents(forward_deferred_calls=True)` makes a delegate's approval surface on the parent: the delegate call raises `ApprovalRequired`, the parent run ends with `DeferredToolRequests`, and `delegated_requests()` lists the sub-agent's calls for its caller to answer, so one approval flow covers the tree. It is off by default, and is not supported with `task_control` or under durable execution: either combination raises. |
 
 ## Capabilities
 
@@ -235,6 +239,7 @@ Where the agent runs commands and keeps files: this machine, a container, or a s
 | [Render Sandbox](pydantic_ai_harness/render_sandbox/) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
 | [Sprites Sandbox](pydantic_ai_harness/sprites_sandbox/) | Harness | Commands and files in a persistent [Fly.io Sprite](https://sprites.dev) |
 | [boxd Sandbox](pydantic_ai_harness/boxd_sandbox/) | Harness | Commands and files in an isolated [boxd](https://boxd.sh) cloud machine |
+| [Bedrock AgentCore Sandbox](pydantic_ai_harness/bedrock_agentcore_sandbox/) | Harness | Commands and files in an [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) Code Interpreter session in your AWS account |
 | [SSH Workspace](pydantic_ai_harness/ssh_workspace/) | Harness | Commands and files on a remote host over your `ssh` client, as your SSH user; not sandboxed there |
 | [Bubblewrapped Workspace](pydantic_ai_harness/bubblewrap_sandbox/) | Harness | Wraps another workspace capability so its commands run in a Linux [bubblewrap](https://github.com/containers/bubblewrap) wrapper on that workspace's host (best-effort convenience, not a security boundary) |
 
@@ -310,7 +315,7 @@ How the agent thinks and divides the work.
 | [Adaptive Reasoning](pydantic_ai_harness/adaptive_reasoning/) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](pydantic_ai_harness/planning/) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Plan Mode](pydantic_ai_harness/plan_mode/) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
-| [Subagents](pydantic_ai_harness/sub_agents/) | Harness | Delegate self-contained tasks to named child agents |
+| [Subagents](pydantic_ai_harness/sub_agents/) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](pydantic_ai_harness/sub_agents/#remote-sub-agents), optionally as [tasks the model steers and cancels](pydantic_ai_harness/sub_agents/#task-control) |
 | [Peers](pydantic_ai_harness/peers/) | Harness | Discover and message other agent sessions without controlling their runs |
 | [Dynamic Workflow](pydantic_ai_harness/dynamic_workflow/) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](pydantic_ai_harness/advisor/) | Harness | Let an executor consult a stronger model mid-run |
@@ -341,7 +346,7 @@ What the agent knows and remembers, loaded when relevant instead of carried in e
 |---|---|---|
 | [Memory](pydantic_ai_harness/memory/) | Harness | A persistent, namespaced notebook: bounded prompt injection, on-demand search; in-memory/file/Postgres stores |
 | [Pixeltable](pydantic_ai_harness/pixeltable/) | Harness | Read-only, allowlisted tools over Pixeltable tables and embedding indexes, plus a Pixeltable `MemoryStore` |
-| [Conversation Search](pydantic_ai_harness/conversation_search/) | Harness | BM25 search over stored history, including turns compaction dropped |
+| [Conversation Search](pydantic_ai_harness/conversation_search/) | Harness | Search over stored history, including turns compaction dropped: BM25, or your own index |
 | [Work Log](pydantic_ai_harness/work_log/) | Harness | Every tool call with its full result, including calls inside Code Mode, in a log the model searches and reads back |
 | [Skills](pydantic_ai_harness/skills/) | Harness | Load [Agent Skill](https://ai.pydantic.dev/capabilities/on-demand/) (`SKILL.md`) instructions on demand |
 | [Repo Context](pydantic_ai_harness/repo_context/) | Harness | Start runs oriented: `AGENTS.md`/`CLAUDE.md` + repository structure |

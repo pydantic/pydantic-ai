@@ -1001,3 +1001,22 @@ def test_editor_args_formats_line_numbers_by_editor() -> None:
     assert editor_args(['code'], colon, line=7) == ['code', '/tmp/app.py:2']
     assert editor_args(['hx'], colon, line=7) is None
     assert editor_args(['nvim'], colon, line=7) == ['nvim', '+7', '/tmp/app.py:2']
+
+
+async def test_a_failed_read_stops_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken(*args: object) -> None:
+        raise OSError('read failed')
+
+    monkeypatch.setattr(git_diff, '_read_into', broken)
+    with pytest.raises(ExceptionGroup) as raised:
+        await run_git_bounded(tmp_path, 'status', max_bytes=10)
+    assert raised.group_contains(OSError, match='read failed')
+
+
+async def test_a_repository_without_filter_config_snapshots(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No user or system config, so no filter drivers (such as Git LFS's) to disable."""
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    bundle = await load_review_bundle(repo, conversation_id='plain-1', persistent=True)
+    assert [f.path for f in bundle.uncommitted.files] == ['a.py']

@@ -150,25 +150,30 @@ def start_login(hostname: str, *, stopping: Callable[[], bool] = lambda: False) 
         encoding='utf-8',
         env=gh_environment(),
     )
-    output: queue.Queue[str | None] = queue.Queue()
-    # A thread reads the pipe, so a `gh` that never prints cannot block cancellation or the deadline.
-    threading.Thread(target=_read, args=(process, output), daemon=True).start()
-    deadline = time.monotonic() + CODE_TIMEOUT
-    seen: list[str] = []
-    code = ''
-    while not stopping() and time.monotonic() < deadline:
-        try:
-            line = output.get(timeout=0.05)
-        except queue.Empty:
-            continue
-        if line is None:
-            process.wait()
-            return _failure(seen)
-        seen.append(line)
-        if found := _CODE.search(line):
-            code = found.group(1)
-        if code and (url := _URL.search(line)):
-            return GhLogin(process=process, code=code, url=url.group(0), output=output)
+    try:
+        output: queue.Queue[str | None] = queue.Queue()
+        # A thread reads the pipe, so a `gh` that never prints cannot block cancellation or the deadline.
+        threading.Thread(target=_read, args=(process, output), daemon=True).start()
+        deadline = time.monotonic() + CODE_TIMEOUT
+        seen: list[str] = []
+        code = ''
+        while not stopping() and time.monotonic() < deadline:
+            try:
+                line = output.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if line is None:
+                process.wait()
+                return _failure(seen)
+            seen.append(line)
+            if found := _CODE.search(line):
+                code = found.group(1)
+            if code and (url := _URL.search(line)):
+                return GhLogin(process=process, code=code, url=url.group(0), output=output)
+    except BaseException:
+        process.terminate()
+        process.wait()
+        raise
     process.terminate()
     process.wait()
     return None if stopping() else f'gh auth login showed no code within {CODE_TIMEOUT:g} seconds.'

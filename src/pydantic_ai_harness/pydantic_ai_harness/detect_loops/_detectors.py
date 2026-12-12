@@ -15,7 +15,6 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._usage import reserved_usage_limits
 
 __all__ = ['LoopDetector', 'LoopJudge', 'Repetition', 'RepetitionDetector', 'StreamChannel', 'StreamSample']
@@ -274,7 +273,7 @@ class LoopJudge(LoopDetector[AgentDepsT]):
         suspected = await self.heuristic.detect(ctx, sample)
         every = self.every
         due = every is not None and sample.total_chars // every > (sample.total_chars - sample.new_chars) // every
-        if not (suspected or due) or in_durable_context(ctx):
+        if not (suspected or due) or ctx.durability.active:
             return suspected
         text = sample.text[-self.max_chars :]
         prompt = wrap(_SAMPLE_TAG, text, channel=sample.channel, tool_name=sample.tool_name)

@@ -455,6 +455,14 @@ The `llm`, `browser_profile`, `output_schema`, `agent_settings`, and
 sub-agent on the host run's model, with default browser and agent configuration,
 prose output, and the default agent factory.
 
+## Telemetry
+
+`BrowserUse` emits no spans of its own. The `browse_web` call is one tool call in core's tool spans, and the browser launch or attach, DOM extraction, and page actions that happen inside it are not traced separately.
+
+- **Browser agent runs.** Each LLM step of the browser agent runs as a Pydantic AI agent named `browser_use`. Without an `llm`, those runs use the host run's `Instrumentation` settings, and are uninstrumented when the run has none. With an `llm`, they follow the process-wide instrumentation default.
+- **Logging.** A failed or timed-out browser session teardown is logged as a warning through `logging`, and the session is kept for a retry.
+- **browser-use's own telemetry.** browser-use sends a per-run product event to its PostHog project, which `BrowserUse` turns off for its own agents unless you set `browser_use_telemetry=True` (see [Sessions and safety](#sessions-and-safety)).
+
 ## Further reading
 
 - [Pydantic AI capabilities](https://ai.pydantic.dev/capabilities/)

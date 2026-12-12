@@ -28,6 +28,8 @@ APP_STAGE = TagSpec.named('app:stage', body='json')
 NOTE = TagSpec.named('note', body='text')
 THINK = TagSpec.literal('<think>', '</think>')
 START_THINK = TagSpec.literal('<think>', '</think>', start_only=True)
+EMPTY_OPEN_THINK = TagSpec.literal('', '</think>')
+EMPTY_OPEN_START_THINK = TagSpec.literal('', '</think>', start_only=True)
 
 
 def md(text: str) -> str:
@@ -406,6 +408,75 @@ def test_flush_resets_code_state():
     assert [s for s in scanner.feed('<stage>{}</stage>') if isinstance(s, TagStart)] == [TagStart(STAGE, '<stage>')]
 
 
+@pytest.mark.parametrize('spec', [EMPTY_OPEN_THINK, EMPTY_OPEN_START_THINK])
+def test_empty_open_tag_starts_at_beginning_and_stops_at_first_close(spec: TagSpec):
+    assert scan([spec], 'thinking</think>answer</think>more') == [
+        TagStart(spec, ''),
+        TagBody(spec, 'thinking'),
+        TagEnd(spec, '</think>', closed=True),
+        Text('answer</think>more'),
+    ]
+    assert scan([spec], '</think>answer') == [
+        TagStart(spec, ''),
+        TagEnd(spec, '</think>', closed=True),
+        Text('answer'),
+    ]
+    assert scan([spec], '  \nthinking</think>answer') == [
+        TagStart(spec, ''),
+        TagBody(spec, '  \nthinking'),
+        TagEnd(spec, '</think>', closed=True),
+        Text('answer'),
+    ]
+    assert scan([spec], 'no close tag') == [
+        TagStart(spec, ''),
+        TagBody(spec, 'no close tag'),
+        TagEnd(spec, '', closed=False),
+    ]
+    assert scan([spec], '') == []
+    assert scan_chunks([spec], []) == []
+
+
+def test_empty_open_tag_with_split_close_tag_and_flush():
+    scanner = TextTagScanner([EMPTY_OPEN_THINK])
+    assert scanner.awaiting_empty_open
+    assert scanner.feed('') == []
+    assert scanner.awaiting_empty_open
+    assert scanner.feed('a</th') == [TagStart(EMPTY_OPEN_THINK, ''), TagBody(EMPTY_OPEN_THINK, 'a')]
+    assert not scanner.awaiting_empty_open
+    assert scanner.holding
+    assert scanner.feed('ing</th') == [TagBody(EMPTY_OPEN_THINK, '</thing')]
+    assert scanner.feed('ink>b</think>c') == [
+        TagEnd(EMPTY_OPEN_THINK, '</think>', closed=True),
+        Text('b</think>c'),
+    ]
+    assert not scanner.awaiting_empty_open
+    assert scanner.flush() == []
+    assert scanner.awaiting_empty_open
+
+
+def test_empty_open_tag_alongside_other_spec():
+    assert scan([EMPTY_OPEN_THINK, STAGE], 'reason</think>hi <stage>{}</stage>') == [
+        TagStart(EMPTY_OPEN_THINK, ''),
+        TagBody(EMPTY_OPEN_THINK, 'reason'),
+        TagEnd(EMPTY_OPEN_THINK, '</think>', closed=True),
+        Text('hi '),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+    ]
+
+
+def test_empty_open_json_tag_falls_back_without_looping():
+    spec = TagSpec.literal('', '</tag>', body='json', holdback_cap=5)
+    assert scan([spec], '0123456789') == [Text('0123456789')]
+
+
+@pytest.mark.parametrize('open_tag', ['', '<think>'])
+def test_literal_tag_rejects_empty_close_tag(open_tag: str):
+    with pytest.raises(ValueError, match='`close_tag` must not be empty'):
+        TagSpec.literal(open_tag, '')
+
+
 FRAGMENTS = [
     '<',
     '>',
@@ -462,6 +533,19 @@ def test_every_chunking_gives_the_same_segments(skip_code: bool, cap: int):
         text = ''.join(rng.choices(FRAGMENTS, k=rng.randint(0, 14)))
         expected = scan(specs, text, skip_code=skip_code)
         # One character at a time is the extreme, and the rest are random.
+        for chunks in [list(text), *(random_chunks(rng, text) for _ in range(4))]:
+            assert scan_chunks(specs, chunks, skip_code=skip_code) == expected, (text, chunks)
+
+
+@pytest.mark.parametrize('skip_code', [False, True])
+@pytest.mark.parametrize('cap', [6, 12, DEFAULT_HOLDBACK_CAP])
+@pytest.mark.parametrize('start_only', [False, True])
+def test_empty_open_tag_every_chunking_gives_the_same_segments(skip_code: bool, cap: int, start_only: bool):
+    specs = [TagSpec.literal('', '</think>', holdback_cap=cap, start_only=start_only)]
+    rng = random.Random(4740)
+    for _ in range(300):
+        text = ''.join(rng.choices(FRAGMENTS, k=rng.randint(0, 14)))
+        expected = scan(specs, text, skip_code=skip_code)
         for chunks in [list(text), *(random_chunks(rng, text) for _ in range(4))]:
             assert scan_chunks(specs, chunks, skip_code=skip_code) == expected, (text, chunks)
 

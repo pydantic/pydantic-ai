@@ -32,7 +32,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, load_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import codex as codex_models
+from pydantic_ai_pax.models import SignInCancelled, codex as codex_models
 from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
 from pydantic_ai_pax.plugins import PluginLogin
 from pydantic_ai_pax.plugins.menus import Dialogs
@@ -444,6 +444,7 @@ async def test_cancelled_codex_login_adds_no_models(monkeypatch: pytest.MonkeyPa
         ['codex'], codex=CodexAuth(Console(file=io.StringIO())), store=store, dialogs=ScriptedDialogs([Back()])
     )
     assert message == 'ChatGPT/Codex sign-in cancelled.'
+    assert isinstance(message, SignInCancelled)
     assert requests == []
     assert store.models() == []
 

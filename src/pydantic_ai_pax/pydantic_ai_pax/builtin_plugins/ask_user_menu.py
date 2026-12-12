@@ -26,7 +26,16 @@ from pydantic_ai_harness.permissions import Approver, PermissionDecision, Permis
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanApprover
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
-from pydantic_ai_pax.runtime.permissions import approval_handler, approval_question, decision, shown_in_full
+from pydantic_ai_pax.plugins.process_plugins import handled_session
+from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
+    TOOL_APPROVAL_WAIT,
+    approval_handler,
+    approval_question,
+    decision,
+    shown_in_full,
+    wait_for_approval,
+)
 from pydantic_ai_pax.runtime.plan_mode import (
     plan_approval_decision,
     plan_approval_question,
@@ -35,6 +44,8 @@ from pydantic_ai_pax.runtime.plan_mode import (
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.question_input import QuestionKey, question_input
+from pydantic_ai_pax.ui.prompt.screen import picker_scope
+from pydantic_ai_pax.ui.prompt.terminal import is_hidden
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import prompt_line
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text, tool_header
@@ -54,7 +65,9 @@ class TerminalAnswerer:
         """Use the shell handoff for exclusive input ownership, not an alternate screen.
 
         With `composer`, usually `host.ask_in_composer`, a request goes to the session's composer instead, and to
-        the picker only when no composer serves the session.
+        the picker only when no composer serves the session. When `composer` is set and `console` is a Pax session
+        console (`host.console`), it resolves to the asking session's console across focus switches; any other
+        explicit `Console` is kept as given.
         """
         self._full_screen = full_screen
         self._console = console if console is not None else Console()
@@ -62,13 +75,23 @@ class TerminalAnswerer:
         self._composer = composer
         self._terminal = anyio.Lock(fast_acquire=True)
 
+    def _session_hidden(self) -> bool:
+        if (session := handled_session()) is not None:
+            return is_hidden(session.host.console)
+        return is_hidden(self._console)
+
+    def _resolve_console(self) -> Console:
+        if (
+            self._composer is not None
+            and (session := handled_session()) is not None
+            and (is_hidden(self._console) or session.is_session_console(self._console))
+        ):
+            return session.host.console
+        return self._console
+
     async def __call__(self, request: AskUserRequest, /) -> AskUserResponse:
         """Answer every question or decline the entire request."""
-        if self._runner is None and self._composer is not None:
-            response = await self._composer(request, approval=False, preamble=None)
-            if response is not None:
-                return response
-        return await self._ask(request)
+        return await self._answer(request, approval=False)
 
     async def ask_approval(self, request: PermissionRequest) -> AskUserResponse:
         """Ask `approval_question` about a held call, first printing what it runs in full.
@@ -83,39 +106,57 @@ class TerminalAnswerer:
         )
         if held is not None:
             held.append(terminal_text(request.subject, keep='\t\n'))
-        if self._runner is None and self._composer is not None:
-            response = await self._composer(approval_question(request), approval=True, preamble=held)
-            if response is not None:
-                return response
-        return await self._ask(approval_question(request), held=held)
+        return await self._answer(approval_question(request), approval=True, held=held)
 
     async def ask_plan_approval(self, request: PlanApprovalRequest) -> AskUserResponse:
         """Ask `plan_approval_question`, first printing a long plan summary in full."""
         held = None if plan_summary_shown_in_full(request) else Text('Proposed plan:\n')
         if held is not None:
             held.append(terminal_text(request.summary, keep='\t\n'))
-        question = plan_approval_question(request)
-        if self._runner is None and self._composer is not None:
-            response = await self._composer(question, approval=True, preamble=held)
-            if response is not None:
-                return response
-        return await self._ask(question, held=held)
+        return await self._answer(plan_approval_question(request), approval=True, held=held)
 
-    async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse:
+    async def _answer(self, request: AskUserRequest, *, approval: bool, held: Text | None = None) -> AskUserResponse:
+        while True:
+            if self._runner is None and self._composer is not None:
+                response = await self._composer(request, approval=approval, preamble=held)
+                if response is not None:
+                    return response
+                if self._session_hidden():
+                    # Line-mode and headless sessions never open a picker (`is_terminal` is False); park so a racing browser can answer.
+                    await anyio.sleep_forever()
+            if (response := await self._ask(request, held=held)) is not None:
+                return response
+
+    async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse | None:
         async with self._terminal, self._full_screen():
-            child_id = DelegationTasks.child_id()
-            asker = None if child_id is None else f'Task [{child_id[:8]}]'
-            if asker is not None:
-                self._console.print(f'{asker} requests your input', markup=False)
-            if held is not None:
-                self._console.print(held)
-            with question_input() if self._runner is None else nullcontext(None) as key_source:
-                return await self.answer_questions(request=request, key_source=key_source, asker=asker)
+            if self._runner is None and self._composer is not None and self._session_hidden():
+                return None
+            console = self._resolve_console()
+            with picker_scope() as scope:
+                if scope.cancel_called:
+                    return None
+                child_id = DelegationTasks.child_id()
+                asker = None if child_id is None else f'Task [{child_id[:8]}]'
+                if asker is not None:
+                    console.print(f'{asker} requests your input', markup=False)
+                if held is not None:
+                    console.print(held)
+                with question_input() if self._runner is None else nullcontext(None) as key_source:
+                    return await self.answer_questions(
+                        request=request, key_source=key_source, asker=asker, console=console
+                    )
+        return None
 
     async def answer_questions(
-        self, *, request: AskUserRequest, key_source: Callable[[], QuestionKey] | None, asker: str | None = None
+        self,
+        *,
+        request: AskUserRequest,
+        key_source: Callable[[], QuestionKey] | None,
+        asker: str | None = None,
+        console: Console | None = None,
     ) -> AskUserResponse:
         """Keep one decoder for the batch so pasted text cannot escape to the next question."""
+        target = self._resolve_console() if console is None else console
         answers: list[AskUserAnswer] = []
         for position, question in enumerate(request.questions, start=1):
             menu = QuestionMenu(question=question, position=position, total=len(request.questions), asker=asker)
@@ -123,7 +164,7 @@ class TerminalAnswerer:
                 operation = partial(self._runner, menu)
             else:
                 assert key_source is not None
-                operation = partial(menu.run, console=self._console, key_source=key_source)
+                operation = partial(menu.run, console=target, key_source=key_source)
             selected = await run_worker(operation, inline=True)
             if selected is None:
                 return AskUserResponse(cancelled=True)
@@ -188,7 +229,8 @@ def terminal_approver(answerer: TerminalAnswerer) -> Approver:
     """Ask about each call `Permissions` holds in the terminal's picker."""
 
     async def approve(request: PermissionRequest) -> PermissionDecision:
-        return decision(await answerer.ask_approval(request))
+        with wait_for_approval(TOOL_APPROVAL_WAIT):
+            return decision(await answerer.ask_approval(request))
 
     return approve
 
@@ -197,7 +239,8 @@ def terminal_plan_approver(answerer: TerminalAnswerer) -> PlanApprover:
     """Ask about each `exit_plan_mode` call `PlanMode` holds in the terminal's picker or composer."""
 
     async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
-        return plan_approval_decision(await answerer.ask_plan_approval(request))
+        with wait_for_approval(PLAN_APPROVAL_WAIT):
+            return plan_approval_decision(await answerer.ask_plan_approval(request))
 
     return approve
 

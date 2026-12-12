@@ -7,7 +7,7 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,11 +17,12 @@ from pydantic import JsonValue
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai import Agent, Tool, ToolDefinition
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import aoe
@@ -38,9 +39,11 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
+from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.function_models import run_command_model, streamed
 
 # AoE only starts Pax in a tmux pane on a POSIX system; the fakes and hook-file checks assume one too.
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='AoE and its hook files are POSIX-only')
@@ -199,12 +202,14 @@ async def load(
     output: io.StringIO | None = None,
     chosen: bool = False,
     titles: bool = False,
+    idle: Callable[[], bool] | None = None,
 ) -> LoadedPlugin[None]:
     host = PluginHost[None](
         name='aoe',
         console=Console(file=output or io.StringIO(), force_terminal=terminal),
         settings={'titles': True} if titles else {},
         conversation=conversation,
+        process_idle=idle,
     )
     loaded = load_plugin(aoe.AoePlugin, host)
     if conversation is not None:
@@ -364,6 +369,81 @@ async def test_states_session_and_title(env: Fixture, tmp_path: Path) -> None:
     assert (env.directory / 'session_id').exists()
 
 
+async def test_pending_approval_reports_waiting_until_decided(env: Fixture, tmp_path: Path) -> None:
+    loaded: LoadedPlugin[None] | None = None
+
+    async def run_command(command: str) -> str:
+        assert loaded is not None and isinstance(loaded.plugin, aoe.AoePlugin)
+        assert loaded.plugin.reporter is not None and loaded.plugin.reporter.status == 'running'
+        await env.status('running')
+        return f'ran {command}'
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        assert loaded is not None and isinstance(loaded.plugin, aoe.AoePlugin)
+        assert loaded.plugin.reporter is not None and loaded.plugin.reporter.status == 'waiting'
+        await env.status('waiting')
+        return PermissionDecision(approved=True)
+
+    tool = Tool(
+        run_command,
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(
+        streamed(run_command_model),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve)],
+    )
+    session = Session(agent, deps=None, workspace=tmp_path)
+    loaded = await load(session)
+    await env.status('idle')
+    try:
+        await session.prompt('Clean up')
+        await env.status('idle')
+        assert (env.directory / 'status').read_text() == 'idle'
+    finally:
+        await loaded.dispatch(SessionEnd(reason='exit'))
+
+
+async def test_cancelled_approval_returns_idle(env: Fixture, tmp_path: Path) -> None:
+    loaded: LoadedPlugin[None] | None = None
+    waiting = anyio.Event()
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        assert loaded is not None and isinstance(loaded.plugin, aoe.AoePlugin)
+        assert loaded.plugin.reporter is not None and loaded.plugin.reporter.status == 'waiting'
+        await env.status('waiting')
+        waiting.set()
+        await anyio.sleep_forever()
+        return PermissionDecision(approved=False)  # pragma: no cover
+
+    tool = Tool(
+        lambda command: f'ran {command}',
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(
+        streamed(run_command_model),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve)],
+    )
+    session = Session(agent, deps=None, workspace=tmp_path)
+    loaded = await load(session)
+    await env.status('idle')
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(session.prompt, 'Clean up')
+            await waiting.wait()
+            tasks.cancel_scope.cancel()
+        assert isinstance(loaded.plugin, aoe.AoePlugin) and loaded.plugin.reporter is not None
+        assert loaded.plugin.reporter.status == 'idle'
+        await env.status('idle')
+    finally:
+        await loaded.dispatch(SessionEnd(reason='exit'))
+
+
 async def test_titles_are_opt_in(env: Fixture, tmp_path: Path) -> None:
     """Without `titles`, AoE keeps the session's own title, so a tied worktree is never moved."""
     session = make_session(tmp_path)
@@ -459,6 +539,7 @@ async def test_running_is_rewritten_while_a_run_lasts(
     env: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(aoe, '_RUNNING_REFRESH', 0.01)
+    monkeypatch.setattr(aoe, '_IDLE_POLL', 0.01)
     rewritten = anyio.Event()
     agent = Agent(TestModel(call_tools=['work']), deps_type=type(None))
 
@@ -475,6 +556,59 @@ async def test_running_is_rewritten_while_a_run_lasts(
     await session.prompt('long task')
     assert rewritten.is_set()
     await loaded.dispatch(SessionEnd(reason='exit'))
+
+
+async def test_publishes_the_full_idle_check(env: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """`idle` beside the status also counts commands, queued input, and background work, which send no event."""
+    monkeypatch.setattr(aoe, '_IDLE_POLL', 0.01)
+    idle = True
+    loaded = await load(make_session(tmp_path), idle=lambda: idle)
+    await env.write('idle', 'true')
+    await env.status('idle')
+    idle = False
+    await env.write('idle', 'false')
+    assert (env.directory / 'status').read_text() == 'idle'
+    idle = True
+    await env.write('idle', 'true')
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert not (env.directory / 'idle').exists()
+
+
+async def test_the_shell_gives_plugins_its_full_idle_check(env: Fixture, tmp_path: Path) -> None:
+    agent = Agent(TestModel(call_tools=['work']), deps_type=type(None))
+    hosts: list[PluginHost[None]] = []
+    seen: list[bool] = []
+
+    @agent.tool_plain
+    def work() -> str:
+        seen.append(hosts[0].idle or hosts[0].process_idle)
+        return 'done'
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True),
+        settings=Settings(),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=[PluginSettings(id='aoe', factory='pydantic_ai_pax.builtin_plugins.aoe')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.model = None
+    await shell.loader.load_all()
+    try:
+        [entry] = [entry for entry in shell.loader.entries() if entry.name == 'aoe']
+        assert entry.loaded is not None
+        hosts.append(entry.loaded.host)
+        assert hosts[0].idle and hosts[0].process_idle
+        ended = await shell.run_turn(TurnStart(text='hello'), headless=True)
+        assert ended.outcome == 'completed'
+        assert seen == [False]
+        assert hosts[0].idle
+    finally:
+        await shell.loader.close('exit')
 
 
 async def test_restarted_pane_resumes_its_conversation(env: Fixture, tmp_path: Path) -> None:
@@ -742,6 +876,24 @@ async def test_a_failed_mapping_write_is_tried_again(
     await env.write('session_id', session.conversation_id + '\n')
     assert (env.state / INSTANCE).read_text() == session.conversation_id + '\n'
     await loaded.dispatch(SessionEnd(reason='exit'))
+
+
+async def test_a_failed_status_removal_still_removes_idle(
+    env: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    remove = aoe.HookFiles.remove
+
+    def stuck(self: aoe.HookFiles, name: str) -> None:
+        if name == 'status':
+            raise PermissionError(name)
+        remove(self, name)
+
+    monkeypatch.setattr(aoe.HookFiles, 'remove', stuck)
+    loaded = await load(make_session(tmp_path), idle=lambda: True)
+    await env.write('idle', 'true')
+    await env.status('idle')
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert (env.directory / 'status').exists() and not (env.directory / 'idle').exists()
 
 
 def test_the_module_imports_without_posix_open_flags(monkeypatch: pytest.MonkeyPatch) -> None:
