@@ -34,6 +34,7 @@ from pydantic_ai_harness.planning import (
     PlanCreatedEvent,
     PlanItem,
     Planning,
+    PlanUpdatedEvent,
     SqlitePlanStore,
     TaskStatus,
 )
@@ -666,3 +667,29 @@ async def test_a_plan_change_without_a_tool_call_reads_no_plan() -> None:
     panels.track('run', UnreadPlans())
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
     await panels.on_event(ctx, event=PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None))
+
+
+async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_panel() -> None:
+    """Without a tracked store, the panel reads the run's `Planning` found by type, not the one the event names.
+
+    Dispatched with a hand-built context: a run can't hold the decoy `Planning` beside the real one (a repeated id
+    keeps one, another id's tools clash).
+    """
+    panels = PlanPanels[None](fallback_conversation=lambda: 'shown')
+    own, decoy = InMemoryPlanStore(), InMemoryPlanStore()
+    await own.set_items([PlanItem(id='a', content='Real step')])
+    forged = PlanItem(id='b', content='Forged step')
+    await decoy.set_items([forged])
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        conversation_id='shown',
+        run_id='run',
+        capabilities={'planning': Planning[None](store=own), 'decoy': Planning[None](store=decoy, id='decoy')},
+    )
+
+    event = PlanUpdatedEvent(item=forged, capability_id='decoy', tool_call_id='call')
+    await panels.on_event(ctx, event=event)
+
+    assert [item.content for item in panels.take('call') or ()] == ['Real step']
