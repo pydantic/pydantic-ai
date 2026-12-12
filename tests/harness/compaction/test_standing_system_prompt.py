@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -15,9 +19,16 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, compact_now
+from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    ResetCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+    compact_now,
+)
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import CompactPastMessages
@@ -152,6 +163,78 @@ async def test_a_window_that_drops_the_first_user_message_keeps_the_system_promp
         if isinstance(part, SystemPromptPart)
     ]
     assert system_prompts == [opening.parts[0]]
+
+
+VARIANT = 'Answer in Spanish, in the style this provider prefers.'
+
+
+async def _send_variant(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+    """Sends a variant of the standing system prompt in this request only, as a provider-specific prompt would."""
+    first, *rest = request_context.messages
+    assert isinstance(first, ModelRequest)
+    parts = [
+        replace(part, content=VARIANT) if isinstance(part, SystemPromptPart) and part.content == SYSTEM_PROMPT else part
+        for part in first.parts
+    ]
+    request_context.messages = [replace(first, parts=parts), *rest]
+    return request_context
+
+
+def _summarizer() -> FunctionModel:
+    return FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('The model took some steps.')]))
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        pytest.param(lambda: SummarizingCompaction(_summarizer(), keep_messages=2), id='summarizing'),
+        pytest.param(lambda: SlidingWindowCompaction(keep_messages=2), id='sliding_window'),
+        pytest.param(lambda: ClearToolResults(keep_pairs=1), id='clear_tool_results'),
+    ],
+)
+@pytest.mark.parametrize('prompt', ['do the task', None], ids=['with a prompt', 'without a prompt'])
+async def test_a_variant_of_the_system_prompt_sent_in_one_request_isnt_committed(
+    strategy: Callable[[], AbstractCapability[None]], prompt: str | None
+):
+    """A hook's request-only variant of the standing system prompt is sent, and the history keeps the original."""
+    sent: list[list[str]] = []
+    steps = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal steps
+        sent.append(
+            [
+                str(part.content)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, SystemPromptPart)
+            ]
+        )
+        if steps < STEPS:
+            steps += 1
+            return ModelResponse(parts=[ToolCallPart('step', {}, tool_call_id=f'call_{steps}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        system_prompt=SYSTEM_PROMPT,
+        capabilities=[Hooks(prepare_model_request=_send_variant), CompactPastMessages(5), strategy()],
+    )
+
+    @agent.tool_plain
+    def step() -> str:
+        return 'stepped'
+
+    result = await agent.run(prompt)
+
+    assert result.compactions
+    assert all(contents == [VARIANT] for contents in sent), sent
+    assert [part.content for part in _system_prompts(result.all_messages()[0])] == [SYSTEM_PROMPT]
+    # The next request is sent the variant again, made from the history's original.
+    sent.clear()
+    await agent.run('again', message_history=result.all_messages())
+    assert sent and all(contents == [VARIANT] for contents in sent), sent
 
 
 async def _compact(history: list[ModelMessage], *, keep: int = 1, first: bool = False) -> list[ModelMessage]:
