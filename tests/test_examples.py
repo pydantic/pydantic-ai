@@ -967,6 +967,8 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    # docs/agent.md
+    'Find and fix the failing tests.': 'Fixed the two failing tests in `test_parser.py`.',
     'Write to me at [email].': 'I will.',
     # docs/models/openai.md
     'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',
@@ -985,6 +987,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Check fizzbuzz.py for bugs.': ToolCallPart(
         tool_name='read_file', args={'path': 'fizzbuzz.py'}, tool_call_id='pyd_ai_tool_call_id'
+    ),
+    # docs/agent.md (run user ID)
+    'How many open tickets do I have?': ToolCallPart(
+        tool_name='open_ticket_count', args={}, tool_call_id='pyd_ai_tool_call_id'
     ),
     # docs/capabilities/caching.md
     'Can I expense a home office chair?': 'Yes, up to $300 with manager approval.',
@@ -1282,6 +1288,9 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'The blender arrived smashed. Just send me another one.': ToolCallPart(
         tool_name='final_result', args={'response': 'replace'}
+    ),
+    'Our payment run fails in an hour and finance is waiting on a fix.': ToolCallPart(
+        tool_name='final_result', args={'response': 3}
     ),
     '4111 1111 1111 1111': ToolCallPart(tool_name='final_result', args={'response': 'visa'}),
     'Which one covers cookies?': ToolCallPart(tool_name='final_result', args={'response': 'rfc-6265'}),
@@ -2267,6 +2276,9 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'issue_refund':
         # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran
         return ModelResponse(parts=[TextPart("I've refunded $50 for order 1234.")])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
+        # docs/agent.md: the run user ID
+        return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]
