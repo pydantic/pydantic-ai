@@ -105,9 +105,10 @@ def main() -> None:
             return
         if result is None:
             if not env['REVIEW_RESULT'].strip():
+                job = 'review' if engine == 'claude' else 'douwebot-opencode'
                 raise ValueError(
                     'Review result withheld: the job output arrived empty. The runner most likely dropped it '
-                    'because a value it masks is in the review; read the review job.'
+                    f'because a value it masks is in the review; read the {job} job.'
                 )
             result = ReviewResult.model_validate_json(env['REVIEW_RESULT'])
         posted = subprocess.run(

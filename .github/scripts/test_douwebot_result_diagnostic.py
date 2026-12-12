@@ -1,4 +1,4 @@
-"""The review result reaches the publisher only when it holds none of the review job's secret values."""
+"""The diagnostic names, and only names, each review-job secret whose masked forms occur in a review result."""
 
 from __future__ import annotations
 

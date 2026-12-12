@@ -755,10 +755,11 @@ def test_publisher_publishes_no_new_review_under_a_retired_engine(monkeypatch: p
 
 
 @pytest.mark.parametrize('empty', ['', ' \n'], ids=['empty', 'blank'])
-def test_publisher_reports_an_empty_result_as_withheld(monkeypatch: pytest.MonkeyPatch, empty: str):
+@pytest.mark.parametrize(('engine', 'job'), [('claude', 'review'), ('opencode', 'douwebot-opencode')])
+def test_publisher_reports_an_empty_result_as_withheld(monkeypatch: pytest.MonkeyPatch, empty: str, engine: str, job: str):
     """The runner drops a job output that holds a masked value, so an empty result is withheld, not invalid JSON."""
     monkeypatch.setenv('HEAD_SHA', REVIEWED_HEAD)
-    monkeypatch.setenv('REVIEW_ENGINE', 'claude')
+    monkeypatch.setenv('REVIEW_ENGINE', engine)
     monkeypatch.setenv('REVIEW_RESULT', empty)
     monkeypatch.setenv('GITHUB_REPOSITORY', 'pydantic/pydantic-ai')
     monkeypatch.setenv('PR_NUMBER', PR_NUMBER)
@@ -767,5 +768,5 @@ def test_publisher_reports_an_empty_result_as_withheld(monkeypatch: pytest.Monke
         return subprocess.CompletedProcess(args, 0, stdout=f'open at {REVIEWED_HEAD}\n')
 
     monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', live_head)
-    with pytest.raises(ValueError, match=r'Review result withheld: the job output arrived empty.*value it masks'):
+    with pytest.raises(ValueError, match=rf'Review result withheld: the job output arrived empty.*read the {job} job'):
         publish_douwebot_review.main()
