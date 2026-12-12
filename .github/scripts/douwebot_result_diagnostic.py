@@ -1,9 +1,8 @@
-"""Fail the review job when the structured review holds a secret value, then hand the result on as a file.
+"""Report which of the review job's secrets a structured review result holds, by name only.
 
-The runner drops a job output that its secret masker would change, so a result that holds a secret never
-reached the publisher as an output. A file is not masked, so this check does what the masker did for the
-secrets the review model's environment holds: it matches each value, each of its lines and the encodings the
-runner registers, and names only the secret that matched.
+The runner drops a job output that its secret masker would change, so a review that holds a masked value reaches
+the publisher as an empty string. This diagnostic names the secrets of the review job that the result holds. It
+writes nothing and never prints a value.
 
 The runner registers (https://github.com/actions/runner):
 - `InitializeSecretMasker` in `src/Runner.Worker/Worker.cs`: the trimmed value and each trimmed line, with no minimum length.
@@ -23,9 +22,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-import sys
 from collections.abc import Iterator, Mapping
-from pathlib import Path
 from typing import TypeGuard
 from urllib.parse import quote
 
@@ -106,19 +103,13 @@ def leaked_names(result: str, environment: Mapping[str, str]) -> list[str]:
 
 
 def main() -> None:
-    """Write the result to `RESULT_PATH` unless it holds a secret value of this job."""
+    """Print which `GUARDED_VARIABLES` the result holds, or that none matches."""
     env = os.environ
-    result = env['REVIEW_RESULT']
-    matches = leaked_names(result, env)
-    if matches:
-        print(f'::error::The review result holds the value of {", ".join(matches)}; nothing was published.')
-        sys.exit(1)
-    if not result.strip():
-        print('::error::The review step produced no structured result.')
-        sys.exit(1)
-    path = Path(env['RESULT_PATH'])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(result, encoding='utf-8')
+    names = leaked_names(env['REVIEW_RESULT'], env)
+    if names:
+        print(f'::notice::The review result holds the value of {", ".join(names)}.')
+    else:
+        print('::notice::The review result holds no value of the secrets this step checks.')
 
 
 if __name__ == '__main__':

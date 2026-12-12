@@ -7,8 +7,6 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
-from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -89,36 +87,6 @@ def publication(
     return json.dumps(payload)
 
 
-def read_review_result(env: Mapping[str, str]) -> str:
-    """The result's JSON, from the artifact file the review job wrote or from the fallback engine's job output.
-
-    With a file, `REVIEW_RESULT` is the same result as a job output, kept as a canary: the runner drops a job output
-    that holds a value it masks, and the guard that wrote the file checks only some of those values.
-    """
-    path = env.get('REVIEW_RESULT_FILE', '')
-    output = env['REVIEW_RESULT']
-    if not path:
-        if not output.strip():
-            raise ValueError(
-                'Review result withheld: the job output arrived empty. The runner drops a job output that holds a '
-                'masked secret value; read the job that produced it.'
-            )
-        return output
-    result = Path(path).read_text(encoding='utf-8') if Path(path).is_file() else ''
-    if not result.strip():
-        raise ValueError(
-            'Review result withheld: the review job uploaded no result. Its `Check the review result for secret '
-            'values` step fails that job on a result that holds a secret value; read that job and its artifact.'
-        )
-    if not output.strip():
-        raise ValueError(
-            'Review result withheld: the review job uploaded a result, but its job output arrived empty. The runner '
-            'dropped it because it holds a value the runner masks that is not one of the secrets the '
-            '`Check the review result for secret values` step checks; read the review job.'
-        )
-    return result
-
-
 def main() -> None:
     """Read only host-bound repository/PR/head values, then publish through `gh`."""
     env = os.environ
@@ -136,7 +104,12 @@ def main() -> None:
             print('PR closed or moved while douwebot was reviewing; no review needed.')
             return
         if result is None:
-            result = ReviewResult.model_validate_json(read_review_result(env))
+            if not env['REVIEW_RESULT'].strip():
+                raise ValueError(
+                    'Review result withheld: the job output arrived empty. The runner most likely dropped it '
+                    'because a value it masks is in the review; read the review job.'
+                )
+            result = ReviewResult.model_validate_json(env['REVIEW_RESULT'])
         posted = subprocess.run(
             ['gh', 'api', '--method', 'POST', '--input', '-', f'{endpoint}/reviews'],
             input=publication(result, head, int(env['GITHUB_RUN_ID']), inline=inline, engine=engine),

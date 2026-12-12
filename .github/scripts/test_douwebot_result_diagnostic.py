@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from douwebot_result_guard import GUARDED_VARIABLES, leaked_names, main
+from douwebot_result_diagnostic import GUARDED_VARIABLES, leaked_names, main
 
 # Made-up values; the tests never print one.
 SECRETS = {
@@ -85,38 +85,21 @@ def test_unset_secrets_match_nothing() -> None:
     assert leaked_names(_result('x-access-token:'), {name: '' for name in GUARDED_VARIABLES}) == []
 
 
-def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, result: str) -> Path:
-    path = tmp_path / 'out' / 'result.json'
+def _environment(monkeypatch: pytest.MonkeyPatch, result: str) -> None:
     for name, secret in SECRETS.items():
         monkeypatch.setenv(name, secret)
     monkeypatch.setenv('REVIEW_RESULT', result)
-    monkeypatch.setenv('RESULT_PATH', str(path))
-    return path
 
 
-def test_a_clean_result_is_written(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    clean = _result('No blocking findings.')
-    path = _run(monkeypatch, tmp_path, clean)
+def test_a_match_is_reported_by_name_only(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _environment(monkeypatch, _result(SECRETS['CLAUDE_CODE_OAUTH_TOKEN']))
     main()
-    assert path.read_text(encoding='utf-8') == clean
-
-
-def test_a_match_fails_closed_and_prints_only_the_name(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    path = _run(monkeypatch, tmp_path, _result(SECRETS['CLAUDE_CODE_OAUTH_TOKEN']))
-    with pytest.raises(SystemExit) as raised:
-        main()
     output = capsys.readouterr()
-    assert raised.value.code == 1
-    assert not path.exists()
     assert 'CLAUDE_CODE_OAUTH_TOKEN' in output.out
     assert leaked_names(output.out + output.err, SECRETS) == []
 
 
-def test_an_empty_result_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    path = _run(monkeypatch, tmp_path, '')
-    with pytest.raises(SystemExit) as raised:
-        main()
-    assert raised.value.code == 1
-    assert not path.exists()
+def test_no_match_is_reported(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _environment(monkeypatch, _result('No blocking findings.'))
+    main()
+    assert 'holds no value of the secrets' in capsys.readouterr().out
