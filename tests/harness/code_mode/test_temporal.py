@@ -1476,8 +1476,10 @@ async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client:
 async def test_history_recorded_before_async_sequential_tools_replays_on_the_old_rendering(workflow_id: str) -> None:
     """A workflow recorded when a `sequential` tool was `def` replays its un-awaited call, which the new rendering rejects.
 
-    The history was recorded with the code of that time, which had no `workflow.patched` marker for the change: the
-    snippet `double(n=3)` runs the tool at the call. The gate keeps that path on replay. Without it the type check
+    The history is `code_mode_temporal_sequential_workflow_side_agent` running the snippet `double(n=3)` in
+    `AgentWorkflow`. It was recorded with this branch's code and `workflow.patched` answering `False`, which is the
+    old path with no marker for the change, since main's rendering can't be checked out beside it: the snippet runs
+    the tool at the call. The gate keeps that path on replay. Without it the type check
     rejects the bare call, so the replay schedules a model request where the history has the tool's activity.
     """
     history = WorkflowHistory.from_json(

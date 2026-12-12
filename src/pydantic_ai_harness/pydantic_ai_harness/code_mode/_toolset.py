@@ -1794,7 +1794,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             tools=tool.wrapped_tools,
         )
 
-        # Tools flagged `sequential` are rendered as `async def` like the rest; the executor settles each one alone.
+        # Tools flagged `sequential` are rendered as `async def` like the rest, unless the durable run predates that
+        # (see `_renders_sequential_async`); the executor settles each one alone.
         global_sequential = global_mode_is_sequential(tool_manager.get_parallel_execution_mode)
         sequential_tools = {name for name, td in callable_defs.items() if td.sequential}
 
@@ -2075,7 +2076,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     @staticmethod
     def _build_description(
         callable_defs: dict[str, ToolDefinition],
-        output_functions: Container[str],
+        inline_names: Container[str],
         *,
         has_os: bool,
         has_mount: bool,
@@ -2084,13 +2085,13 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     ) -> str:
         """Render the `run_code` description: base prose + TypedDicts + function signatures."""
         base = _base_description(has_os=has_os, has_mount=has_mount, has_clock=has_clock, host_modules=host_modules)
-        catalog = CodeModeToolset._render_catalog(callable_defs, output_functions)
+        catalog = CodeModeToolset._render_catalog(callable_defs, inline_names)
         if not catalog:
             return base
         return base + '\n\n' + catalog
 
     @staticmethod
-    def _render_catalog(callable_defs: dict[str, ToolDefinition], output_functions: Container[str]) -> str:
+    def _render_catalog(callable_defs: dict[str, ToolDefinition], inline_names: Container[str]) -> str:
         """Render the functions-header + TypedDict + function-signature blocks, or `''` if no defs.
 
         Excludes the `run_code` base prose; the catalog is the discovery-driven portion that's
@@ -2104,12 +2105,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         sigs, conflicting = signatures_and_conflicts(callable_defs)
         type_blocks = FunctionSignature.render_type_definitions(sigs, conflicting)
         function_blocks = [
-            td.render_signature('...', is_async=name not in output_functions, conflicting_type_names=conflicting)
+            td.render_signature('...', is_async=name not in inline_names, conflicting_type_names=conflicting)
             for name, td in callable_defs.items()
         ]
 
-        has_sync = any(name in output_functions for name in callable_defs)
-        has_async = any(name not in output_functions for name in callable_defs)
+        has_sync = any(name in inline_names for name in callable_defs)
+        has_async = any(name not in inline_names for name in callable_defs)
         sections = [_functions_header(has_sync=has_sync, has_async=has_async)]
         if type_blocks:
             sections.append('```python\n' + '\n\n'.join(type_blocks) + '\n```')
@@ -2117,7 +2118,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         return '\n\n'.join(sections)
 
     @staticmethod
-    def _build_type_check_stubs(callable_defs: dict[str, ToolDefinition], output_functions: Container[str]) -> str:
+    def _build_type_check_stubs(callable_defs: dict[str, ToolDefinition], inline_names: Container[str]) -> str:
         """Build Python stubs for Monty's static type checker."""
         sigs, conflicting = signatures_and_conflicts(callable_defs)
         parts = ['import asyncio\nfrom typing import Any, TypedDict, NotRequired, Literal']
@@ -2125,7 +2126,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         parts.extend(type_blocks)
         parts.extend(
             td.render_signature(
-                'raise NotImplementedError()', is_async=name not in output_functions, conflicting_type_names=conflicting
+                'raise NotImplementedError()', is_async=name not in inline_names, conflicting_type_names=conflicting
             )
             for name, td in callable_defs.items()
         )
