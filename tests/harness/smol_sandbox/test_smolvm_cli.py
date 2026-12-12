@@ -121,8 +121,10 @@ class TestSmolvmCliBackend:
         backend = SmolvmCliBackend(working_dir=working_dir)
         await backend.working_dir()
         assert backend.ref is not None
-        assert fake_smolvm.created == [['--name', backend.ref.id]]
-        await delete_machine(backend.ref.id)
+        try:
+            assert fake_smolvm.created == [['--name', backend.ref.id]]
+        finally:
+            await delete_machine(backend.ref.id)
 
     async def test_host_env_does_not_reach_vm(
         self, fake_smolvm: FakeSmolvm, working_dir: str, monkeypatch: pytest.MonkeyPatch
