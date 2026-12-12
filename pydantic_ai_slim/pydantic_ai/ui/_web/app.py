@@ -148,6 +148,7 @@ def create_web_app(
     html_source: str | Path | None = None,
     sdk_version: Literal[5, 6, 7] = BUNDLED_UI_SDK_VERSION,
     allowed_hosts: Sequence[str] | None = None,
+    include_usage: bool = True,
 ) -> Starlette:
     """Create a Starlette app that serves a web chat UI for the given agent.
 
@@ -182,6 +183,10 @@ def create_web_app(
             with a `421`, so that a website cannot reach the UI on your machine by pointing a
             hostname it controls at you (DNS rebinding). Pass `['*']` to answer to any host, only
             if something in front of the app already authenticates requests.
+        include_usage: Whether each reply's message metadata reports its token usage, for the chat UI to
+            show, as [`VercelAIAdapter.include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]
+            does. The counts include the instructions and tool definitions the agent is given, so pass
+            `False` when the people who can reach the UI shouldn't learn how large those are.
 
     Returns:
         A configured Starlette application ready to be served
@@ -202,6 +207,7 @@ def create_web_app(
         model_settings=model_settings,
         instructions=instructions,
         sdk_version=sdk_version,
+        include_usage=include_usage,
     )
 
     routes = [Mount('/api', app=api_app)]

@@ -152,7 +152,7 @@ Tools that [require approval](deferred-tools.md#human-in-the-loop-tool-approval)
 
 ## Token Usage
 
-The chat endpoint reports the token usage of each reply in its message metadata, as [`VercelAIAdapter`](ui/vercel-ai.md#token-usage) does with [`include_usage=True`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]. The counts include the instructions and tool definitions the agent is given, so anyone who can reach the UI can tell roughly how large they are.
+The chat endpoint reports the token usage of each reply in its message metadata, as [`VercelAIAdapter`](ui/vercel-ai.md#token-usage) does with [`include_usage=True`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]. The counts include the instructions and tool definitions the agent is given, so anyone who can reach the UI can tell roughly how large they are. Pass `include_usage=False` to [`to_web()`][pydantic_ai.agent.Agent.to_web] to keep them on the server.
 
 ## Reaching the UI under a hostname
 

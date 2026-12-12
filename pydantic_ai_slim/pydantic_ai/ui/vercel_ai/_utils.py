@@ -101,8 +101,10 @@ class _PydanticAIMessageMetadata(BaseModel):
     explicit, user-controlled opt-in -- see https://github.com/pydantic/pydantic-ai/issues/5174.
 
     `include_usage` is one: the adapter then also writes `run_usage` under this key (see
-    `_RunUsageReport`). It is never read back, so it isn't a field here: a malformed copy from
-    the client would fail this model and drop the timestamp beside it.
+    `_RunUsageReport`). It is never read back, so it isn't a field here, and `extra='ignore'`
+    drops the copy the client sends back. Making it a field would load a client claim, which
+    the trust rules in `ui/AGENTS.md` decide, and a malformed copy would then fail this model
+    and drop the timestamp beside it.
     """
 
     model_config = ConfigDict(extra='ignore')
@@ -128,7 +130,7 @@ class _RunUsageReport(BaseModel):
 
 
 def dump_run_usage(run_id: str | None, responses: Sequence[ModelResponse]) -> dict[str, dict[str, Any]]:
-    """The `run_usage` for `responses`, model calls the run `run_id` made, as `dump_message_metadata` takes it.
+    """The `run_usage` entry for the model calls in `responses`, made by the run `run_id`, in the shape `dump_message_metadata` takes.
 
     Empty when the run has no id to key its entry by, or when the responses report neither input nor
     output tokens: a frontend can then tell usage that wasn't reported from usage that was zero.

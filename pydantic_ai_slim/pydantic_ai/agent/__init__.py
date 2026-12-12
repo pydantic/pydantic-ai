@@ -5368,6 +5368,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         instructions: str | None = None,
         html_source: str | Path | None = None,
         allowed_hosts: Sequence[str] | None = None,
+        include_usage: bool = True,
     ) -> Starlette:
         """Create a Starlette app that serves a web chat UI for this agent.
 
@@ -5406,6 +5407,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 with a `421`, so that a website cannot reach the UI on your machine by pointing a
                 hostname it controls at you (DNS rebinding). Pass `['*']` to answer to any host,
                 only if something in front of the app already authenticates requests.
+            include_usage: Whether each reply's message metadata reports its token usage, for the chat UI
+                to show, as [`VercelAIAdapter.include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]
+                does. The counts include the instructions and tool definitions the agent is given, so pass
+                `False` when the people who can reach the UI shouldn't learn how large those are.
 
         Returns:
             A configured Starlette application ready to be served (e.g., with uvicorn)
@@ -5437,6 +5442,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             instructions=instructions,
             html_source=html_source,
             allowed_hosts=allowed_hosts,
+            include_usage=include_usage,
         )
 
 
