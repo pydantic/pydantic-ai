@@ -609,6 +609,27 @@ def test_json_schema_test_data_min_properties():
     assert list(_JsonSchemaTestData(closed).generate()) == ['a']
 
 
+def test_json_schema_test_data_min_properties_property_names():
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0, 'b': 0}
+
+
+def test_json_schema_test_data_min_properties_property_names_exhausted():
+    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate."""
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0}
+
+
 def test_json_schema_test_data_equal_inclusive_bounds():
     class TestModel(BaseModel):
         my_int_eq: Annotated[int, Ge(7), Le(7)]
@@ -1392,6 +1413,21 @@ def _keywords(schema: Subschema) -> Iterator[str]:
         yield from schema
         for subschema in iter_subschemas(schema):
             yield from _keywords(subschema)
+
+
+def test_testmodel_output_dict_enum_propertynames_valid():
+    result = Agent(TestModel(), output_type=dict[_Color, int]).run_sync('hello')
+    assert result.output == {_Color.RED: 0}
+
+
+def test_testmodel_tool_argument_dict_enum_propertynames_valid():
+    calls: list[dict[_Color, int]] = []
+
+    def paint(counts: dict[_Color, int]) -> None:
+        calls.append(counts)
+
+    Agent(TestModel(), tools=[paint]).run_sync('hello')
+    assert calls == [{_Color.RED: 0}]
 
 
 @pytest.mark.parametrize(
