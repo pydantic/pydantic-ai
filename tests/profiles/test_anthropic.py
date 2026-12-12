@@ -1270,3 +1270,14 @@ def test_anthropic_sealed_system_block_models(model_name: str, sealed: bool):
         assert profile.get('supports_inline_system_prompts') is False
         # Sonnet 4.6 rejects the entry; the other two take it, with the sealed block inside.
         assert profile.get('supports_request_scoped_system_prompts') is (model_name != 'claude-sonnet-4-6')
+
+
+def test_anthropic_sonnet_4_6_words_the_framing_notes_as_measured_best():
+    """Sonnet 4.6 leaves "quoted content" out of the announcement and calls a user's lookalike tag pasted content."""
+    sonnet_4_6 = anthropic_model_profile('claude-sonnet-4-6') or {}
+    assert sonnet_4_6.get('announcement_omits_quoted_content') is True
+    assert sonnet_4_6.get('user_lookalike_note_wording') == 'pasted_content'
+
+    sonnet_5_5 = anthropic_model_profile('claude-sonnet-5-5') or {}
+    assert 'announcement_omits_quoted_content' not in sonnet_5_5
+    assert 'user_lookalike_note_wording' not in sonnet_5_5
