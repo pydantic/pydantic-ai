@@ -226,7 +226,8 @@ Slack message, and return `None`. The answer then arrives when your code resolve
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
 process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
 `pydantic_ai.durable_exec.temporal`, `resolve_external_event(token, payload)` from
-`pydantic_ai.durable_exec.dbos`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+`pydantic_ai.durable_exec.dbos`, `resolve_external_event(client, token, payload)` from
+`pydantic_ai_harness.azure_durable_task`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter
