@@ -1649,7 +1649,7 @@ has omitted usage information.
 
 Run `/input` to choose Mac, PC, or neutral key labels and configure **Send**,
 **Steer**, **Newline**, **Question**, and **Queue**. The launch hints name `/input`.
-The defaults are Enter to send or queue, Alt+Enter or Alt+M to steer, a
+The defaults are Enter to send or queue, Alt+Enter to steer, a
 distinctly reported Shift+Enter to insert a newline, F2 to focus waiting
 composer questions or approvals, and F4 to open queue actions and delivery
 controls. On macOS laptops with default function-key settings, F2 and F4
@@ -1658,7 +1658,7 @@ require holding Fn (`Fn+F2` / `Fn+F4`), so you can remap them in `/input`
 Option as Alt; see [Option keys on macOS](#option-keys-on-macos)). Ctrl+J inserts a
 newline, including in custom question answers, except on
 [Windows](#windows-terminal), where Ctrl+Enter and Ctrl+J steer with whatever
-key you bind to **Steer**.
+key you bind to **Steer**. Alt+M always steers, even if you remap **Steer**.
 
 Mac labels use Return, Option, and Cmd, including modified Return bindings.
 PC labels name the Super key Win; neutral labels call it Super.
