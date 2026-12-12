@@ -711,7 +711,9 @@ class Instrumentation(AbstractCapability[Any]):
             span.set_status(StatusCode.ERROR)
         raise error
 
-    def _tool_span_attributes(self, ctx: RunContext[Any], call: ToolCallPart) -> dict[str, Any]:
+    def _tool_span_attributes(
+        self, ctx: RunContext[Any], call: ToolCallPart, *, include_arguments: bool = True
+    ) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
@@ -724,7 +726,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
             'gen_ai.tool.call.id': call.tool_call_id,
-            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
+            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content and include_arguments else {}),
             **get_agent_run_baggage_attributes(),
             **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
@@ -866,7 +868,9 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        attributes = self._tool_span_attributes(ctx, call)
+        # The arguments are recorded once the hooks have run, so a span exported while the call runs never holds
+        # a value a hook removed.
+        attributes = self._tool_span_attributes(ctx, call, include_arguments=False)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
@@ -886,19 +890,28 @@ class Instrumentation(AbstractCapability[Any]):
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
-            recorded_args = serialize_args(args) if self.settings.include_content and span.is_recording() else None
+            executed_args = args
+            validated_args_json = serialize_args(args) if self.settings.include_content and span.is_recording() else ''
 
-            def record_executed_args(executed_args: dict[str, Any]) -> None:
-                # Compared by value before and after the hooks: a hook can edit `args` in place.
-                if recorded_args is not None and (serialized := serialize_args(executed_args)) != recorded_args:
-                    span.set_attribute(self._instrumentation_names.tool_arguments_attr, serialized)
+            def record_executed_args(final_args: dict[str, Any]) -> None:
+                nonlocal executed_args
+                executed_args = final_args
 
-            # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
-            # `opentelemetry-api` versions leaves an enclosing run's span current.
-            with bind_tool_call_span(
-                span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=record_executed_args
-            ):
-                return await handler(args)
+            try:
+                # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
+                # `opentelemetry-api` versions leaves an enclosing run's span current.
+                with bind_tool_call_span(
+                    span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=record_executed_args
+                ):
+                    return await handler(args)
+            finally:
+                if self.settings.include_content and span.is_recording():
+                    # The model's own JSON unless a `before_tool_execute` hook changed what the tool ran with.
+                    executed_args_json = serialize_args(executed_args)
+                    span.set_attribute(
+                        self._instrumentation_names.tool_arguments_attr,
+                        call.args_as_json_str() if executed_args_json == validated_args_json else executed_args_json,
+                    )
 
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),

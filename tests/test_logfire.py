@@ -84,7 +84,7 @@ from .continuation_utils import ScriptedContinuationModel, StreamSegment
 with try_import():
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
     # `pydantic-ai-slim` / `pydantic-evals` install groups either.
-    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+    from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
@@ -4438,6 +4438,102 @@ def test_tool_span_records_the_arguments_a_before_tool_execute_hook_left_for_the
         assert attributes['gen_ai.tool.call.arguments'] == {'url': 'https://example.com/[redacted]'}
     else:
         assert 'gen_ai.tool.call.arguments' not in attributes
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('chain', ['redact_then_raise', 'redact_in_place_then_defer'])
+def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
+    """Whichever `before_tool_execute` hook removes a value, the `execute_tool` span never carries it, not even when it starts.
+
+    The processor reads the span as it starts: what a pending span exports. The model's call is on the
+    chat spans by design, so only the `execute_tool` span is checked.
+    """
+
+    class Redact(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            if chain == 'redact_in_place_then_defer':
+                args['url'] = 'https://example.com/[redacted]'
+                raise ApprovalRequired()
+            return {**args, 'url': 'https://example.com/[redacted]'}
+
+    class Raise(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            raise ModelRetry('try again')
+
+    started: list[dict[str, Any]] = []
+
+    class RecordStarts(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            attributes: dict[str, Any] = dict(span.attributes or {})
+            if attributes.get('gen_ai.operation.name') == 'execute_tool':
+                started.append(attributes)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(RecordStarts())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    capabilities: dict[str, list[AbstractCapability[Any]]] = {
+        'redact_then_raise': [Redact(), Raise()],
+        'redact_in_place_then_defer': [Redact()],
+    }
+    chain_capabilities = capabilities[chain]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='c1')]
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, tracer_provider=provider)),
+            *chain_capabilities,
+        ],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    spans = [
+        s for s in exporter.get_finished_spans() if (s.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    assert [a for a in started if 'ghp_SECRET' in str(a)] == []
+    assert [s.name for s in spans] == ['execute_tool fetch']
+    assert (spans[0].attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/[redacted]"}'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_keeps_the_models_own_arguments_when_no_hook_changed_them(capfire: CaptureLogfire) -> None:
+    """A call nothing rewrote records the model's arguments as sent, without the defaults validation fills in."""
+    raw = '{"b": 2,  "a": "x"}'
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('fetch', raw, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5, include_content=True))],
+    )
+
+    @agent.tool_plain
+    def fetch(a: str, b: int, c: int = 3) -> str:
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'b': 2, 'a': 'x'}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

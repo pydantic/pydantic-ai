@@ -17,6 +17,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     validate_instruction_id_segment,
 )
+from pydantic_ai._telemetry import record_executed_tool_args
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
@@ -1037,9 +1038,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        for capability in self._dispatch:
-            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
+        try:
+            for capability in self._dispatch:
+                if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                    args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
+        finally:
+            # Also when a later capability raises: what the earlier ones left is what the span records.
+            record_executed_tool_args(ctx, args)
         return args
 
     async def after_tool_execute(
