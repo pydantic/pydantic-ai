@@ -189,9 +189,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     `tool_call_id`.
     """
 
-    past_decisions: (
-        Sequence[ApprovalDecision] | Callable[[str, Mapping[str, object]], Sequence[ApprovalDecision]]
-    ) = field(default=(), repr=False)
+    past_decisions: Sequence[ApprovalDecision] | Callable[[str, Mapping[str, object]], Sequence[ApprovalDecision]] = (
+        field(default=(), repr=False)
+    )
     """The person's own earlier approve and deny decisions, or a function that loads them for each review.
 
     The function is called with the reviewed call's tool name and arguments, so it can return the
@@ -375,9 +375,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     def _past_decisions_block(self, decisions: Sequence[ApprovalDecision]) -> str | None:
         """The last `examples` of `decisions`, as a `past_decisions` block, or `None` when there are none."""
-        same_tool = decisions[-self.examples :] if self.examples else []
-        if not same_tool:
+        if not self.examples or not decisions:
             return None
+        same_tool = decisions[-self.examples :]
         body = '\n'.join(
             json.dumps(
                 {
