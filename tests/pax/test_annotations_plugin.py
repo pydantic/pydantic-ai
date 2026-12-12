@@ -228,22 +228,19 @@ async def test_a_selection_reacts_and_the_note_waits_for_the_next_turn(
     assert plugin.status_segments[0]() == ''
 
 
-async def test_the_target_counts_the_responses_the_transcript_shows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The running turn's responses are in the transcript before they are saved in the history."""
-    earlier = ModelResponse(parts=[TextPart('Earlier words here.')], run_id='run-2')
-    running = ModelResponse(parts=[TextPart('Running words here.')], run_id='run-2')
+async def test_the_target_is_the_response_position_in_its_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Responses without text count too; a response the history does not hold yet gets no target."""
+    call = ModelResponse(parts=[ToolCallPart('step', {})], run_id='run-2')
+    answer = ModelResponse(parts=[TextPart('Earlier words here.')], run_id='run-2')
     other = ModelResponse(parts=[TextPart('Other run.')], run_id='run-1')
-    blocks = [TranscriptBlock(response=r, part_index=0) for r in (other, earlier, earlier, running)]
-    plugin, _, store = loaded(tmp_path, messages=[earlier], blocks=blocks)
+    plugin, _, store = loaded(tmp_path, messages=[other, call, call, answer])
     answering(monkeypatch, '+', '+')
-    await plugin.dispatch(TranscriptSelection(block=blocks[3], start=0, end=7))
-    unlisted = TranscriptBlock(response=ModelResponse(parts=[TextPart('Unlisted words.')]), part_index=0)
-    await plugin.dispatch(TranscriptSelection(block=unlisted, start=0, end=8))
+    await plugin.dispatch(TranscriptSelection(block=TranscriptBlock(response=answer, part_index=0), start=0, end=7))
+    running = TranscriptBlock(response=ModelResponse(parts=[TextPart('Running words.')], run_id='run-2'), part_index=0)
+    await plugin.dispatch(TranscriptSelection(block=running, start=0, end=7))
     first, second = await store.pending('c1')
-    assert first.target == QuoteTarget(run_id='run-2', response_index=1, part_index=0, start=0, end=7)
-    assert second.target is not None and second.target.response_index == 0
+    assert first.target == QuoteTarget(run_id='run-2', response_index=2, part_index=0, start=0, end=7)
+    assert second.target is None
 
 
 async def test_a_note_made_while_the_agent_works_joins_its_next_request(

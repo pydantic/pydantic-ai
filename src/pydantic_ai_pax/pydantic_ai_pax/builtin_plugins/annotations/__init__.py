@@ -107,21 +107,21 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
                 return
             conversation = self.host.conversation
             conversation_id = conversation.conversation_id
-            # The transcript lists the running turn's responses too, which the saved history lacks.
-            responses: list[ModelResponse] = []
-            for block in self.host.transcript_blocks():
-                if block.response.run_id == event.block.response.run_id and all(
-                    block.response is not r for r in responses
-                ):
-                    responses.append(block.response)
+            response = event.block.response
+            # The saved history holds every response of a run, so its position there is the real one. The running
+            # turn's own responses are not saved yet: with no position to give, the note carries no target.
+            run = [m for m in conversation.messages if isinstance(m, ModelResponse) and m.run_id == response.run_id]
+            position = next((i for i, seen in enumerate(run) if seen is response), None)
             annotation = Annotation(
                 id=await self._next_id(conversation_id, conversation.messages),
                 quote=event.text,
                 reaction=reaction,
                 reply=reply,
-                target=QuoteTarget(
-                    run_id=event.block.response.run_id,
-                    response_index=next((i for i, seen in enumerate(responses) if seen is event.block.response), 0),
+                target=None
+                if position is None
+                else QuoteTarget(
+                    run_id=response.run_id,
+                    response_index=position,
                     part_index=event.block.part_index,
                     start=event.start,
                     end=event.end,
