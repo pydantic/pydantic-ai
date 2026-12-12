@@ -61,6 +61,7 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, summar
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
+    HistoryMatch,
     HistorySource,
     SearchableHistorySource,
     SearchScope,
@@ -868,6 +869,29 @@ class TestConversationSearch:
         assert 'same conversation' in scoped
         assert 'same store' in store_wide
         assert 'same conversation' not in store_wide
+
+    def test_instructions_keep_events_out_of_memory_only_when_search_finds_everything(self, tmp_path: Path) -> None:
+        """An event the model does not save is lost for good when a search cannot reach it."""
+
+        class WindowedSource:
+            async def search(
+                self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+            ) -> list[HistoryMatch]:
+                raise NotImplementedError
+
+        def saves_events(source: HistorySource | SearchableHistorySource, scope: SearchScope = 'all') -> bool:
+            text = ConversationSearch(source, scope=scope).get_instructions()
+            assert isinstance(text, str)
+            return 'no need to save events' not in text
+
+        indexed = SqliteIndexedHistorySource(SqliteStepStore(database=tmp_path / 'all.db'))
+        pruned = SqliteIndexedHistorySource(SqliteStepStore(database=tmp_path / 'pruned.db', max_snapshots_per_run=2))
+        assert not saves_events(indexed)
+        assert saves_events(indexed, 'conversation')
+        assert saves_events(pruned)
+        assert saves_events(SnapshotHistorySource(InMemoryStepStore()))
+        # A source of someone else's may stop at a time window or a retention period.
+        assert saves_events(WindowedSource())
 
 
 class TestSearchTool:

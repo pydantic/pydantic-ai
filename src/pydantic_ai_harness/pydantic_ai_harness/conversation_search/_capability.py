@@ -15,6 +15,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._warn import warn_default_changed
+from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_MAX_SCANNED_MESSAGES,
@@ -36,6 +37,14 @@ _CONVERSATION_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs in the same conversati
 _ALL_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs persisted in the same store.{_INSTRUCTIONS_SUFFIX}'
 """Instruction text under `scope='all'`. Naming the conversation boundary here would talk the
 model out of the cross-conversation recall that opting into `all` exists to enable."""
+
+_WHOLE_HISTORY_INSTRUCTIONS = (
+    f'{_ALL_INSTRUCTIONS} What happened and what was decided in past conversations stays searchable, so there is no '
+    'need to save events, decisions or one-off details to memory.'
+)
+"""Instruction text under `scope='all'` when the source keeps and searches the whole history. Elsewhere the added
+sentence could lose an event for good: a `HistorySource` search skips messages beyond `max_scanned_messages`, and
+another `SearchableHistorySource` may stop at a time window or a retention period."""
 
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
@@ -229,10 +238,14 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         """Tell the model the recall tool exists, unless `add_instructions` is false.
 
         The wording follows `scope` so it never describes a corpus narrower than the
-        one configured.
+        one configured. When a search covers every past conversation, it also tells the model
+        not to copy events into memory.
         """
         if not self.add_instructions:
             return None
         if self.effective_scope == 'conversation':
             return _CONVERSATION_INSTRUCTIONS
+        source = self.source
+        if isinstance(source, SqliteIndexedHistorySource) and source._keeps_whole_history:  # pyright: ignore[reportPrivateUsage]
+            return _WHOLE_HISTORY_INSTRUCTIONS
         return _ALL_INSTRUCTIONS
