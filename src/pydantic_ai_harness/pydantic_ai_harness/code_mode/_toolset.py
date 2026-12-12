@@ -22,6 +22,7 @@ from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperTool
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
 from pydantic_ai.messages import (
@@ -139,6 +140,7 @@ _SANDBOX_LIMIT_MARKERS = {
 
 
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
+_ASYNC_SEQUENTIAL_PATCH = 'pydantic_ai_harness.code_mode.async_sequential_tools'
 
 
 def monty_sandbox_from_url(
@@ -857,6 +859,9 @@ class _RunCodeTool(ToolsetTool[AgentDepsT]):
     output_names: dict[str, str] = field(default_factory=dict[str, str])
     """Maps the sandbox names of output functions (`allow_final_output`) to the output tools they submit to."""
 
+    inline_names: frozenset[str] = frozenset()
+    """The sandbox functions rendered as `def` and resolved inline: output functions, and `sequential` tools in a durable run recorded before they were `async def`."""
+
 
 @dataclass
 class RunCodeExecution:
@@ -1383,6 +1388,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             )
 
         output_names = self._add_output_functions(ctx, callable_defs) if self.allow_final_output else {}
+        inline_names = set(output_names)
+        if not await self._renders_sequential_async(ctx):
+            inline_names.update(name for name, tool_def in callable_defs.items() if tool_def.sequential)
 
         # `dynamic_catalog` keeps the catalog out of `run_code.description` (cache-stable
         # tool-defs block) and surfaces it via `get_instructions` instead. Stash it for the
@@ -1396,11 +1404,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             description = _base_description(
                 has_os=has_os, has_mount=has_mount, has_clock=has_clock, host_modules=self._host_modules_note
             )
-            self._last_catalog = self._render_catalog(callable_defs, output_names)
+            self._last_catalog = self._render_catalog(callable_defs, inline_names)
         else:
             description = self._build_description(
                 callable_defs,
-                output_names,
+                inline_names,
                 has_os=has_os,
                 has_mount=has_mount,
                 has_clock=has_clock,
@@ -1448,8 +1456,21 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             sanitized_to_original=sanitized_to_original,
             wrapped_tools=wrapped_tools,
             output_names=output_names,
+            inline_names=frozenset(inline_names),
         )
         return result
+
+    async def _renders_sequential_async(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether `sequential` tools are `async def`, which a durable run recorded before that keeps `def` for its replay.
+
+        The answer is fixed at the run's first step, so every step renders the same catalog.
+        """
+        run_state = self._run_state
+        if run_state is None:
+            return True
+        if run_state.async_sequential is None:
+            run_state.async_sequential = await replay_patched(ctx, _ASYNC_SEQUENTIAL_PATCH)
+        return run_state.async_sequential
 
     @staticmethod
     def _add_output_functions(ctx: RunContext[AgentDepsT], callable_defs: dict[str, ToolDefinition]) -> dict[str, str]:
@@ -1787,7 +1808,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # Type-check only the first executed snippet. Monty's checker can reject valid later
         # snippets that reuse imports or pass a runtime-validated dict to a TypedDict parameter.
         type_check = fresh_repl and bool(callable_defs or self.external_modules)
-        type_check_stubs = self._build_type_check_stubs(callable_defs, tool.output_names) if type_check else None
+        type_check_stubs = self._build_type_check_stubs(callable_defs, tool.inline_names) if type_check else None
 
         # One collector is reused across eager feeds. This keeps the same output cap and error
         # behavior as a normal call while presenting one combined result to the model.
@@ -1812,7 +1833,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
             sequential_names=sequential_tools,
-            inline_names=set(tool.output_names),
+            inline_names=set(tool.inline_names),
             global_sequential=global_sequential,
             # The configured limit, kept under durable execution too: Monty's elapsed-time
             # check is dropped where the engine replays, but sleeps are charged what they request.

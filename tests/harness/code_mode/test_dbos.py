@@ -419,6 +419,58 @@ def run_submit_agent(prompt: str) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+_sequential_catalogs: list[str] = []
+
+
+def _sequential_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    _sequential_catalogs.append(info.instructions or '')
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code':
+                return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
+    prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+    code = 'add(a=3, b=4)' if prompt == 'unpatched' else 'await add(a=3, b=4)'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='seq_tc')])
+
+
+sequential_agent = Agent(
+    FunctionModel(_sequential_model),
+    name='code_mode_dbos_sequential_agent',
+    toolsets=[FunctionToolset(tools=[Tool(add, sequential=True)], id='math')],
+    capabilities=[CodeMode(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+def run_sequential_agent(prompt: str) -> str:
+    return str(sequential_agent.run_sync(prompt).output)
+
+
+@pytest.mark.parametrize('recorded_before', [False, True])
+def test_sequential_tools_are_async_unless_the_workflow_was_recorded_before_that(
+    dbos_instance: DBOS, monkeypatch: pytest.MonkeyPatch, recorded_before: bool
+) -> None:
+    """A workflow recorded before `sequential` tools were `async def` keeps the `def` rendering and the bare call.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it. The bare call
+    would fail the type check in a run on the new rendering.
+    """
+    _sequential_catalogs.clear()
+    if recorded_before:
+
+        async def before_the_patch(patch_name: str) -> bool:
+            return False
+
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert run_sequential_agent('unpatched' if recorded_before else 'patched') == 'done: 7'
+
+    catalog = _sequential_catalogs[0]
+    assert ('\ndef add(' in catalog) is recorded_before
+    assert ('async def add(' in catalog) is not recorded_before
+
+
 def test_remote_code_mode_with_an_id_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
     """Turn activities are Temporal's: under DBOS a `CodeMode` with an `id` and a remote sandbox runs as before."""
     with SetWorkflowID(str(uuid.uuid4())):

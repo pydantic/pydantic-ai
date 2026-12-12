@@ -325,6 +325,8 @@ class MontyRunState:
     session: AsyncMontySession | None = None
     portal: BlockingPortal | None = None
     has_executed_feed: bool = False
+    async_sequential: bool | None = None
+    """Whether `sequential` tools are `async def` for this run, decided at its first step (see `CodeModeToolset`)."""
     stored_state: str | None = None
     """The server's record of the session when each turn runs as a durable operation (see `TurnFeed`)."""
     stores_sessions: bool = True

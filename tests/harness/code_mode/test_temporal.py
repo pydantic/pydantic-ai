@@ -255,7 +255,10 @@ code_mode_agent = Agent(
     FunctionModel(_code_mode_model),
     name='code_mode_temporal_agent',
     toolsets=[FunctionToolset(tools=[add], id='math')],
-    capabilities=[CodeMode(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    capabilities=[
+        CodeMode(monty_sandbox=stored_session_pool),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
 )
 
 
@@ -850,9 +853,20 @@ plan_mode_code_mode_agent = Agent(
     ],
 )
 
+sequential_workflow_side_agent = Agent(
+    FunctionModel(_snippet_model),
+    name='code_mode_temporal_sequential_workflow_side_agent',
+    toolsets=[FunctionToolset(tools=[Tool(double, sequential=True)], id='math')],
+    capabilities=[
+        CodeMode(monty_sandbox=stored_session_pool),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
 AGENTS = {
     agent.name: agent
     for agent in [
+        sequential_workflow_side_agent,
         storing_code_mode_agent,
         not_storing_code_mode_agent,
         *workflow_side_code_mode_agents.values(),
@@ -1460,6 +1474,22 @@ async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client:
         assert replay.replay_failure is None
     finally:
         probe.unlink(missing_ok=True)
+
+
+async def test_history_recorded_before_async_sequential_tools_replays_on_the_old_rendering(workflow_id: str) -> None:
+    """A workflow recorded when a `sequential` tool was `def` replays its un-awaited call, which the new rendering rejects.
+
+    The history was recorded with the code of that time, which had no `workflow.patched` marker for the change: the
+    snippet `double(n=3)` runs the tool at the call. The gate keeps that path on replay. Without it the type check
+    rejects the bare call, so the replay schedules a model request where the history has the tool's activity.
+    """
+    history = WorkflowHistory.from_json(
+        workflow_id, (Path(__file__).parent / 'histories' / 'main_sequential_unawaited_call.json').read_text()
+    )
+    replay = await Replayer(
+        workflows=[AgentWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=_workflow_runner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 async def test_remote_turns_resume_calls_in_place(
