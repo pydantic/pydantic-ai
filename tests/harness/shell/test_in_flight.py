@@ -12,7 +12,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
 from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai_harness.shell import CommandStartedEvent, Shell, ShellToolset
+from pydantic_ai_harness.shell import CommandOutputEvent, CommandStartedEvent, Shell, ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import scripted_model
@@ -200,6 +200,27 @@ async def test_persistent_shell_lists_a_job_until_it_exits(
             # The group from the result's `kill -- -<pgid>` handle: without `setsid` (macOS) the supervisor is not
             # its leader, and signalling only the supervisor would leave the command running.
             os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
+
+
+class LiveAtFirstOutput(AbstractCapability[None]):
+    def __init__(self) -> None:
+        self.live: list[list[tuple[str, str]]] = []
+
+    @on_event(CommandOutputEvent)
+    async def observe(self, ctx: RunContext[None], event: CommandOutputEvent) -> None:
+        self.live.append(_live(ctx.in_flight))
+
+
+async def test_a_foreground_job_is_listed_while_the_call_waits_for_it(tmp_path: Path) -> None:
+    # The job is on the registry from the moment it starts, not after the launcher's wait ends.
+    watch = LiveAtFirstOutput()
+    agent = Agent(
+        scripted_model([('shell', {'command': 'echo hi; sleep 0.3'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), watch],
+    )
+    await agent.run('go')
+    assert [len(live) for live in watch.live][:1] == [1]
 
 
 async def test_a_context_without_a_registry_tracks_nothing(tmp_path: Path) -> None:

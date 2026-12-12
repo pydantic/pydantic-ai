@@ -209,6 +209,8 @@ class _CommandOutput(Generic[AgentDepsT]):
 
 async def _stop_launched(ctx: RunContext[AgentDepsT], directory: str, error: BaseException) -> None:
     """Stop the job launched into `directory`, if the launcher recorded its handle, for a call that is raising `error`."""
+    # The output task may have listed the job already.
+    settle_job(ctx, ctx.workspace.paths.basename(directory))
     with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
         try:
             job = await Job.attach(ctx.workspace, directory, combined=True)
@@ -231,6 +233,9 @@ async def _emit_while_launching(
     while (attached := await Job.attach(ctx.workspace, directory, combined=True)) is None:
         await anyio.sleep(delay)
         delay = min(delay * 2, POLL_MAX)
+    # Listed from the moment the job starts, as a call that does not wait lists it: the launch call returns only
+    # once the command ends.
+    track_job(ctx, ctx.workspace.paths.basename(directory), command)
     output = output_for(attached)
     # Shielded: the launch ending cancels this task, and a chunk read but not emitted, or a started event not noted,
     # would be lost or sent twice.
