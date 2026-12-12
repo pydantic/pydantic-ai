@@ -266,7 +266,8 @@ def enqueued_messages_for_client(
     """The enqueued messages to stream to the frontend.
 
     When the server owns the system prompt, enqueued `SystemPromptPart`s stay on the server: the
-    frontend's copy would be stripped on the way back in anyway, so sending it would only disclose it.
+    frontend's copy would come back lowered to user-level text next to the server's own, so sending it would only
+    disclose it.
     Request-scoped ones stay on the server either way, as in `dump_messages`: they're for the model's
     current request only, and loaded back they'd become lasting system prompts. So do instruction changes
     and baselines, which are server-side operator state, and capability parts, which `dump_messages` keeps on
@@ -837,13 +838,21 @@ def _report_store_failure(action: str, error: Exception) -> None:
 class _ServerSystemPromptReinjector(ReinjectSystemPrompt[AgentDepsT]):
     """The reinjector `manage_system_prompt='server'` adds, which keeps the server's own system prompts in the history.
 
-    The adapter strips every system prompt from the client's messages, so the ones left in the history a run starts
+    The adapter lowers every system prompt of the client's messages, so the ones still in the history a run starts
     with came from the trusted `message_history` or `conversation_store`. Of those, it replaces the standing prompt
     that opens the history, which can be a stale copy of the agent's own, and every rendering of a dynamic system
     prompt, which the agent renders again. The base class also replaces any of the rest that repeats the agent's
-    configured prompt. A server-authored part in that standing prompt, like context right after the agent's prompt,
-    is replaced with it: nothing tells it apart from a stale prompt.
+    configured prompt, and the lowered copy of it that a client sent back. A server-authored part in that standing
+    prompt, like context right after the agent's prompt, is replaced with it: nothing tells it apart from a stale
+    prompt. The rest of the server's system prompts are kept, not lowered.
     """
+
+    def _split_history_parts(
+        self, parts: list[SystemPromptPart]
+    ) -> tuple[list[SystemPromptPart], list[SystemPromptPart]]:
+        # What's left of the history after the spared server prompts is the standing prompt and the dynamic renderings,
+        # which are all replaced; the client's system prompts were lowered before they got here, so none is foreign.
+        return parts, []
 
     def _spared_history_parts(self, messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
         first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
@@ -1004,11 +1013,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     injected on every request regardless of this setting.
 
     `'server'` (default): the agent's configured `system_prompt` is authoritative.
-    Any `SystemPromptPart` sent by the frontend is stripped with a warning (since a
+    A `SystemPromptPart` sent by the frontend is lowered to the user's authority with a warning: it reaches the
+    model as framed user-level text, which the client could have typed anyway, never as a system message (a
     malicious client could otherwise inject arbitrary instructions via crafted API
-    requests), and the agent's own system prompt is reinjected at the head of the
+    requests). The agent's own system prompt is reinjected at the head of the
     first request via the
-    [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] capability.
+    [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] capability, which also replaces the
+    copies of it the frontend sent back, so they aren't repeated as text.
     When the history comes from the server (a `message_history` passed to a run method, or the
     conversation loaded from the
     [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store]), the reinjector replaces
@@ -1020,7 +1031,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     frontend messages are reset to `None` as well.
 
     `'client'`: the frontend owns the system prompt. Frontend `SystemPromptPart`s
-    and request-level `instructions` are preserved as-is, and the agent's configured
+    are preserved as-is, as `sanitize_messages(max_authority='operator')` leaves them, since you chose to trust the
+    frontend with the system prompt. Request-level `instructions` are preserved as-is, and the agent's configured
     `system_prompt` is not injected — the caller is fully responsible for sending it
     on every turn if desired. To opt into the same fallback-to-configured behavior as
     server mode, add the
@@ -1367,12 +1379,14 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] — see its
         docstring for the full list of what's stripped — with these adapter-specific settings:
 
-        - [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and request-level
-          [`instructions`][pydantic_ai.messages.ModelRequest.instructions] are stripped only when
-          [`manage_system_prompt`][pydantic_ai.ui.UIAdapter.manage_system_prompt] is `'server'`,
-          and the agent's configured `system_prompt` is reinjected by
+        - [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s are lowered to `max_authority='user'` when
+          [`manage_system_prompt`][pydantic_ai.ui.UIAdapter.manage_system_prompt] is `'server'`, and kept as they
+          are, at `max_authority='operator'`, when it is `'client'`. In `'server'` mode
+          the agent's configured `system_prompt` is reinjected by
           [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] on the next model
-          request.
+          request, which replaces the copies of it the client sent back.
+        - Request-level [`instructions`][pydantic_ai.messages.ModelRequest.instructions] are stripped only
+          when `manage_system_prompt` is `'server'`.
         - File URL schemes and `force_download` values are checked against
           [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] and
           [`allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download],
@@ -1396,7 +1410,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         ui_message_ids = [get_ui_message_id(message) for message in messages]
         sanitized, sources = _sanitize_messages(
             [without_ui_message_id(message) for message in messages],
-            strip_system_prompts=self.manage_system_prompt == 'server',
+            # In `'client'` mode the operator chose to trust the client with the system prompt, so it keeps it.
+            max_authority='user' if self.manage_system_prompt == 'server' else 'operator',
+            strip_system_prompts=None,
             strip_instructions=self.manage_system_prompt == 'server',
             allowed_file_url_schemes=self.allowed_file_url_schemes,
             allowed_file_url_force_download=self.allowed_file_url_force_download,

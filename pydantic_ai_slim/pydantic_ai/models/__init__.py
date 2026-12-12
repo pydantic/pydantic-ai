@@ -6727,10 +6727,17 @@ def _announce_tool_availability_delta_messages(
             # wrap on a fallback model, or open a frame of its own) isn't named. Its content gains nothing
             # otherwise: the model sees the same name in the request's tool definitions. The tool itself
             # still goes on the wire; it just isn't announced.
+            # Without the request's tools to check against, a name may be anything a history carried, so only a plain
+            # tool name is announced: one with a newline or other text could otherwise speak in the system voice.
             added = [
                 name
                 for name in part.tools_added
-                if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
+                if (
+                    name in deferred_tool_names
+                    if deferred_tool_names is not None
+                    else _utils.TOOL_NAME_SANITIZER.search(name) is None
+                )
+                and neutralize_tags(name) == name
             ]
             if added:
                 names = ', '.join(f'`{name}`' for name in added)

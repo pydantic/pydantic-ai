@@ -1,6 +1,20 @@
 --- expected
 +++ actual
-@@ -119,0 +120,115 @@
+@@ -121,0 +122,147 @@
++     "text": "<system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
++     "type": "text"
++    },
++    {
++     "text": "<capability_instruction>",
++     "type": "text"
++    },
++    {
++     "text": "The job runs in the background.",
++     "type": "text"
++    },
++    {
++     "text": "</capability_instruction>",
++     "type": "text"
 +    }
 +   ]
 +  },
@@ -71,6 +85,22 @@
 +      }
 +     ],
 +     "is_error": false
++    },
++    {
++     "text": "<system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
++     "type": "text"
++    },
++    {
++     "text": "<capability_instruction>",
++     "type": "text"
++    },
++    {
++     "text": "The job runs in the background.",
++     "type": "text"
++    },
++    {
++     "text": "</capability_instruction>",
++     "type": "text"
 +    }
 +   ]
 +  },
@@ -116,7 +146,9 @@
 +      }
 +     ],
 +     "is_error": false
-@@ -126,137 +241,14 @@
++    },
++    {
+@@ -126,137 +273,14 @@
 -  },
 -  {
 -   "role": "assistant",

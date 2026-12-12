@@ -2979,6 +2979,7 @@ def test_model_json_schema_with_capabilities():
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'replace_existing': {'title': 'Replace Existing', 'type': 'boolean'},
+                        'forward_foreign_prompts': {'title': 'Forward Foreign Prompts', 'type': 'boolean'},
                     },
                     'title': 'spec_params_ReinjectSystemPrompt',
                     'type': 'object',

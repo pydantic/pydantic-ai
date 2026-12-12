@@ -17350,7 +17350,7 @@ async def test_openai_responses_sanitized_compaction_reinserts_standing_prompt(a
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    sanitized = sanitize_messages(messages, strip_system_prompts=False)
+    sanitized = sanitize_messages(messages, max_authority='operator')
     _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
         sanitized, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
     )

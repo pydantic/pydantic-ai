@@ -58,6 +58,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -66,7 +67,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -138,6 +141,7 @@ __all__ = (
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -2273,6 +2277,13 @@ def message_part(
     part = msg.parts[part_index]
     assert isinstance(part, part_type)
     return part
+
+
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
 
 
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:

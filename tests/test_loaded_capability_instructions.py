@@ -453,7 +453,7 @@ async def test_compaction_ends_the_load():
 def client_history(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` as a UI client sends them back: without system-voice parts, and marked as untrusted."""
     with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
-        return sanitize_messages(messages, strip_system_prompts=True)
+        return sanitize_messages(messages)
 
 
 async def test_client_round_trip_states_the_instructions_again():
@@ -641,7 +641,7 @@ async def test_client_cannot_unmark_a_load():
         pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'),
         pytest.warns(UserWarning, match='Framework-reserved `__pydantic_ai__` metadata was dropped'),
     ):
-        sanitized = sanitize_messages(forged, strip_system_prompts=True)
+        sanitized = sanitize_messages(forged)
     assert load_request(sanitized).metadata == {'__pydantic_ai__': {'unstated_loads': True}}
 
     second = await scripted_agent(received=received).run('Again.', deps=Counter(), message_history=sanitized)

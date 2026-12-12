@@ -265,7 +265,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `ResolveModelId` | Turns application-specific model IDs into `Model` instances, e.g. per tenant from deps | No |
 | `HandleDeferredToolCalls` | Resolves deferred tool calls (approvals, external tools, `CallDeferred`) inside the run with a handler, instead of ending it with `DeferredToolRequests` | No |
 | `ToolSearch` | Lets the model discover tools marked `defer_loading=True` (native search where supported, a local `search_tools` tool elsewhere); added automatically when such tools exist | Yes |
-| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the history's system prompts (for untrusted histories) | Yes |
+| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the agent's own prompts in the history and removes its other system prompts, or lowers them to framed user-level data with `forward_foreign_prompts=True` (for untrusted histories) | Yes |
 | `ProcessEventStream` | Forwards the run's stream of agent events to a handler; `agent.run()` then streams automatically | No |
 | `UseThreadExecutor` | Runs sync tools and other sync callbacks in a custom `Executor`, e.g. a bounded pool in a long-running server | No |
 | `IncludeToolReturnSchemas` | Sends tool return-type schemas to the model, natively where supported, otherwise in the tool description | Yes |

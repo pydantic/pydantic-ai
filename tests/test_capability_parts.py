@@ -95,7 +95,10 @@ from pydantic_ai.models import (
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentationSettings, _otel_message_role  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models.instrumented import (
+    InstrumentationSettings,
+    _otel_message_role,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -2644,12 +2647,12 @@ _CAPABILITY_PARTS_DROPPED = (
 )
 
 
-@pytest.mark.parametrize('strip_system_prompts', [True, False])
-def test_sanitize_drops_capability_parts(strip_system_prompts: bool) -> None:
-    """Whatever the setting: a capability part never comes from a client, even when the client owns the system prompt."""
+@pytest.mark.parametrize('max_authority', ['operator', 'user'])
+def test_sanitize_drops_capability_parts(max_authority: Literal['operator', 'user']) -> None:
+    """Whatever the ceiling: a capability part never comes from a client, even when it's the highest authority."""
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hi'), nudge()])]
     with pytest.warns(UserWarning) as caught:
-        sanitized = sanitize_messages(messages, strip_system_prompts=strip_system_prompts)
+        sanitized = sanitize_messages(messages, max_authority=max_authority)
     assert [str(warning.message) for warning in caught if warning.category is UserWarning] == [
         _CAPABILITY_PARTS_DROPPED
     ]
@@ -2658,13 +2661,13 @@ def test_sanitize_drops_capability_parts(strip_system_prompts: bool) -> None:
     ]
 
 
-def test_sanitize_warns_about_system_prompts_and_capability_parts_separately() -> None:
+def test_sanitize_warns_about_lowered_system_prompts_and_capability_parts_separately() -> None:
     messages: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Be brief.'), nudge(), UserPromptPart('Hi')])]
     with pytest.warns(UserWarning) as caught:
         sanitize_messages(messages)
     assert [str(warning.message).split(':')[0] for warning in caught if warning.category is UserWarning] == [
         'Capability parts were dropped from the client-submitted messages',
-        'Parts carrying the system voice were stripped from the client-submitted messages',
+        "System prompts in the client-submitted messages were lowered to 'user' authority",
     ]
 
 
