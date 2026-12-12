@@ -468,7 +468,13 @@ class ModelProfile(TypedDict, total=False):
     """
 
     thinking_tags: tuple[str, str]
-    """The tags used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS]."""
+    """The `(start_tag, end_tag)` pair used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS].
+
+    When `start_tag` is `''`, thinking starts immediately from the beginning of the response and runs until the
+    first `end_tag`; everything after that `end_tag` is plain text. `end_tag` must not be empty. When `end_tag`
+    never appears, non-streaming returns the content as plain text (`TextPart`) while streaming keeps the
+    already-started `ThinkingPart` (consistent with an unclosed non-empty `start_tag`).
+    """
 
     may_tokenize_special_tokens_in_content: bool
     """Whether this route may encode chat-template special tokens found in message content as real control tokens. Default: `False`.

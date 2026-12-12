@@ -62,6 +62,11 @@ dependencies = [
 
 [project.optional-dependencies]
 logfire = ["logfire>=3.14.1"]
+pytest = [
+    # The oldest pytest the plugin is tested with: the repository's test suite pins `pytest>=9.0.3`, so the
+    # lowest-versions job can't test an older one. The plugin's hook wrappers (`wrapper=True`) need pytest 8 at least.
+    "pytest>=9.0.3",
+]
 
 [project.urls]
 Homepage = "https://pydantic.dev/docs/ai/evals/evals/"

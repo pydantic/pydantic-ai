@@ -51,7 +51,14 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
 )
 from pydantic_ai.durable_exec import durable_unit_scope
-from pydantic_ai.exceptions import SkipToolExecution, ToolFailed, ToolRetryError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import (
+    OutputRetriesExceeded,
+    SkipToolExecution,
+    ToolFailed,
+    ToolRetryError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -207,8 +214,12 @@ async def test_rejected_submissions_run_out_of_output_retries():
         await ctx.submit_output('final_result', {'order_id': 'ord_1'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)') as exc_info:
         await agent.run('go')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert (error.tool_name, error.max_retries, error.last_cause) == (None, 1, 'validation_error')
 
 
 async def test_output_functions_and_validators_run_on_submissions():
@@ -416,8 +427,12 @@ async def test_rejected_output_tool_submissions_run_out_of_output_retries():
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)') as exc_info:
         await agent.run('go')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert (error.tool_name, error.max_retries, error.last_cause) == ('submit_invoice', 1, 'validation_error')
 
 
 async def test_text_submission_with_invalid_arguments_is_rejected():
@@ -638,8 +653,10 @@ async def test_inline_approved_tool_runs_out_of_output_retries():
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1', 'total': 'lots'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)') as exc_info:
         await agent.run('go')
+
+    assert (exc_info.value.tool_name, exc_info.value.max_retries) == ('submit_invoice', 0)
 
 
 async def test_context_retained_past_the_end_of_its_run():

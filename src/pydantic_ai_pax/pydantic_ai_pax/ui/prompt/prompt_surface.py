@@ -23,6 +23,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
     PaintedLink,
     Selection,
     cells_text,
+    flow_rows,
     in_word,
     link_at,
     mouse_report,
@@ -31,7 +32,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
     widen,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer, TranscriptDecoder
-from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, flow_rows, source_span
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, source_span
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
@@ -324,7 +325,7 @@ class PromptSurface(io.StringIO):
                 top = next(row for row, (shown_item, _) in enumerate(shown) if shown_item == item)
                 start, stop = max(span.start, rows[0] * width), min(span.stop, (rows[-1] + 1) * width)
                 preceding = self._rendered_above(
-                    item, row=shown[top][1], through=range(top * width, start), joins=joins
+                    self._frame, item, row=shown[top][1], through=range(top * width, start), joins=joins
                 )
                 found = source_span(
                     part.content,
@@ -335,16 +336,17 @@ class PromptSurface(io.StringIO):
                     spans.append((part, *found))
             return spans
 
-    def _rendered_above(self, item: int, *, row: int, through: range, joins: Sequence[bool]) -> str:
+    def _rendered_above(
+        self, frame: ScreenBuffer, item: int, *, row: int, through: range, joins: Sequence[bool]
+    ) -> str:
         """The text of `item` above its row `row`, then the painted cells of `through` when it starts inside that row."""
         above = self.transcript.rows(item, width=self.view.width)[:row]
         wraps = self.transcript.continued(item, width=self.view.width)
         decoder = TranscriptDecoder()
         preceding = [decoder.decode_line(text).plain for text in above]
         flags = list(wraps[: len(above)])
-        assert self._frame is not None
         if through.stop > through.start:
-            preceding.append(cells_text(self._frame, through, joins=joins))
+            preceding.append(cells_text(frame, through, joins=joins))
             flags.append(wraps[len(above)] if len(above) < len(wraps) else False)
         return flow_rows(preceding, flags)
 
