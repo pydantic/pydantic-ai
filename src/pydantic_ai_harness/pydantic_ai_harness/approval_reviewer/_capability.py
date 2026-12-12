@@ -196,7 +196,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     The most recent `examples` decisions on the same tool, last in the sequence, are shown to the
     reviewer as examples of how this person decides. Record only decisions the person made: a call
-    the reviewer approved never reached them, so it is not one of theirs.
+    the reviewer approved that ran without reaching them is not one of theirs.
     """
 
     examples: int = 5
