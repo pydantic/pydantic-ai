@@ -50,18 +50,22 @@ PermissionAction = Literal['command', 'write']
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write'}
 
+_PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
+"""What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
+
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
-    r'\brm\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    r'\bgit\s+push\b',
-    r'\bgit\s+(reset\s+--hard|clean)\b',
+    rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
+    rf'\bgit{_PROGRAM_END}\s+push\b',
+    rf'\bgit{_PROGRAM_END}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
-    r'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get)\s+(install|add)\b',
-    r'\buv\s+(add|pip\s+install|tool\s+install)\b',
+    rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
+    rf'\buv{_PROGRAM_END}\s+(add|pip\s+install|tool\s+install)\b',
     r'\b(mkfs|dd)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
-history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
+history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
+ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
 
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
@@ -211,7 +215,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """Rules that allow, ask about, or deny matching calls, checked before the mode."""
 
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
-    """Regular expressions for the commands `'auto'` asks about, searched for anywhere in the command."""
+    """Regular expressions for the commands `'auto'` asks about, searched for anywhere in the command, ignoring case.
+
+    Case is ignored as macOS and Windows find programs by default, so `GIT push` asks like `git push`.
+    """
 
     protected_paths: Sequence[str] = ()
     """Globs for paths only a person may approve a change to, such as the agent's own settings.
@@ -251,7 +258,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
         try:
-            self._patterns = tuple(re.compile(pattern) for pattern in self.ask_commands)
+            self._patterns = tuple(re.compile(pattern, re.IGNORECASE) for pattern in self.ask_commands)
         except re.error as error:
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
