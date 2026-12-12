@@ -1070,7 +1070,12 @@ async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_f
             'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'img-1'},
             'inferred': {'url': 'https://example.com/b.gif'},
             'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
-            'upload': {'file_id': 'file-abc', 'provider_name': 'openai', 'media_type': 'image/png'},
+            'upload': {
+                'file_id': 'file-abc',
+                'provider_name': 'openai',
+                'media_type': 'image/png',
+                'identifier': 'upload-1',
+            },
             'label': 'files',
         }
     )
@@ -1105,6 +1110,7 @@ async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_f
                 'vendor_metadata': None,
                 'kind': 'uploaded-file',
                 'media_type': 'image/png',
+                'identifier': 'upload-1',
             },
             'label': 'files',
         }
