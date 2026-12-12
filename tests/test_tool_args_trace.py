@@ -7,10 +7,11 @@ makes exactly that change; `tests/test_logfire.py` covers the same rules through
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
 
 from pydantic_ai._tool_args_trace import REDACTED, ToolArgsTrace
 from pydantic_ai.messages import ToolCallPart
@@ -272,3 +273,88 @@ def test_plain_data_that_differs_only_in_container_type_or_order_is_not_a_change
     trace = executed({'v': before}, {'v': after})
 
     assert masked(trace, {'v': 'MODEL'}) == {'v': 'MODEL'}
+
+
+class Vault(BaseModel):
+    model_config = ConfigDict(extra='allow')
+
+    name: str
+    token: str = Field(default='t', exclude=True)
+    _key: str = PrivateAttr(default='k')
+
+
+@dataclass
+class Box:
+    label: str
+    items: list[str]
+
+
+def in_place(value: Any, edit: Any) -> ToolArgsTrace:
+    """A call whose execute hook edited `value`, held by the arguments, in place."""
+    args = {'v': value, 'keep': 'k'}
+    trace = ToolArgsTrace(validation_hooks=False)
+    trace.executing(args)
+    edit(value)
+    trace.executing(args, handed_over=True)
+    return trace
+
+
+def set_token(vault: Vault) -> None:
+    vault.token = '***'
+
+
+def set_key(vault: Vault) -> None:
+    vault._key = '***'  # pyright: ignore[reportPrivateUsage]
+
+
+def set_extra(vault: Vault) -> None:
+    vault.__pydantic_extra__ = {'extra': '***'}
+
+
+def append_item(box: Box) -> None:
+    box.items.append('y')
+
+
+def relabel(box: Box) -> None:
+    box.label = 'b'
+
+
+@pytest.mark.parametrize(
+    ('value', 'edit'),
+    [
+        pytest.param(Vault(name='n', token='a'), set_token, id='excluded-field'),
+        pytest.param(Vault(name='n'), set_key, id='private-attribute'),
+        pytest.param(Vault.model_validate({'name': 'n', 'extra': 'a'}), set_extra, id='extra-field'),
+        pytest.param(Box('a', ['x']), append_item, id='dataclass-nested-list'),
+        pytest.param(Box('a', ['x']), relabel, id='dataclass-field'),
+    ],
+)
+def test_a_field_a_hook_edits_in_place_shows_the_marker(value: Any, edit: Any):
+    assert masked(in_place(value, edit), {'v': 'MODEL', 'keep': 'k'}) == {'v': REDACTED, 'keep': 'k'}
+
+
+def test_a_model_rebuilt_with_the_same_fields_is_not_a_change_and_another_type_or_field_set_is():
+    first = executed(
+        {'v': Vault.model_validate({'name': 'n', 'token': 'a', 'extra': 1})},
+        {'v': Vault.model_validate({'name': 'n', 'token': 'a', 'extra': 1})},
+    )
+    other_fields = executed(
+        {'v': Vault.model_validate({'name': 'n', 'extra': 1})}, {'v': Vault.model_validate({'name': 'n', 'other': 1})}
+    )
+    other_type = executed({'v': Box('a', [])}, {'v': Vault(name='a')})
+
+    assert masked(first, {'v': 'MODEL'}) == {'v': 'MODEL'}
+    assert masked(other_fields, {'v': 'MODEL'}) == {'v': REDACTED}
+    assert masked(other_type, {'v': 'MODEL'}) == {'v': REDACTED}
+
+
+def test_an_argument_that_holds_itself_does_not_fail_the_trace():
+    loop: list[Any] = []
+    loop.append(loop)
+
+    assert masked(executed({'v': loop}, {'v': loop}), {'v': 'MODEL'}) == {'v': 'MODEL'}
+    assert masked(executed({'v': loop}, {'v': []}), {'v': 'MODEL'}) == {'v': REDACTED}
+
+
+def test_a_str_replaced_by_the_same_text_as_bytes_shows_the_marker():
+    assert masked(executed({'v': 'abc'}, {'v': b'abc'}), {'v': 'MODEL'}) == {'v': REDACTED}

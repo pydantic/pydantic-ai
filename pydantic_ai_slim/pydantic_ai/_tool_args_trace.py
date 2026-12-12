@@ -8,10 +8,11 @@ datetime it re-serializes or a field it ignores is not a change.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from typing import Any, Final
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from pydantic_core import from_json
 
 from ._instrumentation import safe_to_json, serialize_any
@@ -44,20 +45,53 @@ class _Opaque:
         return self._value is other._value and self._json == other._json
 
 
-_Comparable = str | int | float | bool | None | _Opaque | list['_Comparable'] | dict[str, '_Comparable']
+class _Struct:
+    """A pydantic model or dataclass instance, by type and field values, so an in-place edit of any field shows."""
+
+    def __init__(self, cls: type, fields: dict[str, _Comparable]) -> None:
+        self.cls = cls
+        self.fields = fields
 
 
-def _comparable(value: Any) -> _Comparable:
-    """`value` as plain data where it is plain data, else as an `_Opaque`."""
-    cls = value.__class__
-    if cls in (str, int, float, bool, type(None)):
+_Comparable = str | int | float | bool | None | _Opaque | _Struct | list['_Comparable'] | dict[str, '_Comparable']
+
+
+def _struct_fields(value: Any) -> dict[str, Any] | None:
+    """The values a model or dataclass instance holds, including an excluded field and a private attribute."""
+    if isinstance(value, BaseModel):
+        return {
+            **value.__dict__,
+            **{f'_extra.{key}': item for key, item in (value.__pydantic_extra__ or {}).items()},
+            **(value.__pydantic_private__ or {}),
+        }
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {field.name: getattr(value, field.name, None) for field in dataclasses.fields(value)}
+    return None
+
+
+def _comparable(value: Any, path: tuple[int, ...] = ()) -> _Comparable:
+    """`value` as plain data where it is plain data, a `_Struct` for a model or dataclass, else an `_Opaque`.
+
+    A value that changes type counts as changed even when it holds the same text: `'abc'` and `b'abc'` serialize
+    alike, but `bytes` is not plain data, so it is an `_Opaque` and never the same as the `str`.
+    """
+    if value.__class__ in (str, int, float, bool, type(None)):
         return value
+    if id(value) in path:
+        return _Opaque(value, '[cycle]')
+    return _comparable_container(value, (*path, id(value)))
+
+
+def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
+    cls = value.__class__
     if cls is dict:
-        return {str(key): _comparable(item) for key, item in value.items()}
+        return {str(key): _comparable(item, path) for key, item in value.items()}
     if cls in (list, tuple):
-        return [_comparable(item) for item in value]
+        return [_comparable(item, path) for item in value]
     if cls in (set, frozenset):
-        return [_comparable(item) for item in sorted(value, key=repr)]
+        return [_comparable(item, path) for item in sorted(value, key=repr)]
+    if (fields := _struct_fields(value)) is not None:
+        return _Struct(cls, {str(key): _comparable(item, path) for key, item in fields.items()})
     return _Opaque(value, serialize_any(value))
 
 
@@ -92,12 +126,18 @@ def _same_leaf(before: _Comparable, after: _Comparable) -> bool:
 def _diff(before: _Comparable, after: _Comparable) -> _Diff:
     """What changed from `before` to `after`. A key only `after` has is not a change to anything in `before`."""
     if isinstance(before, dict) and isinstance(after, dict):
-        keyed = {k: _CHANGED if k not in after else _diff(v, after[k]) for k, v in before.items()}
-        return {k: d for k, d in keyed.items() if d is not None} or None
+        return _diff_mapping(before, after)
+    if isinstance(before, _Struct) and isinstance(after, _Struct) and before.cls is after.cls:
+        return _diff_mapping(before.fields, after.fields) if before.fields.keys() == after.fields.keys() else _CHANGED
     if isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
         indexed = {i: _diff(b, a) for i, (b, a) in enumerate(zip(before, after))}
         return {i: d for i, d in indexed.items() if d is not None} or None
     return None if _same_leaf(before, after) else _CHANGED
+
+
+def _diff_mapping(before: dict[str, _Comparable], after: dict[str, _Comparable]) -> _Diff:
+    keyed = {k: _CHANGED if k not in after else _diff(v, after[k]) for k, v in before.items()}
+    return {k: d for k, d in keyed.items() if d is not None} or None
 
 
 def _project_mapping(
