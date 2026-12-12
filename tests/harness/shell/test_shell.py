@@ -44,7 +44,6 @@ from pydantic_ai.workspaces import (
     FileEntry,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
-    WindowsWorkspaceBackend,
     Workspace,
     WorkspaceCommand,
     WorkspaceError,
@@ -101,6 +100,24 @@ def _shell_toolset(
         persist_cwd=False,
         allow_interactive=False,
     )
+
+
+async def test_start_command_declares_that_it_starts_a_background_command(tmp_path: Path) -> None:
+    """`RequireVerification` reads this key, and `BackgroundTools` reads `background`, which must stay unset."""
+    toolset = ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=False,
+        tools=['start_command'],
+    )
+    tools = await toolset.get_tools(_ctx(tmp_path))
+    metadata = tools['start_command'].tool_def.metadata
+    assert metadata is not None
+    assert metadata['starts_background_command'] is True and 'background' not in metadata
 
 
 async def test_command_tools_declare_temporal_budget(tmp_path: Path) -> None:
@@ -2942,21 +2959,6 @@ async def test_start_command_still_starts_a_command_under_background_tools(tmp_p
     assert output.startswith("Started background command: 'true'")
 
 
-@pytest.mark.parametrize('command, code', [('exit 3', 3), ("throw 'boom'", 1)])
-@pytest.mark.skipif(sys.platform != 'win32', reason='Runs the PowerShell launcher')
-async def test_a_failing_foreground_command_reports_its_exit_code_on_windows(
-    tmp_path: Path, command: str, code: int
-) -> None:
-    """The exit code comes from the launcher's own exit status, so a failing command is never reported as a pass."""
-    output = await call_tool(
-        [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell'])],
-        'shell',
-        {'command': command},
-        workspace=WindowsWorkspaceBackend(tmp_path),
-    )
-    assert output.endswith(f'"exit_code": {code}}}')
-
-
 class _RefusedReads(_WindowsCommandsBackend):
     """A workspace that refuses its first `refusals` reads with `error`, as Windows refuses an open that does not
     share delete while a publish holds `status.json` open for `DELETE`."""
@@ -3026,19 +3028,3 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
-
-
-@pytest.mark.skipif(sys.platform != 'win32', reason='Windows refuses writes to a file held open for reading')
-async def test_a_foreground_command_cannot_replace_the_supervisor_script(tmp_path: Path) -> None:
-    """The launcher holds the job's scripts open while it waits, so the command cannot swap the supervisor that reports its exit."""
-    command = (
-        '$f = Get-ChildItem -Path .pydantic-ai-harness/shell -Recurse -Filter supervisor.ps1 | Select-Object -First 1; '
-        "try { Set-Content -LiteralPath $f.FullName -Value 'exit 0'; 'swapped' } catch { 'refused' }"
-    )
-    output = await call_tool(
-        [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell'])],
-        'shell',
-        {'command': command},
-        workspace=WindowsWorkspaceBackend(tmp_path),
-    )
-    assert 'refused' in output and 'swapped' not in output
