@@ -4,8 +4,9 @@
 
 <!-- Please read the contributing guide: https://pydantic.dev/docs/ai/project/contributing/ -->
 
-<!-- For non-trivial changes, link an issue that a maintainer has agreed on -->
-<!-- and assigned to you. Unassigned PRs may be auto-closed. -->
+<!-- For non-trivial changes, link an issue where a maintainer has agreed on the -->
+<!-- approach. If someone else filed it, it needs to be assigned to you or the PR -->
+<!-- will be auto-closed. Docs-only PRs are exempt. -->
 <!-- Trivial fixes (typos, broken links, small doc improvements) don't need an issue. -->
 
 <!-- For a version-policy-permitted compatibility impact, add the `compatibility impact` label -->
