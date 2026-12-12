@@ -857,6 +857,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     request_context = await capability._before_model_request_step(cap_ctx, request_context)
                 else:
                     request_context = await capability.before_model_request(cap_ctx, request_context)
+                if request_context is None:  # pyright: ignore[reportUnnecessaryComparison]
+                    raise UserError(
+                        'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
+                        'Return a `ModelRequestContext`.'
+                    )
                 keep_mirroring(messages, request_context)
         return request_context
 

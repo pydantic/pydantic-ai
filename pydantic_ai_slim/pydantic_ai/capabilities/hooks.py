@@ -33,7 +33,7 @@ from pydantic_ai import _utils
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._run_context import dispatched_immediately
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
+from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 
@@ -1137,6 +1137,11 @@ class Hooks(AbstractCapability[AgentDepsT]):
         for entry in self._get('before_model_request'):
             messages = request_context.messages
             request_context = await _call_entry(entry, 'before_model_request', ctx, request_context)
+            if request_context is None:  # pyright: ignore[reportUnnecessaryComparison]
+                raise UserError(
+                    'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
+                    'Return a `ModelRequestContext`.'
+                )
             keep_mirroring(messages, request_context)
         return request_context
 
