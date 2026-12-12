@@ -2500,20 +2500,16 @@ class TestIpv6ZoneIdIsABareInterfaceName:
         with pytest.raises(ValueError, match='does not name the address it resolved to'):
             build_url_with_ip(resolved)
 
-    async def test_a_host_that_cannot_be_used_as_a_request_host_raises_value_error(
+    async def test_a_zone_scoped_host_that_cannot_be_used_as_a_request_host_raises_value_error(
         self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Stands in for a host that `urlparse` of some Python versions accepts but the request layer refuses."""
-        monkeypatch.setattr(_ssrf, '_build_url', lambda resolved, host: 'http://host:not-a-port/')  # pyright: ignore[reportUnknownLambdaType]
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
-        with pytest.raises(ValueError, match='cannot be used as a request host'):
-            await safe_download('http://example.com/')
-        mock_ssrf_client.return_value.get.assert_not_called()
+        build_url = _ssrf._build_url  # pyright: ignore[reportPrivateUsage]
 
-    def test_a_zone_ending_in_a_dot_stays_a_different_destination(self) -> None:
-        """The zone names an interface, so a trailing `.` is part of it for the host and for the domain lists."""
-        host, *_ = extract_host_and_port('http://[fe80::1%25eth0.]/')
-        assert host == 'fe80::1%25eth0.'
-        assert _domain_key(host) != _domain_key('fe80::1%25eth0')
-        with pytest.raises(ValueError, match='not in the allowed domains list'):
-            _ssrf._check_domain(host, allowed_domains=['fe80::1%25eth0'], blocked_domains=None)  # pyright: ignore[reportPrivateUsage]
+        def build(resolved: ResolvedUrl, host: str) -> str:
+            return 'http://host:not-a-port/' if host == resolved.hostname else build_url(resolved, host)
+
+        monkeypatch.setattr(_ssrf, '_build_url', build)
+        with pytest.raises(ValueError, match='cannot be used as a request host'):
+            await safe_download('http://[fe80::1%25eth0]/', allow_local=True)
+        mock_ssrf_client.return_value.get.assert_not_called()

@@ -841,11 +841,19 @@ async def safe_download(
 
 
 def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
-    """Build the request that keys a hop's cookies on its original hostname, not the resolved IP."""
+    """Build the request that keys a hop's cookies on its original hostname, not the resolved IP.
+
+    Raises:
+        ValueError: If a zone-scoped host cannot be built into a request URL.
+    """
     try:
         return httpx2.Request('GET', _build_url(resolved, resolved.hostname))
     except httpx2.InvalidURL as e:
-        raise ValueError(f'Invalid URL: "{resolved.hostname}" cannot be used as a request host.') from e
+        if '%' not in resolved.hostname:
+            raise
+        raise ValueError(
+            f'Invalid URL: the zone-scoped host "{resolved.hostname}" cannot be used as a request host.'
+        ) from e
 
 
 def _hop_request_headers(
