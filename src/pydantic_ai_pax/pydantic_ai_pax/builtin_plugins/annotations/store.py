@@ -75,7 +75,8 @@ class PendingAnnotationStore:
         with self._connection(create=True) as connection:
             assert connection is not None
             connection.execute(
-                'INSERT INTO pax_annotations_pending VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'INSERT INTO pax_annotations_pending (conversation_id, id, quote, reaction, reply, run_id, response_index, '
+                'part_index, start, stop) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     conversation_id,
                     annotation.id,

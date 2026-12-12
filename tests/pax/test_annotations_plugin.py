@@ -185,6 +185,19 @@ async def test_pending_annotations_survive_the_process(tmp_path: Path) -> None:
     assert [a.id for a in await again.pending('c2')] == ['q1']
 
 
+async def test_a_table_with_a_column_from_a_later_build_still_takes_notes(tmp_path: Path) -> None:
+    with closing(sqlite3.connect(tmp_path / 'sessions.db')) as connection:
+        connection.execute(
+            'CREATE TABLE pax_annotations_pending (conversation_id TEXT NOT NULL, id TEXT NOT NULL, quote TEXT NOT NULL, '
+            'reaction TEXT, reply TEXT, run_id TEXT, response_index INTEGER, part_index INTEGER, start INTEGER, '
+            'stop INTEGER, added_later TEXT, PRIMARY KEY (conversation_id, id))'
+        )
+        connection.commit()
+    store = PendingAnnotationStore(tmp_path / 'sessions.db')
+    await store.add('c1', Annotation(id='q1', quote='Run', reaction='thumbs_up'))
+    assert [a.id for a in await store.pending('c1')] == ['q1']
+
+
 async def test_a_database_that_fails_raises_user_error(tmp_path: Path) -> None:
     broken = tmp_path / 'sessions.db'
     broken.write_bytes(b'not a database' * 100)
