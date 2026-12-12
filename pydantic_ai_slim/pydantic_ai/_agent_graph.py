@@ -3616,6 +3616,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # 3. This coroutine waits for stream_ready (or early task completion), yields the stream
         #    to the caller, and sets stream_done when the caller is finished consuming it.
         # 4. The handler resumes, the stream context manager closes, and the task completes.
+        # 5. A caller that stops the stream instead cancels the task first, while the handler is still parked on
+        #    stream_done, and sets stream_done only after. The cancel then reaches the handler through whichever task
+        #    a `wrap_model_request` runs it in, before it starts closing the stream. Setting it first would wake the
+        #    handler ahead of a cancel that is passed on a step later, which can cut the close short.
         stream_ready = anyio.Event()
         stream_done = anyio.Event()
         # Each attempt's stream is offered to this coroutine to be primed, since its first segment has

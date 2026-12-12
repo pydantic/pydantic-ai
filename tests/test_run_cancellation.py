@@ -48,7 +48,13 @@ from pydantic_ai import (
 )
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
-from pydantic_ai.capabilities import AbstractCapability, Hooks, WrapModelRequestHandler, WrapRunHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    Hooks,
+    WrapModelRequestHandler,
+    WrapRunHandler,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -934,6 +940,96 @@ async def test_agent_run_cancel_from_another_task():
 
     with pytest.raises(RunCancelled):
         await asyncio.wait_for(task, timeout=READINESS_WAIT_TIMEOUT)
+
+
+@pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
+@pytest.mark.parametrize('wrapper', ['task group child', 'raw task'])
+async def test_a_handler_run_in_another_task_ends_cancelled_when_the_consumer_stops_the_stream(
+    interrupt: Literal['cancelled run', 'failing event handler'], wrapper: Literal['task group child', 'raw task']
+):
+    """A `wrap_model_request` that runs its handler in another task gets the cancel a stopped stream implies.
+
+    The request is cancelled before the stream is signalled done, so the cancel reaches the handler where it waits for
+    the stream to end, through whichever task it runs in. Signalling first would wake the handler to close the stream
+    ahead of the cancel: the wrappers inside it would see the stopped stream's response and `after_model_request` would
+    run on it, and the cancel could cut the stream's close short. They see the cancellation instead, and the stream
+    closes.
+    """
+    seen: list[str] = []
+    open_streams = 0
+    streaming = asyncio.Event()
+
+    class InAnotherTask(AbstractCapability[object]):
+        def get_ordering(self) -> CapabilityOrdering:
+            return CapabilityOrdering(position='outermost')
+
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            async def run_handler() -> ModelResponse:
+                return await handler(request_context)
+
+            if wrapper == 'raw task':
+                task = asyncio.create_task(run_handler())
+                try:
+                    await asyncio.wait({task})
+                    return task.result()  # pragma: no cover
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+            responses: list[ModelResponse] = []
+
+            async def collect_response() -> None:
+                responses.append(await run_handler())
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(collect_response)
+            return responses[0]  # pragma: no cover
+
+    class Inside(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            try:
+                return await handler(request_context)
+            except BaseException as error:
+                seen.append(f'wrap_model_request raised {type(error).__name__}')
+                raise
+
+        async def after_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            seen.append('after_model_request')  # pragma: no cover
+            return response  # pragma: no cover
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal open_streams
+        open_streams += 1
+        try:
+            yield 'partial'
+            yield 'unreached'  # pragma: no cover
+        finally:
+            open_streams -= 1
+
+    async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            streaming.set()
+            if interrupt == 'failing event handler':
+                raise RuntimeError('the handler failed')
+            await asyncio.Event().wait()
+
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=[Inside(), InAnotherTask()])
+    with no_leaked_tasks():
+        run = asyncio.create_task(agent.run('go', event_stream_handler=handle_events))
+        await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        if interrupt == 'cancelled run':
+            run.cancel()
+        with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
+            await run
+
+    assert seen == snapshot(['wrap_model_request raised CancelledError'])
+    assert open_streams == 0
 
 
 async def test_iter_cancellation_is_typed_only_after_context_exit():
