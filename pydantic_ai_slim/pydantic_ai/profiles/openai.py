@@ -819,7 +819,6 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         supports_json_schema_output=True,
         supports_json_object_output=True,
         supports_image_output=supports_image_output,
-        supports_inline_system_prompts=True,
         supports_thinking=reasoning.supported,
         thinking_always_enabled=reasoning.always_enabled,
         openai_system_prompt_role=openai_system_prompt_role,
@@ -845,14 +844,19 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
         # that pass one through as a native system turn, a user message written to look like an application frame
         # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
-        # That's a fact about the model, not OpenAI's API (which the `True` above describes), so gpt-oss gets the
-        # blocks whatever the host offers. A provider whose route measures otherwise sets the flag in its own
+        # That's a fact about the model, not the host, so gpt-oss gets the blocks even from a provider that turns the
+        # native role on for OpenAI's other models. A provider whose route measures otherwise sets the flag in its own
         # `model_profile`, which merges after this one.
         profile['supports_inline_system_prompts'] = False
         # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
         # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
+        # The announcement is a system message of its own ahead of the instructions, and OpenAI's reference gpt-oss
+        # chat template keeps only the first system message as the developer message and drops any other, so the
+        # instructions would be lost: merge the leading system messages into one, as `VLLMProvider` does.
+        # https://huggingface.co/openai/gpt-oss-120b/raw/main/chat_template.jinja
+        profile['openai_chat_supports_multiple_system_messages'] = False
     elif model_name.startswith('gpt-'):
         # OpenAI's own GPT models, not other models served through an OpenAI-compatible API (see the fields' docstrings).
         profile['delegates_unprompted'] = True

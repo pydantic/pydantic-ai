@@ -1,0 +1,227 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://gateway.pydantic.info/proxy/azure/openai/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "713"
+      content-type:
+      - application/json
+      host:
+      - gateway.pydantic.info
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Call ping, then tell me what it returned.
+        - name: ping
+          arguments: "{}"
+          call_id: call_1
+          type: function_call
+        - type: function_call_output
+          call_id: call_1
+          output: pong
+        - role: system
+          content: Reply with exactly the word BANANA.
+        instructions: You are a test agent.
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: ping
+          parameters:
+            additionalProperties: false
+            properties: {}
+            type: object
+          type: function
+          description: >-
+            Declared so each request carries the tool its history calls; the history
+            already holds the result.
+          strict: false
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      apim-request-id:
+      - 2204eacd-a919-419b-842f-a021198a7222
+      azureai-fe-is-streaming:
+      - "False"
+      azureai-fe-offer-type:
+      - paygo
+      content-length:
+      - "4820"
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.0000261USD
+      pydantic-ai-gateway-active-provider:
+      - azure
+      pydantic-ai-gateway-price-estimate:
+      - 0.0000USD
+      skip-error-remapping:
+      - "true"
+      strict-transport-security:
+      - max-age=63072000
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: resp_0ac4134a42c5af28016b184bee2c8c87d18bc02159c94c4b4f
+        object: response
+        created_at: 1796754414
+        status: completed
+        access_programs: null
+        background: false
+        completed_at: 1796754415
+        content_filters:
+        - blocked: false
+          source_type: prompt
+          content_filter_raw: []
+          content_filter_results:
+            hate:
+              filtered: false
+              severity: safe
+            sexual:
+              filtered: false
+              severity: safe
+            violence:
+              filtered: false
+              severity: safe
+            self_harm:
+              filtered: false
+              severity: safe
+            jailbreak:
+              detected: false
+              filtered: false
+          content_filter_offsets:
+            start_offset: 0
+            end_offset: 111
+            check_offset: 0
+        - blocked: false
+          source_type: completion
+          content_filter_raw: []
+          content_filter_results:
+            protected_material_text:
+              detected: false
+              filtered: false
+            protected_material_code:
+              detected: false
+              filtered: false
+            hate:
+              filtered: false
+              severity: safe
+            sexual:
+              filtered: false
+              severity: safe
+            violence:
+              filtered: false
+              severity: safe
+            self_harm:
+              filtered: false
+              severity: safe
+          content_filter_offsets:
+            start_offset: 0
+            end_offset: 96
+            check_offset: 0
+        error: null
+        frequency_penalty: 0
+        incomplete_details: null
+        instructions: You are a test agent.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: rs_0ac4134a42c5af28016b184beea94c87d1ad42daa35ddb4d29
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrGEvv-b_B5_i7M7ivPhoJY5lKgaY3ZYHUNrD30itIe8e2lV9hF1-C1IGaGOqrmFWnhNRSp9OsSaQYByMVss-FAlHCFFQQGpkhs0o3PoFqzrWMyslA-m7ohD_26HhedKrRLYFy0UQEZiVCRfVr9y6uqJeXqBCocjBQURCnCSSNjk5XuWa0IXroUDzRUIfN4Q0Z8fIJBp2J6xIR_aF1olaVPSaGy0LpdX4G5hD0VkYZNBnh3X6N5dPB85t_eUpMlHArhLducUlzGHB_-Ac207qjnNqICcNvchrGzw8JP3FCX05l9U6nerZ8vgNpDhIvSTaV31jsH-JHR9lFVDNSxzRWAkqADQW2wC40n9QJ-TBduCUFm5s_4sZV4883-FTMv3UAF_DqxAgXQ0N7IizU94eb_SDuCTIqvZXfk-d3hOJEMyyj68zXjwfevPD20Snye1L8lR7bSCyfy58OlT_9rWQQNr3YQecCQXvD7TSgNX-NxURer_idr8XSBgieW9mVsyFtgJQruhIUq6nSnqwIkK9Vp2WI2CWJ9BfA3ngzYEeb1yzIUL6_vOaNvKRbmcbGvFQSpWmCfolqDUU-dcK1ApWcCS8b0k9rnF7dYaUlEfMCeUk3ZlpOv_W1zPTgVSO5JVVxp0jpPyQgptUrKORLuzVyGL7_b1LWBqjJFZzpGhCrxJGA8XADjJqkn3a5BRp10I288rkQIcpewRcu5pxX9Bd0OJoRLohoZxZa41Tpzsh7JlRV7Phg-XsEtAe3hM5Z9GIWQ2vCryEa1qoJY76EjiuPJtf1TOOECPlUwMQ1PWEauVl8IG9HNmu9vmCgJxBV8AyNE8hIdnwa0qz1kmKycRv9biuyidVWIiRIIlKnwKisgNzok-Pcb4qp_jRBxEJsQS0WwcRT-yKxnruRXkrJ0rz7gPYPKCArwrwDhISU5M_VfCsfeOKCpKBQxBKyIYYQAFXeUv8_ufrxq8PEuuwgao7oFKHAY_O9G5hUi6LZPUtpYWSVjgg6UJdfr0zaayc30l-uXNoTIhxnIVYPfk9-9EuA1gYV2v7PLMgF-oY2PWGS06S5MHfd_AjhSJiAb9q_ptdJYBL-9UF1ukRK87lqUudXlaPI97eWI88h21DYq8a-9xUAHEwtlRg5zQ2EQ98cD9jz1PXFxkrsqz3cwEgFdlq7rV6yuHcos2thRhHqbvuvNJv0W-tvivUXJtJZ6V8q8GXXQ6pdODwb92EpG4yEpmgCavAaSqNBfcSssm7rS4d2-vKdghVOV9ehJxrainmJuARJP7fL-xQrzcsUWLEtpI6IbaqCdjLenhIm_ODzm4JNWJcfSxL8uRVzn3CvBQZZnx_m-1jOvagLkyoZJODCqOlAFLj8NnY7WqD_AEROMR-4tzWs2b5qy0TxN_za2d2-4WNcr2tdo0ftZwVA6yaXaaeLnB6f1gICe5sakgqGsovUGQXvRdz1rdFFte7S1a-80WdVTBXUd_eKb5tI2FdVAmImr6NQip5wNKWENROnxIlnL0XbIy2wrVUbsLVQ5S0qYwvfpnLK8XR_f9tlD7qDUcoMBTz0dvN_JrguCmAmjL8LFFu4NtmbVlMpodiBTM0duKGlHjlqagb3qOGcNJvhmSwr7wU4jJWBoBTbbZT5OfHHoR8kvcFf2oFG4IxszCwbbAe8OFwr
+          summary: []
+        - id: msg_0ac4134a42c5af28016b184beeebf087d19173aee8202c86ef
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: BANANA
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: scrubbed
+        service_tier: default
+        store: false
+        temperature: 1
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Declared so each request carries the tool its history calls; the history
+            already holds the result.
+          name: ping
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties: {}
+            type: object
+          strict: false
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 106
+          input_tokens_details:
+            cache_write_tokens: 0
+            cached_tokens: 0
+          output_tokens: 31
+          output_tokens_details:
+            reasoning_tokens: 23
+          total_tokens: 137
+          logfire_ai_gateway:
+            cost: "0.0000261"
+          pydantic_ai_gateway:
+            cost_estimate: "0.0000261"
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-08T18:26:55.232200+00:00

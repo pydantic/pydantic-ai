@@ -831,6 +831,8 @@ The model can decline a question, such as one asking it to infer a customer's ra
 
 Many other services serve OpenAI-compatible APIs. See [Other compatible APIs](compatible-apis.md) for the ones Pydantic AI has a provider for, and for connecting to any other OpenAI-compatible endpoint.
 
+[`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) as a `system` message, which OpenAI's API accepts at any position on Chat Completions and Responses. gpt-oss is the exception: it gets a `<system>` block on every host, as [Mid-conversation system prompts](../message-history.md#mid-conversation-system-prompts) explains. See [Mid-conversation system messages](compatible-apis.md#mid-conversation-system-messages) for how other OpenAI-compatible servers get it and what to do if yours rejects it.
+
 ### Repairing non-conforming responses {#repairing-responses}
 
 An OpenAI-compatible server sometimes sends a response that doesn't match the OpenAI schema. [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] already tolerates the deviations that are common, like an unknown `finish_reason` or a `content` that is a list of parts, by validating the response as a [`LenientChatCompletion`][pydantic_ai.models.openai.LenientChatCompletion]. For one it doesn't tolerate, the run fails with a [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError].

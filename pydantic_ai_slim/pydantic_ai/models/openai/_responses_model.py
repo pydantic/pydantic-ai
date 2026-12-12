@@ -58,7 +58,7 @@ from typing_extensions import TypedDict
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
-from ..._instrumentation import current_model_request_span, get_instructions
+from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
@@ -3042,7 +3042,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             else:
                 assert_never(message)
         move_leading_cache_breakpoints(context.openai_messages, text_type='input_text')
-        instructions = get_instructions(messages, model_request_parameters) or OMIT
+        # From `_get_instruction_parts`, not `get_instructions`, so the framing announcement opens the field.
+        instructions = (
+            InstructionPart.join(self._get_instruction_parts(messages, model_request_parameters) or []) or OMIT
+        )
         return instructions, context.openai_messages
 
     async def _map_model_request(self, message: ModelRequest, context: _ResponsesMapMessagesContext) -> None:
