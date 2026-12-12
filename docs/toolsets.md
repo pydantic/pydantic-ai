@@ -1095,3 +1095,31 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### pydantic-ai-safetocall {#safetocall-tools}
+
+[`pydantic-ai-safetocall`](https://pypi.org/project/pydantic-ai-safetocall/) connects an agent that sends EVM transactions to [SafeToCall](https://safetocall.xyz), a read-only check of a token or contract. `safetocall_tool()` gives the agent a `check_contract_before_send(chain_id, address)` tool that returns `no_flags_found`, `caution` or `stop`, with the reason and a list of what was not checked. `safetocall_guard()` is a `WrapperToolset` around an existing toolset: before a named tool runs, the destination contract is checked, and on `stop`, or when no answer arrives, the tool is not run and the model gets the reason instead.
+
+You will need to install the `pydantic-ai-safetocall` package. It works without an API key or account through a free, rate-limited hosted endpoint; the paid options are described in the [package README](https://github.com/AvrahamAdvisory/safetocall-integrations/tree/main/pydantic-ai-safetocall).
+
+```python {test="skip - needs pydantic-ai-safetocall, which the docs tests do not install" lint="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_safetocall import safetocall_guard, safetocall_tool
+
+wallet = FunctionToolset()
+
+
+@wallet.tool_plain
+def approve(spender: str, amount: int, chain_id: int = 8453) -> str:
+    return f'approved {amount} for {spender}'  # your own signing code
+
+
+agent = Agent(
+    '{{ openai:medium }}',
+    tools=[safetocall_tool()],
+    toolsets=[safetocall_guard(wallet, ['approve'], default_chain_id=8453)],
+)
+```
+
+`no_flags_found` means that no listed check raised a warning signal; it is not an audit. Pass `mode='warn'` to return the warning to the model and still run the tool.
