@@ -37,6 +37,8 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentModel,
     RawOutput,
@@ -46,6 +48,7 @@ from .abstract import (
     _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
 )
@@ -334,6 +337,18 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     @property
     def _can_supply_model(self) -> bool:
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        return _overrides_any(self, CombinedCapability, _EXECUTED_ARGS_HOOKS) or any(
+            c._can_change_executed_args for c in self._dispatch
+        )
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        return _overrides_any(self, CombinedCapability, _VALIDATED_ARGS_HOOKS) or any(
+            c._can_change_validated_args for c in self._dispatch
+        )
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
@@ -1040,6 +1055,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
+                # After each hook, not once at the end: a later hook that raises must not lose what the earlier
+                # ones left, and an enclosing group, which has only the arguments it was handed, must not overwrite it.
+                if (trace := ctx._tool_args_trace) is not None:  # pyright: ignore[reportPrivateUsage]
+                    trace.executing(args)
         return args
 
     async def after_tool_execute(

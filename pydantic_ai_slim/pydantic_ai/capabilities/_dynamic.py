@@ -267,6 +267,14 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
 
         return model_settings
 
+    @property
+    def _can_change_executed_args(self) -> bool:
+        return self._call_wrapped()._can_change_executed_args
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        return self._call_wrapped()._can_change_validated_args
+
     def _call_wrapped(self) -> AbstractCapability[AgentDepsT]:
         """The capabilities the tool call being handled runs against: the ones pinned for it, if any, else this step's."""
         pinned = _pinned_per_step_capabilities.get()

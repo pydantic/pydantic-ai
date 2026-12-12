@@ -79,6 +79,7 @@ from .abstract import (
     WrapOutputProcessHandler,
     WrapRunHandler,
     WrapToolExecuteHandler,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -252,6 +253,20 @@ class Instrumentation(AbstractCapability[Any]):
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # Its own `wrap_tool_execute` only observes the call.
+        return type(self).before_tool_execute is not AbstractCapability.before_tool_execute or (
+            type(self).wrap_tool_execute is not Instrumentation.wrap_tool_execute
+        )
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        # Its own `on_tool_validate_error` re-raises.
+        return _overrides_any(
+            self, AbstractCapability, ('before_tool_validate', 'wrap_tool_validate', 'after_tool_validate')
+        ) or (type(self).on_tool_validate_error is not Instrumentation.on_tool_validate_error)
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # A realtime session builds its own session and response spans from these settings.
@@ -685,7 +700,13 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(ctx, call)
+        trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
+        arguments = (
+            trace.masked_rejected_arguments(call)
+            if trace is not None and self.settings.include_content
+            else call.args_as_json_str()
+        )
+        attributes = self._tool_span_attributes(ctx, call, arguments=arguments, declare_arguments=True)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
@@ -711,12 +732,15 @@ class Instrumentation(AbstractCapability[Any]):
             span.set_status(StatusCode.ERROR)
         raise error
 
-    def _tool_span_attributes(self, ctx: RunContext[Any], call: ToolCallPart) -> dict[str, Any]:
+    def _tool_span_attributes(
+        self, ctx: RunContext[Any], call: ToolCallPart, *, arguments: str | None, declare_arguments: bool
+    ) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
         attributes — they only differ in how the result is serialized and which exceptions
-        are special-cased, which stays in the call-site `try/except`.
+        are special-cased, which stays in the call-site `try/except`. `declare_arguments` says whether the span
+        will carry the arguments, at start or when it ends, so its schema declares them only then.
         """
         names = self._instrumentation_names
         include_content = self.settings.include_content
@@ -724,7 +748,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
             'gen_ai.tool.call.id': call.tool_call_id,
-            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
+            **({names.tool_arguments_attr: arguments} if include_content and arguments is not None else {}),
             **get_agent_run_baggage_attributes(),
             **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
@@ -733,13 +757,11 @@ class Instrumentation(AbstractCapability[Any]):
                     'type': 'object',
                     'properties': {
                         **(
-                            {
-                                names.tool_arguments_attr: {'type': 'object'},
-                                names.tool_result_attr: {'type': 'object'},
-                            }
-                            if include_content
+                            {names.tool_arguments_attr: {'type': 'object'}}
+                            if include_content and declare_arguments
                             else {}
                         ),
+                        **({names.tool_result_attr: {'type': 'object'}} if include_content else {}),
                         'gen_ai.tool.name': {},
                         'gen_ai.tool.call.id': {},
                     },
@@ -866,7 +888,30 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        attributes = self._tool_span_attributes(ctx, call)
+        # The hooks are the ones of the `ToolManager` running the call, the source `_build_tool_context` decides the
+        # trace from, so the two cannot disagree on a context whose own `root_capability` was dropped.
+        manager = ctx.tool_manager
+        root_capability = manager.root_capability if manager is not None else ctx.root_capability
+        trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
+        include_content = self.settings.include_content
+        # An execute hook's change is known only when the call ends, so the span carries no arguments until then:
+        # a span exported while the call runs never holds a value that hook removes. Without a trace nothing was
+        # compared, so the model's arguments are recorded only when no hook can change them. Without a root
+        # capability, such as a durable unit's context, nothing says which hooks ran, so any may have.
+        can_change_executed = root_capability is None or root_capability._can_change_executed_args
+        can_change = can_change_executed or root_capability is None or root_capability._can_change_validated_args
+        arguments_at_start: str | None = None
+        if include_content and not can_change_executed:
+            if trace is not None:
+                arguments_at_start = trace.masked_arguments(call)
+            elif not can_change:
+                arguments_at_start = call.args_as_json_str()
+        attributes = self._tool_span_attributes(
+            ctx,
+            call,
+            arguments=arguments_at_start,
+            declare_arguments=arguments_at_start is not None or (trace is not None and can_change_executed),
+        )
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
@@ -883,10 +928,14 @@ class Instrumentation(AbstractCapability[Any]):
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
-            # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
-            # `opentelemetry-api` versions leaves an enclosing run's span current.
-            with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
-                return await handler(args)
+            try:
+                # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
+                # `opentelemetry-api` versions leaves an enclosing run's span current.
+                with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
+                    return await handler(args)
+            finally:
+                if trace is not None and can_change_executed and include_content and span.is_recording():
+                    span.set_attribute(self._instrumentation_names.tool_arguments_attr, trace.masked_arguments(call))
 
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),

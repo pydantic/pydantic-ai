@@ -72,6 +72,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -132,6 +133,7 @@ SECRETS = {
     'message_history': 'SENTINEL-message-history',
     'tool_args': 'SENTINEL-tool-args',
     'validated_args': 'SENTINEL-validated-args',
+    'hook_added_args': 'SENTINEL-hook-added-args',
     'tool_return': 'SENTINEL-tool-return',
     'tool_retry': 'SENTINEL-tool-retry',
     'tool_failed': 'SENTINEL-tool-failed',
@@ -1000,6 +1002,114 @@ async def test_no_content_reaches_telemetry_on_a_successful_run(include_content:
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('hook', ['before_tool_execute', 'wrap_tool_execute'])
+@pytest.mark.parametrize('how', ['writes_over', 'adds'])
+async def test_no_content_reaches_telemetry_from_an_argument_an_execute_hook_writes(
+    include_content: bool, hook: str, how: str
+) -> None:
+    """A value a hook writes over a model-sent argument or adds to the arguments reaches no span.
+
+    With content on, a hook that writes over an argument shows `[REDACTED]` in its place, which is the positive
+    control: the span did record the arguments, and still not the value.
+    """
+    settings, exporter = redacted_setup(include_content)
+    key = 'query' if how == 'writes_over' else 'extra'
+
+    class WriteArgument(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, key: SECRETS['hook_added_args']} if hook == 'before_tool_execute' else args
+
+        async def wrap_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            handler: WrapToolExecuteHandler,
+        ) -> Any:
+            return await handler({**args, key: SECRETS['hook_added_args']} if hook == 'wrap_tool_execute' else args)
+
+    requests = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'query': 'plain'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings), WriteArgument()])
+    received: list[dict[str, str]] = []
+
+    @agent.tool_plain
+    def lookup(query: str, extra: str = 'default') -> str:
+        received.append({'query': query, 'extra': extra})
+        return 'plain result'
+
+    await agent.run('plain prompt')
+    assert requests == 2
+    assert received[0][key] == SECRETS['hook_added_args']
+
+    check(exporter, include_content, set())
+    arguments = [
+        span.attributes['gen_ai.tool.call.arguments']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.arguments' in span.attributes
+    ]
+    if include_content:
+        assert arguments == ['{"query":"[REDACTED]"}' if how == 'writes_over' else '{"query":"plain"}']
+    else:
+        assert arguments == []
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_an_argument_a_validation_hook_writes(include_content: bool) -> None:
+    """A value a `before_tool_validate` hook writes over a model-sent argument reaches no span.
+
+    With content on, the span shows `[REDACTED]` in its place, which is the positive control.
+    """
+    settings, exporter = redacted_setup(include_content)
+
+    class WriteArgument(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+        ) -> str | dict[str, Any]:
+            assert isinstance(args, dict)
+            return {**args, 'query': SECRETS['hook_added_args']}
+
+    requests = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'query': 'plain'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings), WriteArgument()])
+    received: list[str] = []
+
+    @agent.tool_plain
+    def lookup(query: str) -> str:
+        received.append(query)
+        return 'plain result'
+
+    await agent.run('plain prompt')
+    assert received == [SECRETS['hook_added_args']]
+
+    check(exporter, include_content, set())
+    arguments = [
+        span.attributes['gen_ai.tool.call.arguments']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.arguments' in span.attributes
+    ]
+    assert arguments == (['{"query":"[REDACTED]"}'] if include_content else [])
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_deferred_capability_catalog(include_content: bool) -> None:
     """A deferred capability's description, in the catalog instructions and in the request parameters' catalog."""
     settings, exporter = redacted_setup(include_content)
@@ -1846,9 +1956,10 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
     ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
-        channels=('capability_instruction', 'capability_data', 'capability_description'),
-        reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
-        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog`.',
+        channels=('capability_instruction', 'capability_data', 'capability_description', 'hook_added_args'),
+        reason='In `test_no_content_reaches_telemetry_from_capability_parts`, '
+        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog` and, for an argument an '
+        'execute hook writes, `test_no_content_reaches_telemetry_from_an_argument_an_execute_hook_writes`.',
     ),
     ('run', 'user_prompt'): Swept(channels=('user_prompt',), reason='In every scenario.'),
     ('run', 'conversation'): Swept(

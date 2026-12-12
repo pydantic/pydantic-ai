@@ -504,6 +504,17 @@ Agent.instrument_all(instrumentation_settings)
 
 This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
 
+### Tool call arguments on spans
+
+With [`include_content`](#excluding-prompts-and-completions) enabled, a tool call's `execute_tool` span records the arguments the model sent in `gen_ai.tool.call.arguments` (`tool_arguments` on version 2), in the model's own JSON, on every instrumentation version.
+
+A [capability hook](capabilities/custom.md) can change what the tool receives. When a `before_tool_validate`, `wrap_tool_validate`, `after_tool_validate`, `on_tool_validate_error`, `before_tool_execute` or `wrap_tool_execute` hook changes or removes an argument, a value that differs from the model's is shown as `[REDACTED]`, and a key the hook added is left out. A value that validation converts, such as `"5"` for an int, an alias, or an ignored key, is not a change. A value a hook replaced or removed shows `[REDACTED]`, as does an in-place edit to a dict, list, tuple, set, pydantic model or dataclass. An in-place edit to any other object is detected only when it changes how the object serializes. When a hook changes a value inside a mapping, the model's keys that validation did not map, such as an aliased or ignored sibling, are marked too.
+
+- A validation hook's change is on the span from its start.
+- With a `before_tool_execute` or `wrap_tool_execute` hook, the span carries no arguments while the call runs and gets them when the call ends, also when a later `before_tool_execute` hook raises. A pending span in the Logfire live view therefore shows no arguments.
+- A call stopped or moved to the background by a `wrap_tool_execute` before those hooks run keeps the model's arguments. A call whose arguments `on_tool_validate_error` supplied shows `[REDACTED]` for the whole attribute.
+- The model's call also stays on the chat spans and in `all_messages`, in the run span's `final_result` for a deferred or approval-required call, and on the `invalid tool call` span of a call whose arguments fail validation, where no execute hook runs.
+
 ### Run metadata on model and tool spans
 
 [Run metadata](agent.md#run-metadata) is recorded on the agent run span only, so finding the model requests and tool calls of, say, one tenant means joining on the run. Name the metadata keys to record on the run span and its model request and tool execution spans with `span_metadata_keys`: each is set as a `pydantic_ai.run.metadata.<key>` attribute when one of those spans starts, so it is there even while the run is still going or paused. Only top-level metadata keys are read, a key the run's metadata doesn't have or has as `None` is left out, and values that aren't strings, numbers or booleans are recorded as JSON. Other spans of the run, such as a model request's `model request attempt` spans, don't get them: group those by their parent span.

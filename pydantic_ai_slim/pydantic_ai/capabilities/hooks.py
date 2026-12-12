@@ -39,6 +39,8 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResu
 
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
@@ -53,6 +55,7 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -944,6 +947,18 @@ class Hooks(AbstractCapability[AgentDepsT]):
     @property
     def _has_wrap_model_request(self) -> bool:
         return type(self).wrap_model_request is not Hooks.wrap_model_request or bool(self._get('wrap_model_request'))
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        return _overrides_any(self, Hooks, _EXECUTED_ARGS_HOOKS) or any(
+            bool(self._get(hook)) for hook in _EXECUTED_ARGS_HOOKS
+        )
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        return _overrides_any(self, Hooks, _VALIDATED_ARGS_HOOKS) or any(
+            bool(self._get(hook)) for hook in _VALIDATED_ARGS_HOOKS
+        )
 
     @property
     def _has_on_model_request_error(self) -> bool:

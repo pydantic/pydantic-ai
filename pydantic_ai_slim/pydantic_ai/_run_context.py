@@ -53,6 +53,7 @@ _DurableOperationDispatch = Callable[
 
 if TYPE_CHECKING:
     from ._cancel import RunCancellation
+    from ._tool_args_trace import ToolArgsTrace
     from .agent import Agent
     from .capabilities.abstract import AbstractCapability
     from .durable_exec._base import BaseDurabilityCapability
@@ -606,6 +607,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
     Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
     approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
     """
+
+    _tool_args_trace: ToolArgsTrace | None = field(default=None, repr=False, compare=False)
+    """Private. The `ToolArgsTrace` of the current tool call, set by `ToolManager` when a hook can change its arguments
+    and the run records content. The `Instrumentation` capability reads it for the call's `execute_tool` span."""
 
     _run_span: SpanReference | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.

@@ -3889,6 +3889,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        '_tool_args_trace',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',

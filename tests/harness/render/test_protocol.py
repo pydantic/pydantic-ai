@@ -531,6 +531,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
         '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
+        '_tool_args_trace',  # read only by the run's `Instrumentation` span, never inside a child task
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise

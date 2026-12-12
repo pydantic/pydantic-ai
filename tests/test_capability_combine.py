@@ -1447,3 +1447,59 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     # An explicit `id=` is all it ever needed, and the URL is then nowhere near the prompt.
     deferred = MCP[Any](url='https://mcp.example.com/s/sk-live-secret', defer_loading=True, id='docs')
     assert deferred.id == 'docs'
+
+
+@pytest.mark.parametrize(
+    ('hook', 'predicate'),
+    [
+        ('before_tool_execute', '_can_change_executed_args'),
+        ('wrap_tool_execute', '_can_change_executed_args'),
+        ('before_tool_validate', '_can_change_validated_args'),
+        ('wrap_tool_validate', '_can_change_validated_args'),
+        ('after_tool_validate', '_can_change_validated_args'),
+        ('on_tool_validate_error', '_can_change_validated_args'),
+    ],
+)
+def test_a_subclass_that_overrides_an_argument_hook_can_change_the_arguments(hook: str, predicate: str):
+    """A unit test: the predicates `Instrumentation` reads have no run to go through for a bare subclass.
+
+    A hook counts only toward its own predicate: a validation hook leaves the other one false.
+    """
+    override = {hook: getattr(AbstractCapability, hook)}
+    combined = type('RewritesInCombined', (CombinedCapability,), override)
+    wrapper = type('RewritesInWrapper', (WrapperCapability,), override)
+    other = '_can_change_executed_args' if predicate == '_can_change_validated_args' else '_can_change_validated_args'
+
+    plain = CombinedCapability([])
+    for capability in (plain, WrapperCapability(plain)):
+        assert not capability._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+        assert not capability._can_change_validated_args  # pyright: ignore[reportPrivateUsage]
+    for capability in (combined([]), wrapper(plain)):
+        assert getattr(capability, predicate)
+        assert not getattr(capability, other)
+
+
+@pytest.mark.parametrize(
+    ('hook', 'predicate'),
+    [
+        ('before_tool_execute', '_can_change_executed_args'),
+        ('wrap_tool_execute', '_can_change_executed_args'),
+        ('before_tool_validate', '_can_change_validated_args'),
+        ('wrap_tool_validate', '_can_change_validated_args'),
+        ('after_tool_validate', '_can_change_validated_args'),
+        ('on_tool_validate_error', '_can_change_validated_args'),
+    ],
+)
+def test_an_instrumentation_subclass_that_adds_an_argument_hook_can_change_the_arguments(hook: str, predicate: str):
+    """A unit test: `Instrumentation`'s own `wrap_tool_execute` and `on_tool_validate_error` don't count, a subclass's do."""
+
+    def overriding(self: object, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    subclass = type('Subclass', (Instrumentation,), {hook: overriding})
+    other = '_can_change_executed_args' if predicate == '_can_change_validated_args' else '_can_change_validated_args'
+
+    assert not Instrumentation()._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    assert not Instrumentation()._can_change_validated_args  # pyright: ignore[reportPrivateUsage]
+    assert getattr(subclass(), predicate)
+    assert not getattr(subclass(), other)
