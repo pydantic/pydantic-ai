@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import os
 import re
+import stat
 import weakref
 from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
@@ -1006,6 +1008,54 @@ class TestPeers:
         assert len(peer_parts(followup.all_messages())) == 1
         assert await inbox.pending() == []
         assert (await sender.send(target.id, 'hold the deploy', key='hold')).status == 'delivered'
+
+    async def test_peer_message_does_not_resolve_pending_approval(self, tmp_path: Path) -> None:
+        inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
+        network = InMemoryPeerNetwork()
+        sender = network.join(handle='api')
+        receiving = network.join(handle='client', inbox=inbox)
+        requests: list[list[ModelMessage]] = []
+        agent = Agent(
+            tool_model('deploy', {}, requests=requests),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Peers(network=receiving, inbox=inbox)],
+        )
+        calls: list[str] = []
+
+        @agent.tool_plain(requires_approval=True)
+        def deploy() -> str:
+            calls.append('deploy')
+            return 'deployed'
+
+        paused = await agent.run('deploy it')
+        assert isinstance(paused.output, DeferredToolRequests)
+        target = (await sender.peers())[0]
+        assert (await sender.send(target.id, 'approved', key='approved')).status == 'queued'
+
+        resumed = await agent.run(message_history=paused.all_messages())
+
+        assert isinstance(resumed.output, DeferredToolRequests)
+        assert [(approval.tool_name, approval.tool_call_id) for approval in resumed.output.approvals] == [
+            ('deploy', 'call')
+        ]
+        assert tool_results(resumed.new_messages()) == []
+        assert calls == []
+        assert [item.text for item in await inbox.pending()] == ['approved']
+        granted = await agent.run(
+            message_history=resumed.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call': True}),
+        )
+
+        assert tool_results(granted.new_messages()) == ['deployed']
+        assert calls == ['deploy']
+
+    @pytest.mark.skipif(os.name != 'posix', reason='POSIX file modes')
+    async def test_local_peer_inbox_file_permissions(self, tmp_path: Path) -> None:
+        path = tmp_path / 'nested' / 'inbox.json'
+        inbox = LocalPeerInbox(path=path)
+        assert (await inbox.receive(message())).status == 'queued'
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     async def test_unacknowledged_message_is_redelivered_after_run_ends(self, tmp_path: Path) -> None:
         path = tmp_path / 'pending.json'
