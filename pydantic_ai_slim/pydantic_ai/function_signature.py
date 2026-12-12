@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, assert_never, cast
 
+from ._json_schema import InlinedSchemaTooLargeError, InlinedValues
+
 # Set during rendering and consulted by `TypeSignature.display_name`. A type uses the name `get_conflicting_type_names`
 # gave it when rendering with the set that call returned. The mapping (e.g. {'User': 'tool_a_User'}) covers the types
 # such a set has no name for, and all of them when rendering with any other set.
@@ -425,21 +427,25 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        # Process parameter schema with its own $defs
-        param_defs = parameters_schema.get('$defs', {})
-        param_referenced: dict[str, TypeSignature] = {}
-        _process_schema_defs(param_defs, param_referenced, name)
-        params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
+        token = _inlined_values.set(InlinedValues(subject=name))
+        try:
+            # Process parameter schema with its own $defs
+            param_defs = parameters_schema.get('$defs', {})
+            param_referenced: dict[str, TypeSignature] = {}
+            _process_schema_defs(param_defs, param_referenced, name)
+            params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
 
-        # Process return schema independently (its own $defs)
-        resolved_return_type: TypeExpr = _ANY
-        return_referenced: dict[str, TypeSignature] = {}
-        if return_schema is not None:
-            return_defs = return_schema.get('$defs', {})
-            _process_schema_defs(return_defs, return_referenced, name)
-            resolved_return_type = _schema_to_type_expr(
-                return_schema, return_defs, return_referenced, name, path='Return'
-            )
+            # Process return schema independently (its own $defs)
+            resolved_return_type: TypeExpr = _ANY
+            return_referenced: dict[str, TypeSignature] = {}
+            if return_schema is not None:
+                return_defs = return_schema.get('$defs', {})
+                _process_schema_defs(return_defs, return_referenced, name)
+                resolved_return_type = _schema_to_type_expr(
+                    return_schema, return_defs, return_referenced, name, path='Return'
+                )
+        finally:
+            _inlined_values.reset(token)
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -614,6 +620,10 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # recurse forever; `_build_and_register_type` solves the same problem for object defs by
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
+
+# The values copied by inline resolutions in the `from_schema` call in progress. Each `$ref` to a non-object def
+# resolves it again, so defs that each refer to the next twice would otherwise expand exponentially.
+_inlined_values: ContextVar[InlinedValues] = ContextVar('_inlined_values')
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -817,6 +827,11 @@ def _ref_to_expr(
             if ref_name in resolving:
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
+                return _ANY
+            try:
+                _inlined_values.get().add_copy(ref_schema)
+            except InlinedSchemaTooLargeError:
+                # Past the budget, `Any` keeps one oversized tool from failing the listing of every tool.
                 return _ANY
             token = _resolving_refs.set(resolving | {ref_name})
             try:
