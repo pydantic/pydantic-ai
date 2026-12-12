@@ -37,7 +37,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..._inline_snapshot import snapshot
-from ...cassette_utils import single_request_body
+from ...cassette_utils import request_json, single_request_body
 from ...conftest import IsDatetime, IsStr, RequestCapture, try_import, with_native_system_role
 from ..mock_openai import MockOpenAI, get_mock_chat_completion_kwargs
 
@@ -1740,3 +1740,22 @@ async def test_openrouter_limit_cache_points_counts_mid_conversation_system_mess
             ('system', ['Answer in one short sentence.']),
         ]
     )
+
+
+async def test_openrouter_cache_point_openai_e2e(
+    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
+) -> None:
+    """A mid-message `CachePoint` becomes `cache_control` on an OpenAI GPT-5.6+ route, and the second request reads the cache."""
+    model = openrouter_model('openai/gpt-5.6-sol')
+    agent = Agent(model, model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}))
+    reference = 'Distributed databases trade consistency against availability and latency under partitions. ' * 200
+
+    await agent.run([reference, CachePoint(), 'Name one tradeoff in five words.'])
+    result = await agent.run([reference, CachePoint(), 'Name another tradeoff in five words.'])
+
+    assert len(vcr.requests) == 2
+    for request in vcr.requests:
+        content = request_json(request)['messages'][0]['content']
+        assert content[0]['cache_control'] == {'type': 'ephemeral'}
+        assert 'cache_control' not in content[1]
+    assert result.usage.cache_read_tokens > 0

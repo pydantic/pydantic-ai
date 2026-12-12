@@ -1017,8 +1017,8 @@ class CachePoint:
     - Anthropic
     - Amazon Bedrock (Converse API)
     - OpenAI (GPT-5.6 models)
-    - OpenRouter (Anthropic and Gemini models via `OpenRouterModel`, plus OpenAI GPT-5.6 models when
-      using `OpenAIChatModel` or `OpenAIResponsesModel` with `OpenRouterProvider`)
+    - OpenRouter (Anthropic, Gemini and OpenAI GPT-5.6 models via `OpenRouterModel`, plus OpenAI GPT-5.6 models
+      when using `OpenAIChatModel` or `OpenAIResponsesModel` with `OpenRouterProvider`)
     """
 
     kind: Literal['cache-point'] = 'cache-point'

@@ -395,6 +395,15 @@ class OpenRouterProvider(_OpenAISDKProvider):
         # future non-Anthropic downstream can enable any of them independently without re-coupling them.
         supports_cache_control = provider in ('anthropic', 'google')
         supports_anthropic_cache = provider == 'anthropic'
+        # OpenRouter turns a text block's `cache_control` into an OpenAI `prompt_cache_breakpoint` on GPT-5.6 and
+        # newer, the models whose profile sets `openai_supports_prompt_cache_breakpoints`. Only the `cache_control`
+        # flag is set for them: OpenRouter doesn't translate TTLs, and the unified `cache` setting stays off.
+        # https://openrouter.ai/docs/guides/best-practices/prompt-caching
+        supports_openai_breakpoint_cache_control = (
+            provider == 'openai'
+            and profile is not None
+            and profile.get('openai_supports_prompt_cache_breakpoints', False)
+        )
 
         # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
@@ -442,7 +451,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 supports_cache=supports_cache_control,
                 # Only Anthropic routes take a TTL; Gemini caches at its 5-minute default.
                 supported_cache_retentions=('5m', '1h') if supports_anthropic_cache else (),
-                openrouter_supports_cache_control=supports_cache_control,
+                openrouter_supports_cache_control=supports_cache_control or supports_openai_breakpoint_cache_control,
                 # On Gemini routes, a breakpoint at the end of the request doubles the billed prompt on OpenRouter's
                 # Google Vertex endpoint, so the message breakpoint goes on an earlier message.
                 openrouter_supports_trailing_cache_control=provider != 'google',
