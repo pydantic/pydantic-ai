@@ -1,7 +1,8 @@
 """Download-path assurance: every outbound HTTP client site is reviewed, and downloads refuse local URLs by default.
 
-A new `httpx2.AsyncClient` somewhere in the tree opens a connection that skips `safe_download`'s checks, so each
-site has to be reviewed rather than discovered by a reviewer months later. This module fails on one that isn't.
+A new `httpx2.AsyncClient` in `pydantic_ai` or `pydantic_ai_harness` opens a connection that skips `safe_download`'s
+checks, so each site has to be reviewed rather than discovered by a reviewer months later. This module fails on one
+that isn't. Other packages in the repository are outside it.
 
 It keys on where clients are built, so a `.get` on a client a caller injects through `http_client=` is outside it.
 

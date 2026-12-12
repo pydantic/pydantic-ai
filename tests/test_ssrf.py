@@ -2488,7 +2488,7 @@ class TestIpv6ZoneIdIsABareInterfaceName:
         with pytest.raises(ValueError, match='not a plain token'):
             _ssrf._decode_zone_id(f'fe80::1%25{zone}')  # pyright: ignore[reportPrivateUsage]
 
-    @pytest.mark.parametrize('zone', ['eth0', 'en0.1', 'wlan_0', 'a-b~c', '1'])
+    @pytest.mark.parametrize('zone', ['eth0', 'en0.1', 'eth0.', 'wlan_0', 'a-b~c', '1'])
     async def test_a_bare_interface_name_is_accepted(self, zone: str) -> None:
         resolved = await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
         assert resolved.resolved_ip == f'fe80::1%{zone}'
@@ -2509,3 +2509,11 @@ class TestIpv6ZoneIdIsABareInterfaceName:
         with pytest.raises(ValueError, match='cannot be used as a request host'):
             await safe_download('http://example.com/')
         mock_ssrf_client.return_value.get.assert_not_called()
+
+    def test_a_zone_ending_in_a_dot_stays_a_different_destination(self) -> None:
+        """The zone names an interface, so a trailing `.` is part of it for the host and for the domain lists."""
+        host, *_ = extract_host_and_port('http://[fe80::1%25eth0.]/')
+        assert host == 'fe80::1%25eth0.'
+        assert _domain_key(host) != _domain_key('fe80::1%25eth0')
+        with pytest.raises(ValueError, match='not in the allowed domains list'):
+            _ssrf._check_domain(host, allowed_domains=['fe80::1%25eth0'], blocked_domains=None)  # pyright: ignore[reportPrivateUsage]

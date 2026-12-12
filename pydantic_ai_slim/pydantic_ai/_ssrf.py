@@ -626,9 +626,11 @@ def _domain_key(host: str) -> str:
     # otherwise authorize the other.
     host = address.lower() + separator + zone
     try:
-        return host.encode('idna').decode('ascii').rstrip('.')
+        key = host.encode('idna').decode('ascii')
     except UnicodeError:
         return host
+    # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
+    return key if separator else key.rstrip('.')
 
 
 def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_domains: list[str] | None) -> None:
