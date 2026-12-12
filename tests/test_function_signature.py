@@ -920,6 +920,27 @@ class Inner(TypedDict):
     compile(rendered, '<test>', 'exec')
 
 
+def _chain_of_non_object_defs(depth: int) -> dict[str, Any]:
+    """A schema whose non-object defs each `$ref` the next one twice."""
+    defs: dict[str, Any] = {
+        f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{i + 1}'}, {'type': 'array', 'items': {'$ref': f'#/$defs/D{i + 1}'}}]}
+        for i in range(depth)
+    }
+    defs[f'D{depth}'] = {'type': 'string'}
+    return {'type': 'object', 'properties': {'x': {'$ref': '#/$defs/D0'}}, '$defs': defs}
+
+
+def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch: pytest.MonkeyPatch):
+    """Each `$ref` to a non-object def resolves it again, so the chain grows exponentially unless it is bounded."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    within_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
+    assert 'Any' not in str(within_budget.params['x'].type)
+
+    # Depth 10 expands to about 2**10 resolutions without the bound.
+    over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
+    assert 'Any' in str(over_budget.params['x'].type)
+
+
 def test_recursive_non_object_type_ref_renders_any():
     """A self-referential non-object def has no TypedDict to name, so the cycle renders as `Any`."""
     sig = FunctionSignature.from_schema(
