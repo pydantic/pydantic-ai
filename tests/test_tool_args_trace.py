@@ -90,14 +90,14 @@ def test_a_validation_hook_that_changed_the_validated_arguments_marks_the_value(
     assert masked(trace, {'url': 'u'}) == {'url': REDACTED}
 
 
-def test_an_alias_keeps_the_models_key_and_a_changed_alias_marks_it():
-    """The model sent `Region`; validation knows the field as `region`."""
+def test_an_alias_keeps_the_models_key_and_is_marked_beside_a_change():
+    """The model sent `Region`; validation knows the field as `region`, so beside a change it is marked as well."""
     model = {'Region': 'eu', 'url': 'u'}
 
     changed_url = ToolArgsTrace(validation_hooks=False)
     changed_url.executing({'region': 'eu', 'url': 'u'})
     changed_url.executing({'region': 'eu', 'url': 'x'}, handed_over=True)
-    assert masked(changed_url, model) == {'Region': 'eu', 'url': REDACTED}
+    assert masked(changed_url, model) == {'Region': REDACTED, 'url': REDACTED}
 
     changed_region = ToolArgsTrace(validation_hooks=False)
     changed_region.executing({'region': 'eu', 'url': 'u'})
@@ -170,3 +170,38 @@ def test_a_changed_list_or_a_non_json_value_a_hook_left_is_marked():
     trace = executed(model, {'items': [1, 3], 'opaque': object()})
 
     assert masked(trace, model) == {'items': [1, REDACTED], 'opaque': REDACTED}
+
+
+def test_a_decoy_key_named_like_the_validated_field_does_not_hide_the_changed_value():
+    """The model sent `apiUrl` and also `api_url`: the marker must not land on the decoy and leave the real one."""
+    model = {'url': 'u', 'loc': {'apiUrl': 'X', 'api_url': 'decoy'}}
+    trace = executed({'url': 'u', 'loc': {'api_url': 'X'}}, {'url': 'u', 'loc': {'api_url': 'x'}})
+
+    assert masked(trace, model) == {'url': 'u', 'loc': {'apiUrl': REDACTED, 'api_url': REDACTED}}
+
+
+def test_a_decoy_key_named_like_the_single_parameter_does_not_hide_the_changed_value():
+    model = {'apiUrl': 'X', 'p': 1}
+    trace = executed({'p': {'api_url': 'X'}}, {'p': {'api_url': 'x'}})
+
+    assert masked(trace, model) == {'apiUrl': REDACTED, 'p': REDACTED}
+
+
+def test_a_decoy_key_named_like_the_field_of_a_single_parameter_does_not_hide_the_changed_value():
+    model = {'apiUrl': 'X', 'api_url': 'decoy'}
+    trace = executed({'p': {'api_url': 'X'}}, {'p': {'api_url': 'x'}})
+
+    assert masked(trace, model) == {'apiUrl': REDACTED, 'api_url': REDACTED}
+
+
+def test_a_decoy_key_beside_a_change_by_a_validation_hook_does_not_hide_the_changed_value():
+    model = {'url': 'u', 'loc': {'apiUrl': 'X', 'api_url': 'decoy'}}
+    baseline = {'url': 'u', 'loc': {'api_url': 'X'}}
+    changed = {'url': 'u', 'loc': {'api_url': 'x'}}
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated(model)
+    trace.validated(baseline)
+    trace.hooks_validated(changed)
+    trace.executing(changed, handed_over=True)
+
+    assert masked(trace, model) == {'url': 'u', 'loc': {'apiUrl': REDACTED, 'api_url': REDACTED}}

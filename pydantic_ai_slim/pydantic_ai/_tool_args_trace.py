@@ -60,11 +60,9 @@ def _diff(before: JsonValue, after: JsonValue) -> _Diff:
 def _project_mapping(
     model: dict[str, JsonValue], diff: dict[str | int, _Diff], baseline: dict[str, JsonValue]
 ) -> JsonValue:
-    unattributed = any(k not in model for k in diff)
+    """Mark each changed key, and every model key the baseline lacks: it may be the one a changed key came from."""
     return {
-        k: _project(v, diff[k], baseline.get(k))
-        if k in diff
-        else (REDACTED if unattributed and k not in baseline else v)
+        k: _project(v, diff[k], baseline.get(k)) if k in diff else (v if k in baseline else REDACTED)
         for k, v in model.items()
     }
 
@@ -73,9 +71,8 @@ def _project(model: JsonValue, diff: _Diff, baseline: JsonValue) -> JsonValue:
     """The model's value with `'[REDACTED]'` wherever `diff`, a change to `baseline`, touches it.
 
     `baseline` is in the validated representation and `model` is what the model sent, so their keys can differ
-    (an alias, an ignored field). A changed key the model's value does not have may be any of the model's keys
-    that `baseline` does not have, so those are all marked; when there are none, the changed key is one validation
-    or a hook added, and nothing the model sent is marked for it.
+    (an alias, an ignored field), so in a mapping with a change the model's keys that `baseline` does not have are
+    marked too: a changed key the model did not send may have come from any of them.
     """
     if diff is None:
         return model
